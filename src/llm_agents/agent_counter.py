@@ -132,15 +132,19 @@ def pipe_path() -> str:
     return r"\\.\pipe\%s%s" % (PIPE_PREFIX, _fold_user(os.environ.get("USERNAME", "")))
 
 
-def counter_exe() -> Optional[Path]:
+def counter_exes() -> list[Path]:
+    """The counter executables that exist, most preferred first: the
+    `EXE_ENV` override alone when it is set, else the host policy's."""
     override = os.environ.get(EXE_ENV)
     if override:
         path = Path(override)
-        return path if path.is_file() else None
-    for path in host_policy.counter_paths():
-        if path.is_file():
-            return path
-    return None
+        return [path] if path.is_file() else []
+    return [path for path in host_policy.counter_paths() if path.is_file()]
+
+
+def counter_exe() -> Optional[Path]:
+    found = counter_exes()
+    return found[0] if found else None
 
 
 def _complain(reason: str) -> None:
@@ -338,21 +342,34 @@ def _listens_elsewhere(exe: Path) -> Optional[str]:
 def _open_or_start(complain: Callable[[str], None] = _complain) -> Optional[object]:
     """Connect, starting the counter first if nobody listens; None with one
     `complain(reason)` when it cannot be had. The core lease (`cores`) passes
-    its own sink: its one line names the fallback it takes, not the badge."""
+    its own sink: its one line names the fallback it takes, not the badge.
+
+    The first candidate (`counter_exes`) that does not listen elsewhere is
+    started: one checkout's stale build must not hide another's current one
+    (a host naming several, e.g. a main tree's and a worktree's). Only when
+    every one is stale is that the complaint, naming each."""
     handle = _connect()
     if handle is not None:
         return handle
-    exe = counter_exe()
-    if exe is None:
+    candidates = counter_exes()
+    if not candidates:
         override = os.environ.get(EXE_ENV)
         named = host_policy.counter_paths()
         complain(f"{EXE_ENV}={override} is not a file" if override else
                  f"{named[0].name} is not built" if named else
                  "no counter executable (the host policy names none)")
         return None
-    stale = _listens_elsewhere(exe)
-    if stale:
-        complain(f"{exe} listens on {stale}, not {pipe_path()}; rebuild it")
+    exe = None
+    stale_ones = []
+    for candidate in candidates:
+        stale = _listens_elsewhere(candidate)
+        if not stale:
+            exe = candidate
+            break
+        stale_ones.append(f"{candidate} listens on {stale}")
+    if exe is None:
+        complain(f"{'; '.join(stale_ones)}, not {pipe_path()}; "
+                 f"rebuild {'it' if len(stale_ones) == 1 else 'one of them'}")
         return None
     try:
         _spawn(exe)

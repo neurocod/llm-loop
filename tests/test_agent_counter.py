@@ -222,6 +222,42 @@ def test_an_exe_listening_elsewhere_is_never_started(tmp_path, monkeypatch, caps
     assert len(lines) == 1 and ("old-name.v1." in lines[0]) == (spawns == 0), lines
 
 
+@pytest.mark.parametrize("prefixes, spawned_index", [
+    (("old-name.v1.", agent_counter.PIPE_PREFIX), 1),
+    (("old-name.v1.", "old-name.v1."), None),
+], ids=["stale then current", "all stale"])
+def test_a_stale_first_candidate_does_not_hide_a_current_one(tmp_path, monkeypatch, capsys,
+                                                             prefixes, spawned_index):
+    """A host naming several builds (a main tree's and a worktree's): the
+    first that listens on this client's pipe is started; only when every one
+    is stale is that the one complaint, naming each."""
+    tmp_path = tmp_path.resolve()  # what `counter_paths` joins the policy's parts to
+    exes = [tmp_path / "a" / "Counter.exe", tmp_path / "b" / "Counter.exe"]
+    for exe in exes:
+        exe.parent.mkdir()
+        exe.write_bytes(b"")
+    monkeypatch.delenv(agent_counter.EXE_ENV, raising=False)
+    monkeypatch.setattr(agent_counter, "_complained", False)
+    monkeypatch.setattr(agent_counter, "_exe_pipe_names", {})
+    monkeypatch.setattr(agent_counter, "_connect", lambda: None)
+    monkeypatch.setattr(agent_counter, "SPAWN_WAIT_S", 0.0)
+    user = agent_counter.pipe_path().rsplit(agent_counter.PIPE_PREFIX, 1)[1]
+    answer = {str(exe): prefix for exe, prefix in zip(exes, prefixes)}
+    monkeypatch.setattr(agent_counter.subprocess, "run", lambda argv, **kwargs: subprocess.CompletedProcess(
+        argv, 0, stdout=f"{answer[argv[0]]}{user}\n", stderr=""))
+    spawned = []
+    monkeypatch.setattr(agent_counter, "_spawn", spawned.append)
+    with host_policy.installed(HostPolicy(counter_exes=("a/Counter.exe", "b/Counter.exe")), tmp_path):
+        assert agent_counter._open_or_start() is None
+    lines = _unavailable_lines(capsys)
+    if spawned_index is None:
+        assert spawned == []
+        assert len(lines) == 1 and all(str(exe) in lines[0] for exe in exes), lines
+    else:
+        assert spawned == [exes[spawned_index]]
+        assert len(lines) == 1 and "started Counter.exe but could not reach it" in lines[0], lines
+
+
 def test_a_rebuilt_exe_is_asked_its_pipe_name_again(tmp_path, monkeypatch):
     """The answer is cached per process, so a long-lived host would refuse a
     stale exe for ever after it was rebuilt; the exe's mtime is in the key."""

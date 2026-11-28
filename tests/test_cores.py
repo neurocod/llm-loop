@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from llm_agents import agent_counter, cores
+from llm_agents import agent_counter, cores, host_policy
 
 REGISTRY_CPP = Path(__file__).resolve().parents[1] / "extras" / "agent-counter" / "Registry.cpp"
 
@@ -384,7 +384,7 @@ def test_without_a_counter_the_run_goes_on_with_one_line(wire, monkeypatch, tmp_
     """Not built: `_open_or_start` complains once through the lease's sink,
     and that reason is the lease's one line."""
     monkeypatch.setattr(agent_counter, "_connect", lambda: None)
-    monkeypatch.setattr(agent_counter, "counter_exe", lambda: None)
+    monkeypatch.setattr(agent_counter, "counter_exes", lambda: [])
     monkeypatch.delenv(agent_counter.EXE_ENV, raising=False)
     lines = []
     with cores.lease(4, 1, "unbuilt", say=lines.append) as granted:
@@ -484,6 +484,86 @@ def test_hold_without_a_grant_answers_empty_and_still_waits_for_the_parent(wire)
     assert stdout.getvalue() == f"{cores.LEASE_ENV}=\n"
     assert len(stdin.seen) == 1
     assert wire["lines"][0].startswith("no core broker (the counter refused the lease (bad-lease))")
+
+
+def _refusing(asked, code=9):
+    """A host policy whose `no_broker` refuses with `code`, recording each ask."""
+    def rule(reason, label):
+        asked.append((reason, label))
+        return code, f"refused {label}: {reason}"
+    return host_policy.HostPolicy(no_broker=rule)
+
+
+def _unreachable(complain):
+    complain("nobody listens")
+    return None
+
+
+def test_a_host_refusal_raises_before_the_block_with_the_hosts_line(monkeypatch):
+    monkeypatch.delenv(cores.LEASE_ENV, raising=False)
+    monkeypatch.setenv(agent_counter.DISABLE_ENV, "1")
+    asked, lines = [], []
+    with host_policy.installed(_refusing(asked)):
+        with pytest.raises(cores.NoBroker) as refused:
+            with cores.lease(4, 1, "build", say=lines.append, connect=_unreachable):
+                pytest.fail("a refused lease ran its block")
+    reason = "nobody listens" if os.name == "nt" else "the broker speaks a Windows named pipe"
+    assert refused.value.code == 9 and asked == [(reason, "build")]
+    assert lines == [f"refused build: {reason}"], "the host's line replaces the fallback line"
+
+
+def test_a_host_rule_that_lets_the_run_go_on_keeps_the_fallback(monkeypatch):
+    monkeypatch.delenv(cores.LEASE_ENV, raising=False)
+    monkeypatch.setenv(agent_counter.DISABLE_ENV, "0")
+    asked, lines = [], []
+    policy = host_policy.HostPolicy(no_broker=lambda reason, label: asked.append(reason))
+    with host_policy.installed(policy):
+        with cores.lease(4, 1, "off", say=lines.append, connect=_unreachable) as granted:
+            assert granted is None
+    assert len(asked) == 1 and len(lines) == 1 and lines[0].startswith("no core broker (")
+
+
+@windows_only
+@pytest.mark.parametrize("answers", [(_grant(2),), (None, _grant(1, forced=True, waited_s=300.0),)],
+                         ids=["grant", "forced"])
+def test_a_grant_late_or_forced_is_never_put_to_the_host(wire, answers):
+    asked = []
+    counter = FakeCounter(*answers)
+    with host_policy.installed(_refusing(asked)):
+        with cores.lease(4, 1, "g", **wire["options"](counter)) as granted:
+            assert granted is not None
+    assert asked == []
+
+
+def test_an_outer_lease_is_never_put_to_the_host(monkeypatch):
+    monkeypatch.setenv(cores.LEASE_ENV, "2")
+    asked = []
+    with host_policy.installed(_refusing(asked)):
+        with cores.lease(4, 1, "inner", say=lambda line: None, connect=_unreachable) as granted:
+            assert granted == 2
+    assert asked == []
+
+
+@windows_only
+@pytest.mark.parametrize("answers", [({"op": "error", "error": "bad-lease"},), (cores.Closed,)],
+                         ids=["refused", "closed"])
+def test_a_refused_run_starts_nothing_and_exits_with_the_hosts_code(wire, answers):
+    counter = FakeCounter(*answers)
+    started = []
+    with host_policy.installed(_refusing([], code=2)):
+        code = cores.run(["x"], want=2, popen=lambda *a, **k: started.append(a),
+                         make_job=lambda say: None, **wire["options"](counter))
+    assert code == 2 and started == [] and counter.closed
+    assert wire["lines"][0].startswith("refused x: ")
+
+
+@windows_only
+def test_a_refused_hold_answers_no_line_and_waits_for_nothing(wire):
+    counter = FakeCounter({"op": "error", "error": "bad-lease"})
+    stdin, stdout = _Stdin(counter), io.StringIO()
+    with host_policy.installed(_refusing([], code=2)):
+        assert cores.hold(2, 1, "p", 0, stdin=stdin, stdout=stdout, **wire["options"](counter)) == 2
+    assert stdout.getvalue() == "" and stdin.seen == []
 
 
 def test_the_command_line_hands_hold_its_ask(monkeypatch):

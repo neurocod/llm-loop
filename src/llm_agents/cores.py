@@ -38,6 +38,12 @@ built, `AGENT_COUNTER_ENABLED=0`, not Windows, a counter that refuses or
 does not answer — the child runs exactly as it would have without this
 wrapper (`LLM_CORES` left as it was, so its own defaults, all cores), and one
 line on stderr says why. Its exit code is returned unchanged, always.
+
+Unless the HOST says otherwise: a host whose runs share one machine may refuse
+a run without a broker (`HostPolicy.no_broker`), since an unleased run takes
+every core beside the leased ones and nobody sees it. Then the lease raises
+`NoBroker` with the host's exit code, and `run`/`hold` start nothing and exit
+with it. The empty policy never refuses.
 """
 
 from __future__ import annotations
@@ -136,6 +142,15 @@ class Job:
 
 class Closed(Exception):
     """The counter closed the connection."""
+
+
+class NoBroker(Exception):
+    """The host refused a run without a broker (`HostPolicy.no_broker`): its
+    line was said already; `code` is the exit code the host asked for."""
+
+    def __init__(self, code: int, line: str) -> None:
+        super().__init__(line)
+        self.code = code
 
 
 class PipeTransport:
@@ -278,6 +293,11 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     `connect(complain)` returns the counter's handle or None after one
     complaint (default: `agent_counter._open_or_start`, which starts the
     counter if nobody listens); `transport_of` wraps it. Both exist for tests.
+
+    Every "no broker" branch goes through the host's `no_broker` rule (the
+    module docstring): refused, the host's line replaces the fallback line
+    and `NoBroker` is raised before the block starts. A late or forced grant
+    is a grant, and an outer lease is never refused.
     """
     label = (label or "lease")[:agent_counter.MAX_LABEL_CHARS]
     outer = _inherited()
@@ -288,42 +308,55 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         yield cores
         return
 
-    def fallback(reason: str) -> str:
-        return (f"no core broker ({reason}); {label} runs with its own defaults "
-                f"({_machine_cores()} cores on this machine)")
+    def unleased(reason: str) -> None:
+        """Say the fallback line, or the host's refusal and raise `NoBroker`."""
+        rule = host_policy.active().no_broker
+        refusal = rule(reason, label) if rule is not None else None
+        if refusal is not None:
+            code, line = refusal
+            say(line)
+            raise NoBroker(code, line)
+        say(f"no core broker ({reason}); {label} runs with its own defaults "
+            f"({_machine_cores()} cores on this machine)")
 
     if os.name != "nt":
-        say(fallback("the broker speaks a Windows named pipe"))
+        unleased("the broker speaks a Windows named pipe")
         yield None
         return
     if os.environ.get(agent_counter.DISABLE_ENV, "").strip() == "0":
-        say(fallback(f"{agent_counter.DISABLE_ENV}=0"))
+        unleased(f"{agent_counter.DISABLE_ENV}=0")
         yield None
         return
     reasons: list[str] = []
     transport = None
     cores: Optional[int] = None
+    why = ""
     try:
         handle = (connect or agent_counter._open_or_start)(reasons.append)
         if handle is None:
-            say(fallback(reasons[0] if reasons else "no counter"))
+            why = reasons[0] if reasons else "no counter"
         else:
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job, say=say)
-            say(line if cores is not None else fallback(line))
+            if cores is not None:
+                say(line)
+            else:
+                why = line
     except KeyboardInterrupt:
         if transport is not None:
             transport.close()
         raise
     except Exception as exc:  # noqa: BLE001 - see the docstring: the run goes on
         cores = None
-        say(fallback(f"{type(exc).__name__}: {exc}"))
-    if cores is None and transport is not None:
-        # No grant, so nothing to hold — and a request the broker still
-        # queues would be granted LATE, holding cores for a run that is
-        # already going on without them.
-        transport.close()
-        transport = None
+        why = f"{type(exc).__name__}: {exc}"
+    if cores is None:
+        if transport is not None:
+            # No grant, so nothing to hold — and a request the broker still
+            # queues would be granted LATE, holding cores for a run that is
+            # already going on without them.
+            transport.close()
+            transport = None
+        unleased(why)
     try:
         yield cores
     finally:
@@ -372,9 +405,10 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
         wait_s: float = DEFAULT_WAIT_S, *, popen=subprocess.Popen,
         make_job: Optional[Callable[[Callable[[str], None]], Optional[Job]]] = None,
         keep_descendants: bool = False, **lease_options) -> int:
-    """Run `command` under a lease; return its exit code unchanged, or
-    INTERRUPTED_EXIT for a Ctrl+C before it started. `popen`/`make_job`
-    exist for tests.
+    """Run `command` under a lease; return its exit code unchanged,
+    INTERRUPTED_EXIT for a Ctrl+C before it started, or the host's code of a
+    refusal without a broker (`NoBroker`), the command never started.
+    `popen`/`make_job` exist for tests.
 
     By default the job closes ARMED however the child ends: what it left
     running dies with it, so a test runner's stray worker or a crashed
@@ -424,6 +458,8 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
         except KeyboardInterrupt:
             say(f"interrupted while waiting for cores; {label} did not start")
             return INTERRUPTED_EXIT
+        except NoBroker as refused:
+            return refused.code
     finally:
         if job is not None:
             job.close()
@@ -445,7 +481,11 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
     returning the lease on it would hand the cores away while the parent still
     tears down. A Ctrl+C while still waiting for the grant propagates, as in
     `lease`. `stdin` (bytes) / `stdout` default to this process's own;
-    `lease_options` go to `lease` (tests)."""
+    `lease_options` go to `lease` (tests).
+
+    A host's refusal without a broker (`NoBroker`) answers NO line and exits
+    at once with the host's code: the parent reads the exit as the refusal
+    (its `cores:` line on stderr says why), not as "no lease, go on"."""
     stdin = sys.stdin.buffer if stdin is None else stdin
     stdout = sys.stdout if stdout is None else stdout
     previous = None
@@ -457,6 +497,8 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
                 stdin.read()
             except OSError:
                 pass
+    except NoBroker as refused:
+        return refused.code
     finally:
         if previous is not None:
             signal.signal(signal.SIGINT, previous)

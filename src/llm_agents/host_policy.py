@@ -131,6 +131,13 @@ class HostPolicy:
     # The on-screen counter's executable, relative to the root, most
     # preferred first; none for the empty policy.
     counter_exes: tuple[str, ...] = ()
+    # Whether a core lease may go on WITHOUT the broker (`cores.lease`):
+    # (reason, label) -> None to run with the machine's defaults, as the
+    # empty policy always does, or (exit code, line) to refuse — the lease
+    # says the line and raises `cores.NoBroker`, and `cores run`/`hold`
+    # exit with the code. Asked at the moment there is no broker, so a host
+    # may read its own escape hatch then. None: never refuse.
+    no_broker: Optional[Callable[[str, str], Optional[tuple[int, str]]]] = None
 
 
 EMPTY = HostPolicy()

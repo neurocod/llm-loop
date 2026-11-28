@@ -114,7 +114,7 @@ class CliWorkerTests(unittest.TestCase):
         self.run_turn.side_effect = self.successful
         with patch.dict(os.environ, {agent_counter.DISABLE_ENV: "1", "CLAUDE_AGENTS_COUNTER": "1"}), \
                 patch.object(agent_counter, "_connect", return_value=None), \
-                patch.object(agent_counter, "counter_exe", return_value=None), \
+                patch.object(agent_counter, "counter_exes", return_value=[]), \
                 patch.object(agent_counter, "_spawn") as spawn_counter, \
                 redirect_stderr(io.StringIO()):
             worker.work(self.store, "review")
