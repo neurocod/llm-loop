@@ -76,6 +76,7 @@ Usage:
 
 Exit codes of its own: 2 bad edit, 3 restore failed, 4 refused by the journal,
 6 the command refused for a reason named by --reject-exit; under --expect-fail
+a command's 6 is also refused, so nested runs cannot count it as a caught mutation;
 a command's 75 (EX_TEMPFAIL, e.g. a probe that found the machine busy) is
 passed through as "judged nothing, rerun", never counted as the pin firing;
 and a command that wrote a line into the file $TRY_PATCH_VOID_FILE names (see
@@ -133,8 +134,8 @@ EXIT_GATE_REFUSED = 6
 # recipe that forgot to name it read a busy machine as a mutation caught.
 EXIT_TEMPFAIL = 75
 
-# The command's own way to say "I judged nothing": every run hands its command
-# this variable naming an empty file, and anything in it reads as "refused for
+# The command's own way to say "I judged nothing": the outer run creates an
+# empty file and nested runs reuse it. Bytes appended during a run mean "refused for
 # its own reason" -- under --expect-fail the run ends EXIT_GATE_REFUSED with the
 # file's first line, whatever the exit code; without it the code passes through
 # and the line is shown. Protocol for a refusal anywhere under the command:
@@ -436,10 +437,24 @@ def main() -> int:
     status = 1
     started = False
     restored = True
-    void_handle, void_name = tempfile.mkstemp(prefix="try_patch_void_", suffix=".txt")
-    os.close(void_handle)
-    void_file = Path(void_name)
+    inherited_void = os.environ.get(VOID_FILE_ENV)
+    void_file = None
+    void_offset = 0
     try:
+        # Allocation can fail after mutation, so it belongs to the restore
+        # scope too. Nested runs share the marker; only its creator removes it.
+        if inherited_void:
+            void_file = Path(inherited_void).resolve()
+            # Siblings share the marker, but only this command's appended
+            # bytes can void its proof. The owner still reads every refusal.
+            try:
+                void_offset = void_file.stat().st_size
+            except FileNotFoundError:
+                pass
+        else:
+            void_handle, void_name = tempfile.mkstemp(prefix="try_patch_void_", suffix=".txt")
+            void_file = Path(void_name)
+            os.close(void_handle)
         print(f"try_patch: running {' '.join(command)}", flush=True)
         status = subprocess.call([resolve_program(command[0]), *command[1:]],
                                  cwd=options.cwd, shell=False,
@@ -460,7 +475,8 @@ def main() -> int:
             restored = restore(touched)
             # A failed restore keeps its entry: the next run gets to judge it.
             journal.finish(remove=restored)
-        voided = _read_void(void_file)
+        voided = (_read_void(void_file, offset=void_offset, remove=not inherited_void)
+                  if void_file is not None else "")
 
     if voided:
         print(f"try_patch: the command said it judged nothing ({VOID_FILE_ENV}): "
@@ -499,6 +515,10 @@ def main() -> int:
                   "busy), so it judged nothing and proves nothing about the "
                   "pin -- rerun", file=sys.stderr)
             return EXIT_TEMPFAIL
+        if status == EXIT_GATE_REFUSED:
+            print(f"try_patch: the command exited {EXIT_GATE_REFUSED}, so it "
+                  "judged nothing -- fix the command and rerun", file=sys.stderr)
+            return EXIT_GATE_REFUSED
         if status in options.reject_exit:
             print(f"try_patch: the command refused for its own reason (exit "
                   f"{status}, named by --reject-exit), so it proves nothing "
@@ -510,17 +530,20 @@ def main() -> int:
     return status
 
 
-def _read_void(path: Path) -> str:
-    """The first non-blank line a refusal wrote into `path` (VOID_FILE_ENV), or
-    ""; the file is removed either way."""
+def _read_void(path: Path, *, offset: int = 0, remove: bool = True) -> str:
+    """The first non-blank refusal after a byte offset, or an empty string;
+    only the owning run removes the file."""
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            text = handle.read().decode("utf-8", errors="replace")
     except OSError:
         text = ""
-    try:
-        path.unlink()
-    except OSError:
-        pass
+    if remove:
+        try:
+            path.unlink()
+        except OSError:
+            pass
     return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
@@ -644,10 +667,17 @@ def _expect(condition: bool, message: str) -> None:
         raise SelftestFailure(message)
 
 
+def _selftest_env() -> dict[str, str]:
+    # A selftest may itself be a mutation judge. Its fixtures must not write
+    # refusals into that caller's marker or inherit another fixture's refusal.
+    return {key: value for key, value in os.environ.items() if key != VOID_FILE_ENV}
+
+
 def _run(work: Path, *args: str,
          env: "dict[str, str] | None" = None) -> "subprocess.CompletedProcess[str]":
     return subprocess.run([sys.executable, str(Path(__file__).resolve()), *args],
-                          cwd=work, capture_output=True, text=True, env=env)
+                          cwd=work, capture_output=True, text=True,
+                          env=_selftest_env() if env is None else env)
 
 
 def _victim(work: Path, body: bytes = GUARDS) -> Path:
@@ -882,6 +912,145 @@ def _case_void_file_voids_the_proof(work: Path) -> None:
             f"exit {plain.returncode}\n{plain.stdout}{plain.stderr}")
 
 
+def _case_nested_void_file_voids_the_outer_proof(work: Path) -> None:
+    """A nested refusal survives both try_patch and a runner rewriting exits."""
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    say = (f"import os; void = os.environ[{VOID_FILE_ENV!r}]; "
+           "open(void, 'a').write('no core broker; refused\\n'); "
+           "open('seen.txt', 'w').write(void); raise SystemExit(1)")
+    for inner_flags, outer_flags, expected in (
+            (["--expect-fail"], ["--expect-fail"], EXIT_GATE_REFUSED),
+            ([], ["--expect-fail"], EXIT_GATE_REFUSED),
+            ([], [], 1)):
+        inner = [sys.executable, str(Path(__file__).resolve()), *inner_flags,
+                 "--file", str(other), "--old", "guardB = true;",
+                 "--new", "guardB = false;", "--", sys.executable, "-c", say]
+        # An aggregator hides the inner exit code: the marker must survive.
+        runner = (f"import subprocess; subprocess.call({inner!r}); "
+                  "raise SystemExit(1)")
+        result = _run(work, *outer_flags, *_flip("guardA"),
+                      "--", sys.executable, "-c", runner)
+        shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+        _expect(result.returncode == expected, f"wrong verdict -- {shown}")
+        _expect("failed as expected" not in result.stdout, f"counted -- {shown}")
+        _expect(result.stderr.count("no core broker; refused") == 2,
+                f"both runs must report judged nothing -- {shown}")
+        _expect(not Path((work / "seen.txt").read_text()).exists(),
+                f"the outer marker outlived its owner -- {shown}")
+        _expect_bytes(victim, GUARDS, result)
+        _expect_bytes(other, GUARDS, result)
+        _expect_no_journal(work)
+
+
+def _case_sibling_nested_runs_ignore_prior_refusals(work: Path) -> None:
+    """A refused row must not poison the next row in a mutation table."""
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    inner = [sys.executable, str(Path(__file__).resolve()), "--expect-fail",
+             "--file", str(other), "--old", "guardB = true;",
+             "--new", "guardB = false;", "--", sys.executable, "-c"]
+    refuse = ("import os; from pathlib import Path; "
+              f"Path(os.environ[{VOID_FILE_ENV!r}]).write_bytes("
+              "'refused: \\u00e9\\n'.encode('utf-8')); raise SystemExit(1)")
+    caught = ("from pathlib import Path; "
+              "raise SystemExit(7 if 'guardB = false;' in "
+              "Path('other.cpp').read_text() else 0)")
+    runner = (
+        "import subprocess\nfrom pathlib import Path\n"
+        f"for index, command in enumerate({[inner + [refuse], inner + [caught]]!r}):\n"
+        "    result = subprocess.run(command, capture_output=True, text=True)\n"
+        "    Path(f'row{index}.txt').write_text("
+        "str(result.returncode) + '\\n' + result.stdout + result.stderr, encoding='utf-8')\n"
+        "raise SystemExit(1)\n")
+    result = _run(work, "--expect-fail", *_flip("guardA"),
+                  "--", sys.executable, "-c", runner)
+    first = (work / "row0.txt").read_text(encoding="utf-8")
+    second = (work / "row1.txt").read_text(encoding="utf-8")
+    _expect(first.startswith(f"{EXIT_GATE_REFUSED}\n") and "judged nothing" in first,
+            f"first row was not refused: {first}")
+    _expect(second.startswith("0\n") and "failed as expected" in second,
+            f"second row was not caught: {second}")
+    _expect("judged nothing" not in second, f"stale refusal leaked: {second}")
+    _expect(result.returncode == EXIT_GATE_REFUSED and "judged nothing" in result.stderr,
+            f"owner lost the refusal: {result.stdout}{result.stderr}")
+    _expect_bytes(victim, GUARDS, result)
+    _expect_bytes(other, GUARDS, result)
+    _expect_no_journal(work)
+
+
+def _case_selftest_with_inherited_void_file(work: Path) -> None:
+    """Run every other case with a caller-owned marker, without recursing."""
+    marker = work / "parent-void.txt"
+    original = b"earlier sibling refused\n"
+    marker.write_bytes(original)
+    env = dict(_selftest_env(), **{VOID_FILE_ENV: str(marker)})
+    runner = (
+        f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
+        "import try_patch; "
+        "try_patch.SELFTEST_CASES = tuple(case for case in try_patch.SELFTEST_CASES "
+        f"if case.__name__ != {_case_selftest_with_inherited_void_file.__name__!r}); "
+        "sys.argv = [try_patch.__file__, '--selftest']; "
+        "raise SystemExit(try_patch.main())")
+    result = subprocess.run([sys.executable, "-c", runner], cwd=work,
+                            capture_output=True, text=True, env=env)
+    _expect(result.returncode == 0,
+            f"inherited marker broke selftest: {result.stdout}{result.stderr}")
+    _expect(f"{len(SELFTEST_CASES) - 1} cases passed" in result.stdout,
+            f"child suite did not finish: {result.stdout}{result.stderr}")
+    _expect_bytes(marker, original, result)
+
+
+def _case_nested_exit_six_is_not_a_caught_mutation(work: Path) -> None:
+    """An inner --reject-exit can return 6 without writing a marker."""
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    for flags, expected in ((["--expect-fail"], EXIT_GATE_REFUSED),
+                            ([], EXIT_GATE_REFUSED)):
+        result = _run(work, *flags, *_flip("guardA"), "--", sys.executable,
+                      str(Path(__file__).resolve()), "--expect-fail",
+                      "--reject-exit", "5", "--file", str(other),
+                      "--old", "guardB = true;", "--new", "guardB = false;",
+                      "--", sys.executable, "-c", "raise SystemExit(5)")
+        shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+        _expect(result.returncode == expected, f"wrong verdict -- {shown}")
+        _expect("failed as expected" not in result.stdout, f"counted -- {shown}")
+        if flags:
+            _expect("judged nothing" in result.stderr, f"not explained -- {shown}")
+        _expect_bytes(victim, GUARDS, result)
+        _expect_bytes(other, GUARDS, result)
+        _expect_no_journal(work)
+
+
+def _case_void_file_allocation_failure_restores(work: Path) -> None:
+    """Fail mkstemp in a fresh interpreter, after the files were mutated."""
+    victim = _victim(work)
+    script = str(Path(__file__).resolve())
+    for flags in ([], ["--expect-fail"]):
+        argv = [script, *flags, *_flip("guardA"), *CMD_OK]
+        runner = (
+            "import os, runpy, sys, tempfile\n"
+            f"os.environ.pop({VOID_FILE_ENV!r}, None)\n"
+            "def fail_allocation(*args, **kwargs):\n"
+            "    raise OSError('injected marker allocation failure')\n"
+            "tempfile.mkstemp = fail_allocation\n"
+            f"sys.argv = {argv!r}\n"
+            f"runpy.run_path({script!r}, run_name='__main__')\n")
+        result = subprocess.run([sys.executable, "-c", runner], cwd=work,
+                                capture_output=True, text=True, env=_selftest_env())
+        shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+        _expect_bytes(victim, GUARDS, result)
+        _expect(result.returncode == 127, f"wrong verdict -- {shown}")
+        _expect("injected marker allocation failure" in result.stderr,
+                f"failure not reported -- {shown}")
+        _expect("try_patch: running" not in result.stdout,
+                f"command ran without a marker -- {shown}")
+        _expect_no_journal(work)
+
+
 def _case_reject_exit_leaves_other_failures_counted(work: Path) -> None:
     """...while an exit outside the set is still the pin firing; and the flag
     is refused without --expect-fail, where it would silently do nothing."""
@@ -984,7 +1153,7 @@ def _case_pathext_shim_runs_by_its_bare_name(work: Path) -> None:
     binaries.mkdir(exist_ok=True)
     (binaries / "trypatchtool.cmd").write_text("@exit /b 3\n", encoding="ascii")
     (binaries / "trypatchtool").write_text("#!/bin/sh\nexit 4\n", encoding="ascii")
-    env = dict(os.environ, PATH=f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}")
+    env = dict(_selftest_env(), PATH=f"{binaries}{os.pathsep}{os.environ.get('PATH', '')}")
     victim = _victim(work)
     result = _run(work, *_flip("guardA"), "--", "trypatchtool", env=env)
     _expect(result.returncode == 3,
@@ -1008,7 +1177,7 @@ def _case_a_python_edit_leaves_no_stale_bytecode(work: Path) -> None:
     reader = ("import sys; sys.path.insert(0, '.'); import victim; "
               "sys.exit(0 if victim.VALUE == {} else 9)")
     warm = subprocess.run([sys.executable, "-c", reader.format(1)],
-                          cwd=work, capture_output=True, text=True)
+                          cwd=work, capture_output=True, text=True, env=_selftest_env())
     _expect(warm.returncode == 0, f"fixture broken: {warm.stderr}")
     cache = work / "__pycache__"
     _expect(any(cache.glob("victim.*.pyc")), "fixture broken: nothing cached")
@@ -1025,7 +1194,7 @@ def _case_a_python_edit_leaves_no_stale_bytecode(work: Path) -> None:
             "run would import the mutant")
     _expect_bytes(victim, b"VALUE = 1\n", result)
     after = subprocess.run([sys.executable, "-c", reader.format(1)],
-                           cwd=work, capture_output=True, text=True)
+                           cwd=work, capture_output=True, text=True, env=_selftest_env())
     _expect(after.returncode == 0,
             f"a later run still saw the mutant (exit {after.returncode})"
             f"\n{after.stdout}{after.stderr}")
@@ -1050,7 +1219,7 @@ def _expect_no_journal(work: Path) -> None:
 
 def _kill_mid_run(work: Path, *edits: str, after_files: int = 1) -> None:
     """A run that dies after writing `after_files` files: no `finally`."""
-    env = dict(os.environ, **{SELFTEST_DIE_ENV: str(after_files)})
+    env = dict(_selftest_env(), **{SELFTEST_DIE_ENV: str(after_files)})
     killed = _run(work, *edits, *CMD_OK, env=env)
     _expect(killed.returncode == SELFTEST_DIE_CODE,
             f"fixture broken: exit {killed.returncode}\n{killed.stderr}")
@@ -1128,7 +1297,8 @@ def _case_live_run_blocks_a_second_run_of_the_same_file(work: Path) -> None:
     first = subprocess.Popen(
         [sys.executable, str(Path(__file__).resolve()), *_flip("guardA"),
          *wait_for_go],
-        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        cwd=work, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=_selftest_env())
     try:
         for _ in range(600):
             if victim.read_bytes() != GUARDS:
@@ -1262,6 +1432,11 @@ SELFTEST_CASES = (
     _case_reject_exit_voids_the_proof,
     _case_tempfail_judges_nothing_by_default,
     _case_void_file_voids_the_proof,
+    _case_nested_void_file_voids_the_outer_proof,
+    _case_sibling_nested_runs_ignore_prior_refusals,
+    _case_selftest_with_inherited_void_file,
+    _case_nested_exit_six_is_not_a_caught_mutation,
+    _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
     _case_pathext_shim_runs_by_its_bare_name,
     _case_command_rewriting_the_file_is_reported,
