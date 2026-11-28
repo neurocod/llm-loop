@@ -314,14 +314,9 @@ def _spawn(exe: Path) -> None:
     subprocess.Popen([str(exe)], creationflags=flags, **options)
 
 
-def _listens_elsewhere(exe: Path) -> Optional[str]:
-    """The pipe name `exe` listens on when it is NOT this client's, else None.
-
-    An exe built before a `PIPE_PREFIX` change would be started on every turn
-    and waited for `SPAWN_WAIT_S` in vain; asking it first turns that into one
-    line and no spawn. No answer (an exe older than `--pipe-name`, a crash, a
-    timeout) is not a mismatch: the spawn goes ahead as it always did.
-    """
+def _pipe_name_of(exe: Path) -> Optional[str]:
+    """The pipe name `exe --pipe-name` answers, cached per (path, mtime); None
+    for no answer (an exe older than the flag, a crash, a timeout)."""
     try:
         mtime: Optional[int] = exe.stat().st_mtime_ns
     except OSError:
@@ -335,7 +330,18 @@ def _listens_elsewhere(exe: Path) -> Optional[str]:
             _exe_pipe_names[key] = done.stdout.strip() if done.returncode == 0 else None
         except (OSError, subprocess.SubprocessError):
             _exe_pipe_names[key] = None
-    named = _exe_pipe_names[key]
+    return _exe_pipe_names[key] or None
+
+
+def _listens_elsewhere(exe: Path) -> Optional[str]:
+    """The pipe name `exe` listens on when it is NOT this client's, else None.
+
+    An exe built before a `PIPE_PREFIX` change would be started on every turn
+    and waited for `SPAWN_WAIT_S` in vain; asking it first turns that into one
+    line and no spawn. No answer is not a mismatch (`_open_or_start` still
+    tries such an exe, after every confirmed one).
+    """
+    named = _pipe_name_of(exe)
     return named if named and pipe_path() != "\\\\.\\pipe\\" + named else None
 
 
@@ -344,10 +350,14 @@ def _open_or_start(complain: Callable[[str], None] = _complain) -> Optional[obje
     `complain(reason)` when it cannot be had. The core lease (`cores`) passes
     its own sink: its one line names the fallback it takes, not the badge.
 
-    The first candidate (`counter_exes`) that does not listen elsewhere is
-    started: one checkout's stale build must not hide another's current one
-    (a host naming several, e.g. a main tree's and a worktree's). Only when
-    every one is stale is that the complaint, naming each."""
+    Every candidate (`counter_exes`) that does not listen elsewhere is tried
+    in turn until one is reached: first those that CONFIRM this client's pipe
+    name, then those that give no answer (an exe older than `--pipe-name`, or
+    one that crashes on it), each in the host's order. One checkout's stale or
+    broken build must not hide another's current one (a host naming several,
+    e.g. a main tree's and a worktree's), and a start or connect that fails
+    moves on to the next. The one complaint names every attempt and every
+    stale build."""
     handle = _connect()
     if handle is not None:
         return handle
@@ -359,30 +369,41 @@ def _open_or_start(complain: Callable[[str], None] = _complain) -> Optional[obje
                  f"{named[0].name} is not built" if named else
                  "no counter executable (the host policy names none)")
         return None
-    exe = None
+    confirmed: list[Path] = []
+    unknown: list[Path] = []
     stale_ones = []
     for candidate in candidates:
-        stale = _listens_elsewhere(candidate)
-        if not stale:
-            exe = candidate
-            break
-        stale_ones.append(f"{candidate} listens on {stale}")
-    if exe is None:
+        named = _pipe_name_of(candidate)
+        if named is None:
+            unknown.append(candidate)
+        elif pipe_path() == "\\\\.\\pipe\\" + named:
+            confirmed.append(candidate)
+        else:
+            stale_ones.append(f"{candidate} listens on {named}")
+    if not confirmed and not unknown:
         complain(f"{'; '.join(stale_ones)}, not {pipe_path()}; "
                  f"rebuild {'it' if len(stale_ones) == 1 else 'one of them'}")
         return None
-    try:
-        _spawn(exe)
-    except OSError as exc:
-        complain(f"cannot start {exe}: {exc}")
-        return None
-    deadline = time.monotonic() + SPAWN_WAIT_S
-    while time.monotonic() < deadline:
-        time.sleep(RETRY_STEP_S)
-        handle = _connect()
-        if handle is not None:
-            return handle
-    complain(f"started {exe.name} but could not reach it on {pipe_path()}")
+    failures = []
+    for number, exe in enumerate(confirmed + unknown):
+        if number:
+            # The previous one may have come up just after its wait ended.
+            handle = _connect()
+            if handle is not None:
+                return handle
+        try:
+            _spawn(exe)
+        except OSError as exc:
+            failures.append(f"cannot start {exe}: {exc}")
+            continue
+        deadline = time.monotonic() + SPAWN_WAIT_S
+        while time.monotonic() < deadline:
+            time.sleep(RETRY_STEP_S)
+            handle = _connect()
+            if handle is not None:
+                return handle
+        failures.append(f"started {exe.name} but could not reach it on {pipe_path()}")
+    complain("; ".join(failures + [f"{line} (skipped)" for line in stale_ones]))
     return None
 
 

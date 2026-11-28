@@ -258,6 +258,67 @@ def test_a_stale_first_candidate_does_not_hide_a_current_one(tmp_path, monkeypat
         assert len(lines) == 1 and "started Counter.exe but could not reach it" in lines[0], lines
 
 
+def _two_candidates(tmp_path, monkeypatch, answers):
+    """Two built candidates `a`, `b` whose `--pipe-name` answers `answers`
+    (a prefix, or None for no answer); `_connect` reaches nobody."""
+    tmp_path = tmp_path.resolve()
+    exes = [tmp_path / "a" / "Counter.exe", tmp_path / "b" / "Counter.exe"]
+    for exe in exes:
+        exe.parent.mkdir()
+        exe.write_bytes(b"")
+    monkeypatch.delenv(agent_counter.EXE_ENV, raising=False)
+    monkeypatch.setattr(agent_counter, "_complained", False)
+    monkeypatch.setattr(agent_counter, "_exe_pipe_names", {})
+    monkeypatch.setattr(agent_counter, "SPAWN_WAIT_S", 0.0)
+    user = agent_counter.pipe_path().rsplit(agent_counter.PIPE_PREFIX, 1)[1]
+    answer = {str(exe): prefix for exe, prefix in zip(exes, answers)}
+
+    def run(argv, **kwargs):
+        prefix = answer[argv[0]]
+        return subprocess.CompletedProcess(argv, 0 if prefix else 1,
+                                           stdout=f"{prefix}{user}\n" if prefix else "", stderr="")
+
+    monkeypatch.setattr(agent_counter.subprocess, "run", run)
+    return exes, HostPolicy(counter_exes=("a/Counter.exe", "b/Counter.exe"))
+
+
+def test_a_confirmed_build_is_tried_before_one_that_gives_no_answer(tmp_path, monkeypatch, capsys):
+    """`a` answers nothing (an exe older than `--pipe-name`), `b` confirms this
+    pipe: `b` goes first, and when it cannot be reached `a` is still tried --
+    one line naming both attempts."""
+    exes, policy = _two_candidates(tmp_path, monkeypatch, (None, agent_counter.PIPE_PREFIX))
+    monkeypatch.setattr(agent_counter, "_connect", lambda: None)
+    spawned = []
+    monkeypatch.setattr(agent_counter, "_spawn", spawned.append)
+    with host_policy.installed(policy, tmp_path.resolve()):
+        assert agent_counter._open_or_start() is None
+    assert spawned == [exes[1], exes[0]]
+    lines = _unavailable_lines(capsys)
+    assert len(lines) == 1 and lines[0].count("started Counter.exe but could not reach it") == 2, lines
+
+
+def test_a_failed_start_moves_on_to_the_next_candidate(tmp_path, monkeypatch, capsys):
+    """The first candidate cannot be started at all; the second is, and is
+    reached: its handle is the answer and nothing is complained."""
+    exes, policy = _two_candidates(tmp_path, monkeypatch,
+                                   (agent_counter.PIPE_PREFIX, agent_counter.PIPE_PREFIX))
+    spawned = []
+    handle = object()
+
+    def spawn(exe):
+        if exe == exes[0]:
+            raise OSError("access denied")
+        spawned.append(exe)
+
+    monkeypatch.setattr(agent_counter, "_spawn", spawn)
+    monkeypatch.setattr(agent_counter, "SPAWN_WAIT_S", 5.0)
+    monkeypatch.setattr(agent_counter, "_connect", lambda: handle if spawned else None)
+    with host_policy.installed(policy, tmp_path.resolve()):
+        assert agent_counter._open_or_start() is handle
+    assert spawned == [exes[1]]
+    assert _unavailable_lines(capsys) == []
+
+
 def test_a_rebuilt_exe_is_asked_its_pipe_name_again(tmp_path, monkeypatch):
     """The answer is cached per process, so a long-lived host would refuse a
     stale exe for ever after it was rebuilt; the exe's mtime is in the key."""

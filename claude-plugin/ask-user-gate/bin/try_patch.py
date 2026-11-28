@@ -77,7 +77,9 @@ Usage:
 Exit codes of its own: 2 bad edit, 3 restore failed, 4 refused by the journal,
 6 the command refused for a reason named by --reject-exit; under --expect-fail
 a command's 75 (EX_TEMPFAIL, e.g. a probe that found the machine busy) is
-passed through as "judged nothing, rerun", never counted as the pin firing.
+passed through as "judged nothing, rerun", never counted as the pin firing;
+and a command that wrote a line into the file $TRY_PATCH_VOID_FILE names (see
+VOID_FILE_ENV) judged nothing whatever it exited: 6, with that line.
 """
 
 import argparse
@@ -130,6 +132,30 @@ EXIT_GATE_REFUSED = 6
 # opt-in like --reject-exit, because the word is the standard one and every
 # recipe that forgot to name it read a busy machine as a mutation caught.
 EXIT_TEMPFAIL = 75
+
+# The command's own way to say "I judged nothing": every run hands its command
+# this variable naming an empty file, and anything in it reads as "refused for
+# its own reason" -- under --expect-fail the run ends EXIT_GATE_REFUSED with the
+# file's first line, whatever the exit code; without it the code passes through
+# and the line is shown. Protocol for a refusal anywhere under the command:
+# append one line saying why (`open(os.environ[VOID_FILE_ENV], "a")`), then
+# exit as it would anyway.
+#
+# Why a file and not one more exit code or a marker line in the output:
+# - an exit code dies on the way up. The refusal this is for -- a run refused
+#   for want of a shared-machine resource broker -- sits under npm, test
+#   runners and gate aggregators that end 1 for "something failed", so its
+#   code reaches this script as an ordinary failure, i.e. "the pin fired";
+#   and it is a host's word, which no default set here can know (the reason
+#   --reject-exit is opt-in);
+# - a marker line would need this script to read the command's output, which
+#   it hands to the terminal untouched on purpose: piped, a child loses its
+#   tty (colours, progress, line buffering), and a tee is one more process
+#   that can die holding the restore hostage;
+# - an environment variable reaches every descendant, so the deepest refusal
+#   can say it, and a file is written before the process exits, so nothing
+#   races the verdict.
+VOID_FILE_ENV = "TRY_PATCH_VOID_FILE"
 
 
 class Triple(argparse.Action):
@@ -410,10 +436,14 @@ def main() -> int:
     status = 1
     started = False
     restored = True
+    void_handle, void_name = tempfile.mkstemp(prefix="try_patch_void_", suffix=".txt")
+    os.close(void_handle)
+    void_file = Path(void_name)
     try:
         print(f"try_patch: running {' '.join(command)}", flush=True)
         status = subprocess.call([resolve_program(command[0]), *command[1:]],
-                                 cwd=options.cwd, shell=False)
+                                 cwd=options.cwd, shell=False,
+                                 env={**os.environ, VOID_FILE_ENV: str(void_file)})
         started = True
     except KeyboardInterrupt:
         print("try_patch: interrupted", file=sys.stderr)
@@ -430,7 +460,11 @@ def main() -> int:
             restored = restore(touched)
             # A failed restore keeps its entry: the next run gets to judge it.
             journal.finish(remove=restored)
+        voided = _read_void(void_file)
 
+    if voided:
+        print(f"try_patch: the command said it judged nothing ({VOID_FILE_ENV}): "
+              f"{voided}", file=sys.stderr)
     if not restored:
         # A failed restore outranks whatever the command reported: the tree is
         # wrong, and that is the thing the caller must act on.
@@ -449,6 +483,12 @@ def main() -> int:
                   "real name -- npx.cmd -- because the command is spawned "
                   "without a shell.", file=sys.stderr)
             return 127
+        if voided:
+            # Ahead of the 0 check too: a run that judged nothing passed
+            # nothing either.
+            print("try_patch: so it proves nothing about the pin -- fix what "
+                  "it names and rerun", file=sys.stderr)
+            return EXIT_GATE_REFUSED
         if status == 0:
             print("try_patch: the command PASSED without the fix -- the pin "
                   "does not pin anything", file=sys.stderr)
@@ -468,6 +508,20 @@ def main() -> int:
         print(f"try_patch: the command failed as expected (exit {status})")
         return 0
     return status
+
+
+def _read_void(path: Path) -> str:
+    """The first non-blank line a refusal wrote into `path` (VOID_FILE_ENV), or
+    ""; the file is removed either way."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    return next((line.strip() for line in text.splitlines() if line.strip()), "")
 
 
 def resolve_program(name: str) -> str:
@@ -798,6 +852,34 @@ def _case_tempfail_judges_nothing_by_default(work: Path) -> None:
     _expect("judged nothing" in result.stderr and "rerun" in result.stderr,
             f"the reason is not named -- {shown}")
     _expect_bytes(victim, GUARDS, result)
+
+
+def _case_void_file_voids_the_proof(work: Path) -> None:
+    """A refusal deep under the command (a runner that turned it into an
+    ordinary 1) writes its line into VOID_FILE_ENV's file: under --expect-fail
+    that is EXIT_GATE_REFUSED with the line, never "failed as expected" -- nor
+    "pin pins nothing" for a 0; without --expect-fail the code passes through.
+    The file is gone afterwards."""
+    victim = _victim(work)
+    say = (f"import os; void = os.environ[{VOID_FILE_ENV!r}]; "
+           "open(void, 'a').write('no broker; refused\\n'); "
+           "open('seen.txt', 'w').write(void)")
+    for code, flags, expected in ((1, ["--expect-fail"], EXIT_GATE_REFUSED),
+                                  (0, ["--expect-fail"], EXIT_GATE_REFUSED),
+                                  (1, [], 1)):
+        result = _run(work, *flags, *_flip("guardA"), "--", sys.executable, "-c",
+                      f"{say}; raise SystemExit({code})")
+        shown = f"{flags} {code}: exit {result.returncode}\n{result.stdout}{result.stderr}"
+        _expect(result.returncode == expected, f"wrong verdict -- {shown}")
+        _expect("failed as expected" not in result.stdout, f"counted -- {shown}")
+        _expect("judged nothing" in result.stderr and "no broker; refused" in result.stderr,
+                f"the line is not named -- {shown}")
+        _expect(not Path((work / "seen.txt").read_text()).exists(),
+                f"the void file is left behind -- {shown}")
+        _expect_bytes(victim, GUARDS, result)
+    plain = _run(work, "--expect-fail", *_flip("guardA"), *CMD_FAIL)
+    _expect(plain.returncode == 0, "an untouched void file voided the proof -- "
+            f"exit {plain.returncode}\n{plain.stdout}{plain.stderr}")
 
 
 def _case_reject_exit_leaves_other_failures_counted(work: Path) -> None:
@@ -1179,6 +1261,7 @@ SELFTEST_CASES = (
     _case_expect_fail_rejects_an_unrunnable_command,
     _case_reject_exit_voids_the_proof,
     _case_tempfail_judges_nothing_by_default,
+    _case_void_file_voids_the_proof,
     _case_reject_exit_leaves_other_failures_counted,
     _case_pathext_shim_runs_by_its_bare_name,
     _case_command_rewriting_the_file_is_reported,
