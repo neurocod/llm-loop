@@ -194,6 +194,35 @@ def pin(pinned: Pinned) -> None:
     os.environ.update(NO_CWD_LOOKUP)
 
 
+def _run_timed(argv, *, timeout, input, capture_output, **options):
+    """Own the tree before it can spawn, and end it before draining pipes.
+
+    subprocess.run's timeout kills only the leader; on Windows its subsequent
+    communicate can wait indefinitely for a grandchild holding the pipe open.
+    The shared job/group owner also handles a leader that has already exited.
+    """
+    from llm_loop import procend
+
+    proc = procend.start_tree(argv, require_owned=True,
+                             stdin=subprocess.PIPE if input is not None else None,
+                             stdout=subprocess.PIPE if capture_output else None,
+                             stderr=subprocess.PIPE if capture_output else None, **options)
+    try:
+        stdout, stderr = proc.communicate(input, timeout=timeout)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    except BaseException:
+        procend.end_process_tree(proc)
+        # The job/group kill closes inherited writers before the pipe readers
+        # are joined. Keep even this final drain inside the existing reap bound.
+        try:
+            proc.communicate(timeout=procend.REAP_GRACE_S)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        raise
+    finally:
+        procend.release_exited(proc)
+
+
 def git(args: list[str], *, cwd: Union[str, Path, None] = None,
         check: bool = True, timeout: Optional[float] = None,
         capture_output: bool = True, text: bool = True,
@@ -241,12 +270,14 @@ def git(args: list[str], *, cwd: Union[str, Path, None] = None,
         if terminal_prompt:
             env["GIT_TERMINAL_PROMPT"] = "1"
     try:
-        proc = subprocess.run(
+        proc = (subprocess.run if timeout is None else _run_timed)(
             [*(["git"] if pinned is None else pinned.argv([])), *args],
             cwd=str(cwd) if cwd else None, env=env,
             capture_output=capture_output, text=text, encoding=encoding,
             errors=errors, timeout=timeout, input=input,
         )
+    except OSError as error:
+        raise Fail(f"git {' '.join(args)} could not start in {cwd or os.getcwd()}: {error}") from error
     except subprocess.TimeoutExpired:
         if failure == "exit":
             raise Fail(f"git {' '.join(args)} exceeded {timeout} s")

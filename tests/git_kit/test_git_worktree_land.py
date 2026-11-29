@@ -63,6 +63,11 @@ def repos(tmp_path, monkeypatch):
     run(slot, "submodule", "update", "-q", "--init", "--", "sub")
     monkeypatch.setattr(worktree, "HOST", worktree.EMPTY)
     monkeypatch.setattr(worktree, "main_dir", lambda: main)
+    # Bound git strips the environment's GIT_CONFIG_*; permit the throwaway
+    # local sources without changing command arguments observed by binding tests.
+    strip = worktree.Pinned.environment
+    monkeypatch.setattr(worktree.Pinned, "environment", staticmethod(lambda base=None: {
+        **strip(base), "GIT_CONFIG_PARAMETERS": "'protocol.file.allow'='always'"}))
     pool_slot = worktree.Slot(2, slot, "wt2", "", False)
     monkeypatch.setattr(worktree, "find_slot", lambda spec: pool_slot)
     return main, slot, base
@@ -94,6 +99,182 @@ def land():
     assert command("land", "wt2", "--no-push") == 0
 
 
+def test_push_main_branch_preserves_job_creation_failure(repos, monkeypatch, capsys):
+    from llm_loop import procend
+    main, _, _ = repos
+
+    def refused(*args, **kwargs):
+        raise OSError("job ownership unavailable")
+
+    monkeypatch.setattr(procend, "start_tree", refused)
+    assert not worktree.push_main_branch()
+    warning = capsys.readouterr().err
+    assert "git push origin main could not start" in warning
+    assert str(main) in warning and "job ownership unavailable" in warning
+    assert "timed out" not in warning
+
+
+@pytest.mark.parametrize("operation", ["init", "update", "main", "main_unchanged"])
+@pytest.mark.parametrize("damage", ["missing", "modified", "untracked"])
+def test_matching_gitlink_preserves_local_changes_and_missing_files(repos, capsys, operation, damage):
+    main, slot, base = repos
+    target = main if operation.startswith("main") else slot
+    tracked = target / "sub" / "a.txt"
+    if damage == "missing":
+        tracked.unlink()
+    elif damage == "modified":
+        tracked.write_text("keep user edits", encoding="utf-8")
+    precious = target / "sub" / "mine.txt"
+    precious.write_text("keep user files", encoding="utf-8")
+    admin = worktree.initialization_repository(target, "sub")
+    assert run(target / "sub", "rev-parse", "HEAD") == base
+
+    def attempt(strict):
+        if operation == "init":
+            worktree.init_missing_submodules(worktree.find_slot("wt2"), strict=strict)
+        elif operation == "update":
+            worktree.update_submodules(worktree.find_slot("wt2"), ["sub"], strict=strict)
+        else:
+            old = run(main, "rev-parse", "HEAD") if operation == "main_unchanged" else None
+            worktree.sync_main_submodules(old, worktree.find_slot("wt2"))
+
+    attempt(False)
+    output = capsys.readouterr()
+    diagnostic = output.out + output.err
+    reason = "has missing tracked files" if damage == "missing" else "has local changes; left as is"
+    assert "sub" in diagnostic and reason in diagnostic
+    assert "may be incomplete" not in diagnostic
+    assert "Remove-Item" not in diagnostic and "rm -rf" not in diagnostic
+    assert str(admin) not in diagnostic
+    if damage == "missing":
+        assert "restore --" in diagnostic and ":(literal)a.txt" in diagnostic
+        assert "checkout -- ." not in diagnostic
+    elif operation.startswith("main"):
+        assert not output.err
+    if not operation.startswith("main"):
+        with pytest.raises(worktree.Fail, match=reason) as refused:
+            attempt(True)
+        assert "Remove-Item" not in str(refused.value) and "rm -rf" not in str(refused.value)
+        assert str(admin) not in str(refused.value)
+        if damage != "missing":
+            assert "Commit/stash" in str(refused.value)
+    assert precious.read_text(encoding="utf-8") == "keep user files"
+    if damage == "missing":
+        assert not tracked.exists()
+    elif damage == "modified":
+        assert tracked.read_text(encoding="utf-8") == "keep user edits"
+    else:
+        assert tracked.read_text(encoding="utf-8") == "one"
+    assert run(target / "sub", "rev-parse", "HEAD") == base
+
+
+def test_unreadable_checkout_status_preserves_repository_metadata(repos, monkeypatch, capsys):
+    main, slot, base = repos
+    real = worktree.git
+
+    def unreadable(args, **kwargs):
+        if args[:2] == ["status", "--porcelain"] and kwargs.get("cwd") == main / "sub":
+            return subprocess.CompletedProcess(args, 128, "", "cannot read index")
+        return real(args, **kwargs)
+
+    monkeypatch.setattr(worktree, "git", unreadable)
+    worktree.sync_main_submodules(None, worktree.find_slot("wt2"))
+    warning = capsys.readouterr().err
+    assert "sub: checkout status cannot be read" in warning
+    assert "inspect and back up" in warning
+    assert "Remove-Item" not in warning and "rm -rf" not in warning
+    assert str(worktree.initialization_repository(main, "sub")) not in warning
+    assert run(main / "sub", "rev-parse", "HEAD") == base
+
+
+def test_partial_init_check_accepts_unabsorbed_submodule(repos):
+    main, slot, base = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    run(slot, "clone", "-q", str(main / "sub"), "sub")
+    assert (slot / "sub" / ".git").is_dir()
+    worktree.init_missing_submodules(worktree.find_slot("wt2"))
+    assert run(slot / "sub", "rev-parse", "HEAD") == base
+
+
+@pytest.mark.parametrize("deletion", ["unstaged", "staged", "both"])
+def test_restore_advice_only_restores_deleted_paths(repos, deletion):
+    import shlex
+    main, slot, _ = repos
+    repo = main / "sub"
+    names = ["gone [x].txt"] + (["second gone.txt"] if deletion == "both" else [])
+    for name in [*names, "edited.txt", "gone x.txt"]:
+        commit_file(repo, name, "original")
+    run(main, "add", "sub")
+    run(main, "commit", "-qm", "record files")
+    (repo / "edited.txt").write_text("keep my edit", encoding="utf-8")
+    (repo / "gone x.txt").write_text("keep wildcard neighbour", encoding="utf-8")
+    for index, name in enumerate(names):
+        if deletion == "staged" or index == 1:
+            run(repo, "rm", "--", ":(literal)" + name)
+        else:
+            (repo / name).unlink()
+    with pytest.raises(worktree.Fail, match="has missing tracked files") as refused:
+        worktree.require_clean_checkout(main, "sub")
+    advice = str(refused.value).split("to restore only those files yourself: ", 1)[1]
+    assert "edited.txt" not in advice and "gone x.txt" not in advice
+    assert "-- ." not in advice
+    if deletion != "staged":
+        assert "unstaged deletions:" in advice
+    if deletion != "unstaged":
+        assert "staged deletions:" in advice and "--staged --worktree" in advice
+    for suggestion in advice.split("; "):
+        argv = shlex.split(suggestion.split(": ", 1)[1])
+        subprocess.run(argv, cwd=main, check=True, capture_output=True)
+    for name in names:
+        assert (repo / name).read_text(encoding="utf-8") == "original"
+    assert (repo / "edited.txt").read_text(encoding="utf-8") == "keep my edit"
+    assert (repo / "gone x.txt").read_text(encoding="utf-8") == "keep wildcard neighbour"
+    assert not run(repo, "diff", "--cached", "--name-only")
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_main_sync_preserves_ignored_file_collision(repos, capsys, detached):
+    main, slot, base = repos
+    repo = main / "sub"
+    if detached:
+        run(repo, "checkout", "-q", "--detach", base)
+    admin = Path(run(repo, "rev-parse", "--absolute-git-dir"))
+    (admin / "info" / "exclude").write_text("cfg.local\n", encoding="utf-8")
+    (repo / "cfg.local").write_text("keep local", encoding="utf-8")
+    commit_file(slot / "sub", "cfg.local", "incoming tracked file")
+    run(slot, "add", "sub")
+    run(slot, "commit", "-qm", "record incoming file")
+    land()
+    assert (repo / "cfg.local").read_text(encoding="utf-8") == "keep local"
+    assert run(repo, "rev-parse", "HEAD") == base
+    warning = capsys.readouterr().err
+    assert "sub" in warning and "failed" in warning and "cfg.local" in warning
+
+
+@pytest.mark.parametrize("dirty", ["modified", "untracked"])
+def test_equalize_checks_dirty_matching_submodule_before_reset(repos, monkeypatch, dirty):
+    main, slot, _ = repos
+    before = run(slot, "rev-parse", "HEAD")
+    commit_file(main, "next.txt", "main advanced")
+    name = "a.txt" if dirty == "modified" else "build-output.txt"
+    (slot / "sub" / name).write_text("keep local", encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(worktree, "share_dirs", lambda *a, **k: calls.append("share"))
+    monkeypatch.setattr(worktree, "HOST", worktree.PoolHost(install=lambda *a: calls.append("install")))
+    assert worktree.slot_state(worktree.find_slot("wt2")).clean
+    with pytest.raises(worktree.Fail, match="has local changes; left as is"):
+        command("equalize", "wt2", "--no-push")
+    assert run(slot, "rev-parse", "HEAD") == before
+    assert not (slot / "next.txt").exists() and not calls
+    assert (slot / "sub" / name).read_text(encoding="utf-8") == "keep local"
+    if dirty == "modified":
+        run(slot / "sub", "restore", "--", name)
+    else:
+        (slot / "sub" / name).unlink()
+    assert command("equalize", "wt2", "--no-push") == 0
+    assert calls == ["share", "install"]
+
+
 def test_a_fast_forward_gitlink_bump_moves_the_main_submodule(repos, capsys):
     main, slot, base = repos
     new = bump_in_slot(slot)
@@ -113,7 +294,7 @@ def test_a_diverged_main_submodule_is_left_alone_with_the_command(repos, capsys)
     err = capsys.readouterr().err
     assert "warning: sub" in err and "HEAD has diverged from the new gitlink" in err
     # `submodule add` leaves the clone on its branch, so the command keeps it there.
-    assert f'git -C "{main / "sub"}" merge --ff-only {new}' in err
+    assert f'git -C "{main / "sub"}" merge --ff-only --no-overwrite-ignore {new}' in err
 
 
 def test_a_head_on_an_intermediate_ancestor_moves_to_the_new_gitlink(repos, capsys):
@@ -366,6 +547,379 @@ def test_equalize_fetches_an_unpushed_gitlink_from_the_main_clone(repos, capsys)
     assert run(slot / "sub", "rev-parse", "HEAD") == landed
     assert run(slot, "status", "--porcelain") == ""
     assert f"fetched {landed[:9]} from the main checkout's clone" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("operation", ["equalize", "land"])
+def test_pool_prepares_new_host_dependencies_after_manual_rebase(repos, tmp_path, monkeypatch,
+                                                               capsys, operation):
+    main, slot, _ = repos
+    run(main, "submodule", "add", "-q", str(tmp_path / "upstream"), "new dependency")
+    run(main, "commit", "-qm", "add build dependency")
+    run(slot, "rebase", "-q", "main")
+    args = ("--no-install",) if operation == "equalize" else ()
+    assert command(operation, "wt2", "--no-push", *args) == 0
+    assert (slot / "new dependency" / ".git").exists()
+    assert run(slot / "new dependency", "rev-parse", "HEAD") == run(main / "sub", "rev-parse", "HEAD")
+    assert "initializing submodule new dependency" in capsys.readouterr().out
+
+
+def test_land_initializes_a_new_host_dependency_in_both_checkouts(repos, tmp_path, monkeypatch):
+    main, slot, _ = repos
+    run(slot, "submodule", "add", "-q", str(tmp_path / "upstream"), "newsub")
+    run(slot, "commit", "-qm", "add dependency")
+    monkeypatch.setattr(worktree, "HOST", worktree.PoolHost(default_submodules=("newsub",)))
+    land()
+    assert (main / "newsub" / ".git").exists()
+    assert run(main / "newsub", "rev-parse", "HEAD") == run(slot / "newsub", "rev-parse", "HEAD")
+
+
+@pytest.mark.parametrize("operation", ["equalize", "land"])
+def test_pool_never_initializes_update_none_even_with_local_override(repos, tmp_path, monkeypatch,
+                                                                   capsys, operation):
+    main, slot, _ = repos
+    run(main, "submodule", "add", "-q", str(tmp_path / "upstream"), "huge")
+    run(main, "config", "-f", ".gitmodules", "submodule.huge.update", "none")
+    run(main, "add", ".gitmodules", "huge")
+    run(main, "commit", "-qm", "add optional source")
+    run(slot, "config", "submodule.huge.update", "checkout")
+    run(slot, "rebase", "-q", "main")
+    monkeypatch.setattr(worktree, "HOST", worktree.PoolHost(default_submodules=("huge",)))
+    args = ("--no-install",) if operation == "equalize" else ()
+    assert command(operation, "wt2", "--no-push", *args) == 0
+    assert not (slot / "huge" / ".git").exists()
+    assert "submodule huge" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["none", "merge", "rebase"])
+def test_equalize_does_not_override_initialized_submodule_update_policy(repos, capsys, mode):
+    main, slot, base = repos
+    bump_in_main(main)
+    run(main, "config", "-f", ".gitmodules", "submodule.sub.update", mode)
+    run(main, "add", ".gitmodules")
+    run(main, "commit", "-qm", "set update policy")
+    assert command("equalize", "wt2", "--no-push", "--no-install") == 0
+    assert run(slot / "sub", "rev-parse", "HEAD") == base
+    out = capsys.readouterr().out
+    assert (f"skipping submodule sub: update={mode}" in out) == (mode != "none")
+
+
+def test_equalize_does_not_rewind_a_previously_recorded_submodule_commit(repos, capsys):
+    main, slot, base = repos
+    new = bump_in_slot(slot)
+    run(main, "merge", "--ff-only", "wt2")
+    # Main deliberately records the older gitlink; the slot still records new,
+    # so its pre-reset status is clean and cannot protect the submodule alone.
+    run(main, "add", "sub")
+    run(main, "commit", "-qm", "restore old dependency")
+    with pytest.raises(worktree.Fail, match="sub.*past the gitlink"):
+        command("equalize", "wt2", "--no-push", "--no-install")
+    assert worktree.gitlink("HEAD", "sub", slot=slot) == base
+    assert run(slot / "sub", "rev-parse", "HEAD") == new
+
+
+@pytest.mark.parametrize("where", ["main", "slot"])
+@pytest.mark.parametrize("history", ["ahead", "diverged"])
+def test_reinitialization_preserves_retained_private_head(repos, where, history, capsys):
+    main, slot, base = repos
+    target = main if where == "main" else slot
+    run(target / "sub", "checkout", "-q", "--detach", base)
+    mine = commit_file(target / "sub", "private.txt", "private")
+    if history == "diverged":
+        source = slot if where == "main" else main
+        wanted = commit_file(source / "sub", "upstream.txt", "upstream")
+        run(target / "sub", "fetch", "-q", str(source / "sub"), wanted)
+        run(main, "update-index", "--cacheinfo", f"160000,{wanted},sub")
+        run(main, "commit", "-qm", "record other history")
+        run(slot, "rebase", "-q", "main")
+    admin = run(target / "sub", "rev-parse", "--absolute-git-dir")
+    run(target, "submodule", "deinit", "-f", "--", "sub")
+    if where == "main":
+        land()
+    else:
+        assert command("equalize", "wt2", "--no-push", "--no-install") == 0
+    assert run(target, "--git-dir", admin, "rev-parse", "HEAD") == mine
+    assert not (target / "sub" / ".git").exists()
+    err = capsys.readouterr().err
+    assert "sub" in err and "retained HEAD" in err and "kept" in err
+
+
+def test_reinitialization_advances_a_retained_ancestor(repos):
+    main, slot, _ = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    wanted = bump_in_main(main)
+    assert command("equalize", "wt2", "--no-push", "--no-install") == 0
+    assert (slot / "sub" / ".git").exists()
+    assert run(slot / "sub", "rev-parse", "HEAD") == wanted
+
+
+def test_land_init_failure_does_not_block_later_modules_and_noop_retries(repos, tmp_path, capsys):
+    main, slot, _ = repos
+    # The first declaration is deinitialized and obstructed. A later bumped
+    # module must still move, and a no-op land must retry the first one.
+    run(slot, "submodule", "add", "-q", str(tmp_path / "upstream"), "later")
+    run(slot, "commit", "-qm", "add later")
+    land()
+    run(main, "submodule", "deinit", "-f", "--", "sub")
+    obstacle = main / "sub" / "keep.txt"
+    obstacle.write_text("keep", encoding="utf-8")
+    wanted = commit_file(slot / "later", "later.txt", "new")
+    run(slot, "add", "later")
+    run(slot, "commit", "-qm", "bump later")
+    land()
+    assert run(main / "later", "rev-parse", "HEAD") == wanted
+    assert "sub in the main checkout was not synced" in capsys.readouterr().err
+    obstacle.unlink()
+    land()
+    assert (main / "sub" / ".git").exists()
+
+
+def test_noop_land_retries_an_initialized_stale_module(repos, monkeypatch):
+    main, slot, base = repos
+    wanted = bump_in_slot(slot)
+    original = worktree.sync_main_submodule
+    monkeypatch.setattr(worktree, "sync_main_submodule", lambda *args: None)
+    land()
+    assert run(main / "sub", "rev-parse", "HEAD") == base
+    monkeypatch.setattr(worktree, "sync_main_submodule", original)
+    land()
+    assert run(main / "sub", "rev-parse", "HEAD") == wanted
+
+
+def test_noop_land_does_not_sync_a_different_checked_out_branch(repos, capsys):
+    main, slot, base = repos
+    bump_in_main(main)
+    run(main, "checkout", "-qb", "other", "HEAD^")
+    run(main / "sub", "checkout", "-q", "--detach", base)
+    land()
+    assert run(main / "sub", "rev-parse", "HEAD") == base
+    assert "main submodule retry skipped" in capsys.readouterr().err
+
+
+def test_land_initializes_an_unpublished_new_gitlink(repos, tmp_path):
+    main, slot, _ = repos
+    run(slot, "submodule", "add", "-q", str(tmp_path / "upstream"), "private")
+    wanted = commit_file(slot / "private", "private.txt", "not pushed")
+    run(slot, "add", ".gitmodules", "private")
+    run(slot, "commit", "-qm", "add unpublished dependency")
+    land()
+    assert (main / "private" / ".git").exists()
+    assert run(main / "private", "rev-parse", "HEAD") == wanted
+
+
+@pytest.mark.parametrize("strict", [True, False])
+@pytest.mark.parametrize("held", ["ahead", "diverged", "dirty", "untracked"])
+def test_update_submodules_respects_strict_holds(repos, capsys, strict, held):
+    main, slot, base = repos
+    wanted = bump_in_main(main)
+    run(slot, "rebase", "-q", "main")
+    if held == "ahead":
+        run(slot / "sub", "fetch", "-q", str(main / "sub"), wanted)
+        run(slot / "sub", "checkout", "-q", "--detach", wanted)
+    if held in ("ahead", "diverged"):
+        commit_file(slot / "sub", "private.txt", "private")
+    elif held == "dirty":
+        (slot / "sub" / "a.txt").write_text("dirty", encoding="utf-8")
+    else:
+        (slot / "sub" / "untracked.txt").write_text("mine", encoding="utf-8")
+    before = run(slot / "sub", "rev-parse", "HEAD")
+    if strict:
+        with pytest.raises(worktree.Fail, match="sub was not updated"):
+            worktree.update_submodules(worktree.find_slot("wt2"), ["sub"])
+    else:
+        worktree.update_submodules(worktree.find_slot("wt2"), ["sub"], strict=False)
+        assert "sub was not updated" in capsys.readouterr().err
+    assert run(slot / "sub", "rev-parse", "HEAD") == before
+
+
+@pytest.mark.parametrize("operation", ["equalize", "hook"])
+def test_missing_clone_timeout_does_not_consume_slot(repos, monkeypatch, capsys, operation):
+    main, slot, _ = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    original = worktree.top_git
+    seen = []
+    installed = []
+    shared = []
+    monkeypatch.setattr(worktree, "HOST", worktree.PoolHost(install=lambda *args: installed.append(True)))
+    monkeypatch.setattr(worktree, "share_dirs", lambda *args, **kwargs: shared.append(True))
+
+    def timeout(path, args, **kwargs):
+        if args[:2] == ["submodule", "update"]:
+            seen.append(kwargs.get("timeout"))
+            raise worktree.Fail("simulated clone timeout")
+        return original(path, args, **kwargs)
+
+    monkeypatch.setattr(worktree, "top_git", timeout)
+    if operation == "equalize":
+        assert command("equalize", "wt2", "--no-push") == 0
+        assert installed
+    else:
+        assert first_free_hook(monkeypatch, slot) == str(slot)
+    assert shared and seen == [worktree.SUBMODULE_INIT_TIMEOUT_S]
+    assert "sub was not initialized" in capsys.readouterr().err
+
+
+def test_equalize_names_a_file_obstructing_initialization(repos, capsys):
+    main, slot, _ = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    (slot / "sub").rmdir()
+    (slot / "sub").write_text("keep", encoding="utf-8")
+    # The preparatory reset removes the obstructing file, so exercise the
+    # initialization step at its boundary with the obstruction in place.
+    worktree.init_missing_submodules(worktree.find_slot("wt2"), strict=False)
+    assert "sub" in capsys.readouterr().err
+    with pytest.raises(worktree.Fail, match="sub.*not an empty directory"):
+        worktree.init_missing_submodules(worktree.find_slot("wt2"))
+    assert (slot / "sub").read_text(encoding="utf-8") == "keep"
+
+
+@pytest.mark.parametrize("where", ["main", "slot"])
+@pytest.mark.parametrize("stage", ["admin", "gitfile", "content", "user_files"])
+def test_leftover_initialization_refuses_by_name_and_deletes_nothing(repos, tmp_path, capsys,
+                                                                  where, stage):
+    import hashlib
+    main, slot, _ = repos
+    run(main, "submodule", "add", "-q", str(tmp_path / "upstream"), "newdep")
+    run(main, "commit", "-qm", "add dependency")
+    run(slot, "rebase", "-q", "main")
+    # The slot has never initialized this module, so no retained objects exist.
+    target = slot
+    if where == "main":
+        # Use the main checkout with a new declaration whose repo does not exist.
+        run(main, "config", "--file", ".gitmodules", "submodule.newpartial.path", "newpartial")
+        run(main, "config", "--file", ".gitmodules", "submodule.newpartial.url", str(tmp_path / "upstream"))
+        run(main, "update-index", "--add", "--cacheinfo", "160000," + run(main / "sub", "rev-parse", "HEAD") + ",newpartial")
+        run(main, "add", ".gitmodules")
+        run(main, "commit", "-qm", "declare partial dependency")
+        target = main
+    sub = "newpartial" if where == "main" else "newdep"
+    admin = worktree.initialization_repository(target, sub)
+    admin.mkdir(parents=True)
+    (admin / "HEAD").write_text("ref: refs/heads/unborn\n", encoding="utf-8")
+    folder = target / sub
+    folder.mkdir(exist_ok=True)
+    if stage == "gitfile":
+        (folder / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    if stage in ("content", "user_files"):
+        (folder / "partial.txt").write_text("incomplete checkout", encoding="utf-8")
+    # A stale marker from an older version must never authorize deleting files
+    # written by a user after the failed clone attempt.
+    marker = admin.parent.parent / "pool-submodule-init" / (hashlib.sha256(sub.encode()).hexdigest() + ".json")
+    marker.parent.mkdir(parents=True)
+    marker.write_text(json.dumps({"checkout": str(target), "sub": sub, "pid": 0}), encoding="utf-8")
+    if stage == "user_files":
+        (folder / "mine.txt").write_text("later user work", encoding="utf-8")
+    roots = (folder, admin, marker.parent)
+    before = {str(p): p.read_bytes() for root in roots for p in root.rglob("*") if p.is_file()}
+    for _ in range(2):
+        if where == "main":
+            worktree.sync_main_submodules(None, worktree.find_slot("wt2"))
+        else:
+            worktree.init_missing_submodules(worktree.find_slot("wt2"), strict=False)
+        diagnostic = capsys.readouterr().err
+        assert sub in diagnostic and str(folder) in diagnostic
+        assert "nothing deleted" in diagnostic
+        assert "Remove-Item" not in diagnostic and "rm -rf" not in diagnostic
+        assert str(admin) not in diagnostic
+        assert before == {str(p): p.read_bytes() for root in roots for p in root.rglob("*") if p.is_file()}
+    if where == "slot" and stage == "gitfile":
+        with pytest.raises(worktree.Fail) as refused:
+            command("equalize", "wt2", "--no-push", "--no-install")
+        diagnostic = str(refused.value)
+        assert "nothing deleted" in diagnostic
+        assert "Remove-Item" not in diagnostic and "rm -rf" not in diagnostic
+        assert before == {str(p): p.read_bytes() for root in roots for p in root.rglob("*") if p.is_file()}
+
+
+def test_leftover_initialization_keeps_objects_with_broken_head(repos):
+    main, slot, base = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    admin = worktree.initialization_repository(slot, "sub")
+    (admin / "HEAD").write_text("ref: refs/heads/missing\n", encoding="utf-8")
+    with pytest.raises(worktree.Fail, match="sub: retained HEAD cannot be read.*nothing deleted") as refused:
+        worktree.initialize_submodule(slot, "sub")
+    assert "inspect and back up" in str(refused.value)
+    assert "Remove-Item" not in str(refused.value) and "rm -rf" not in str(refused.value)
+    assert str(admin) not in str(refused.value)
+    run(slot, "--git-dir", str(admin), "cat-file", "-e", f"{base}^{{commit}}")
+
+
+def test_leftover_initialization_keeps_unmarked_user_content(repos):
+    main, slot, _ = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    precious = slot / "sub" / "mine.txt"
+    precious.write_text("mine", encoding="utf-8")
+    with pytest.raises(worktree.Fail, match="sub:.*nothing deleted"):
+        worktree.initialize_submodule(slot, "sub")
+    assert precious.read_text(encoding="utf-8") == "mine"
+
+
+def test_initialization_refuses_a_redirected_checkout(repos, tmp_path):
+    main, slot, _ = repos
+    run(slot, "submodule", "deinit", "-f", "--", "sub")
+    folder = slot / "sub"
+    folder.rmdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    precious = outside / "keep.txt"
+    precious.write_text("keep", encoding="utf-8")
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(folder))
+    else:
+        folder.symlink_to(outside, target_is_directory=True)
+    try:
+        with pytest.raises(worktree.Fail, match="initialization path"):
+            worktree.initialize_submodule(slot, "sub")
+        assert precious.read_text(encoding="utf-8") == "keep"
+    finally:
+        os.rmdir(folder) if os.name == "nt" else folder.unlink()
+
+
+@pytest.mark.parametrize("where", ["main", "slot"])
+def test_initialization_refuses_a_staged_older_gitlink(repos, where):
+    main, slot, base = repos
+    wanted = bump_in_main(main)
+    run(slot, "rebase", "-q", "main")
+    target = main if where == "main" else slot
+    if where == "slot":
+        run(slot / "sub", "fetch", "-q", str(main / "sub"), wanted)
+        run(slot / "sub", "checkout", "-q", "--detach", wanted)
+    admin = run(target / "sub", "rev-parse", "--absolute-git-dir")
+    run(target, "submodule", "deinit", "-f", "--", "sub")
+    run(target, "update-index", "--cacheinfo", f"160000,{base},sub")
+    with pytest.raises(worktree.Fail, match="index gitlink differs"):
+        worktree.initialize_submodule(target, "sub", worktree.find_slot("wt2") if where == "main" else None)
+    assert run(target, "--git-dir", admin, "rev-parse", "HEAD") == wanted
+    assert not (target / "sub" / ".git").exists()
+
+
+def test_noop_land_is_quiet_about_main_private_commits(repos, capsys):
+    main, slot, _ = repos
+    mine = commit_file(main / "sub", "private.txt", "mine")
+    land()
+    assert run(main / "sub", "rev-parse", "HEAD") == mine
+    assert "ahead" not in capsys.readouterr().err
+
+
+def test_initialization_falls_back_to_origin_when_slot_cannot_be_bound(repos, tmp_path, monkeypatch, capsys):
+    main, slot, base = repos
+    run(slot, "submodule", "add", "-q", str(tmp_path / "upstream"), "newdep")
+    run(slot, "commit", "-qm", "add dependency")
+    run(main, "merge", "--ff-only", "wt2")
+    monkeypatch.setattr(worktree, "slot_submodule", lambda *args: (None, "not trusted"))
+    worktree.initialize_submodule(main, "newdep", worktree.find_slot("wt2"))
+    assert run(main / "newdep", "rev-parse", "HEAD") == base
+    assert "trying origin" in capsys.readouterr().err
+
+
+def test_land_updates_a_rebased_slots_gitlink_and_names_it(repos, capsys):
+    main, slot, _ = repos
+    new = bump_in_main(main)
+    commit_file(slot, "task.txt", "task")
+    run(slot, "rebase", "-q", "main")
+    land()
+    assert run(slot / "sub", "rev-parse", "HEAD") == new
+    assert "follows the slot's gitlink" in capsys.readouterr().out
 
 
 def test_next_moves_a_rebased_slot_s_clean_submodule_forward(repos, capsys):

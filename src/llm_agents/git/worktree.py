@@ -92,8 +92,8 @@ class PoolHost:
     # A checkout of the project, which the main checkout is found from; None:
     # the current directory.
     anchor: Optional[Path] = None
-    # Submodules `new` initializes unless asked for all of them.
-    default_submodules: tuple = ()
+    # None prepares every checkout-mode declaration; () opts out of initialization.
+    default_submodules: Optional[tuple] = None
     shared: tuple = ()          # SharedDir
     share_command: str = "share-dirs"
     # The project's dependency step, (slot, slot's git admin dir); `new`,
@@ -473,6 +473,11 @@ def slot_state(slot: Slot) -> SlotState:
             if why:
                 foreign.append(f"{sub}: {why}")
             elif pinned is not None:
+                try:
+                    check_partial_initialization(slot.path, sub)
+                except Fail as error:
+                    foreign.append(str(error))
+                    continue
                 bound[sub] = pinned
     clean, stale, held = True, {}, []
     if exists:
@@ -650,24 +655,266 @@ def unclaim(slot: Slot) -> None:
 
 
 def init_submodules(slot: Slot, which: list[str]) -> None:
-    """A worktree cannot share the main checkout's submodule clones (each gets
-    its own gitdir under .git/worktrees/<slot>/modules/), so clone with
-    `--reference` to the main copy for speed and `--dissociate` so a `gc` in
-    the main checkout cannot prune objects the slot still needs."""
-    # The fresh clones below are git's own `submodule update --init` in a slot
-    # `new` has just made, before any worker had it; an initialized one may
-    # be older than that and is moved bound (`update_submodules`).
+    """Prepare new or existing slots, preserving retained repository HEADs.
+
+    Initialized clones move through bound Git; missing checkouts may still
+    have a retained repository, which initialize_submodule checks first.
+    """
+    which = [sub for sub in which if sub in all_submodules()
+             and gitlink("HEAD", sub, slot=slot.path) and automatic_checkout(slot.path, sub)]
+    for sub in which:
+        check_partial_initialization(slot.path, sub)
     update_submodules(slot, [sub for sub in which if (slot.path / sub / ".git").exists()])
     for sub in which:
         if (slot.path / sub / ".git").exists():
             continue
-        args = ["submodule", "update", "--init"]
-        if (main_dir() / sub / ".git").exists():
-            print(f"initializing submodule {sub} (objects from the main checkout's clone, dissociated)")
-            args += ["--reference", str(main_dir() / sub), "--dissociate"]
-        else:
-            print(f"initializing submodule {sub} (not initialized in the main checkout: full clone)")
-        top_git(slot.path, [*args, "--", sub])
+        try:
+            initialize_submodule(slot.path, sub)
+        except OSError as error:
+            raise Fail(f"{sub}: initialization failed: {error}") from error
+
+
+# 3.08 s measured 2026-11-29 for equalize with a local reference clone and
+# dissociation, including reset and checks. 120 s exceeds twice that measurement
+# and allows slower network clones, while bounding unattended pool preparation.
+SUBMODULE_INIT_TIMEOUT_S = 120
+
+
+def default_submodules() -> list[str]:
+    return all_submodules() if HOST.default_submodules is None else list(HOST.default_submodules)
+
+
+def submodule_sources(sub: str, slot: Optional[Slot]) -> list[str]:
+    """Trusted local sources before origin; never discover a slot's repository."""
+    if slot is not None:
+        if (slot.path / sub / ".git").exists():
+            pinned, why = slot_submodule(slot.path, sub)
+            if pinned is None:
+                print(f"warning: {sub}: cannot use {slot.name}'s repository: {why}; trying origin",
+                      file=sys.stderr)
+                return ["origin"]
+            return [str(pinned.repository.git_dir), "origin"]
+    elif (main_dir() / sub / ".git").exists():
+        return [str(main_dir() / sub), "origin"]
+    return ["origin"]
+
+
+def initialization_repository(path: Path, sub: str) -> Path:
+    """Derive the retained repository from the registered parent and declaration."""
+    name = next(name for name, value in declared_submodules().items() if value == sub)
+    parent = git_dir() if path == main_dir() else registered_admin(path)[0]
+    if parent is None:
+        raise Fail(f"{sub}: no registered parent repository")
+    candidate = parent / "modules" / name
+    if (candidate.resolve() == (parent / "modules").resolve()
+            or not candidate.resolve().is_relative_to((parent / "modules").resolve())):
+        raise Fail(f"{sub}: retained repository leaves the modules directory")
+    for folder in (candidate, *candidate.parents):
+        if folder == parent:
+            break
+        if is_link(folder):
+            raise Fail(f"{sub}: repository initialization path is a link")
+    return candidate
+
+
+def initialization_refusal(path: Path, sub: str, why: str) -> str:
+    """Uncertain checkout state never authorizes discarding repository metadata."""
+    folder = path / sub
+    return (f"{sub}: {why}; nothing deleted. Inspect {folder}; inspect and back up "
+            "the retained repository metadata and commits before repairing the checkout. "
+            "Do not remove the retained repository.")
+
+
+def retained_submodule(path: Path, sub: str) -> Optional[Pinned]:
+    """Bind a retained repository even when deinit removed the checkout's .git."""
+    candidate = initialization_repository(path, sub)
+    if not candidate.exists():
+        return None
+    # Deinit removes core.worktree from the retained config, so the initialized
+    # clone validator cannot bind it. The protected parent and trusted module
+    # name determine its repository; explicitly bind the work tree ourselves.
+    # After a partial clone, also reject a marker pointing anywhere else.
+    if (path / sub / ".git").exists():
+        named = git_admin(path / sub)
+        if named is None or norm(named) != norm(candidate):
+            raise Fail(f"{sub}: checkout does not name its registered repository")
+    executable, why = trusted_git((path.resolve(),))
+    if executable is None:
+        raise Fail(f"{sub}: {why}")
+    trusted = main_dir() / sub
+    return Pinned(executable, no_hooks(), Repository(candidate, path / sub),
+                  lfs_settings(trusted if (trusted / ".git").exists() else None))
+
+
+def check_initialization_path(path: Path, sub: str) -> Path:
+    folder = path / sub
+    if folder.resolve() == path.resolve() or not folder.resolve().is_relative_to(path.resolve()):
+        raise Fail(f"{sub}: initialization path leaves the checkout")
+    for parent in (folder, *folder.parents):
+        if parent == path:
+            break
+        if is_link(parent):
+            raise Fail(f"{sub}: initialization path is a link")
+    return folder
+
+
+def require_clean_checkout(path: Path, sub: str, pinned: Optional[Pinned] = None,
+                           *, local_changes_are_info: bool = False) -> None:
+    status = git(["status", "--porcelain", "-z", SKIP_SUBMODULES], cwd=path / sub,
+                 pinned=pinned, check=False)
+    if status.returncode:
+        raise Fail(initialization_refusal(path, sub, "checkout status cannot be read"))
+    if not status.stdout.strip():
+        return
+    staged, unstaged = [], []
+    entries = iter(status.stdout.split("\0"))
+    for entry in entries:
+        if len(entry) < 3:
+            continue
+        xy, name = entry[:2], entry[3:]
+        if xy[0] == "D":
+            staged.append(name)
+        elif xy[1] == "D":
+            unstaged.append(name)
+        if "R" in xy or "C" in xy:
+            next(entries, None)  # Porcelain -z includes a separate rename/copy source.
+    if staged or unstaged:
+        import shlex
+
+        def quote(value: str) -> str:
+            return "'" + value.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(value)
+
+        commands = []
+        for label, names, flags in (("unstaged deletions", unstaged, ""),
+                                    ("staged deletions", staged, " --staged --worktree")):
+            if names:
+                # Literal pathspecs prevent a deleted filename from selecting other files.
+                targets = " ".join(quote(":(literal)" + name) for name in names)
+                commands.append(f"{label}: git -C {quote(str(path / sub))} restore{flags} -- {targets}")
+        raise Fail(f"{sub}: has missing tracked files; left as is. Inspect {path / sub}; "
+                   f"to restore only those files yourself: {'; '.join(commands)}")
+    message = f"{sub}: has local changes; left as is"
+    if local_changes_are_info:
+        print(message)
+        return
+    raise Fail(f"{message}. Commit/stash them before retrying; inspect {path / sub}.")
+
+
+def check_partial_initialization(path: Path, sub: str, *, check_checkout: bool = False) -> None:
+    marker = path / sub / ".git"
+    # An unabsorbed clone owns a real .git directory, not the registered admin.
+    if not marker.exists() or (marker.is_dir() and not is_link(marker)):
+        return
+    retained = retained_submodule(path, sub)
+    head = (git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=path,
+                pinned=retained, check=False) if retained is not None else None)
+    if head is None or head.returncode:
+        raise Fail(initialization_refusal(path, sub, "checkout HEAD cannot be read"))
+    if check_checkout and head.stdout.strip() == gitlink("HEAD", sub, slot=path):
+        require_clean_checkout(path, sub, retained)
+
+
+def require_initialization_target(path: Path, sub: str, wanted: str) -> None:
+    """submodule update reads the index, so HEAD alone cannot authorize it."""
+    args = ["ls-files", "--stage", "-z", "--", sub]
+    result = (git(args, cwd=path) if path == main_dir() else top_git(path, args))
+    entries = [entry for entry in result.stdout.split("\0") if entry]
+    expected = f"160000 {wanted} 0\t{sub}"
+    if entries != [expected]:
+        raise Fail(f"{sub}: index gitlink differs from the checked HEAD target; initialization refused")
+
+
+def initialize_submodule(path: Path, sub: str, source_slot: Optional[Slot] = None) -> None:
+    """Initialize without discarding a deinitialized clone's private commits.
+
+    A fresh clone may lack an unpublished gitlink. The first update uses
+    --no-fetch; if checkout cannot complete, fetch from the registered local
+    source before retrying. Retained HEADs are checked BEFORE either update.
+    """
+    folder = check_initialization_path(path, sub)
+    if path != main_dir() and ((path / ".gitmodules").read_text(encoding="utf-8")
+                              != (main_dir() / ".gitmodules").read_text(encoding="utf-8")):
+        raise Fail(f"{sub}: initialization requires .gitmodules to match the main checkout")
+    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        raise Fail(initialization_refusal(path, sub, "initialization path is not an empty directory"))
+    wanted = gitlink("HEAD", sub, slot=path if path != main_dir() else None)
+    if not wanted:
+        return
+    require_initialization_target(path, sub, wanted)
+    sources = submodule_sources(sub, source_slot)
+    retained = retained_submodule(path, sub)
+    failures: list[str] = []
+    if retained is not None:
+        result = git(["rev-parse", "--verify", "HEAD^{commit}"], cwd=path, pinned=retained, check=False)
+        if result.returncode:
+            raise Fail(initialization_refusal(path, sub, "retained HEAD cannot be read"))
+        head = result.stdout.strip()
+        if not fetch_commit(path, wanted, sources, failures, retained):
+            raise Fail(f"{sub}: retained HEAD {head[:9]} kept; gitlink unavailable: {'; '.join(failures)}")
+        if git(["merge-base", "--is-ancestor", head, wanted], cwd=path,
+               pinned=retained, check=False).returncode != 0:
+            raise Fail(f"{sub}: retained HEAD {head[:9]} is ahead of or diverged from the gitlink; kept")
+    invoke = functools.partial(git, cwd=path) if path == main_dir() else functools.partial(top_git, path)
+    args = ["submodule", "update", "--init", "--no-fetch"]
+    if path != main_dir() and (main_dir() / sub / ".git").exists():
+        args += ["--reference", str(main_dir() / sub), "--dissociate"]
+    args += ["--", sub]
+    print(f"initializing submodule {sub}")
+    result = invoke(args, check=False, timeout=SUBMODULE_INIT_TIMEOUT_S)
+    if result.returncode:
+        # Clone may have succeeded while checkout failed because origin
+        # lacks the unpublished gitlink. Bind before fetching locally.
+        cloned = retained_submodule(path, sub)
+        if cloned is None or not fetch_commit(path, wanted, sources, failures, cloned):
+            raise Fail(f"{sub}: initialization failed: {one_line(result.stderr)}; {'; '.join(failures)}")
+        require_initialization_target(path, sub, wanted)
+        invoke(args, timeout=SUBMODULE_INIT_TIMEOUT_S)
+    checked = retained_submodule(path, sub)
+    if checked is None or not (folder / ".git").exists():
+        raise Fail(f"{sub}: initialization returned without a checkout")
+    head = git(["rev-parse", "HEAD"], cwd=path, pinned=checked).stdout.strip()
+    status = git(["status", "--porcelain", SKIP_SUBMODULES], cwd=path,
+                 pinned=checked, check=False)
+    if head != wanted or status.returncode or status.stdout.strip():
+        raise Fail(f"{sub}: initialization did not produce a clean checkout of the checked gitlink")
+    print(f"initialized submodule {sub} in {path.name}")
+
+
+def automatic_checkout(path: Path, sub: str) -> bool:
+    """Only checkout-mode modules participate in automatic synchronization.
+
+    Never override update=none (even with a local checkout override), or run
+    custom update commands. Merge/rebase policies need an explicit operator
+    action rather than silently being replaced with a detached checkout.
+    Read declarations from the trusted main checkout, as slot_submodule does.
+    """
+    name = next((name for name, value in declared_submodules().items() if value == sub), None)
+    if name is None:
+        return False
+    key = f"submodule.{name}.update"
+    declared = git(["config", "--file", ".gitmodules", "--get", key],
+                   cwd=main_dir(), check=False).stdout.strip()
+    local = (git(["config", "--get", key], cwd=path, check=False) if path == main_dir()
+             else top_git(path, ["config", "--get", key], check=False)).stdout.strip()
+    mode = "none" if declared == "none" else local or declared or "checkout"
+    if mode != "checkout":
+        if mode != "none":
+            print(f"skipping submodule {sub}: update={mode}")
+        return False
+    return True
+
+
+def init_missing_submodules(slot: Slot, *, strict: bool = True) -> None:
+    for sub in default_submodules():
+        try:
+            check_partial_initialization(slot.path, sub, check_checkout=True)
+            if (slot.path / sub / ".git").exists():
+                continue
+            init_submodules(slot, [sub])
+        except (Fail, OSError, subprocess.SubprocessError) as error:
+            if strict:
+                raise Fail(f"{slot.name}'s {sub} was not initialized: {error}") from error
+            print(f"warning: {slot.name}'s {sub} was not initialized: {error}", file=sys.stderr)
 
 
 def all_submodules() -> list[str]:
@@ -808,7 +1055,7 @@ def slot_submodule(slot_path: Path, sub: str) -> tuple[Optional[Pinned], str]:
         return None, why
     admin, why = registered_submodule(slot_admin, slot_path, sub, name)
     if admin is None:
-        return None, why
+        return None, initialization_refusal(slot_path, sub, why)
     named = git_admin(slot_path / sub)
     if named is None or norm(named) != norm(admin):
         return None, f"its .git names {named}, the slot registers {admin}"
@@ -855,8 +1102,8 @@ def push_main_branch() -> bool:
     main, remote = HOST.main_branch, HOST.remote
     try:
         proc = git(["push", remote, main], cwd=main_dir(), check=False, timeout=PUSH_TIMEOUT_S)
-    except Fail:
-        print(f"warning: push of {main} timed out after {PUSH_TIMEOUT_S} s (the local result stands)",
+    except Fail as error:
+        print(f"warning: push of {main} failed (the local result stands): {error}",
               file=sys.stderr)
         return False
     text = (proc.stdout + proc.stderr).strip()
@@ -1264,7 +1511,8 @@ def follow_gitlinks(slot: Slot) -> None:
     fetched, a move git refuses, e.g. over an untracked file the gitlink's
     commit adds) is a warning naming the submodule and the command.
     """
-    bound = bound_submodules(slot, initialized_submodules(slot.path), strict=False)
+    bound = bound_submodules(slot, [sub for sub in initialized_submodules(slot.path)
+                                   if automatic_checkout(slot.path, sub)], strict=False)
     fetch_unpushed_gitlinks(slot.path, bound)
     for sub, pinned in bound.items():
         repo = slot.path / sub
@@ -1317,23 +1565,37 @@ def check_out_gitlink(pinned: Pinned, wanted: str) -> str:
 
 
 def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True) -> None:
-    """Each initialized submodule of `subs` := the gitlink the slot's HEAD
-    records (`git submodule update` without its discovery: `slot_submodule`),
-    the commit fetched from the main clone or else from the clone's origin.
+    """Advance clean checkout-mode submodules to the slot's recorded gitlinks
+    without abandoning commits (`slot_submodule` binds git's discovery).
+    Fetch the commit from the main clone or else from the clone's origin.
     `strict=False`: a miss is a warning, not an abort."""
-    bound = bound_submodules(slot, subs, strict=strict)
+    bound = bound_submodules(slot, [sub for sub in subs if automatic_checkout(slot.path, sub)],
+                             strict=strict)
     fetch_unpushed_gitlinks(slot.path, bound)
     for sub, pinned in bound.items():
         wanted = gitlink("HEAD", sub, slot=slot.path)
         head = bound_git(pinned, ["rev-parse", "HEAD"], check=False).stdout.strip()
-        if not wanted or head == wanted:
+        if not wanted:
+            continue
+        if head == wanted:
+            try:
+                require_clean_checkout(slot.path, sub, pinned)
+            except Fail as error:
+                if strict:
+                    raise
+                print(f"warning: {error}", file=sys.stderr)
             continue
         failures: list[str] = []
         why = "" if fetch_commit(slot.path / sub, wanted, ["origin"], failures, pinned) else (
             f"{wanted[:9]} is not in its clone, and origin does not give it either "
             f"({'; '.join(failures) or 'no error'})")
+        if not why:
+            _, _, hold = gitlink_drift_hold(slot.path, sub, pinned)
+            if hold:
+                why = hold
         why = why or check_out_gitlink(pinned, wanted)
         if not why:
+            print(f"{slot.name}'s {sub}: {head[:9]} -> {wanted[:9]} (follows the slot's gitlink)")
             continue
         message = (f"{slot.name}'s {sub} was not updated: {why}. When that is resolved: "
                    f'git -C "{slot.path}" submodule update -- "{sub}"')
@@ -1352,8 +1614,17 @@ def reset_to_main_branch(slot: Slot, install: bool, *, strict: bool = True) -> N
     """
     # Bound (`slot_top`); no recursion into submodules whatever a
     # configuration says (`update_submodules`).
+    if strict:
+        subs = [sub for sub in initialized_submodules(slot.path) if automatic_checkout(slot.path, sub)]
+        for sub, pinned in bound_submodules(slot, subs, strict=True).items():
+            head = bound_git(pinned, ["rev-parse", "HEAD"], check=False).stdout.strip()
+            if head == gitlink("HEAD", sub, slot=slot.path):
+                require_clean_checkout(slot.path, sub, pinned)
     top_git(slot.path, ["reset", "--hard", "--no-recurse-submodules", HOST.main_branch])
     update_submodules(slot, initialized_submodules(slot.path), strict=strict)
+    # Missing dependencies are best-effort: a network failure must not consume
+    # every free slot or prevent sharing and the host's install step.
+    init_missing_submodules(slot, strict=False)
     # Keep legacy slots with their own local copies. Missing directories and
     # existing shared links use the main checkout, even with --no-install.
     share_dirs(slot.path, keep_local=True)
@@ -1363,7 +1634,7 @@ def reset_to_main_branch(slot: Slot, install: bool, *, strict: bool = True) -> N
         HOST.install(slot.path, slot.admin_dir())
 
 
-def sync_main_submodules(old_main: str, slot: Slot) -> None:
+def sync_main_submodules(old_main: Optional[str], slot: Slot) -> None:
     """After a land, move the main checkout's submodules to the gitlinks the
     main branch now records.
 
@@ -1381,10 +1652,12 @@ def sync_main_submodules(old_main: str, slot: Slot) -> None:
     (a main checkout's submodule usually sits on `main`) is fast-forwarded with
     the branch, so the next manual commit there lands on the branch and not
     on a detached HEAD; a detached HEAD stays detached. Untracked files the
-    move would overwrite make git refuse it (warning); ignored ones are
-    overwritten, as by any git checkout. Anything else is left alone with a
-    warning naming the reason and the command. Submodules whose gitlink the
-    land did not move are not looked at at all.
+    move would overwrite make git refuse it (warning), including ignored files.
+    Anything else is left alone with a
+    warning naming the reason and the command. Initialized submodules whose
+    gitlink the land did not move stay untouched; missing host defaults are
+    initialized. With old_main=None, retry all current gitlinks after a partial
+    sync. Non-checkout update policies are left to the operator.
 
     Nested submodules are not synced (one level, like `reset_to_main_branch`):
     when the move shifts the gitlink of an initialized nested submodule, a
@@ -1393,59 +1666,77 @@ def sync_main_submodules(old_main: str, slot: Slot) -> None:
     """
     new_main = git(["rev-parse", HOST.main_branch], cwd=main_dir()).stdout.strip()
     for sub in all_submodules():
-        repo = main_dir() / sub
-        if not (repo / ".git").exists():
-            continue
-        old, new = gitlink(old_main, sub), gitlink(new_main, sub)
-        if not new or old == new:
-            continue
-        head = git(["rev-parse", "HEAD"], cwd=repo, check=False).stdout.strip()
-        if head == new:
-            continue
-        on_branch = git(["symbolic-ref", "-q", "HEAD"], cwd=repo, check=False).returncode == 0
-        move = ["merge", "--ff-only", new] if on_branch else ["checkout", "--detach", new]
-        command = f'git -C "{repo}" {" ".join(move)}'
+        try:
+            sync_main_submodule(old_main, slot, sub, new_main)
+        except (Fail, OSError, subprocess.SubprocessError) as error:
+            print(f"warning: {sub} in the main checkout was not synced: {error}", file=sys.stderr)
 
-        def warn(reason: str) -> None:
-            print(f"warning: {sub} in the main checkout stays at {head[:9]} although "
-                  f"{HOST.main_branch} now records {new[:9]}: {reason}.\n"
-                  f"When that is resolved: {command}", file=sys.stderr)
 
-        dirty = git(["status", "--porcelain", "--untracked-files=no"], cwd=repo, check=False).stdout.strip()
-        if dirty:
-            warn("it has uncommitted changes")
-            continue
-        # The main checkout's own submodule is asked by discovery (its `.git`
-        # is no worker's); the slot's is a source only through its
-        # registered admin directory (`fetch_commit`).
-        sources: list[str] = []
-        failures: list[str] = []
-        if (slot.path / sub / ".git").exists():
-            pinned, why = slot_submodule(slot.path, sub)
-            if pinned is not None:
-                sources.append(str(pinned.repository.git_dir))
-            else:
-                failures.append(f"{slot.name}: not asked, {why}")
-        if not fetch_commit(repo, new, [*sources, "origin"], failures):
-            warn(f"{new[:9]} is neither in its clone nor fetchable from {slot.name} or origin"
-                 + (f" ({'; '.join(failures)})" if failures else ""))
-            continue
-        ff_ok = git(["merge-base", "--is-ancestor", head, new], cwd=repo, check=False).returncode == 0
-        if not ff_ok:
-            if head == old:
-                warn(f"the land moved the gitlink back or sideways from {old[:9]}; following it would "
-                     f"leave {head[:9]} reachable only through the reflog")
-            elif git(["merge-base", "--is-ancestor", new, head], cwd=repo, check=False).returncode == 0:
-                warn("its HEAD is ahead of the new gitlink (unrecorded work of another session?)")
-            else:
-                warn("its HEAD has diverged from the new gitlink (unrecorded work of another session?)")
-            continue
-        moved = git([move[0], "--quiet", *move[1:]], cwd=repo, check=False)
-        if moved.returncode != 0:
-            warn(f"{move[0]} failed:\n{moved.stdout}{moved.stderr}".rstrip())
-            continue
-        print(f"{sub}: {head[:9]} -> {new[:9]} (main checkout follows {HOST.main_branch}'s gitlink)")
-        warn_nested_gitlinks(sub, repo, head, new)
+def sync_main_submodule(old_main: Optional[str], slot: Slot, sub: str, new_main: str) -> None:
+    repo = main_dir() / sub
+    if not automatic_checkout(main_dir(), sub):
+        return
+    if not (repo / ".git").exists():
+        if sub in default_submodules():
+            initialize_submodule(main_dir(), sub, slot)
+        return
+    check_partial_initialization(main_dir(), sub)
+    old, new = gitlink(old_main, sub) if old_main else "", gitlink(new_main, sub)
+    if not new:
+        return
+    head = git(["rev-parse", "HEAD"], cwd=repo, check=False).stdout.strip()
+    if head == new:
+        require_clean_checkout(main_dir(), sub, local_changes_are_info=True)
+        return
+    if old_main is not None and old == new:
+        return
+    on_branch = git(["symbolic-ref", "-q", "HEAD"], cwd=repo, check=False).returncode == 0
+    move = (["merge", "--ff-only", "--no-overwrite-ignore", new] if on_branch
+            else ["checkout", "--detach", "--no-overwrite-ignore", new])
+    command = f'git -C "{repo}" {" ".join(move)}'
+
+    def warn(reason: str) -> None:
+        print(f"warning: {sub} in the main checkout stays at {head[:9]} although "
+              f"{HOST.main_branch} now records {new[:9]}: {reason}.\n"
+              f"When that is resolved: {command}", file=sys.stderr)
+
+    dirty = git(["status", "--porcelain", "--untracked-files=no"], cwd=repo, check=False).stdout.strip()
+    if dirty:
+        warn("it has uncommitted changes")
+        return
+    # The main checkout's own submodule is asked by discovery (its `.git`
+    # is no worker's); the slot's is a source only through its
+    # registered admin directory (`fetch_commit`).
+    sources: list[str] = []
+    failures: list[str] = []
+    if (slot.path / sub / ".git").exists():
+        pinned, why = slot_submodule(slot.path, sub)
+        if pinned is not None:
+            sources.append(str(pinned.repository.git_dir))
+        else:
+            failures.append(f"{slot.name}: not asked, {why}")
+    if not fetch_commit(repo, new, [*sources, "origin"], failures):
+        warn(f"{new[:9]} is neither in its clone nor fetchable from {slot.name} or origin"
+             + (f" ({'; '.join(failures)})" if failures else ""))
+        return
+    ff_ok = git(["merge-base", "--is-ancestor", head, new], cwd=repo, check=False).returncode == 0
+    if not ff_ok:
+        if old_main is None:
+            return  # An ordinary no-op land must not nag about private commits.
+        if head == old:
+            warn(f"the land moved the gitlink back or sideways from {old[:9]}; following it would "
+                 f"leave {head[:9]} reachable only through the reflog")
+        elif git(["merge-base", "--is-ancestor", new, head], cwd=repo, check=False).returncode == 0:
+            warn("its HEAD is ahead of the new gitlink (unrecorded work of another session?)")
+        else:
+            warn("its HEAD has diverged from the new gitlink (unrecorded work of another session?)")
+        return
+    moved = git([move[0], "--quiet", *move[1:]], cwd=repo, check=False)
+    if moved.returncode != 0:
+        warn(f"{move[0]} failed:\n{moved.stdout}{moved.stderr}".rstrip())
+        return
+    print(f"{sub}: {head[:9]} -> {new[:9]} (main checkout follows {HOST.main_branch}'s gitlink)")
+    warn_nested_gitlinks(sub, repo, head, new)
 
 
 def warn_nested_gitlinks(sub: str, repo: Path, before: str, after: str) -> None:
@@ -1517,7 +1808,7 @@ def _new_slot(args: argparse.Namespace, slot: Slot) -> int:
         git(["worktree", "add", "-b", branch, str(path), HOST.main_branch], cwd=main_dir())
     print(f"created {slot.name} at {path}")
     share_dirs(path)
-    init_submodules(slot, all_submodules() if args.submodules == "all" else list(HOST.default_submodules))
+    init_submodules(slot, all_submodules() if args.submodules == "all" else default_submodules())
     if not args.no_install:
         HOST.install(path, slot.admin_dir())
     code = finish(args)
@@ -1578,7 +1869,14 @@ def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
               file=sys.stderr)
     if not state.unlanded:
         print(f"{slot.name} has nothing to land")
+        if main_branch() == HOST.main_branch:
+            sync_main_submodules(None, slot)
+        else:
+            print(f"warning: main submodule retry skipped: {HOST.main_branch} is not checked out",
+                  file=sys.stderr)
         update_submodules(slot, stale, strict=False)
+        if not state.locked:
+            init_missing_submodules(slot, strict=False)
         unclaim(slot)
         return finish(args)
     main = HOST.main_branch
@@ -1608,6 +1906,8 @@ def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
               file=sys.stderr)
     # Judged before the merge, which moved neither the slot's HEAD nor its submodules.
     update_submodules(slot, stale, strict=False)
+    if not state.locked:
+        init_missing_submodules(slot, strict=False)
     unclaim(slot)
     return finish(args)
 
@@ -1945,5 +2245,5 @@ def main(host: Optional[PoolHost] = None) -> int:
 
 if __name__ == "__main__":
     sys.stderr.write("worktree.py: no host rules given: no shared directories, no install "
-                     "step, no default submodules\n")
+                     "step, checkout-mode submodules initialized by default\n")
     sys.exit(main())

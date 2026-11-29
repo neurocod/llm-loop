@@ -46,7 +46,9 @@ of a threaded runner, which can deadlock on a lock another thread held at
 the fork. 3.9 and 3.10 (both past end of life) keep the pre-2496 ending: a
 plain `Popen` in the runner's own group, the pid-based sequence outside the
 stop budget, a descendant outliving the leader left on its pipe, and no
-ending on the owner's death.
+ending on the owner's death. Callers requiring ownership instead use a small
+fresh Python process to setpgid and exec: no Python runs between fork and exec
+in the threaded parent, and the same keeper still owns the resulting group.
 
 What the group costs, said aloud: the tree is a new process GROUP in the
 runner's session — `start_new_session` would drop the controlling terminal
@@ -66,6 +68,7 @@ a stand-in `Popen` — gets the pid-based sequence of `end_process_tree`.
 """
 
 import os
+import select
 import subprocess
 import sys
 import threading
@@ -241,23 +244,39 @@ def _signal_leader(proc, kill: bool) -> None:
         pass  # it died between the poll and here
 
 
-def _start_group(argv, options):
+def _start_group(argv, options, require_owned=False):
     """`start_tree`'s POSIX half: the keeper first, then the child in its
     group. A caller's own group or session options leave the child
     unowned, as does a Python before 3.11 (`POSIX_GROUPS`) or a keeper
     `/bin/sh` will not start."""
-    if (not POSIX_GROUPS or {"preexec_fn", "process_group"} & options.keys()
+    if ((not POSIX_GROUPS and not require_owned) or {"preexec_fn", "process_group"} & options.keys()
             or options.get("start_new_session")):
+        if require_owned:
+            raise OSError("an owned process group is required")
         return subprocess.Popen(argv, **options)
     try:
-        keeper = _Popen(["/bin/sh", "-c", _KEEPER], stdin=subprocess.PIPE,
-                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                        bufsize=0, process_group=0)
+        if POSIX_GROUPS:
+            keeper = _Popen(["/bin/sh", "-c", _KEEPER], stdin=subprocess.PIPE,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            bufsize=0, process_group=0)
+        else:
+            keeper = _compat_keeper()
     except (OSError, subprocess.SubprocessError):
+        if require_owned:
+            raise
         return subprocess.Popen(argv, **options)
     tree = _GroupTree(keeper)
     try:
-        proc = subprocess.Popen(argv, **dict(options, process_group=keeper.pid))
+        if POSIX_GROUPS:
+            proc = subprocess.Popen(argv, **dict(options, process_group=keeper.pid))
+        else:
+            # Python 3.9/3.10 have no Popen(process_group=). A fresh interpreter
+            # can join the keeper safely and exec with the same PID and pipes.
+            join = ("import os,sys; os.setpgid(0,int(sys.argv[1])); "
+                    "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)")
+            command = [argv] if isinstance(argv, (str, bytes)) else argv
+            proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", join,
+                                     str(keeper.pid), *command], **options)
     except BaseException:
         tree.close()
         raise
@@ -266,6 +285,27 @@ def _start_group(argv, options):
         return proc
     _own(proc, tree)
     return proc
+
+
+def _compat_keeper():
+    """Start the same keeper without preexec_fn on older supported Pythons."""
+    script = _KEEPER.replace("while read line", "printf x\nwhile read line", 1)
+    setup = f"import os; os.setpgid(0,0); os.execv('/bin/sh',['/bin/sh','-c',{script!r}])"
+    keeper = _Popen([sys.executable, "-I", "-S", "-c", setup], stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+    try:
+        # Double the existing 30 s loaded Python-start allowance in
+        # test_procend_tree; there is no direct measurement for older Pythons.
+        if not select.select([keeper.stdout], [], [], 60)[0] or keeper.stdout.read(1) != b"x":
+            raise OSError("the process-group keeper did not become ready")
+        return keeper
+    except BaseException:
+        keeper.stdin.close()
+        keeper.kill()
+        keeper.wait(timeout=REAP_GRACE_S)
+        raise
+    finally:
+        keeper.stdout.close()
 
 
 # Process (or a wrapper standing for it, `share_tree`) -> its job. Weak, so a
@@ -314,18 +354,22 @@ def release_exited(proc) -> None:
         tree.close()
 
 
-def start_tree(argv, **options):
+def start_tree(argv, *, require_owned=False, **options):
     """`subprocess.Popen(argv, **options)`, on Windows in a job of its own,
     on POSIX in a kept process group of its own (see the module docstring);
     the caller's own `creationflags` are kept.
 
+    require_owned refuses launch if ownership cannot be established, instead
+    of falling back to a plain process whose descendants may escape a timeout.
     A stand-in `Popen` (a test's) without an OS process behind it is
     returned unowned."""
     if os.name != "nt":
-        return _start_group(argv, options)
+        return _start_group(argv, options, require_owned)
     try:
         handle = win_job.create(None, win_job.KILL_ON_JOB_CLOSE)
     except OSError:
+        if require_owned:
+            raise
         return subprocess.Popen(argv, **options)
     suspended = dict(options, creationflags=options.get("creationflags", 0)
                      | win_job.CREATE_SUSPENDED)
@@ -341,6 +385,8 @@ def start_tree(argv, **options):
         win_job.adopt(handle, proc)  # kills and reaps the child on a refusal
     except OSError:
         win_job.kernel32().CloseHandle(handle)
+        if require_owned:
+            raise
         return subprocess.Popen(argv, **options)
     except BaseException:
         win_job.kernel32().CloseHandle(handle)
@@ -461,6 +507,8 @@ def end_unless_exited(proc) -> None:
 
 def end_process_tree(proc) -> None:
     """Ask the child (tree) to end, wait, kill, wait — never raises.
+
+    POSIX descendants that explicitly leave the owned process group can survive.
 
     A `start_tree` child: its job is terminated (Windows), or its group is
     asked and, past the grace, killed through the keeper (POSIX); every wait
