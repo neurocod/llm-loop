@@ -1244,96 +1244,19 @@ std::string jsonEscape(std::string_view text) {
 // Self-test
 // ---------------------------------------------------------------------------
 
+// One scanner case. The rows are generated from the reference's
+// SELF_TEST_CASES by cpp/build.py (SELF_TEST_INC there says why the file is
+// committed); edit the script's list, not the .inc.
 struct SelfTestCase {
 	std::string command;
 	std::string shell;
 	bool denied;
-	std::string tool = "Bash";
+	std::string tool;
 };
 
 std::vector<SelfTestCase> selfTestCases() {
 	return {
-		{"git status", "bash", false},
-		{"npm run build --prefix app", "bash", false},
-		{"git log --oneline -20 | head -5", "bash", false},
-		{"python -c 'print(1); print(2)'", "bash", false},
-		{"grep -rn 'a && b' src", "bash", false},
-		{"node -e \"console.log(1)\" 2>&1", "bash", false},
-		// A plain chain is let through; a chain that moves the cwd is not.
-		{"git add -A && git commit -m x", "bash", false},
-		{"ls; pwd", "bash", false},
-		{"rg --version; rg --files | head -2", "bash", false},
-		{"cd app && npx vitest run", "bash", true},
-		{"cd app; npx vitest run", "bash", true},
-		{"pushd app && npm run build", "bash", true},
-		{"echo 'cd app && x'", "bash", false},
-		{"git log --format=%cd; git status", "bash", false},
-		{"Set-Location app; npx vitest run", "powershell", true},
-		{"npm run dev &", "bash", true},
-		{"cat > f.txt <<'EOF'\nbody\nEOF", "bash", true},
-		{"ls a <<< 'x'", "bash", false},
-		{"sed -i 's/a/b/' file.ts", "bash", true},
-		{"sed -i.bak 's/a/b/' file.ts", "bash", true},
-		{"sed -n '1,5p' file.ts", "bash", false},
-		{"echo 'sed -i is banned'", "bash", false},
-		{std::string(kMaxCommandLength + 1, 'x'), "bash", true},
-		// Waiting by the clock, including the loop that smuggles a foreground
-		// `sleep` past the Bash tool's own block on it.
-		{"sleep 30", "bash", true},
-		{"i=0; while [ $i -lt 55 ]; do sleep 30; i=$((i+1)); done", "bash", true},
-		{"while true; do sleep $DELAY; done", "bash", true},
-		{"npm run dev --prefix app; sleep 2", "bash", true},
-		{"Start-Sleep -Seconds 30", "powershell", true},
-		{"sleep 5", "powershell", true},
-		// ... and the words that only look like it.
-		{"ls sleep.txt", "bash", false},
-		{"npm run probe --prefix app -- --sleep 5", "bash", false},
-		{"grep -n 'sleep 30' scripts/probe.sh", "bash", false},
-		{"python -c \"import time; time.sleep(1)\"", "bash", false},
-		{"awk '{print \"x\"}' file", "bash", false},
-		{"find . -name '*.tmp' -exec rm {} +", "bash", false},
-		{"echo ${VAR:-\"x\"}", "bash", true},
-		{"echo {a,\"b\"}", "bash", true},
-		// ... while a PowerShell `{ ... }` is a script block and quotes in it
-		// pass the harness without a prompt (measured 2026-11-29).
-		{"Get-Process | Where-Object { $_.Name -match 'node' }", "powershell", false},
-		{"Get-Process | Select-Object Id, @{n='cmd';e={$_.Path}}", "powershell", false},
-		{"1..3 | ForEach-Object { \"{0:D2}\" -f $_ }", "powershell", false},
-		{"echo {a,'b'}", "bash", true, "Monitor"},
-		// A string's `$( ... )` is code with its own quotes ...
-		{"1 | ForEach-Object { \"$(Start-Sleep 1)\" }", "powershell", true},
-		{"ForEach-Object { \"$(Write-Output '\"')\" }; cd x", "powershell", true},
-		{"Write-Output \"$(Get-Date) done; cd x\"", "powershell", false},
-		// ... a hash literal is command text: its newlines separate, a value runs
-		{"Write-Output @{ e = { cd x; ls } }", "powershell", true},
-		{"1 | ForEach-Object { cd x; ls }", "powershell", true},
-		{"Write-Output @{ a =\n  Start-Sleep 1\n}", "powershell", true},
-		{"Write-Output @{ a =\n  Set-Location C:/\n}; Get-Location", "powershell", true},
-		// ... and an `&` past offset 0 is refused, call operator or not.
-		{"Start-Job { x } &", "powershell", true},
-		{"Write-Output x= &", "powershell", true},
-		{"Write-Output `; &", "powershell", true},
-		{"1 | ForEach-Object { & 'Start-Sleep' 1 }", "powershell", true},
-		{"1 | ForEach-Object { & 'Set-Location' C:/; Get-Location }", "powershell", true},
-		{"git add -A && git commit -m x  # allowAskUser", "bash", false},
-		{"Get-ChildItem C:\\data\\run1", "powershell", false},
-		{"Get-Item a; Get-Item b", "powershell", false},
-		{"git commit -F @'\nmsg\n'@", "powershell", true},
-		// Monitor carries a shell command under a tool name of its own. The
-		// first case is the one that walked past this gate into a dialog.
-		{"while true; do if ! tasklist //FI \"IMAGENAME eq node.exe\" | grep -qi node.exe; then "
-			"echo done; break; fi; sleep 10; done", "bash", true, "Monitor"},
-		{"tail -f app/logs/latest.log | grep --line-buffered ERROR", "bash", false, "Monitor"},
-		// ... but following a background TASK's output outlives the task.
-		{"tail -n +1 -f \"C:/Users/u/AppData/Local/Temp/claude/p/s/tasks/b4w56u3jv.output\" | grep "
-			"--line-buffered -E \"^=== |FAIL|Error\"", "bash", true, "Monitor"},
-		{"tail -f \"C:\\Users\\u\\Temp\\claude\\p\\s\\tasks\\bx0m50hmb.output\" | grep -E "
-			"--line-buffered PASS", "bash", true, "Monitor"},
-		{"tail -F /tmp/claude/s/tasks/br3nn9dju.output", "bash", true},
-		{"tail -n 40 /tmp/claude/s/tasks/br3nn9dju.output", "bash", false},
-		{"tail -f app/tasks/notes.md", "bash", false, "Monitor"},
-		{"echo 'tail -f /tmp/s/tasks/x.output'", "bash", false},
-		{"tail -f /tmp/s/tasks/x.output # allowAskUser", "bash", false, "Monitor"},
+#include "kSelfTestCases.inc"
 	};
 }
 

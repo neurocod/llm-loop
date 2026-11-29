@@ -344,14 +344,62 @@ def test_option_generator_refuses_what_the_port_cannot_spell():
 
 
 def test_the_generated_table_is_a_source_of_the_binary(tmp_path):
-    """parity_check refuses a binary older than kOptions.inc, as it does one
-    older than the .cpp: both are compiled in."""
+    """parity_check refuses a binary older than kOptions.inc or
+    kSelfTestCases.inc, as it does one older than the .cpp: all are compiled
+    in."""
     old = tmp_path / "gate.exe"
     old.write_bytes(b"")
     os.utime(old, (0, 0))
     stale = _PARITY.newer_sources(str(old))
-    assert _build_module().OPTIONS_INC in stale
+    build = _build_module()
+    assert build.OPTIONS_INC in stale
+    assert build.SELF_TEST_INC in stale
     assert os.path.join(PLUGIN, "cpp", "ask_user_gate.cpp") in stale
+
+
+def test_port_self_test_cases_are_generated_from_the_reference():
+    """The committed kSelfTestCases.inc is what cpp/build.py writes from
+    SELF_TEST_CASES, so a row added to the script reaches the binary's own
+    --self-test without a hand copy -- parity_check runs the Python corpus
+    through both halves, and a row missing from the C++ list was invisible to
+    it. And the .cpp must take its cases from the file, not from a list of its
+    own beside it."""
+    build = _build_module()
+    with open(build.SELF_TEST_INC, encoding="utf-8") as handle:
+        committed = handle.read()
+    assert committed == build.self_test_cases_inc(), (
+        "cpp/kSelfTestCases.inc is stale: run `python cpp/build.py` and "
+        "commit it")
+    rows = [line for line in committed.splitlines()
+            if not line.startswith("//")]
+    assert len(rows) == len(build.reference_module().SELF_TEST_CASES)
+    with open(os.path.join(PLUGIN, "cpp", "ask_user_gate.cpp"),
+              encoding="utf-8") as handle:
+        source = handle.read()
+    assert ('std::vector<SelfTestCase> selfTestCases() {\n\treturn {\n'
+            '#include "kSelfTestCases.inc"\n\t};\n}' in source)
+
+
+def test_self_test_generator_spells_and_refuses():
+    """Escapes come out as C++ reads them (octal, since `\\x` is greedy); a
+    row the port cannot hold stops the build instead of being mis-written."""
+    build = _build_module()
+    text = build.self_test_cases_inc(
+        [("a\"b\\c\nd\x01eя", "bash", True), ("x", "powershell", False,
+                                                   "Monitor")], {})
+    rows = text.splitlines()[2:]
+    assert rows == ['{"a\\"b\\\\c\\nd\\001e\\321\\217", "bash", true, "Bash"},',
+                    '{"x", "powershell", false, "Monitor"},']
+    long_row = "y" * (build.LITERAL_LIMIT + 1)
+    assert "std::string(9, 'y')" in build.self_test_cases_inc(
+        [(long_row, "bash", True)], {long_row: "std::string(9, 'y')"})
+    for case, match in (((long_row, "bash", True), "cpp_expressions"),
+                        (("x", "zsh", True), "shell"),
+                        (("x", "bash", 1), "non-bool"),
+                        (("x", "bash", True, "a b"), "tool"),
+                        (("x", "bash"), "is not")):
+        with pytest.raises(ValueError, match=match):
+            build.self_test_cases_inc([case], {})
 
 
 def _gate_module():
