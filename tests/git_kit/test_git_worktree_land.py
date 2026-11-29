@@ -296,6 +296,101 @@ def test_reset_checks_dirty_submodule_against_main_gitlink_before_reset(repos, a
     assert (slot / "sub" / "a.txt").read_text(encoding="utf-8") == "keep local"
 
 
+def refused_before_reset(slot, match):
+    """`reset_to_main_branch` refuses with `match`, the slot's branch and its
+    clone both left where they stood: no half-done equalize."""
+    before, head = run(slot, "rev-parse", "HEAD"), run(slot / "sub", "rev-parse", "HEAD")
+    with pytest.raises(worktree.Fail, match=match) as refused:
+        worktree.reset_to_main_branch(worktree.find_slot("wt2"), install=False)
+    assert "is not reset" in str(refused.value)
+    assert run(slot, "rev-parse", "HEAD") == before
+    assert run(slot / "sub", "rev-parse", "HEAD") == head
+    assert run(slot, "status", "--porcelain") == ""
+    return str(refused.value)
+
+
+@pytest.mark.parametrize("way", ["back", "sideways"])
+def test_reset_refuses_a_gitlink_the_main_branch_moves_back_before_reset(repos, way):
+    """The slot's clean clone stands on its own recorded gitlink, which the
+    main branch does not have (a bump not landed, or one the main branch
+    reverted): following the main branch's gitlink would strand its commit."""
+    main, slot, base = repos
+    if way == "sideways":
+        run(slot / "sub", "checkout", "-q", "--orphan", "side")
+        commit_file(slot / "sub", "s.txt", "side")
+        run(slot, "add", "sub")
+        run(slot, "commit", "-q", "-m", "move sub sideways")
+    else:
+        bump_in_slot(slot)
+    commit_file(main, "next.txt", "main advanced")
+    refused_before_reset(slot, "carries 1 commit" if way == "back" else "diverged from the gitlink")
+
+
+def test_reset_refuses_a_gitlink_nobody_can_give_before_reset(repos):
+    main, slot, base = repos
+    missing = "1234567890" * 4
+    run(main, "update-index", "--cacheinfo", f"160000,{missing},sub")
+    run(main, "commit", "-q", "-m", "record a commit nobody has")
+    refused_before_reset(slot, "is not in its clone, and origin does not give it either")
+
+
+def bump_main_with(main, incoming):
+    """The main branch's gitlink moves to a commit that adds `incoming`."""
+    (main / "sub" / incoming).parent.mkdir(parents=True, exist_ok=True)
+    landed = commit_file(main / "sub", incoming, "incoming")
+    run(main, "add", "sub")
+    run(main, "commit", "-q", "-m", f"bump sub with {incoming}")
+    return landed
+
+
+def ignore_in_slot_clone(slot, *patterns):
+    admin = Path(run(slot / "sub", "rev-parse", "--absolute-git-dir"))
+    (admin / "info").mkdir(exist_ok=True)
+    (admin / "info" / "exclude").write_text("".join(f"{p}\n" for p in patterns), encoding="utf-8")
+
+
+# (the file the main branch's gitlink adds, the ignored file the slot's clone holds)
+@pytest.mark.parametrize("incoming, local", [
+    ("cfg.local", "cfg.local"),          # the same path
+    ("cfg/inner.txt", "cfg/inner.txt"),  # the same path in a folder neither tracks
+    ("cfg/inner.txt", "cfg"),            # a file where the folder comes
+    ("cfg", "cfg/inner.txt"),            # a folder holding a file where the file comes
+], ids=["file", "file_in_folder", "file_for_folder", "folder_for_file"])
+def test_reset_refuses_an_ignored_file_in_the_gitlinks_way_before_reset(repos, incoming, local):
+    """The main branch's gitlink adds a tracked file where the slot's clone
+    holds an ignored one: `check_out_gitlink` refuses to overwrite it, so the
+    refusal has to come before the reset, and the file is kept."""
+    main, slot, _ = repos
+    bump_main_with(main, incoming)
+    ignore_in_slot_clone(slot, "cfg.local", "cfg")
+    kept = slot / "sub" / local
+    kept.parent.mkdir(parents=True, exist_ok=True)
+    kept.write_text("keep local", encoding="utf-8")
+    message = refused_before_reset(slot, "holds as ignored local file")
+    assert f"tracks {min(incoming, local, key=len)}," in message   # the shorter path is in the way
+    assert kept.read_text(encoding="utf-8") == "keep local"
+
+
+@pytest.mark.parametrize("shape", ["beside", "empty_folder"])
+def test_reset_follows_a_gitlink_past_an_ignored_file_out_of_its_way(repos, shape):
+    """No collision, so the reset and the move both happen: an ignored file
+    beside the one the gitlink adds, in the same folder; an empty folder
+    where the gitlink adds a file (git replaces it, nothing is lost)."""
+    main, slot, _ = repos
+    landed = bump_main_with(main, "cfg/inner.txt" if shape == "beside" else "cfg")
+    (slot / "sub" / "cfg").mkdir()
+    if shape == "beside":
+        ignore_in_slot_clone(slot, "cfg/other.txt")
+        (slot / "sub" / "cfg" / "other.txt").write_text("keep local", encoding="utf-8")
+    worktree.reset_to_main_branch(worktree.find_slot("wt2"), install=False)
+    assert run(slot, "rev-parse", "HEAD") == run(main, "rev-parse", "HEAD")
+    assert run(slot / "sub", "rev-parse", "HEAD") == landed
+    if shape == "beside":
+        assert (slot / "sub" / "cfg" / "other.txt").read_text(encoding="utf-8") == "keep local"
+    else:
+        assert (slot / "sub" / "cfg").read_text(encoding="utf-8") == "incoming"
+
+
 def posix_shell():
     """sh off Windows; Git for Windows' bash on it (never System32's WSL
     launcher), or None when that install has none."""
@@ -305,37 +400,92 @@ def posix_shell():
     return str(bash) if bash.is_file() else None
 
 
-@pytest.mark.parametrize("name", ["it's gone.txt", "cost $HOME.txt"])
-def test_restore_advice_reads_the_same_in_both_shells(repos, name):
-    """Pasted into PowerShell or Git Bash, the advice restores the file whose
-    name a PowerShell-only quoting (`''`) or a shared double quote (`$`)
-    would corrupt in the other shell."""
+def shell_executable(shell):
+    """The executable of `shell` ("PowerShell" or "sh"), or a skip that says
+    which one is missing -- a pin that silently checks one shell of two reads
+    green for both."""
     import shutil
+    if shell == "PowerShell":
+        executable = (shutil.which("powershell") or shutil.which("pwsh")) if os.name == "nt" else None
+    else:
+        executable = posix_shell()
+    if executable is None:
+        pytest.skip(f"no {shell} here to paste the advice into")
+    return executable
+
+
+# One name per character `shell_quotings` keeps out of the shared double
+# quote, plus two it lets in; a backslash cannot be in a Windows file name, so
+# those are pinned by `test_shell_quotings_round_trip_through_both_shells`.
+_ADVICE_NAMES = ["it's gone.txt", "cost $HOME.txt", "tick `x`.txt", "bang!.txt",
+                 "\u201ccurly\u201d name.txt", "\u201elow\u201c name.txt", "\u2018single\u2019 name.txt"]
+
+
+@pytest.mark.parametrize("shell", ["PowerShell", "sh"])
+@pytest.mark.parametrize("name", _ADVICE_NAMES)
+def test_restore_advice_reads_the_same_in_both_shells(repos, name, shell):
+    """Pasted into PowerShell or Git Bash, the advice restores the file whose
+    name a PowerShell-only quoting (`''`) or a shared double quote (`$`,
+    backtick, `!`, typographic double quotes) would corrupt in the other shell."""
+    executable = shell_executable(shell)
     main, _, _ = repos
     repo = main / "sub"
     commit_file(repo, name, "original")
     run(main, "add", "sub")
     run(main, "commit", "-qm", "record file")
-    shells = {"PowerShell": shutil.which("powershell") or shutil.which("pwsh"), "sh": posix_shell()}
-    for shell, executable in shells.items():
-        if executable is None or (shell == "PowerShell" and os.name != "nt"):
-            continue
-        (repo / name).unlink()
-        with pytest.raises(worktree.Fail, match="has missing tracked files") as refused:
-            worktree.require_clean_checkout(main, "sub")
-        advice = str(refused.value).split("to restore only those files yourself: ", 1)[1]
-        suggestions = dict(item.split(": ", 1) for item in advice.split("; "))
-        line = suggestions.get(f"unstaged deletions ({'PowerShell' if shell == 'PowerShell' else 'Git Bash'})",
-                               suggestions.get("unstaged deletions"))
-        argv = ([executable, "-NoProfile", "-Command", line] if shell == "PowerShell"
-                else [executable, "-c", line])
-        ran = subprocess.run(argv, cwd=main, capture_output=True, text=True)
-        assert (repo / name).is_file(), f"{shell}: {line}\n{ran.stdout}{ran.stderr}"
-        assert (repo / name).read_text(encoding="utf-8") == "original", shell
-        if os.name == "nt":
-            # One form when it reads the same in both shells, else one per shell.
-            assert list(suggestions) == (["unstaged deletions"] if "$" not in name else
-                                         ["unstaged deletions (PowerShell)", "unstaged deletions (Git Bash)"])
+    (repo / name).unlink()
+    with pytest.raises(worktree.Fail, match="has missing tracked files") as refused:
+        worktree.require_clean_checkout(main, "sub")
+    advice = str(refused.value).split("to restore only those files yourself: ", 1)[1]
+    suggestions = dict(item.split(": ", 1) for item in advice.split("; "))
+    line = suggestions.get(f"unstaged deletions ({'PowerShell' if shell == 'PowerShell' else 'Git Bash'})",
+                           suggestions.get("unstaged deletions"))
+    argv = ([executable, "-NoProfile", "-Command", line] if shell == "PowerShell"
+            else [executable, "-c", line])
+    ran = subprocess.run(argv, cwd=main, capture_output=True, text=True)
+    assert (repo / name).is_file(), f"{shell}: {line}\n{ran.stdout}{ran.stderr}"
+    assert (repo / name).read_text(encoding="utf-8") == "original", shell
+    if os.name == "nt":
+        # One form when it reads the same in both shells, else one per shell.
+        shared = not any(char in name for char in "$`!\u201c\u201d\u201e")
+        assert list(suggestions) == (["unstaged deletions"] if shared else
+                                     ["unstaged deletions (PowerShell)", "unstaged deletions (Git Bash)"])
+
+
+_ECHO = "import json, sys; print(json.dumps(sys.argv[1:]))"
+
+
+@pytest.mark.parametrize("shell", ["PowerShell", "sh"])
+@pytest.mark.parametrize("value", [*(name[:-4] for name in _ADVICE_NAMES),
+                                   "two \\\\ back", "trailing \\", "C:\\a b\\sub"])
+def test_shell_quotings_round_trip_through_both_shells(value, shell):
+    """Every form `shell_quotings` offers a shell reaches a program there as
+    the value itself: what the restore advice relies on, for the characters
+    no Windows file name can hold too. sh reads the line on stdin, the way a
+    paste arrives: on its command line MSYS's own argument parsing (it folds
+    `\\\\`) would be under test instead. PowerShell takes it as `-Command`,
+    since 5.1 decodes stdin in the OEM code page (typographic quotes lost)."""
+    import shlex
+    executable = shell_executable(shell)
+    if shell == "PowerShell" and value.endswith("\\") and Path(executable).stem.lower() == "powershell":
+        # 5.1 hands `'x \'` to a native program as `"x \"`, whose C runtime
+        # reads `\"` as a quote; pwsh 7.3+ escapes it. Unreachable from the
+        # advice: no Windows path or file name ends with a backslash.
+        pytest.xfail("Windows PowerShell 5.1 cannot pass a trailing backslash in a spaced argument")
+    forms = dict(worktree.shell_quotings([value]))
+    label = " (PowerShell)" if shell == "PowerShell" else " (Git Bash)"
+    quoted = forms.get(label, forms.get(""))
+    assert quoted is not None, forms
+    if shell == "PowerShell":
+        line = f"& '{sys.executable}' -c '{_ECHO}' {quoted[0]}"
+        ran = subprocess.run([executable, "-NoProfile", "-NonInteractive", "-Command", line],
+                             capture_output=True, text=True)
+    else:
+        line = f"{shlex.quote(Path(sys.executable).as_posix())} -c {shlex.quote(_ECHO)} {quoted[0]}"
+        ran = subprocess.run([executable, "-s"], input=line + "\n", capture_output=True, text=True,
+                             encoding="utf-8")
+    assert ran.returncode == 0, f"{shell}: {line}\n{ran.stdout}{ran.stderr}"
+    assert json.loads(ran.stdout) == [value], f"{shell}: {line}"
 
 
 def test_a_fast_forward_gitlink_bump_moves_the_main_submodule(repos, capsys):
@@ -674,9 +824,12 @@ def test_equalize_does_not_rewind_a_previously_recorded_submodule_commit(repos, 
     # so its pre-reset status is clean and cannot protect the submodule alone.
     run(main, "add", "sub")
     run(main, "commit", "-qm", "restore old dependency")
-    with pytest.raises(worktree.Fail, match="sub.*past the gitlink"):
+    before = run(slot, "rev-parse", "HEAD")
+    with pytest.raises(worktree.Fail, match="is not reset: .*sub.*past the gitlink"):
         command("equalize", "wt2", "--no-push", "--no-install")
-    assert worktree.gitlink("HEAD", "sub", slot=slot) == base
+    # Refused before the reset: the slot still records `new`, nothing half done.
+    assert run(slot, "rev-parse", "HEAD") == before
+    assert worktree.gitlink("HEAD", "sub", slot=slot) == new
     assert run(slot / "sub", "rev-parse", "HEAD") == new
 
 
@@ -1211,11 +1364,13 @@ def test_an_ignored_file_the_gitlink_tracks_is_not_overwritten_and_holds_the_slo
     run(main, "commit", "-q", "-m", "bump sub with cfg.local")
     run(slot, "rebase", "-q", "main")
     assert run(slot / "sub", "status", "--porcelain") == ""
-    held_by_the_hook(monkeypatch, slot, "wt2: dirty (wt2's sub was not updated: the checkout of the gitlink failed")
+    # Named by the move's own test (`gitlink_move_refusal`) before the reset,
+    # not by the checkout after it.
+    held_by_the_hook(monkeypatch, slot, "tracks cfg.local, which the clone holds as ignored local file")
     assert run(slot / "sub", "rev-parse", "HEAD") == base
     assert (slot / "sub" / "cfg.local").read_text(encoding="utf-8") == "mine"
     assert "locked" not in run(main, "worktree", "list", "--porcelain")
-    with pytest.raises(worktree.Fail, match="the checkout of the gitlink failed"):
+    with pytest.raises(worktree.Fail, match="tracks cfg.local, which the clone holds as ignored"):
         command("equalize", "wt2", "--no-push", "--no-install")
     assert (slot / "sub" / "cfg.local").read_text(encoding="utf-8") == "mine"
 
@@ -1871,7 +2026,9 @@ def test_a_free_slot_whose_reset_cannot_move_a_submodule_is_not_handed_out(repos
     run(main, "add", "sub")
     run(main, "commit", "-q", "-m", "bump sub with cfg.local")
     assert run(slot, "status", "--porcelain") == ""
-    held_by_the_hook(monkeypatch, slot, "wt2: dirty (wt2's sub was not updated: the checkout of the gitlink failed")
+    before = run(slot, "rev-parse", "HEAD")
+    held_by_the_hook(monkeypatch, slot, "wt2: dirty (wt2 is not reset: its sub cannot follow main's gitlink")
+    assert run(slot, "rev-parse", "HEAD") == before   # refused before the reset
     assert (slot / "sub" / "cfg.local").read_text(encoding="utf-8") == "mine"
     assert "locked" not in run(main, "worktree", "list", "--porcelain")
 

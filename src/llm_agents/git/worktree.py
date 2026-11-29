@@ -333,10 +333,12 @@ def status_entries(path: Path, top: Optional[Pinned] = None) -> Optional[list[tu
     return entries
 
 
-def gitlink_drift_hold(slot_path: Path, sub: str, pinned: Pinned) -> tuple[str, str, str]:
+def gitlink_drift_hold(slot_path: Path, sub: str, pinned: Pinned, rev: str = "HEAD") -> tuple[str, str, str]:
     """(head, wanted, why) for the slot's submodule `sub` whose checkout is not
-    the commit the slot's HEAD records: '' as `why` when `git submodule update`
+    the commit the slot's `rev` records: '' as `why` when `git submodule update`
     may move it there with nothing lost, else the reason the slot stays held.
+    `rev` other than HEAD: the main branch a reset is about to put the slot on
+    (`reset_to_main_branch` asks before it).
 
     The case it exists for (2699, measured): a land bumped a gitlink, the
     orchestrator rebased the slot onto it, and the slot's clone stayed on the
@@ -352,7 +354,7 @@ def gitlink_drift_hold(slot_path: Path, sub: str, pinned: Pinned) -> tuple[str, 
     else in the main checkout's when only that one has the gitlink (landed but
     not fetched yet); a gitlink in neither holds the slot. Nothing is fetched
     here: `slot_state` only looks."""
-    wanted = gitlink("HEAD", sub, slot=slot_path)
+    wanted = gitlink(rev, sub, slot=slot_path)
     head = bound_git(pinned, ["rev-parse", "HEAD"], check=False).stdout.strip()
     if not wanted or not head:
         return head, wanted, "its HEAD or the gitlink the slot records cannot be read"
@@ -1483,7 +1485,7 @@ def fetch_commit(repo: Path, sha: str, sources: list[str],
     return has_commit(repo, sha, pinned)
 
 
-def fetch_unpushed_gitlinks(path: Path, bound: Mapping[str, Pinned]) -> None:
+def fetch_unpushed_gitlinks(path: Path, bound: Mapping[str, Pinned], rev: str = "HEAD") -> None:
     """Bring each gitlink commit `path`'s HEAD records into its submodule clone
     from the MAIN checkout's clone, where `git submodule update` cannot get it.
 
@@ -1498,14 +1500,15 @@ def fetch_unpushed_gitlinks(path: Path, bound: Mapping[str, Pinned]) -> None:
     update` and `follow_gitlinks` fetch from. A fetch that fails although the
     main clone has the commit is one warning line naming the submodule, the
     commit and the commands that fix it by hand. `bound`: {sub: its bound
-    git} (`bound_submodules`), the submodules to look at.
+    git} (`bound_submodules`), the submodules to look at; `rev`: whose
+    gitlinks, HEAD's or those of the main branch a reset is about to apply.
     """
     for sub, pinned in bound.items():
         repo = path / sub
         source = main_dir() / sub
         if norm(path) == norm(main_dir()):
             continue
-        sha = gitlink("HEAD", sub, slot=path)
+        sha = gitlink(rev, sub, slot=path)
         if (not sha or has_commit(repo, sha, pinned) or not (source / ".git").exists()
                 or not has_commit(source, sha)):
             continue
@@ -1587,6 +1590,77 @@ def check_out_gitlink(pinned: Pinned, wanted: str) -> str:
         f"the checkout of the gitlink failed: {one_line(moved.stdout + moved.stderr)}")
 
 
+def ignored_file_collisions(pinned: Pinned, wanted: str) -> str:
+    """'' when `check_out_gitlink(pinned, wanted)` overwrites no local file,
+    else why: the paths `wanted` adds that the clone holds as files nobody
+    tracks, which its `--no-overwrite-ignore` refuses. Asked of a CLEAN clone
+    (`gitlink_drift_hold`), so every such file is an ignored one; computed,
+    since `git read-tree -n -m -u` reads the index alone and passes over them
+    (measured). An added path counts when it, or a parent folder of it that
+    HEAD does not track, already stands as a file or link -- or as a folder
+    holding anything HEAD does not track -- in the work tree.
+
+    What it cannot foresee: a case-folding filesystem (core.ignorecase) where
+    `Cfg` and `cfg` are one file, a file a process creates after this check,
+    and failures that are the filesystem's (permissions, a file another
+    program holds open on Windows, a path too long). Those still come from
+    the checkout itself, after a reset."""
+    added = bound_git(pinned, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A",
+                               "HEAD", wanted, "--"], check=False)
+    listed = bound_git(pinned, ["ls-files", "-z"], check=False)
+    if added.returncode or listed.returncode:
+        failed = added if added.returncode else listed
+        return f"the files the gitlink's commit adds cannot be listed ({one_line(failed.stderr) or 'no error'})"
+    tracked = {name for name in listed.stdout.split("\0") if name}
+    root = Path(pinned.repository.work_tree)
+
+    def holds_untracked(folder: str) -> bool:
+        for top, dirs, files in os.walk(root / folder):
+            here = Path(top)
+            linked = [name for name in dirs if is_link(here / name)]   # a file to git
+            dirs[:] = [name for name in dirs if name not in linked]
+            relative = here.relative_to(root).as_posix()
+            if any(f"{relative}/{name}" not in tracked for name in [*files, *linked]):
+                return True
+        return False
+
+    hits: list[str] = []
+    for name in (item for item in added.stdout.split("\0") if item):
+        parts = name.split("/")
+        for depth in range(1, len(parts) + 1):
+            prefix = "/".join(parts[:depth])
+            spot = root / prefix
+            if prefix in tracked or not os.path.lexists(spot):
+                break
+            if spot.is_dir() and not is_link(spot) and (depth < len(parts) or not holds_untracked(prefix)):
+                continue
+            if prefix not in hits:
+                hits.append(prefix)
+            break
+    if not hits:
+        return ""
+    shown = ", ".join(hits[:5]) + (f" and {len(hits) - 5} more" if len(hits) > 5 else "")
+    return (f"the gitlink's commit tracks {shown}, which the clone holds as ignored local "
+            f"file(s); move them aside")
+
+
+def gitlink_move_refusal(slot_path: Path, sub: str, pinned: Pinned, rev: str = "HEAD") -> str:
+    """Why `update_submodules` would not move the slot's clean submodule
+    `sub` from its HEAD onto the gitlink `rev` records, '' when it would: the
+    commit cannot be had from the clone or its origin (the main checkout's
+    clone is `fetch_unpushed_gitlinks`'s, called first), the move would lose
+    work (`gitlink_drift_hold`), or it would overwrite an ignored file
+    (`ignored_file_collisions`). The one test both before a reset (`rev` the
+    main branch) and after it (HEAD), so a refusal comes before the reset."""
+    wanted = gitlink(rev, sub, slot=slot_path)
+    failures: list[str] = []
+    if not fetch_commit(slot_path / sub, wanted, ["origin"], failures, pinned):
+        return (f"{wanted[:9]} is not in its clone, and origin does not give it either "
+                f"({'; '.join(failures) or 'no error'})")
+    _, _, hold = gitlink_drift_hold(slot_path, sub, pinned, rev)
+    return hold or ignored_file_collisions(pinned, wanted)
+
+
 def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True) -> None:
     """Advance clean checkout-mode submodules to the slot's recorded gitlinks
     without abandoning commits (`slot_submodule` binds git's discovery).
@@ -1608,15 +1682,7 @@ def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True) -> No
                     raise
                 print(f"warning: {error}", file=sys.stderr)
             continue
-        failures: list[str] = []
-        why = "" if fetch_commit(slot.path / sub, wanted, ["origin"], failures, pinned) else (
-            f"{wanted[:9]} is not in its clone, and origin does not give it either "
-            f"({'; '.join(failures) or 'no error'})")
-        if not why:
-            _, _, hold = gitlink_drift_hold(slot.path, sub, pinned)
-            if hold:
-                why = hold
-        why = why or check_out_gitlink(pinned, wanted)
+        why = gitlink_move_refusal(slot.path, sub, pinned) or check_out_gitlink(pinned, wanted)
         if not why:
             print(f"{slot.name}'s {sub}: {head[:9]} -> {wanted[:9]} (follows the slot's gitlink)")
             continue
@@ -1639,14 +1705,30 @@ def reset_to_main_branch(slot: Slot, install: bool, *, strict: bool = True) -> N
     # configuration says (`update_submodules`).
     if strict:
         # Refuse BEFORE the reset what `update_submodules` would refuse after
-        # it, or a half-done equalize comes back. After the reset the wanted
-        # commit is the main branch's gitlink, not the slot's, and a dirty
-        # clone is refused either way: at that commit by
-        # `require_clean_checkout`, elsewhere by `gitlink_drift_hold`.
+        # it, or a half-done equalize comes back (the slot on the main branch,
+        # its clone on the old commit). After the reset the wanted commit is
+        # the main branch's gitlink, not the slot's, so the same tests run
+        # against it here: a clean clone (`require_clean_checkout`), then for a
+        # move the commit fetched (from the main checkout's clone, else
+        # origin -- fetching before is what the update does after, nothing
+        # moves), no gitlink moved back or sideways past the clone's HEAD and
+        # no ignored file in the way (`gitlink_move_refusal`). What still
+        # comes after the reset: what `ignored_file_collisions` cannot
+        # foresee, and a submodule the main branch adds (`init_missing_submodules`,
+        # best-effort either way).
         subs = [sub for sub in initialized_submodules(slot.path) if automatic_checkout(slot.path, sub)]
-        for sub, pinned in bound_submodules(slot, subs, strict=True).items():
-            if gitlink(HOST.main_branch, sub, slot=slot.path):
-                require_clean_checkout(slot.path, sub, pinned)
+        bound = bound_submodules(slot, subs, strict=True)
+        fetch_unpushed_gitlinks(slot.path, bound, HOST.main_branch)
+        for sub, pinned in bound.items():
+            wanted = gitlink(HOST.main_branch, sub, slot=slot.path)
+            if not wanted:
+                continue
+            require_clean_checkout(slot.path, sub, pinned)
+            head = bound_git(pinned, ["rev-parse", "HEAD"], check=False).stdout.strip()
+            why = "" if head == wanted else gitlink_move_refusal(slot.path, sub, pinned, HOST.main_branch)
+            if why:
+                raise Fail(f"{slot.name} is not reset: its {sub} cannot follow {HOST.main_branch}'s "
+                           f"gitlink {wanted[:9]}: {why}")
     top_git(slot.path, ["reset", "--hard", "--no-recurse-submodules", HOST.main_branch])
     update_submodules(slot, initialized_submodules(slot.path), strict=strict)
     # Missing dependencies are best-effort: a network failure must not consume
