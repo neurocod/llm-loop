@@ -397,6 +397,7 @@ def test_self_test_generator_spells_and_refuses():
                         (("x", "zsh", True), "shell"),
                         (("x", "bash", 1), "non-bool"),
                         (("x", "bash", True, "a b"), "tool"),
+                        (("a\0; cd x", "bash", True), "NUL"),
                         (("x", "bash"), "is not")):
         with pytest.raises(ValueError, match=match):
             build.self_test_cases_inc([case], {})

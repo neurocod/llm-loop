@@ -126,7 +126,11 @@ def cpp_string(text: str) -> str:
     """`text` as a C++ narrow string literal (UTF-8, the source is /utf-8).
 
     Anything outside printable ASCII is a three-digit octal escape: a `\\x`
-    escape is greedy and would swallow a hex digit that follows it."""
+    escape is greedy and would swallow a hex digit that follows it. A NUL is
+    refused: `SelfTestCase::command` is built through `const char*`, so the
+    row would be cut at it and the C++ self-test would check another command."""
+    if "\0" in text:
+        raise ValueError(f"a self-test row holds a NUL byte, which the C++ table cannot carry: {text!r}")
     out = ['"']
     for byte in text.encode("utf-8"):
         char = chr(byte)
