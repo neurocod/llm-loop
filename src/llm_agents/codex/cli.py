@@ -844,7 +844,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--cwd",
         help="working root for the agent (default: current Git worktree, or cwd)")
     # Pin the worker independently of the user's Codex CLI configuration.
-    spawn.add_argument("--model", default="gpt-6-astra",
+    spawn.add_argument("--model", default="gpt-6.2-astra",
                        help="model override (default: %(default)s)")
     spawn.add_argument("--role", choices=sorted(ROLES), default="",
                        help="append worker or reviewer instructions and default "
