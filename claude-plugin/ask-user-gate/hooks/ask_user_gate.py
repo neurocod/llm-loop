@@ -350,6 +350,8 @@ class Finding:
 def scan_shell_syntax(command: str, shell: str, windows: bool,
                       sleep_fix: str = SLEEP_FIX) -> list[Finding]:
     """Walk the command outside quotes, reporting separators and heredocs.
+    A PowerShell `$( ... )` inside a double-quoted string counts as outside:
+    it is command text.
 
     Quote tracking is what makes this usable: `python -c 'a; b'` keeps its
     semicolon inside a string and is not a chain, while `a; b` is. The escape
@@ -392,12 +394,13 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
 
     i, n = 0, len(command)
     quote = None
-    braces = 0  # depth of `{ ... }` groups seen OUTSIDE quotes
+    braces = 0  # depth of `{ ... }` outside quotes, for the Bash quote rule
     plain: list[str] = []  # the command with quoted runs blanked out
     powershell = shell == "powershell"
     # PowerShell only: the open groups, innermost last -- "(" a paren, "$("
     # a subexpression opened INSIDE a double-quoted string (its `)` reopens
-    # that string), "{" a brace group. A string's `$( ... )` is executable
+    # that string), "{" a brace group (a `)` inside one closes nothing). A
+    # string's `$( ... )` is executable
     # text with a quote state of its own, so `"$(Start-Sleep 1)"` waits and
     # `"$(Write-Output '"')"` does not close the outer string on its inner `"`.
     # A hash literal `@{ ... }` is scanned as ordinary command text on purpose:
@@ -488,7 +491,7 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
                    heredoc_fix)
             i += 2
             continue
-        if two in ("@'", '@"') and shell == "powershell":
+        if two in ("@'", '@"') and powershell:
             report("@'", i, "PowerShell here-string -- a file written by the "
                             "command body", heredoc_fix)
             i += 2

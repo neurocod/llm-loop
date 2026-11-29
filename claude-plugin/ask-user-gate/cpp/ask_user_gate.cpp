@@ -376,8 +376,9 @@ struct Finding {
 	bool hang = false;
 };
 
-// Walk the command outside quotes, reporting separators and heredocs. Quote
-// tracking is what makes this usable: `python -c 'a; b'` keeps its semicolon
+// Walk the command outside quotes, reporting separators and heredocs. A
+// PowerShell `$( ... )` inside a double-quoted string counts as outside: it is
+// command text. Quote tracking is what makes this usable: `python -c 'a; b'` keeps its semicolon
 // inside a string and is not a chain, while `a; b` is. The escape character
 // differs per shell -- backslash in sh, backtick in PowerShell, where a
 // trailing backslash in a Windows path would otherwise eat the closing quote
@@ -410,14 +411,14 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 	size_t i = 0;
 	const size_t n = command.size();
 	char quote = '\0';
-	int braces = 0;              // depth of `{ ... }` groups seen OUTSIDE quotes
+	int braces = 0;              // depth of `{ ... }` outside quotes, for the Bash quote rule
 	std::string plain;           // the command with quoted runs blanked out
 	plain.reserve(n);
 	const bool powershell = shell == "powershell";
 	// PowerShell only: the open groups, innermost last -- '(' a paren, '$' a
 	// subexpression opened INSIDE a double-quoted string (its `)` reopens that
-	// string), '{' a brace group. A string's `$( ... )` is executable text with
-	// a quote state of its own, so `"$(Start-Sleep 1)"` waits and
+	// string), '{' a brace group (a `)` inside one closes nothing). A string's
+	// `$( ... )` is executable text with a quote state of its own, so `"$(Start-Sleep 1)"` waits and
 	// `"$(Write-Output '"')"` does not close the outer string on its inner `"`.
 	// A hash literal `@{ ... }` is scanned as ordinary command text on purpose:
 	// its newlines do separate commands and a value after `=` is executable
@@ -523,7 +524,7 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 			i += 2;
 			continue;
 		}
-		if ((two == "@'" || two == "@\"") && shell == "powershell") {
+		if ((two == "@'" || two == "@\"") && powershell) {
 			report("@'", i, "PowerShell here-string -- a file written by the command body",
 				heredocFix);
 			i += 2;
