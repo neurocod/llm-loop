@@ -434,11 +434,14 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 			continue;
 		}
 		if (c == '\'' || c == '"') {
-			if (braces > 0) {
+			if (braces > 0 && shell == "bash") {
 				// The analyser reads a quote inside unquoted braces as expansion
 				// obfuscation and asks a human. `awk '{print "x"}'` is fine (the
 				// braces are inside the quotes, not the other way round); a
 				// heredoc body or a bare ${VAR:-"x"} is not.
+				// Bash only: in PowerShell `{ ... }` is a script block, where
+				// quotes are ordinary -- `Where-Object { $_.Name -match 'x' }`
+				// passed the harness without a prompt (measured 2026-11-29).
 				report("{", i, "quote character inside unquoted `{ ... }` -- read as expansion "
 					"obfuscation", std::string(kBraceFix));
 			}
@@ -1245,6 +1248,12 @@ std::vector<SelfTestCase> selfTestCases() {
 		{"awk '{print \"x\"}' file", "bash", false},
 		{"find . -name '*.tmp' -exec rm {} +", "bash", false},
 		{"echo ${VAR:-\"x\"}", "bash", true},
+		{"echo {a,\"b\"}", "bash", true},
+		// ... while a PowerShell `{ ... }` is a script block and quotes in it
+		// pass the harness without a prompt (measured 2026-11-29).
+		{"Get-Process | Where-Object { $_.Name -match 'node' }", "powershell", false},
+		{"Get-Process | Select-Object Id, @{n='cmd';e={$_.Path}}", "powershell", false},
+		{"1..3 | ForEach-Object { \"{0:D2}\" -f $_ }", "powershell", false},
 		{"git add -A && git commit -m x  # allowAskUser", "bash", false},
 		{"Get-ChildItem C:\\data\\run1", "powershell", false},
 		{"Get-Item a; Get-Item b", "powershell", false},

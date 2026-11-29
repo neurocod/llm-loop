@@ -97,6 +97,12 @@ EXTRA_CASES = [
     ("echo ${VAR:-'x'}", "bash", "Bash"),
     ("echo }{ \"x\"", "bash", "Bash"),
     ("find . -exec rm {} \\;", "bash", "Bash"),
+    # A PowerShell script block exempts its quotes from the finding, but the
+    # scan must still track them (backtick escape) and find what follows.
+    ("Where-Object { $_ -eq \"a`\"b\" }; Start-Sleep 1", "powershell",
+     "PowerShell"),
+    ("Where-Object { $_ -eq 'a' }; cd x", "powershell", "PowerShell"),
+    ("echo {a,'b'}", "bash", "Monitor"),
     # Heredocs and here-strings on both shells.
     ("python <<EOF\nprint(1)\nEOF", "bash", "Bash"),
     ("cat <<<'x'", "bash", "Bash"),

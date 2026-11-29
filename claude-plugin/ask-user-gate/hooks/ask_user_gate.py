@@ -5,9 +5,9 @@ A few command shapes make Claude Code's permission analyser give up and ask a
 human no matter what the allow-rules say -- a command longer than the parser's
 limit, a file written by the command body, `sed -i`, and chains, of which this
 refuses the ones that also move the working directory (see CD_COMMAND for why
-the rest are let through). To those it adds a quote inside unquoted braces,
-which the analyser reads as expansion obfuscation -- observed in a refusal, not
-guessed, and waiting by the clock (`sleep`, usually inside a `while` loop),
+the rest are let through). To those it adds a quote inside unquoted braces in
+Bash, which the analyser reads as expansion obfuscation -- observed in a refusal,
+not guessed; PowerShell script blocks are exempt, measured 2026-11-29 -- and waiting by the clock (`sleep`, usually inside a `while` loop),
 which no allow-rule matches and which the tools make unnecessary anyway. One more shape is refused for a
 different reason -- not a prompt but a run that cannot end: `tail -f` on a
 background task's output file (see TASK_FOLLOW_FIX).
@@ -410,11 +410,14 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
             i += 2  # escaped char, including a line continuation
             continue
         if c in "'\"":
-            if braces > 0:
+            if braces > 0 and shell == "bash":
                 # The analyser reads a quote inside unquoted braces as
                 # expansion obfuscation and asks a human. `awk '{print "x"}'`
                 # is fine (the braces are inside the quotes, not the other way
                 # round); a heredoc body or a bare ${VAR:-"x"} is not.
+                # Bash only: in PowerShell `{ ... }` is a script block, where
+                # quotes are ordinary -- `Where-Object { $_.Name -match 'x' }`
+                # passed the harness without a prompt (measured 2026-11-29).
                 report("{", i, "quote character inside unquoted `{ ... }` -- "
                                "read as expansion obfuscation", brace_fix)
             quote = c
@@ -718,6 +721,14 @@ SELF_TEST_CASES = [
     ("awk '{print \"x\"}' file", "bash", False),
     ("find . -name '*.tmp' -exec rm {} +", "bash", False),
     ("echo ${VAR:-\"x\"}", "bash", True),
+    ("echo {a,\"b\"}", "bash", True),
+    # ... while a PowerShell `{ ... }` is a script block and quotes in it pass
+    # the harness without a prompt (measured 2026-11-29).
+    ("Get-Process | Where-Object { $_.Name -match 'node' }", "powershell",
+     False),
+    ("Get-Process | Select-Object Id, @{n='cmd';e={$_.Path}}", "powershell",
+     False),
+    ("1..3 | ForEach-Object { \"{0:D2}\" -f $_ }", "powershell", False),
     ("git add -A && git commit -m x  # allowAskUser", "bash", False),
     ("Get-ChildItem C:\\data\\run1", "powershell", False),
     ("Get-Item a; Get-Item b", "powershell", False),
