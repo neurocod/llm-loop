@@ -391,6 +391,35 @@ def test_reset_follows_a_gitlink_past_an_ignored_file_out_of_its_way(repos, shap
         assert (slot / "sub" / "cfg").read_text(encoding="utf-8") == "incoming"
 
 
+@pytest.mark.parametrize("before, after", [
+    ("cfg.txt", "Cfg.txt"),    # a tracked file renamed by case only
+    ("cfg/x.txt", "CFG"),      # a tracked folder replaced by a file of another case
+], ids=["file_case", "folder_case"])
+def test_reset_follows_a_gitlink_that_changes_a_tracked_paths_case(repos, before, after):
+    """On a case-folding clone (`core.ignorecase`) the path the gitlink adds
+    names HEAD's own tracked file or folder, not an ignored one: git's
+    checkout accepts it, so `ignored_file_collisions` must not refuse."""
+    main, slot, _ = repos
+    probe = slot / "sub" / "Case-Probe.txt"
+    probe.write_text("", encoding="utf-8")
+    folding = (slot / "sub" / "case-probe.txt").exists()
+    probe.unlink()
+    if not folding:
+        pytest.skip("case-sensitive filesystem: `Cfg` and `cfg` are two paths, nothing to fold")
+    assert run(slot / "sub", "config", "--bool", "core.ignorecase") == "true"
+    bump_main_with(main, before)
+    worktree.reset_to_main_branch(worktree.find_slot("wt2"), install=False)
+    sub = main / "sub"
+    run(sub, "rm", "-q", "-r", before.split("/")[0])
+    landed = commit_file(sub, after, "renamed")
+    run(main, "add", "sub")
+    run(main, "commit", "-q", "-m", f"bump sub: {before} -> {after}")
+    worktree.reset_to_main_branch(worktree.find_slot("wt2"), install=False)
+    assert run(slot, "rev-parse", "HEAD") == run(main, "rev-parse", "HEAD")
+    assert run(slot / "sub", "rev-parse", "HEAD") == landed
+    assert sorted(run(slot / "sub", "ls-files").splitlines()) == sorted(["a.txt", after])
+
+
 def posix_shell():
     """sh off Windows; Git for Windows' bash on it (never System32's WSL
     launcher), or None when that install has none."""

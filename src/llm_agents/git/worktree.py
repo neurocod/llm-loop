@@ -1600,18 +1600,26 @@ def ignored_file_collisions(pinned: Pinned, wanted: str) -> str:
     HEAD does not track, already stands as a file or link -- or as a folder
     holding anything HEAD does not track -- in the work tree.
 
-    What it cannot foresee: a case-folding filesystem (core.ignorecase) where
-    `Cfg` and `cfg` are one file, a file a process creates after this check,
-    and failures that are the filesystem's (permissions, a file another
-    program holds open on Windows, a path too long). Those still come from
-    the checkout itself, after a reset."""
+    With `core.ignorecase` (Windows, macOS) tracked paths match by casefold,
+    as git's checkout matches them: a commit renaming the tracked `cfg.txt`
+    to `Cfg.txt`, or replacing the tracked folder `cfg/` by a file `CFG`,
+    finds HEAD's own file in the way, not an ignored one. Casefold is
+    Python's folding, not the filesystem's (NTFS upcase table, APFS
+    normalization): names differing beyond ASCII-like case may still pass
+    here and refuse at the checkout. Also not foreseen: a file a process
+    creates after this check, and failures that are the filesystem's
+    (permissions, a file another program holds open on Windows, a path too
+    long). Those still come from the checkout itself, after a reset."""
     added = bound_git(pinned, ["diff", "--name-only", "-z", "--no-renames", "--diff-filter=A",
                                "HEAD", wanted, "--"], check=False)
     listed = bound_git(pinned, ["ls-files", "-z"], check=False)
     if added.returncode or listed.returncode:
         failed = added if added.returncode else listed
         return f"the files the gitlink's commit adds cannot be listed ({one_line(failed.stderr) or 'no error'})"
-    tracked = {name for name in listed.stdout.split("\0") if name}
+    folding = bound_git(pinned, ["config", "--bool", "core.ignorecase"],
+                        check=False).stdout.strip() == "true"
+    fold = str.casefold if folding else (lambda name: name)
+    tracked = {fold(name) for name in listed.stdout.split("\0") if name}
     root = Path(pinned.repository.work_tree)
 
     def holds_untracked(folder: str) -> bool:
@@ -1620,7 +1628,7 @@ def ignored_file_collisions(pinned: Pinned, wanted: str) -> str:
             linked = [name for name in dirs if is_link(here / name)]   # a file to git
             dirs[:] = [name for name in dirs if name not in linked]
             relative = here.relative_to(root).as_posix()
-            if any(f"{relative}/{name}" not in tracked for name in [*files, *linked]):
+            if any(fold(f"{relative}/{name}") not in tracked for name in [*files, *linked]):
                 return True
         return False
 
@@ -1630,7 +1638,7 @@ def ignored_file_collisions(pinned: Pinned, wanted: str) -> str:
         for depth in range(1, len(parts) + 1):
             prefix = "/".join(parts[:depth])
             spot = root / prefix
-            if prefix in tracked or not os.path.lexists(spot):
+            if fold(prefix) in tracked or not os.path.lexists(spot):
                 break
             if spot.is_dir() and not is_link(spot) and (depth < len(parts) or not holds_untracked(prefix)):
                 continue
