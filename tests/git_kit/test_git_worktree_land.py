@@ -1281,6 +1281,82 @@ def test_a_follow_git_refuses_warns_and_the_hook_still_starts_the_agent(repos, m
     run(main, "worktree", "unlock", str(slot))
 
 
+def assigned_hook(monkeypatch, slot):
+    """The create hook handing out the slot `next` assigned; returns what it
+    printed to the harness."""
+    monkeypatch.setattr(worktree, "list_slots", lambda: [worktree.Slot(2, slot, "wt2", "", False)])
+    monkeypatch.setattr(worktree, "is_permitted", lambda path: True)
+    monkeypatch.setattr(worktree, "push_main_branch", lambda: True)
+    monkeypatch.setattr(worktree.sys, "stdin", io.StringIO('{"name": "agent", "session_id": "s"}'))
+    printed = io.StringIO()
+    monkeypatch.setattr(worktree.sys, "__stdout__", printed)
+    assert command("hook-create") == 0
+    return printed.getvalue().strip()
+
+
+def test_next_leaves_a_submodule_on_its_gitlink_unjudged_with_its_work(repos, monkeypatch, capsys):
+    """`follow_gitlinks` passes `check_matching=False`: a clone already on its
+    gitlink is the slot's work in progress, so neither `next` nor the
+    assigned hook warns about it or touches it."""
+    main, slot, base = repos
+    two = commit_file(slot / "sub", "b.txt", "second")
+    run(slot, "add", "sub")
+    run(slot, "commit", "-q", "-m", "record b.txt")
+    (slot / "sub" / "a.txt").write_text("my edit", encoding="utf-8")
+    (slot / "sub" / "b.txt").unlink()
+    (slot / "sub" / "mine.txt").write_text("my new file", encoding="utf-8")
+
+    def kept():
+        assert run(slot / "sub", "rev-parse", "HEAD") == two
+        assert (slot / "sub" / "a.txt").read_text(encoding="utf-8") == "my edit"
+        assert not (slot / "sub" / "b.txt").exists()
+        assert (slot / "sub" / "mine.txt").read_text(encoding="utf-8") == "my new file"
+
+    assert command("next", "wt2") == 0
+    err = capsys.readouterr().err
+    assert "has local changes" not in err and "has missing tracked files" not in err
+    kept()
+    assert assigned_hook(monkeypatch, slot) == str(slot)
+    err = capsys.readouterr().err
+    assert "has local changes" not in err and "has missing tracked files" not in err
+    kept()
+    run(main, "worktree", "unlock", str(slot))
+
+
+def test_a_failed_gitlink_checkout_warns_and_the_hook_still_starts_the_agent(repos, monkeypatch, capsys):
+    """A clean clone the refusals let through, whose checkout itself fails
+    (a file another program holds open, permissions): one warning with git's
+    words, the clone kept on its commit, the slot still handed out."""
+    main, slot, base = repos
+    landed = bump_in_main(main)
+    commit_file(slot, "work.txt", "task")
+    run(slot, "rebase", "-q", "main")
+    real = worktree.bound_git
+
+    def refused_checkout(pinned, args, **kwargs):
+        if args[0] == "checkout" and "--detach" in args:
+            return subprocess.CompletedProcess(args, 1, "", "error: simulated checkout refusal\n")
+        return real(pinned, args, **kwargs)
+
+    monkeypatch.setattr(worktree, "bound_git", refused_checkout)
+    failure = (f"sub was not updated from {base[:9]} to its gitlink {landed[:9]}: "
+               f"the checkout of the gitlink failed: error: simulated checkout refusal")
+
+    def kept():
+        assert run(slot / "sub", "rev-parse", "HEAD") == base
+        assert (slot / "sub" / "a.txt").read_text(encoding="utf-8") == "one"
+        assert run(slot / "sub", "status", "--porcelain") == ""
+
+    assert command("next", "wt2") == 0
+    assert failure in capsys.readouterr().err
+    assert (main / ".git" / worktree.NEXT_FILE).read_text() == "wt2"
+    kept()
+    assert assigned_hook(monkeypatch, slot) == str(slot)
+    assert failure in capsys.readouterr().err
+    kept()
+    run(main, "worktree", "unlock", str(slot))
+
+
 # ------------------------ a slot whose submodule only lags its gitlink (2699)
 
 def lagging_slot(main, slot):
