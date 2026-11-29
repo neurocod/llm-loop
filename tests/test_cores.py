@@ -568,10 +568,65 @@ def test_a_refused_hold_answers_no_line_and_waits_for_nothing(wire):
 
 def test_the_command_line_hands_hold_its_ask(monkeypatch):
     seen = []
-    monkeypatch.setattr(cores, "hold", lambda *a, **k: seen.append(a) or 0)
+    monkeypatch.setattr(cores, "hold", lambda *a, **k: seen.append((a, k)) or 0)
     assert cores.main(["hold", "--want", "3"]) == 0
     assert cores.main(["hold", "--want", "3", "--min", "2", "--wait", "50", "--label", "probe x"]) == 0
-    assert seen == [(3, 1, "hold", cores.DEFAULT_WAIT_S), (3, 2, "probe x", 50.0)]
+    assert cores.main(["hold", "--want", "4", "--reserve", "--try"]) == 0
+    plain = {"reserve": False, "try_only": False}
+    assert seen == [((3, 1, "hold", cores.DEFAULT_WAIT_S), plain), ((3, 2, "probe x", 50.0), plain),
+                    ((4, 1, "hold", cores.DEFAULT_WAIT_S), {"reserve": True, "try_only": True})]
+
+
+@windows_only
+def test_a_try_reserve_hold_asks_both_and_holds_the_echoed_grant(wire):
+    counter = FakeCounter(_grant(5, reserve=True, **{"try": True}))
+    stdin, stdout = _Stdin(counter), io.StringIO()
+    assert cores.hold(5, 1, "measure w", 0, reserve=True, try_only=True, stdin=stdin, stdout=stdout,
+                      **wire["options"](counter)) == 0
+    assert counter.sent == [{"op": "lease", "want": 5, "min": 1, "label": "measure w", "wait_s": 0.0,
+                             "reserve": True, "try": True}]
+    assert stdout.getvalue() == f"{cores.LEASE_ENV}=5\n"
+    assert stdin.seen == [{"open": True, "sigint_ignored": True}], "held until the parent's end"
+    assert wire["lines"] == ["5 of 16 for measure w (asked 5, min 1; free 5, foreign 0.0); "
+                             "a reserve: what runs inside it counts as foreign load"]
+
+
+@windows_only
+def test_a_try_the_counter_cannot_serve_now_is_no_lease_and_not_a_host_refusal(wire):
+    """The broker was there and said no: the host's `no_broker` rule is for a
+    missing broker, and a try that gets nothing is the plan, not a fault."""
+    asked = []
+    counter = FakeCounter({"op": "grant", "cores": 0, "try": True, "reserve": True, "why": "queue",
+                           "ahead": 1, "free": 3, "total": 16, "foreign": 0.5})
+    stdin, stdout = _Stdin(counter), io.StringIO()
+    with host_policy.installed(_refusing(asked, code=2)):
+        assert cores.hold(4, 1, "w", 0, reserve=True, try_only=True, stdin=stdin, stdout=stdout,
+                          **wire["options"](counter)) == 0
+    assert asked == [] and counter.closed
+    assert stdout.getvalue() == f"{cores.LEASE_ENV}=\n"
+    assert wire["lines"] == ["no cores now for w (queue: free 3 of 16, 1 waiting); a try is never queued"]
+
+
+@windows_only
+@pytest.mark.parametrize("flags, answers, missing", [
+    # An old counter ignores `try` and queues the request behind a waiting head.
+    ({"try_only": True}, ({"op": "queued", "ahead": 1, "free": 2, "total": 16},), "try"),
+    # ... or, with nobody ahead and `wait_s` 0, grants it at once — forced if it does not fit.
+    ({"try_only": True, "reserve": True}, (_grant(1, forced=True),), "reserve/try"),
+    ({"reserve": True}, (_grant(4),), "reserve"),
+], ids=["try-queued", "try-reserve-forced", "reserve-granted"])
+def test_a_counter_that_predates_try_or_reserve_is_named_and_left_at_once(wire, flags, answers, missing):
+    asked = []
+    counter = FakeCounter(*answers)
+    with host_policy.installed(_refusing(asked)):
+        with cores.lease(4, 1, "w", 60, **flags, **wire["options"](counter)) as granted:
+            assert granted is None
+            assert counter.closed, "an ordinary lease the old counter granted or queued is returned"
+    assert asked == []
+    # A try never asks for patience, so an old counter cannot park it for long either.
+    assert counter.sent[0]["wait_s"] == (0.0 if flags.get("try_only") else 60)
+    assert wire["lines"] == [f"the running counter predates {missing} leases, so w takes no cores: "
+                             f"rebuild AgentCounter and `AgentCounter --quit` the old one"]
 
 
 def _budget(counter, cores_, change=True, handle=object()):
