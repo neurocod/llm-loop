@@ -1527,50 +1527,26 @@ def follow_gitlinks(slot: Slot) -> None:
 
     For a slot that keeps its work (`next`, an assigned create hook): after a
     rebase onto a main branch that bumped a submodule, the slot's clone still
-    stands on the old commit. Only a clean clone whose HEAD is an ancestor of
-    the recorded gitlink moves, so commits made in the slot's clone and not
-    yet recorded are never left behind; anything else is named and kept.
+    stands on the old commit. The move is `update_submodules`'s, so it is
+    refused for the same reasons `equalize` refuses it (`gitlink_move_refusal`):
+    commits made in the slot's clone and not yet recorded are never left
+    behind; anything else is named and kept.
+
+    One cleanliness rule with `equalize` and `slot_state`: untracked files
+    in the clone count as dirt too (they used to pass here, a rule nobody
+    argued for when it came in). A worker's new file in the clone is work
+    in progress, and `ignored_file_collisions` assumes a clean clone, so
+    every file it finds in the gitlink's way is an ignored one. The cost: a
+    `next` slot whose clone holds such a file stays on the old commit, with
+    a warning, until that file is committed or moved aside.
 
     Never fatal: `next` has recorded its assignment by now, and the create
     hook has claimed the slot -- an abort there consumed the assignment, kept
-    the claim and never started the agent. Every miss (a commit nowhere to be
-    fetched, a move git refuses, e.g. over an untracked file the gitlink's
-    commit adds) is a warning naming the submodule and the command.
+    the claim and never started the agent. Every miss is a warning naming
+    the submodule and the command. A submodule already on its gitlink is not
+    judged here, dirty or not: the slot keeps its work.
     """
-    bound = bound_submodules(slot, [sub for sub in initialized_submodules(slot.path)
-                                   if automatic_checkout(slot.path, sub)], strict=False)
-    fetch_unpushed_gitlinks(slot.path, bound)
-    for sub, pinned in bound.items():
-        repo = slot.path / sub
-        wanted = gitlink("HEAD", sub, slot=slot.path)
-        head = bound_git(pinned, ["rev-parse", "HEAD"], check=False).stdout.strip()
-        if not wanted or head == wanted:
-            continue
-
-        def warn(why: str) -> None:
-            print(f"warning: {slot.name}'s {sub} stays at {head[:9]} although its HEAD records "
-                  f"{wanted[:9]}: {why}. When that is resolved: "
-                  f'git -C "{slot.path}" submodule update -- "{sub}"', file=sys.stderr)
-
-        # Still missing after the main clone's turn: the clone's own origin may
-        # have it, which is where `submodule update` would have looked.
-        failures: list[str] = []
-        if not fetch_commit(repo, wanted, ["origin"], failures, pinned):
-            warn(f"{wanted[:9]} is not in its clone, and origin does not give it either "
-                 f"({'; '.join(failures) or 'no error'})")
-            continue
-        dirty = bound_git(pinned, ["status", "--porcelain", "--untracked-files=no", SKIP_SUBMODULES],
-                          check=False).stdout.strip()
-        forward = bound_git(pinned, ["merge-base", "--is-ancestor", head, wanted],
-                            check=False).returncode == 0
-        if dirty or not forward:
-            warn("it has uncommitted changes" if dirty else "its HEAD is not an ancestor of the gitlink")
-            continue
-        why = check_out_gitlink(pinned, wanted)
-        if why:
-            warn(why)
-            continue
-        print(f"{slot.name}'s {sub}: {head[:9]} -> {wanted[:9]} (follows the slot's gitlink)")
+    update_submodules(slot, initialized_submodules(slot.path), strict=False, check_matching=False)
 
 
 def check_out_gitlink(pinned: Pinned, wanted: str) -> str:
@@ -1669,11 +1645,13 @@ def gitlink_move_refusal(slot_path: Path, sub: str, pinned: Pinned, rev: str = "
     return hold or ignored_file_collisions(pinned, wanted)
 
 
-def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True) -> None:
+def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True,
+                      check_matching: bool = True) -> None:
     """Advance clean checkout-mode submodules to the slot's recorded gitlinks
     without abandoning commits (`slot_submodule` binds git's discovery).
     Fetch the commit from the main clone or else from the clone's origin.
-    `strict=False`: a miss is a warning, not an abort."""
+    `strict=False`: a miss is a warning, not an abort. `check_matching=False`
+    (`follow_gitlinks`): a submodule already on its gitlink is left unjudged."""
     bound = bound_submodules(slot, [sub for sub in subs if automatic_checkout(slot.path, sub)],
                              strict=strict)
     fetch_unpushed_gitlinks(slot.path, bound)
@@ -1683,6 +1661,8 @@ def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True) -> No
         if not wanted:
             continue
         if head == wanted:
+            if not check_matching:
+                continue
             try:
                 require_clean_checkout(slot.path, sub, pinned)
             except Fail as error:
@@ -1694,7 +1674,8 @@ def update_submodules(slot: Slot, subs: list[str], *, strict: bool = True) -> No
         if not why:
             print(f"{slot.name}'s {sub}: {head[:9]} -> {wanted[:9]} (follows the slot's gitlink)")
             continue
-        message = (f"{slot.name}'s {sub} was not updated: {why}. When that is resolved: "
+        message = (f"{slot.name}'s {sub} was not updated from {head[:9]} to its gitlink {wanted[:9]}: "
+                   f"{why}. When that is resolved: "
                    f'git -C "{slot.path}" submodule update -- "{sub}"')
         if strict:
             raise Fail(message)

@@ -1187,7 +1187,25 @@ def test_next_keeps_a_slot_s_unrecorded_submodule_work(repos, capsys):
     mine = commit_file(slot / "sub", "mine.txt", "unrecorded")
     assert command("next", "wt2") == 0
     assert run(slot / "sub", "rev-parse", "HEAD") == mine
-    assert "not an ancestor of the gitlink" in capsys.readouterr().err
+    # `gitlink_drift_hold`'s words, the same `equalize` refuses with.
+    assert "has diverged from the gitlink" in capsys.readouterr().err
+
+
+def test_next_refuses_an_ignored_file_in_the_gitlinks_way_as_equalize_does(repos, capsys):
+    """The follow had no collision check of its own: the checkout refused
+    with git's words, where `equalize` names the file to move aside."""
+    main, slot, base = repos
+    landed = bump_main_with(main, "cfg.local")
+    commit_file(slot, "work.txt", "task")
+    run(slot, "rebase", "-q", "main")
+    ignore_in_slot_clone(slot, "cfg.local")
+    (slot / "sub" / "cfg.local").write_text("keep local", encoding="utf-8")
+    assert command("next", "wt2") == 0
+    assert run(slot / "sub", "rev-parse", "HEAD") == base
+    err = capsys.readouterr().err
+    assert (f"sub was not updated from {base[:9]} to its gitlink {landed[:9]}: "
+            f"the gitlink's commit tracks cfg.local, which the clone holds as ignored") in err
+    assert (slot / "sub" / "cfg.local").read_text(encoding="utf-8") == "keep local"
 
 
 def test_a_failed_fetch_from_the_main_clone_is_one_warning_naming_the_fix(repos, monkeypatch, capsys):
@@ -1233,8 +1251,8 @@ def test_a_gitlink_only_origin_has_is_fetched_from_origin(repos, tmp_path, capsy
 def test_a_follow_git_refuses_warns_and_the_hook_still_starts_the_agent(repos, monkeypatch, capsys):
     """`next` records its assignment and the create hook claims the slot
     before the submodule follow: an abort there stranded both and the agent
-    never started. Here the gitlink's commit adds a file the slot's clone has
-    untracked, so the checkout refuses to overwrite it."""
+    never started. Here the slot's clone holds an untracked file (one the
+    gitlink's commit adds), which holds the move as it holds `equalize`."""
     main, slot, base = repos
     landed = commit_file(main / "sub", "new.txt", "landed")
     run(main, "add", "sub")
@@ -1245,7 +1263,8 @@ def test_a_follow_git_refuses_warns_and_the_hook_still_starts_the_agent(repos, m
 
     assert command("next", "wt2") == 0
     err = capsys.readouterr().err
-    assert "the checkout of the gitlink failed" in err and landed[:9] in err
+    assert (f"was not updated from {base[:9]} to its gitlink {landed[:9]}: "
+            f"it has uncommitted changes or untracked files") in err
     assert (main / ".git" / worktree.NEXT_FILE).read_text() == "wt2"
 
     pool_slot = worktree.Slot(2, slot, "wt2", "", False)
@@ -1257,7 +1276,7 @@ def test_a_follow_git_refuses_warns_and_the_hook_still_starts_the_agent(repos, m
     monkeypatch.setattr(worktree.sys, "__stdout__", printed)
     assert command("hook-create") == 0
     assert printed.getvalue().strip() == str(slot)
-    assert "the checkout of the gitlink failed" in capsys.readouterr().err
+    assert "it has uncommitted changes or untracked files" in capsys.readouterr().err
     assert (slot / "sub" / "new.txt").read_text(encoding="utf-8") == "mine, untracked\n"
     run(main, "worktree", "unlock", str(slot))
 
