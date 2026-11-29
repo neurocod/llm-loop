@@ -362,6 +362,8 @@ void Registry::releaseLease(quint64 leaseId) {
 double Registry::accountLease(quint64 id, int cores, double stretchS) {
 	LeaseUse& use = m_leaseUse[id];
 	use.accountedMs = m_clock.elapsed();
+	if (use.reserve)
+		return 0.0;  // a reservation burns nothing of its own (CoreLease::reserve)
 	const double cap = cores * stretchS;
 	const double total = jobCpuSeconds(use.job);
 	if (total < 0.0)
@@ -469,8 +471,7 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 //   -> {"op":"lease","want":8,"min":2,"label":"npm test","wait_s":300}
 //   <- {"op":"queued","ahead":1,"free":1,"total":16}   only when it must wait
 //   <- {"op":"grant","cores":8,"total":16,"free":11,"foreign":2.5,
-//       "forced":false,"waited_s":0.0}
-//       "forced":false,"waited_s":0.0,"measured":true}
+//       "forced":false,"waited_s":0.0,"measured":true,"reserve":false}
 // `want` is required, `min` defaults to 1, `wait_s` to kDefaultWaitS; both
 // counts are clamped to the machine (a min above it could never be served).
 // `job` (optional) names the client's job object holding the leased child:
@@ -478,6 +479,19 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 // foreign load (`meterStep`); `measured` in the grant says whether it opened.
 // The lease lasts as long as the connection: there is no "release" op, so
 // no client can forget one.
+//
+// Two optional flags (v2 additions; an older v2 build IGNORES unknown fields,
+// so each is echoed back and a client that asked for one and finds no echo
+// knows the counter predates it — `llm_agents.cores.negotiate`):
+//   "reserve":true   a reservation (CoreLease::reserve); echoed in `queued`
+//                    and `grant`. Takes no `job`: it measures nothing.
+//   "try":true       decided at once (CoreBroker::tryGrant), never queued or
+//                    forced; `wait_s` is ignored. Echoed in its one answer, a
+//                    grant — or, refused, a grant of NO cores that names why:
+//   <- {"op":"grant","cores":0,"try":true,"why":"queue","ahead":1,
+//       "free":2,"total":16,"foreign":1.5,"reserve":true}
+//       why: "queue" (requests wait), "unmeasured" (no sample yet), "busy"
+//       (min does not fit). The connection then holds nothing.
 void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	if (m_clients[socket].leaseId != 0) {
 		// Answered, and the connection kept (`refuse`): it holds the first.
@@ -491,15 +505,22 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	const QJsonValue waitValue = obj.value(QStringLiteral("wait_s"));
 	const double waitS = waitValue.isUndefined() ? kDefaultWaitS : waitValue.toDouble(-1.0);
 	const QJsonValue jobValue = obj.value(QStringLiteral("job"));
+	const QJsonValue reserveValue = obj.value(QStringLiteral("reserve"));
+	const QJsonValue tryValue = obj.value(QStringLiteral("try"));
+	const bool reserve = reserveValue.toBool(false);
+	const bool tryOnly = tryValue.toBool(false);
 	if (!want || !min || *min > *want || (!waitValue.isUndefined() && !waitValue.isDouble())
 	    || !std::isfinite(waitS) || waitS < 0.0
 	    || (!jobValue.isUndefined()
 	        && (!jobValue.isString() || jobValue.toString().isEmpty()
-	            || jobValue.toString().size() > kMaxJobNameChars))) {
+	            || jobValue.toString().size() > kMaxJobNameChars))
+	    || (!reserveValue.isUndefined() && !reserveValue.isBool())
+	    || (!tryValue.isUndefined() && !tryValue.isBool()) || (reserve && !jobValue.isUndefined())) {
 		refuse(socket, QStringLiteral("bad-lease"),
 		       {{QStringLiteral("detail"),
 		         QStringLiteral("want and min are whole numbers >= 1 with min <= want; "
-		                        "wait_s is a number >= 0; job is a non-empty object name")}});
+		                        "wait_s is a number >= 0; job is a non-empty object name; "
+		                        "reserve and try are booleans; a reserve names no job")}});
 		return;
 	}
 	Client& client = m_clients[socket];
@@ -514,10 +535,16 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	request.min = std::min(*min, m_broker.machine());
 	request.asked = QDateTime::currentDateTime();
 	request.waitMs = static_cast<qint64>(std::min(waitS, kMaxWaitS) * 1000.0);
+	request.reserve = reserve;
+	if (tryOnly) {
+		handleTryLease(socket, request, jobValue.toString());
+		return;
+	}
 	client.leaseId = request.id;
 	m_leaseSockets.insert(request.id, socket);
 	LeaseUse use;
 	use.job = openJob(jobValue.toString());
+	use.reserve = reserve;
 	m_leaseUse.insert(request.id, use);
 	m_broker.request(request);
 	const int free = m_broker.freeCores();
@@ -525,13 +552,68 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	for (qsizetype i = 0; i < m_broker.queue().size(); ++i) {
 		if (m_broker.queue()[i].id != request.id)
 			continue;
-		reply(socket, {{QStringLiteral("op"), QStringLiteral("queued")},
-		               {QStringLiteral("ahead"), static_cast<int>(i)},
-		               {QStringLiteral("free"), free},
-		               {QStringLiteral("total"), m_broker.total()}});
+		QJsonObject queued{{QStringLiteral("op"), QStringLiteral("queued")},
+		                   {QStringLiteral("ahead"), static_cast<int>(i)},
+		                   {QStringLiteral("free"), free},
+		                   {QStringLiteral("total"), m_broker.total()}};
+		if (reserve)
+			queued.insert(QStringLiteral("reserve"), true);
+		reply(socket, queued);
 		break;
 	}
 	emit changed();
+}
+
+void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
+                              const QString& jobName) {
+	// Whatever the queue's head can have now it gets first: a try must see
+	// the queue as the clock left it, not a head that would be granted next.
+	settleLeases();
+	const std::optional<CoreGrant> grant =
+	    m_broker.tryGrant(request, QDateTime::currentDateTime());
+	if (!grant) {
+		const int ahead = static_cast<int>(m_broker.queue().size());
+		const QString why = ahead > 0                ? QStringLiteral("queue")
+		                    : !m_broker.measured() ? QStringLiteral("unmeasured")
+		                                           : QStringLiteral("busy");
+		// The connection holds nothing: leaseId stays 0, so it may ask again
+		// and is reaped like any silent connection if it does not.
+		reply(socket, {{QStringLiteral("op"), QStringLiteral("grant")},
+		               {QStringLiteral("cores"), 0},
+		               {QStringLiteral("try"), true},
+		               {QStringLiteral("reserve"), request.reserve},
+		               {QStringLiteral("why"), why},
+		               {QStringLiteral("ahead"), ahead},
+		               {QStringLiteral("free"), m_broker.freeCores()},
+		               {QStringLiteral("total"), m_broker.total()},
+		               {QStringLiteral("foreign"), std::round(m_broker.foreignCores() * 10) / 10}});
+		return;
+	}
+	m_clients[socket].leaseId = request.id;
+	m_leaseSockets.insert(request.id, socket);
+	LeaseUse use;
+	use.job = openJob(jobName);
+	use.reserve = request.reserve;
+	use.granted = true;
+	use.accountedMs = m_clock.elapsed();
+	use.jobSeconds = std::max(0.0, jobCpuSeconds(use.job));
+	m_leaseUse.insert(request.id, use);
+	QJsonObject answer = grantReply(*grant, use);
+	answer.insert(QStringLiteral("try"), true);
+	reply(socket, answer);
+	emit changed();
+}
+
+QJsonObject Registry::grantReply(const CoreGrant& grant, const LeaseUse& use) const {
+	return {{QStringLiteral("op"), QStringLiteral("grant")},
+	        {QStringLiteral("cores"), grant.cores},
+	        {QStringLiteral("total"), m_broker.total()},
+	        {QStringLiteral("free"), grant.freeBefore},
+	        {QStringLiteral("foreign"), std::round(m_broker.foreignCores() * 10) / 10},
+	        {QStringLiteral("forced"), grant.forced},
+	        {QStringLiteral("waited_s"), grant.waitedMs / 1000.0},
+	        {QStringLiteral("measured"), use.job != nullptr},
+	        {QStringLiteral("reserve"), grant.reserve}};
 }
 
 // The budget, on the wire:
@@ -626,14 +708,7 @@ void Registry::settleLeases() {
 		QLocalSocket* socket = m_leaseSockets.value(grant.id);
 		if (socket == nullptr)
 			continue;
-		reply(socket, {{QStringLiteral("op"), QStringLiteral("grant")},
-		               {QStringLiteral("cores"), grant.cores},
-		               {QStringLiteral("total"), m_broker.total()},
-		               {QStringLiteral("free"), grant.freeBefore},
-		               {QStringLiteral("foreign"), std::round(m_broker.foreignCores() * 10) / 10},
-		               {QStringLiteral("forced"), grant.forced},
-		               {QStringLiteral("waited_s"), grant.waitedMs / 1000.0},
-		               {QStringLiteral("measured"), use.job != nullptr}});
+		reply(socket, grantReply(grant, use));
 	}
 	if (!grants.isEmpty())
 		emit changed();
@@ -648,6 +723,7 @@ QJsonObject Registry::coreStatus() const {
 		                  {QStringLiteral("cores"), lease.cores},
 		                  {QStringLiteral("forced"), lease.forced},
 		                  {QStringLiteral("measured"), use.job != nullptr},
+		                  {QStringLiteral("reserve"), lease.reserve},
 		                  {QStringLiteral("age_s"),
 		                   static_cast<double>(lease.granted.secsTo(now))}};
 		// Present only once measured: a lease without a job has no figure,

@@ -150,13 +150,15 @@ private:
 	// How a lease's own CPU use is measured (`meterStep`). `job` is the
 	// client's job object, opened by the name its lease carried; null = no
 	// job (none named, or it would not open) and the lease is assumed to
-	// burn everything it holds (CoreBroker::addIdleSample on what that costs).
+	// burn everything it holds (CoreBroker::addIdleSample on what that costs)
+	// — unless it is a reserve, which is assumed to burn nothing.
 	struct LeaseUse {
 		void* job = nullptr;
 		bool granted = false;
 		double jobSeconds = 0.0;  // the job's CPU total at the last reading
 		qint64 accountedMs = 0;   // m_clock at the last reading
 		double lastCores = -1.0;  // measured use over the last interval; < 0 = none yet
+		bool reserve = false;     // own use 0, never measured (CoreLease::reserve)
 	};
 
 	// The exclusive half of `start`, and the only reason two counters cannot
@@ -178,6 +180,11 @@ private:
 	void readFrom(QLocalSocket* socket);
 	void handleLine(QLocalSocket* socket, const QByteArray& line);
 	void handleLease(QLocalSocket* socket, const QJsonObject& obj);
+	// The `try` half of `handleLease`: one answer, a grant or a grant of no
+	// cores naming why (the wire comment above handleLease in the .cpp).
+	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName);
+	// The `grant` line of one granted lease.
+	QJsonObject grantReply(const CoreGrant& grant, const LeaseUse& use) const;
 	void handleBudget(QLocalSocket* socket, const QJsonObject& obj);
 	// The broker's budget as the wire spells it: a number, or null for none.
 	QJsonValue budgetValue() const;
@@ -209,7 +216,7 @@ private:
 	// The CPU seconds lease `id` used since its last reading, `stretchS` of
 	// wall time ago, capped at its size times that stretch (use BEYOND the
 	// lease is foreign load: nothing reserved it); without a job, the cap
-	// itself. Advances the reading.
+	// itself; for a reserve, 0. Advances the reading.
 	double accountLease(quint64 id, int cores, double stretchS);
 	void sendStatus(QLocalSocket* socket);
 	QJsonObject coreStatus() const;

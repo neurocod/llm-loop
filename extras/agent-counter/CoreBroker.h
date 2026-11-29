@@ -15,7 +15,12 @@
 //   * the head, when it cannot get its `min`, waits up to its own `wait` and
 //     then is granted `min` anyway, marked forced — `settle`;
 //   * an optional budget caps what all leases together may hold, without
-//     taking back what is already held — `setBudget`.
+//     taking back what is already held — `setBudget`;
+//   * a try request is decided at once or never: granted now if nobody waits
+//     and its `min` fits, else refused, never queued and never forced —
+//     `tryGrant`;
+//   * a RESERVE lease takes capacity but is not counted as burning it, so the
+//     load inside it reads as foreign — `CoreLease::reserve`.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -24,6 +29,7 @@
 #include <QVector>
 
 #include <algorithm>
+#include <optional>
 
 // One running lease. `cores` never changes after the grant.
 struct CoreLease {
@@ -32,6 +38,12 @@ struct CoreLease {
 	int cores = 0;
 	QDateTime granted;
 	bool forced = false;  // granted past its wait, over the free cores
+	// A reservation, not a run: its cores are kept from every other lease
+	// (`leased`, `freeCores`) but its own use is 0, so whatever burns inside
+	// it is FOREIGN load (`burningLeased`, Registry::accountLease). For a
+	// measurement window: a job-less ordinary lease is assumed to burn all it
+	// holds, and a process started inside the window then hides in it.
+	bool reserve = false;
 };
 
 // One request waiting in the queue.
@@ -42,6 +54,7 @@ struct CoreRequest {
 	int min = 1;
 	QDateTime asked;
 	qint64 waitMs = 0;  // after this the request is granted `min`, forced
+	bool reserve = false;  // CoreLease::reserve
 };
 
 // What `settle` decided for one request: Registry sends it to its client.
@@ -51,6 +64,7 @@ struct CoreGrant {
 	bool forced = false;
 	qint64 waitedMs = 0;
 	int freeBefore = 0;  // the free figure the decision was made on
+	bool reserve = false;
 };
 
 class CoreBroker {
@@ -94,11 +108,11 @@ public:
 	// gave a waiter behind a 16-core run ~3 cores at the next tick, for good.
 	void addSample(double idleFraction, double ownCores);
 	// `addSample` for a meter that cannot see the leases' use: each running
-	// lease is assumed to burn all it holds. That makes the foreign figure a
-	// LOWER bound (a leaseholder in a single-threaded phase hides foreign load
-	// in its unused cores), which is what a lease without a job (Registry,
-	// `job` on the wire) gets.
-	void addIdleSample(double idleFraction) { addSample(idleFraction, leased()); }
+	// lease is assumed to burn all it holds, a reserve none. That makes the
+	// foreign figure a LOWER bound (a leaseholder in a single-threaded phase
+	// hides foreign load in its unused cores), which is what a lease without
+	// a job (Registry, `job` on the wire) gets.
+	void addIdleSample(double idleFraction) { addSample(idleFraction, burningLeased()); }
 	// No sample yet = no grant yet: right after the counter starts there is
 	// nothing to subtract foreign load FROM, and granting all cores to the
 	// first comer on that ignorance is the very blindness this replaces.
@@ -110,6 +124,8 @@ public:
 	// lease's use BEYOND its size). 0 when unmeasured.
 	double foreignCores() const;
 	int leased() const;
+	// `leased` less the reserves: the cores a job-less meter assumes busy.
+	int burningLeased() const;
 	// floor(min(machine - foreign, total) - leased), never below 0: without a
 	// budget, floor(machine - leased - foreign). A lease is reserved
 	// WHOLE, whatever it burns right now: a leaseholder between phases will
@@ -127,6 +143,16 @@ public:
 	void release(quint64 id);
 	// Grant what can be granted now, in order (see the .cpp for the rules).
 	QVector<CoreGrant> settle(const QDateTime& now);
+	// A try request (validated as for `request`), decided now and never
+	// queued: granted min(want, total, free) when the queue is empty, the
+	// meter has a sample and its `min` (clamped to `total`) fits; otherwise
+	// nothing, and the caller answers "no". Never forced: forcing is what a
+	// waiter's expired patience earns, and a try asked for no wait at all.
+	// Empty queue, not "would be served next": a try must not take cores the
+	// waiting head is owed — settle has already decided it cannot be served,
+	// so it is waiting for MORE free cores than there are, and a try that
+	// took some would push its fit further out (the no-backfill rule).
+	std::optional<CoreGrant> tryGrant(const CoreRequest& request, const QDateTime& now);
 
 	const QVector<CoreLease>& leases() const { return m_leases; }
 	const QVector<CoreRequest>& queue() const { return m_queue; }

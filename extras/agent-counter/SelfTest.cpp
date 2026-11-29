@@ -314,6 +314,39 @@ void brokerRules() {
 		      "a min above a budget set while it waited is clamped to the budget, not forced");
 	}
 	{
+		// Try: at once or never.
+		CoreBroker broker(8);
+		check(!broker.tryGrant(coreRequest(1, 2, 1, t0), t0) && broker.leases().isEmpty(),
+		      "an unmeasured broker refuses a try rather than granting on ignorance");
+		broker.addIdleSample(1.0);
+		const std::optional<CoreGrant> fits = broker.tryGrant(coreRequest(2, 6, 2, t0), t0);
+		check(fits && fits->cores == 6 && !fits->forced && broker.leased() == 6 && broker.queue().isEmpty(),
+		      "a try that fits is granted its want, unforced, and never queued");
+		check(!broker.tryGrant(coreRequest(3, 4, 3, t0, 0), t0) && broker.leased() == 6
+		          && broker.queue().isEmpty(),
+		      "a try whose min does not fit is refused, not forced, even with no patience");
+		broker.request(coreRequest(4, 4, 4, t0));
+		broker.settle(t0);
+		check(!broker.tryGrant(coreRequest(5, 1, 1, t0), t0) && broker.leased() == 6,
+		      "a try does not take a free core from behind a waiting head");
+	}
+	{
+		// Reserve: capacity taken, no use assumed.
+		CoreBroker broker(16);
+		broker.addIdleSample(1.0);
+		CoreRequest window = coreRequest(1, 10, 1, t0);
+		window.reserve = true;
+		broker.request(window);
+		const QVector<CoreGrant> grants = broker.settle(t0);
+		check(grants.size() == 1 && grants[0].reserve && broker.leases()[0].reserve,
+		      "a reserve is granted as a reserve");
+		for (int i = 0; i < CoreBroker::kWindowSamples; ++i)
+			broker.addIdleSample(0.75);
+		check(broker.burningLeased() == 0 && std::abs(broker.foreignCores() - 4.0) < 1e-9
+		          && broker.freeCores() == 2,
+		      "a job-less meter counts a reserve as burning nothing, yet its cores are not free");
+	}
+	{
 		CpuMeter meter;
 		check(meter.sample() < 0.0, "the meter's first sample has no interval: no figure");
 		pumpFor(200);
@@ -511,7 +544,10 @@ void selfTestLeases(const QString& base) {
 	                              QByteArray(R"({"op":"lease"})"),
 	                              QByteArray(R"({"op":"lease","want":2,"wait_s":"soon"})"),
 	                              QByteArray(R"({"op":"lease","want":2,"job":5})"),
-	                              QByteArray(R"({"op":"lease","want":2,"job":""})")}) {
+	                              QByteArray(R"({"op":"lease","want":2,"job":""})"),
+	                              QByteArray(R"({"op":"lease","want":2,"reserve":"yes"})"),
+	                              QByteArray(R"({"op":"lease","want":2,"try":1})"),
+	                              QByteArray(R"({"op":"lease","want":2,"reserve":true,"job":"Local\\j"})")}) {
 		QByteArray lines;
 		auto client = connectClient(name);
 		say(client.get(), bad);
@@ -630,6 +666,76 @@ void selfTestLeases(const QString& base) {
 			registry.m_broker.addIdleSample(1.0);
 	}
 #endif
+
+	{
+		// A try-reserve: the measurement window's lease. 4 of 8 leased (the
+		// job-less `waiter`), the window idle.
+		QByteArray winLines, busyLines, headLines, queueLines;
+		auto window = connectClient(name);
+		say(window.get(), R"({"op":"lease","want":2,"try":true,"reserve":true,"label":"window"})");
+		answer = readLine(window.get(), winLines, "a try-reserve is answered");
+		check(answer.value(QStringLiteral("op")).toString() == QLatin1String("grant")
+		          && answer.value(QStringLiteral("cores")).toInt() == 2
+		          && answer.value(QStringLiteral("try")).toBool()
+		          && answer.value(QStringLiteral("reserve")).toBool()
+		          && !answer.value(QStringLiteral("forced")).toBool(true)
+		          && registry.cores().leased == 6,
+		      "a try that fits is granted at once, and the grant echoes try and reserve");
+		registry.m_departedSeconds = 0.0;
+		for (int i = 0; i < CoreBroker::kWindowSamples; ++i)
+			registry.meterStep(0.0, 1.0);
+		check(std::abs(registry.m_broker.foreignCores() - 4.0) < 1e-9
+		          && registry.m_broker.freeCores() == 0,
+		      "a reserve's cores are not its own use: what burns inside it reads as foreign");
+		for (int i = 0; i < CoreBroker::kWindowSamples; ++i)
+			registry.m_broker.addIdleSample(1.0);
+
+		auto probe = connectClient(name);
+		say(probe.get(), R"({"op":"status"})");
+		const QJsonArray leases = readReply(probe.get(), "status lists the reserve")
+		                              .value(QStringLiteral("cores")).toObject()
+		                              .value(QStringLiteral("leases")).toArray();
+		bool listed = false;
+		for (const QJsonValue& lease : leases) {
+			const QJsonObject entry = lease.toObject();
+			if (entry.value(QStringLiteral("label")).toString() == QLatin1String("window"))
+				listed = entry.value(QStringLiteral("reserve")).toBool()
+				         && !entry.contains(QStringLiteral("used"));
+		}
+		check(listed, "status marks the reserve, with no measured use");
+
+		auto busy = connectClient(name);
+		say(busy.get(), R"({"op":"lease","want":4,"min":3,"try":true,"wait_s":60})");
+		answer = readLine(busy.get(), busyLines, "a try that does not fit is answered");
+		pumpFor(100);
+		check(answer.value(QStringLiteral("cores")).toInt(-1) == 0
+		          && answer.value(QStringLiteral("why")).toString() == QLatin1String("busy")
+		          && registry.m_broker.queue().isEmpty() && registry.cores().leased == 6,
+		      "a try whose min does not fit gets no cores at once: neither queued nor forced");
+
+		auto head = connectClient(name);
+		say(head.get(), R"({"op":"lease","want":8,"min":8,"reserve":true,"wait_s":60})");
+		answer = readLine(head.get(), headLines, "a reserve that must wait is answered");
+		check(answer.value(QStringLiteral("op")).toString() == QLatin1String("queued")
+		          && answer.value(QStringLiteral("reserve")).toBool(),
+		      "a queued reserve is told so, with the echo");
+		auto behind = connectClient(name);
+		say(behind.get(), R"({"op":"lease","want":1,"try":true})");
+		answer = readLine(behind.get(), queueLines, "a try behind a waiting head is answered");
+		check(answer.value(QStringLiteral("cores")).toInt(-1) == 0
+		          && answer.value(QStringLiteral("why")).toString() == QLatin1String("queue")
+		          && answer.value(QStringLiteral("ahead")).toInt() == 1
+		          && registry.m_broker.queue().size() == 1 && registry.cores().leased == 6,
+		      "a try never overtakes a waiting head, though a core is free");
+		// A refused try holds nothing: like any connection that holds and
+		// says nothing, it is reaped (the 300 ms hello timeout here).
+		check(waitFor([&] { return busy->state() != QLocalSocket::ConnectedState; }),
+		      "a refused try's connection holds nothing and is reaped");
+		head->abort();
+		behind->abort();
+		window->abort();
+		check(waitFor([&] { return registry.cores().leased == 4; }), "the try leases return");
+	}
 
 	second->disconnectFromServer();
 	agent->abort();

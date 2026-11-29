@@ -50,6 +50,14 @@ int CoreBroker::leased() const {
 	return sum;
 }
 
+int CoreBroker::burningLeased() const {
+	int sum = 0;
+	for (const CoreLease& lease : m_leases)
+		if (!lease.reserve)
+			sum += lease.cores;
+	return sum;
+}
+
 int CoreBroker::freeCores() const {
 	if (!measured())
 		return 0;
@@ -76,8 +84,9 @@ void CoreBroker::release(quint64 id) {
 QVector<CoreGrant> CoreBroker::settle(const QDateTime& now) {
 	QVector<CoreGrant> grants;
 	auto grant = [&](const CoreRequest& request, int cores, bool forced, int freeBefore) {
-		m_leases.append({request.id, request.label, cores, now, forced});
-		grants.append({request.id, cores, forced, request.asked.msecsTo(now), freeBefore});
+		m_leases.append({request.id, request.label, cores, now, forced, request.reserve});
+		grants.append({request.id, cores, forced, request.asked.msecsTo(now), freeBefore,
+		               request.reserve});
 	};
 
 	// Strictly first come, first served, and ONLY the head is ever decided;
@@ -126,6 +135,17 @@ QVector<CoreGrant> CoreBroker::settle(const QDateTime& now) {
 		}
 	}
 	return grants;
+}
+
+std::optional<CoreGrant> CoreBroker::tryGrant(const CoreRequest& request, const QDateTime& now) {
+	if (!m_queue.isEmpty() || !measured())
+		return std::nullopt;
+	const int free = freeCores();
+	if (free < std::min(request.min, total()))
+		return std::nullopt;
+	const int cores = std::min({request.want, total(), free});
+	m_leases.append({request.id, request.label, cores, now, false, request.reserve});
+	return CoreGrant{request.id, cores, false, 0, free, request.reserve};
 }
 
 int logicalCoreCount() {
