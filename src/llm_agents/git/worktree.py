@@ -44,6 +44,7 @@ import filecmp
 import functools
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -758,6 +759,32 @@ def check_initialization_path(path: Path, sub: str) -> Path:
     return folder
 
 
+def shell_quotings(values: list[str]) -> list[tuple[str, list[str]]]:
+    """(shell label, the values quoted) for advice a human pastes into a shell.
+
+    Off Windows one POSIX form, label ''. On Windows the human may paste into
+    PowerShell or Git Bash, and their single quotes disagree (PowerShell
+    doubles `'`, sh ends the string there), so one double-quoted form is
+    printed when it reads the same in both: no `$`, backtick, `"` or a
+    PowerShell typographic double quote, no `!` (bash history expansion),
+    and no backslash that sh would read as an escape (before another
+    backslash, or the closing quote). Otherwise one form per shell, labelled."""
+    import shlex
+    if os.name != "nt":
+        return [("", [shlex.quote(value) for value in values])]
+
+    def both(value: str) -> bool:
+        return (not any(char in value for char in '$`"!“”„')
+                and "\\\\" not in value and not value.endswith("\\"))
+
+    if all(both(value) for value in values):
+        return [("", [f'"{value}"' for value in values])]
+    # PowerShell reads the typographic single quotes as `'` too.
+    return [(" (PowerShell)", ["'" + re.sub("(['‘’‚‛])", r"\1\1", value) + "'"
+                               for value in values]),
+            (" (Git Bash)", [shlex.quote(value) for value in values])]
+
+
 def require_clean_checkout(path: Path, sub: str, pinned: Optional[Pinned] = None,
                            *, local_changes_are_info: bool = False) -> None:
     status = git(["status", "--porcelain", "-z", SKIP_SUBMODULES], cwd=path / sub,
@@ -779,18 +806,14 @@ def require_clean_checkout(path: Path, sub: str, pinned: Optional[Pinned] = None
         if "R" in xy or "C" in xy:
             next(entries, None)  # Porcelain -z includes a separate rename/copy source.
     if staged or unstaged:
-        import shlex
-
-        def quote(value: str) -> str:
-            return "'" + value.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(value)
-
         commands = []
         for label, names, flags in (("unstaged deletions", unstaged, ""),
                                     ("staged deletions", staged, " --staged --worktree")):
             if names:
                 # Literal pathspecs prevent a deleted filename from selecting other files.
-                targets = " ".join(quote(":(literal)" + name) for name in names)
-                commands.append(f"{label}: git -C {quote(str(path / sub))} restore{flags} -- {targets}")
+                values = [str(path / sub), *(":(literal)" + name for name in names)]
+                commands += [f"{label}{shell}: git -C {quoted[0]} restore{flags} -- {' '.join(quoted[1:])}"
+                             for shell, quoted in shell_quotings(values)]
         raise Fail(f"{sub}: has missing tracked files; left as is. Inspect {path / sub}; "
                    f"to restore only those files yourself: {'; '.join(commands)}")
     message = f"{sub}: has local changes; left as is"
@@ -1615,10 +1638,14 @@ def reset_to_main_branch(slot: Slot, install: bool, *, strict: bool = True) -> N
     # Bound (`slot_top`); no recursion into submodules whatever a
     # configuration says (`update_submodules`).
     if strict:
+        # Refuse BEFORE the reset what `update_submodules` would refuse after
+        # it, or a half-done equalize comes back. After the reset the wanted
+        # commit is the main branch's gitlink, not the slot's, and a dirty
+        # clone is refused either way: at that commit by
+        # `require_clean_checkout`, elsewhere by `gitlink_drift_hold`.
         subs = [sub for sub in initialized_submodules(slot.path) if automatic_checkout(slot.path, sub)]
         for sub, pinned in bound_submodules(slot, subs, strict=True).items():
-            head = bound_git(pinned, ["rev-parse", "HEAD"], check=False).stdout.strip()
-            if head == gitlink("HEAD", sub, slot=slot.path):
+            if gitlink(HOST.main_branch, sub, slot=slot.path):
                 require_clean_checkout(slot.path, sub, pinned)
     top_git(slot.path, ["reset", "--hard", "--no-recurse-submodules", HOST.main_branch])
     update_submodules(slot, initialized_submodules(slot.path), strict=strict)

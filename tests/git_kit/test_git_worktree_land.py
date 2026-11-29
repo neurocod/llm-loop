@@ -275,6 +275,69 @@ def test_equalize_checks_dirty_matching_submodule_before_reset(repos, monkeypatc
     assert calls == ["share", "install"]
 
 
+@pytest.mark.parametrize("at", ["main_gitlink", "slot_gitlink"])
+def test_reset_checks_dirty_submodule_against_main_gitlink_before_reset(repos, at):
+    """The slot is behind a main branch that bumped `sub`; its dirty clone
+    stands on the main branch's new gitlink (moved by hand) or on the slot's
+    own. Either way `update_submodules` would refuse it after the reset, so
+    the refusal has to come before it: no half-done equalize."""
+    main, slot, base = repos
+    landed = bump_in_main(main)
+    before = run(slot, "rev-parse", "HEAD")
+    if at == "main_gitlink":
+        run(slot / "sub", "fetch", "-q", str(main / "sub"), landed)
+        run(slot / "sub", "checkout", "-q", "--detach", landed)
+    head = run(slot / "sub", "rev-parse", "HEAD")
+    (slot / "sub" / "a.txt").write_text("keep local", encoding="utf-8")
+    with pytest.raises(worktree.Fail, match="has local changes; left as is"):
+        worktree.reset_to_main_branch(worktree.find_slot("wt2"), install=False)
+    assert run(slot, "rev-parse", "HEAD") == before
+    assert run(slot / "sub", "rev-parse", "HEAD") == head
+    assert (slot / "sub" / "a.txt").read_text(encoding="utf-8") == "keep local"
+
+
+def posix_shell():
+    """sh off Windows; Git for Windows' bash on it (never System32's WSL
+    launcher), or None when that install has none."""
+    if os.name != "nt":
+        return "/bin/sh"
+    bash = Path(run(Path.cwd(), "--exec-path")).parents[2] / "bin" / "bash.exe"
+    return str(bash) if bash.is_file() else None
+
+
+@pytest.mark.parametrize("name", ["it's gone.txt", "cost $HOME.txt"])
+def test_restore_advice_reads_the_same_in_both_shells(repos, name):
+    """Pasted into PowerShell or Git Bash, the advice restores the file whose
+    name a PowerShell-only quoting (`''`) or a shared double quote (`$`)
+    would corrupt in the other shell."""
+    import shutil
+    main, _, _ = repos
+    repo = main / "sub"
+    commit_file(repo, name, "original")
+    run(main, "add", "sub")
+    run(main, "commit", "-qm", "record file")
+    shells = {"PowerShell": shutil.which("powershell") or shutil.which("pwsh"), "sh": posix_shell()}
+    for shell, executable in shells.items():
+        if executable is None or (shell == "PowerShell" and os.name != "nt"):
+            continue
+        (repo / name).unlink()
+        with pytest.raises(worktree.Fail, match="has missing tracked files") as refused:
+            worktree.require_clean_checkout(main, "sub")
+        advice = str(refused.value).split("to restore only those files yourself: ", 1)[1]
+        suggestions = dict(item.split(": ", 1) for item in advice.split("; "))
+        line = suggestions.get(f"unstaged deletions ({'PowerShell' if shell == 'PowerShell' else 'Git Bash'})",
+                               suggestions.get("unstaged deletions"))
+        argv = ([executable, "-NoProfile", "-Command", line] if shell == "PowerShell"
+                else [executable, "-c", line])
+        ran = subprocess.run(argv, cwd=main, capture_output=True, text=True)
+        assert (repo / name).is_file(), f"{shell}: {line}\n{ran.stdout}{ran.stderr}"
+        assert (repo / name).read_text(encoding="utf-8") == "original", shell
+        if os.name == "nt":
+            # One form when it reads the same in both shells, else one per shell.
+            assert list(suggestions) == (["unstaged deletions"] if "$" not in name else
+                                         ["unstaged deletions (PowerShell)", "unstaged deletions (Git Bash)"])
+
+
 def test_a_fast_forward_gitlink_bump_moves_the_main_submodule(repos, capsys):
     main, slot, base = repos
     new = bump_in_slot(slot)
