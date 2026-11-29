@@ -347,15 +347,6 @@ class Finding:
     hang: bool = False
 
 
-def at_command_start(command: str, index: int) -> bool:
-    """Is `index` where a command starts -- the start, or after `{ ( ; | =`
-    or a newline, blanks skipped? PowerShell's call operator stands there."""
-    j = index - 1
-    while j >= 0 and command[j] in " \t":
-        j -= 1
-    return j < 0 or command[j] in "{(;|=\n"
-
-
 def scan_shell_syntax(command: str, shell: str, windows: bool,
                       sleep_fix: str = SLEEP_FIX) -> list[Finding]:
     """Walk the command outside quotes, reporting separators and heredocs.
@@ -406,12 +397,13 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
     powershell = shell == "powershell"
     # PowerShell only: the open groups, innermost last -- "(" a paren, "$("
     # a subexpression opened INSIDE a double-quoted string (its `)` reopens
-    # that string), "{" a script block, "@{" a hash literal. A string's
-    # `$( ... )` is executable text with a quote state of its own, so
-    # `"$(Start-Sleep 1)"` waits and `"$(Write-Output '"')"` does not close
-    # the outer string on its inner `"`. A hash literal's `;`, newline and
-    # keys are not command positions: `@{ cd = 'x'; n = 1 }` changes nothing,
-    # while a script block inside it (`@{ e = { cd x } }`) is code again.
+    # that string), "{" a brace group. A string's `$( ... )` is executable
+    # text with a quote state of its own, so `"$(Start-Sleep 1)"` waits and
+    # `"$(Write-Output '"')"` does not close the outer string on its inner `"`.
+    # A hash literal `@{ ... }` is scanned as ordinary command text on purpose:
+    # its newlines do separate commands and a value after `=` is executable
+    # (`@{ a =\n Start-Sleep 1 }` waits), so exempting its `;`/newline/keys
+    # opened bypasses for a rare false refusal (reverted 2026-11-29).
     nest: list[str] = []
     while i < n:
         c = command[i]
@@ -420,6 +412,9 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
                 i += 2
                 continue
             if powershell and quote == '"' and command.startswith("$(", i):
+                # Known limits: a `)` in a `<# ... #>` comment ends it early
+                # (`"$(<# ) #> Start-Sleep 1)"` passes); text glued after the
+                # closing `)` can read as a command word (`"$(Get-Date)"x`).
                 nest.append("$(")
                 quote = None
                 plain.append("(")  # the subexpression starts a command
@@ -453,15 +448,12 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
         if c == "{":
             braces += 1
             if powershell:
-                hash_literal = i > 0 and command[i - 1] == "@"
-                nest.append("@{" if hash_literal else "{")
-                if hash_literal:
-                    plain[-1] = " "  # a key after it is not a command word
+                nest.append("{")
             i += 1
             continue
         if c == "}":
             braces = max(0, braces - 1)
-            if powershell and nest and nest[-1] in ("{", "@{"):
+            if powershell and nest and nest[-1] == "{":
                 nest.pop()
             i += 1
             continue
@@ -473,11 +465,6 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
             if nest and nest[-1] in ("(", "$("):
                 if nest.pop() == "$(":
                     quote = '"'  # back inside the string the `$(` was in
-            i += 1
-            continue
-        in_hash_literal = powershell and bool(nest) and nest[-1] == "@{"
-        if in_hash_literal and c in ";\n":
-            plain[-1] = " "  # separates entries, not commands
             i += 1
             continue
         if c == "#" and (i == 0 or command[i - 1] in " \t\n"):
@@ -519,12 +506,13 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
             continue
         if c == "&":
             # `2>&1`, `&>file`, `|&` are redirections, not backgrounding.
-            # In PowerShell an `&` where a command starts is the call
-            # operator (`{ & 'Get-Date' }`, `$r = & $exe`); only one after a
-            # command (PowerShell 7's `cmd &`) detaches anything.
+            # A PowerShell call operator past offset 0 (`{ & 'Get-Date' }`)
+            # is refused too: exempting "an `&` where a command starts" let
+            # `x= &` and `` `; & `` detach, and a quoted command name is
+            # blanked out of `plain`, hiding `& 'Start-Sleep' 1` (reverted
+            # 2026-11-29).
             prev = command[i - 1] if i else ""
-            if (prev not in "><|" and command[i + 1:i + 2] != ">"
-                    and not (powershell and at_command_start(command, i))):
+            if prev not in "><|" and command[i + 1:i + 2] != ">":
                 report("&", i, "backgrounding `&`",
                        "use the tool's run_in_background parameter instead of "
                        "detaching with `&`.")
@@ -787,14 +775,19 @@ SELF_TEST_CASES = [
     ("1 | ForEach-Object { \"$(Start-Sleep 1)\" }", "powershell", True),
     ("ForEach-Object { \"$(Write-Output '\"')\" }; cd x", "powershell", True),
     ("Write-Output \"$(Get-Date) done; cd x\"", "powershell", False),
-    # ... a hash literal's keys and `;` are not commands, its script blocks are
-    ("Write-Output @{ cd = 'x'; name = 'y' }", "powershell", False),
+    # ... a hash literal is command text: its newlines separate, a value runs
     ("Write-Output @{ e = { cd x; ls } }", "powershell", True),
     ("1 | ForEach-Object { cd x; ls }", "powershell", True),
-    # ... and `&` where a command starts is the call operator, not `cmd &`.
-    ("1 | ForEach-Object { & 'Get-Date' }", "powershell", False),
-    ("$d = & 'Get-Date'; Get-Item a | & 'Out-Host'", "powershell", False),
+    ("Write-Output @{ a =\n  Start-Sleep 1\n}", "powershell", True),
+    ("Write-Output @{ a =\n  Set-Location C:/\n}; Get-Location", "powershell",
+     True),
+    # ... and an `&` past offset 0 is refused, call operator or not.
     ("Start-Job { x } &", "powershell", True),
+    ("Write-Output x= &", "powershell", True),
+    ("Write-Output `; &", "powershell", True),
+    ("1 | ForEach-Object { & 'Start-Sleep' 1 }", "powershell", True),
+    ("1 | ForEach-Object { & 'Set-Location' C:/; Get-Location }",
+     "powershell", True),
     ("git add -A && git commit -m x  # allowAskUser", "bash", False),
     ("Get-ChildItem C:\\data\\run1", "powershell", False),
     ("Get-Item a; Get-Item b", "powershell", False),

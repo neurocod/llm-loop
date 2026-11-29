@@ -376,15 +376,6 @@ struct Finding {
 	bool hang = false;
 };
 
-// Is `index` where a command starts -- the start, or after `{ ( ; | =` or a
-// newline, blanks skipped? PowerShell's call operator stands there.
-bool atCommandStart(std::string_view command, size_t index) {
-	size_t j = index;
-	while (j > 0 && (command[j - 1] == ' ' || command[j - 1] == '\t'))
-		--j;
-	return j == 0 || std::string_view("{(;|=\n").find(command[j - 1]) != std::string_view::npos;
-}
-
 // Walk the command outside quotes, reporting separators and heredocs. Quote
 // tracking is what makes this usable: `python -c 'a; b'` keeps its semicolon
 // inside a string and is not a chain, while `a; b` is. The escape character
@@ -425,12 +416,13 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 	const bool powershell = shell == "powershell";
 	// PowerShell only: the open groups, innermost last -- '(' a paren, '$' a
 	// subexpression opened INSIDE a double-quoted string (its `)` reopens that
-	// string), '{' a script block, '@' a hash literal. A string's `$( ... )` is
-	// executable text with a quote state of its own, so `"$(Start-Sleep 1)"`
-	// waits and `"$(Write-Output '"')"` does not close the outer string on its
-	// inner `"`. A hash literal's `;`, newline and keys are not command
-	// positions: `@{ cd = 'x'; n = 1 }` changes nothing, while a script block
-	// inside it (`@{ e = { cd x } }`) is code again.
+	// string), '{' a brace group. A string's `$( ... )` is executable text with
+	// a quote state of its own, so `"$(Start-Sleep 1)"` waits and
+	// `"$(Write-Output '"')"` does not close the outer string on its inner `"`.
+	// A hash literal `@{ ... }` is scanned as ordinary command text on purpose:
+	// its newlines do separate commands and a value after `=` is executable
+	// (`@{ a =\n Start-Sleep 1 }` waits), so exempting its `;`/newline/keys
+	// opened bypasses for a rare false refusal (reverted 2026-11-29).
 	std::vector<char> nest;
 	while (i < n) {
 		const char c = command[i];
@@ -440,6 +432,9 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 				continue;
 			}
 			if (powershell && quote == '"' && c == '$' && i + 1 < n && command[i + 1] == '(') {
+				// Known limits: a `)` in a `<# ... #>` comment ends it early
+				// (`"$(<# ) #> Start-Sleep 1)"` passes); text glued after the
+				// closing `)` can read as a command word (`"$(Get-Date)"x`).
 				nest.push_back('$');
 				quote = '\0';
 				plain.push_back('(');  // the subexpression starts a command
@@ -477,18 +472,14 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 		}
 		if (c == '{') {
 			braces += 1;
-			if (powershell) {
-				const bool hashLiteral = i > 0 && command[i - 1] == '@';
-				nest.push_back(hashLiteral ? '@' : '{');
-				if (hashLiteral)
-					plain.back() = ' ';  // a key after it is not a command word
-			}
+			if (powershell)
+				nest.push_back('{');
 			i += 1;
 			continue;
 		}
 		if (c == '}') {
 			braces = std::max(0, braces - 1);
-			if (powershell && !nest.empty() && (nest.back() == '{' || nest.back() == '@'))
+			if (powershell && !nest.empty() && nest.back() == '{')
 				nest.pop_back();
 			i += 1;
 			continue;
@@ -504,12 +495,6 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 					quote = '"';  // back inside the string the `$(` was in
 				nest.pop_back();
 			}
-			i += 1;
-			continue;
-		}
-		const bool inHashLiteral = powershell && !nest.empty() && nest.back() == '@';
-		if (inHashLiteral && (c == ';' || c == '\n')) {
-			plain.back() = ' ';  // separates entries, not commands
 			i += 1;
 			continue;
 		}
@@ -569,13 +554,14 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 			// turned `& "C:\Program Files\App\app.exe"` into a refusal that told
 			// the agent to use run_in_background.
 			//
-			// In PowerShell an `&` where a command starts is the call operator
-			// anywhere, not only at offset 0 (`{ & 'Get-Date' }`, `$r = & $exe`);
-			// only one after a command (PowerShell 7's `cmd &`) detaches.
+			// A PowerShell call operator past offset 0 (`{ & 'Get-Date' }`) is
+			// refused too: exempting "an `&` where a command starts" let `x= &`
+			// and `` `; & `` detach, and a quoted command name is blanked out of
+			// `plain`, hiding `& 'Start-Sleep' 1` (reverted 2026-11-29).
 			const char previous = i ? command[i - 1] : '\0';
 			const bool redirect = i == 0 || previous == '>' || previous == '<'
 				|| previous == '|' || (i + 1 < n && command[i + 1] == '>');
-			if (!redirect && !(powershell && atCommandStart(command, i)))
+			if (!redirect)
 				report("&", i, "backgrounding `&`", std::string(kBackgroundFix));
 			i += 1;
 			continue;
@@ -1317,14 +1303,17 @@ std::vector<SelfTestCase> selfTestCases() {
 		{"1 | ForEach-Object { \"$(Start-Sleep 1)\" }", "powershell", true},
 		{"ForEach-Object { \"$(Write-Output '\"')\" }; cd x", "powershell", true},
 		{"Write-Output \"$(Get-Date) done; cd x\"", "powershell", false},
-		// ... a hash literal's keys and `;` are not commands, its script blocks are
-		{"Write-Output @{ cd = 'x'; name = 'y' }", "powershell", false},
+		// ... a hash literal is command text: its newlines separate, a value runs
 		{"Write-Output @{ e = { cd x; ls } }", "powershell", true},
 		{"1 | ForEach-Object { cd x; ls }", "powershell", true},
-		// ... and `&` where a command starts is the call operator, not `cmd &`.
-		{"1 | ForEach-Object { & 'Get-Date' }", "powershell", false},
-		{"$d = & 'Get-Date'; Get-Item a | & 'Out-Host'", "powershell", false},
+		{"Write-Output @{ a =\n  Start-Sleep 1\n}", "powershell", true},
+		{"Write-Output @{ a =\n  Set-Location C:/\n}; Get-Location", "powershell", true},
+		// ... and an `&` past offset 0 is refused, call operator or not.
 		{"Start-Job { x } &", "powershell", true},
+		{"Write-Output x= &", "powershell", true},
+		{"Write-Output `; &", "powershell", true},
+		{"1 | ForEach-Object { & 'Start-Sleep' 1 }", "powershell", true},
+		{"1 | ForEach-Object { & 'Set-Location' C:/; Get-Location }", "powershell", true},
 		{"git add -A && git commit -m x  # allowAskUser", "bash", false},
 		{"Get-ChildItem C:\\data\\run1", "powershell", false},
 		{"Get-Item a; Get-Item b", "powershell", false},
