@@ -376,6 +376,15 @@ struct Finding {
 	bool hang = false;
 };
 
+// Is `index` where a command starts -- the start, or after `{ ( ; | =` or a
+// newline, blanks skipped? PowerShell's call operator stands there.
+bool atCommandStart(std::string_view command, size_t index) {
+	size_t j = index;
+	while (j > 0 && (command[j - 1] == ' ' || command[j - 1] == '\t'))
+		--j;
+	return j == 0 || std::string_view("{(;|=\n").find(command[j - 1]) != std::string_view::npos;
+}
+
 // Walk the command outside quotes, reporting separators and heredocs. Quote
 // tracking is what makes this usable: `python -c 'a; b'` keeps its semicolon
 // inside a string and is not a chain, while `a; b` is. The escape character
@@ -413,10 +422,27 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 	int braces = 0;              // depth of `{ ... }` groups seen OUTSIDE quotes
 	std::string plain;           // the command with quoted runs blanked out
 	plain.reserve(n);
+	const bool powershell = shell == "powershell";
+	// PowerShell only: the open groups, innermost last -- '(' a paren, '$' a
+	// subexpression opened INSIDE a double-quoted string (its `)` reopens that
+	// string), '{' a script block, '@' a hash literal. A string's `$( ... )` is
+	// executable text with a quote state of its own, so `"$(Start-Sleep 1)"`
+	// waits and `"$(Write-Output '"')"` does not close the outer string on its
+	// inner `"`. A hash literal's `;`, newline and keys are not command
+	// positions: `@{ cd = 'x'; n = 1 }` changes nothing, while a script block
+	// inside it (`@{ e = { cd x } }`) is code again.
+	std::vector<char> nest;
 	while (i < n) {
 		const char c = command[i];
 		if (quote != '\0') {
 			if (c == escape && quote == '"' && i + 1 < n) {
+				i += 2;
+				continue;
+			}
+			if (powershell && quote == '"' && c == '$' && i + 1 < n && command[i + 1] == '(') {
+				nest.push_back('$');
+				quote = '\0';
+				plain.push_back('(');  // the subexpression starts a command
 				i += 2;
 				continue;
 			}
@@ -451,11 +477,39 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 		}
 		if (c == '{') {
 			braces += 1;
+			if (powershell) {
+				const bool hashLiteral = i > 0 && command[i - 1] == '@';
+				nest.push_back(hashLiteral ? '@' : '{');
+				if (hashLiteral)
+					plain.back() = ' ';  // a key after it is not a command word
+			}
 			i += 1;
 			continue;
 		}
 		if (c == '}') {
 			braces = std::max(0, braces - 1);
+			if (powershell && !nest.empty() && (nest.back() == '{' || nest.back() == '@'))
+				nest.pop_back();
+			i += 1;
+			continue;
+		}
+		if (powershell && c == '(') {
+			nest.push_back('(');
+			i += 1;
+			continue;
+		}
+		if (powershell && c == ')') {
+			if (!nest.empty() && (nest.back() == '(' || nest.back() == '$')) {
+				if (nest.back() == '$')
+					quote = '"';  // back inside the string the `$(` was in
+				nest.pop_back();
+			}
+			i += 1;
+			continue;
+		}
+		const bool inHashLiteral = powershell && !nest.empty() && nest.back() == '@';
+		if (inHashLiteral && (c == ';' || c == '\n')) {
+			plain.back() = ' ';  // separates entries, not commands
 			i += 1;
 			continue;
 		}
@@ -514,10 +568,14 @@ std::vector<Finding> scanShellSyntax(const std::string& command, std::string_vie
 			// description recommends for an exe path with spaces. Dropping this
 			// turned `& "C:\Program Files\App\app.exe"` into a refusal that told
 			// the agent to use run_in_background.
+			//
+			// In PowerShell an `&` where a command starts is the call operator
+			// anywhere, not only at offset 0 (`{ & 'Get-Date' }`, `$r = & $exe`);
+			// only one after a command (PowerShell 7's `cmd &`) detaches.
 			const char previous = i ? command[i - 1] : '\0';
 			const bool redirect = i == 0 || previous == '>' || previous == '<'
 				|| previous == '|' || (i + 1 < n && command[i + 1] == '>');
-			if (!redirect)
+			if (!redirect && !(powershell && atCommandStart(command, i)))
 				report("&", i, "backgrounding `&`", std::string(kBackgroundFix));
 			i += 1;
 			continue;
@@ -1254,6 +1312,19 @@ std::vector<SelfTestCase> selfTestCases() {
 		{"Get-Process | Where-Object { $_.Name -match 'node' }", "powershell", false},
 		{"Get-Process | Select-Object Id, @{n='cmd';e={$_.Path}}", "powershell", false},
 		{"1..3 | ForEach-Object { \"{0:D2}\" -f $_ }", "powershell", false},
+		{"echo {a,'b'}", "bash", true, "Monitor"},
+		// A string's `$( ... )` is code with its own quotes ...
+		{"1 | ForEach-Object { \"$(Start-Sleep 1)\" }", "powershell", true},
+		{"ForEach-Object { \"$(Write-Output '\"')\" }; cd x", "powershell", true},
+		{"Write-Output \"$(Get-Date) done; cd x\"", "powershell", false},
+		// ... a hash literal's keys and `;` are not commands, its script blocks are
+		{"Write-Output @{ cd = 'x'; name = 'y' }", "powershell", false},
+		{"Write-Output @{ e = { cd x; ls } }", "powershell", true},
+		{"1 | ForEach-Object { cd x; ls }", "powershell", true},
+		// ... and `&` where a command starts is the call operator, not `cmd &`.
+		{"1 | ForEach-Object { & 'Get-Date' }", "powershell", false},
+		{"$d = & 'Get-Date'; Get-Item a | & 'Out-Host'", "powershell", false},
+		{"Start-Job { x } &", "powershell", true},
 		{"git add -A && git commit -m x  # allowAskUser", "bash", false},
 		{"Get-ChildItem C:\\data\\run1", "powershell", false},
 		{"Get-Item a; Get-Item b", "powershell", false},
