@@ -815,6 +815,23 @@ def test_land_initializes_a_new_host_dependency_in_both_checkouts(repos, tmp_pat
     assert run(main / "newsub", "rev-parse", "HEAD") == run(slot / "newsub", "rev-parse", "HEAD")
 
 
+def test_slot_initializes_a_submodule_that_is_shallow_in_the_main_checkout(repos, tmp_path, capsys):
+    """git refuses a shallow `--reference` ("reference repository ... is
+    shallow"), and a `shallow = true` submodule is shallow in every fresh main
+    checkout (measured 2026-11-29 on a new install): the slot clones it from
+    origin instead."""
+    main, slot, _ = repos
+    upstream = tmp_path / "upstream"
+    commit_file(upstream, "second.txt", "history to cut")
+    run(main, "submodule", "add", "-q", "--depth", "1", upstream.resolve().as_uri(), "thin")
+    run(main, "commit", "-qm", "add shallow dependency")
+    assert (main / ".git" / "modules" / "thin" / "shallow").exists()
+    run(slot, "rebase", "-q", "main")
+    assert command("equalize", "wt2", "--no-push", "--no-install") == 0
+    assert run(slot / "thin", "rev-parse", "HEAD") == run(main / "thin", "rev-parse", "HEAD")
+    assert "initializing submodule thin" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("operation", ["equalize", "land"])
 def test_pool_never_initializes_update_none_even_with_local_override(repos, tmp_path, monkeypatch,
                                                                    capsys, operation):

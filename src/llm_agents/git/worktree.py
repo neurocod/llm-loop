@@ -881,7 +881,12 @@ def initialize_submodule(path: Path, sub: str, source_slot: Optional[Slot] = Non
             raise Fail(f"{sub}: retained HEAD {head[:9]} is ahead of or diverged from the gitlink; kept")
     invoke = functools.partial(git, cwd=path) if path == main_dir() else functools.partial(top_git, path)
     args = ["submodule", "update", "--init", "--no-fetch"]
-    if path != main_dir() and (main_dir() / sub / ".git").exists():
+    # git refuses a shallow reference ("reference repository ... is shallow"),
+    # and a `shallow = true` submodule (libs/simdjson) is shallow in the main
+    # checkout of every fresh clone: such a slot clones from origin instead.
+    main_admin = git_admin(main_dir() / sub)
+    if (path != main_dir() and (main_dir() / sub / ".git").exists()
+            and not (main_admin is not None and (main_admin / "shallow").exists())):
         args += ["--reference", str(main_dir() / sub), "--dissociate"]
     args += ["--", sub]
     print(f"initializing submodule {sub}")
