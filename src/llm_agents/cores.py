@@ -2,7 +2,7 @@
 
     python -m llm_agents.cores run --want 8 --min 2 -- npm test
     python -m llm_agents.cores status
-    python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L]
+    python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L] [--reserve] [--try]
     python -m llm_agents.cores budget [N|off]
 
 A test suite, a compiler and a probe batch started side by side each take
@@ -218,17 +218,33 @@ def _machine_cores() -> int:
 
 
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
-              job: Optional[str] = None,
+              job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
               say: Callable[[str], None] = _say,
               clock: Callable[[], float] = time.monotonic,
               sleep: Callable[[float], None] = time.sleep) -> tuple[Optional[int], str]:
     """Ask for the lease and wait for its answer: (K, line) on a grant,
-    (None, reason) when there is no lease to be had. A "queued" notice is
-    said at once — the run is about to sit silent for up to `wait_s`.
-    `job`: the name of the job object the child will run in (`Job`)."""
-    request = {"op": "lease", "want": want, "min": minimum, "label": label, "wait_s": wait_s}
+    (None, reason) when there is no lease to be had, (0, line) when the
+    counter ANSWERED that it gives none: a `try_only` request it could not
+    serve at once, or a counter that predates the `reserve`/`try` asked for.
+    A "queued" notice is said at once — the run is about to sit silent for
+    up to `wait_s`. `job`: the name of the job object the child will run in
+    (`Job`).
+
+    `reserve`: the lease takes cores but is not counted as burning them
+    (`CoreLease::reserve`); `try_only`: granted now or not at all, never
+    queued or forced (`CoreBroker::tryGrant`), `wait_s` sent as 0. A counter
+    built before either IGNORES the field and would serve an ordinary lease
+    — queued, or forced at once — so each is checked for the counter's echo
+    in its first answer, and a missing echo is a (0, line) naming the fix."""
+    request = {"op": "lease", "want": want, "min": minimum, "label": label,
+               "wait_s": 0.0 if try_only else wait_s}
     if job is not None:
         request["job"] = job
+    if reserve:
+        request["reserve"] = True
+    if try_only:
+        request["try"] = True
+        wait_s = 0.0
     transport.send(request)
     deadline = clock() + wait_s + ANSWER_SLACK_S
     while True:
@@ -242,6 +258,17 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
             sleep(POLL_S)
             continue
         op = message.get("op")
+        if op in ("queued", "grant"):
+            missing = [flag for flag, asked in (("reserve", reserve), ("try", try_only))
+                       if asked and message.get(flag) is not True]
+            if missing:
+                return 0, (f"the running counter predates {'/'.join(missing)} leases, so {label} "
+                           f"takes no cores: rebuild AgentCounter and `AgentCounter --quit` the "
+                           f"old one")
+        if op == "grant" and try_only and message.get("cores") == 0:
+            return 0, (f"no cores now for {label} ({message.get('why')}: free "
+                       f"{message.get('free')} of {message.get('total')}, "
+                       f"{message.get('ahead')} waiting); a try is never queued")
         if op == "queued":
             say(f"waiting for {minimum} core(s) for {label} (free {message.get('free')} of "
                 f"{message.get('total')}, {message.get('ahead')} ahead), up to {wait_s:.0f} s")
@@ -262,8 +289,10 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
             return cores, (f"waited {message.get('waited_s', 0):.0f} s; {label} runs with its "
                            f"min {cores} anyway, over the {message.get('free')} free of "
                            f"{total}{unmeasured}")
+        reserved = "; a reserve: what runs inside it counts as foreign load" if reserve else ""
         return cores, (f"{cores} of {total} for {label} (asked {want}, min {minimum}; "
-                       f"free {message.get('free')}, foreign {message.get('foreign')}){unmeasured}")
+                       f"free {message.get('free')}, foreign {message.get('foreign')})"
+                       f"{unmeasured}{reserved}")
 
 
 def _inherited() -> Optional[int]:
@@ -273,7 +302,7 @@ def _inherited() -> Optional[int]:
 
 @contextmanager
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
-          job: Optional[str] = None,
+          job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
           say: Callable[[str], None] = _say,
           connect: Optional[Callable[[Callable[[str], None]], Optional[object]]] = None,
           transport_of: Callable[[object], object] = PipeTransport) -> Iterator[Optional[int]]:
@@ -289,6 +318,11 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     broker measures its load; without one the lease is assumed to burn all
     it holds. A Ctrl+C while waiting for the grant returns nothing and
     propagates: there is no lease, and nothing has started.
+
+    `reserve` / `try_only`: `negotiate`. A counter that answers "none" to
+    them yields None after its one line, WITHOUT the host's `no_broker`
+    rule: the broker is there and was asked, and a caller asking to try
+    has said that going without is its plan, not a fault.
 
     `connect(complain)` returns the counter's handle or None after one
     complaint (default: `agent_counter._open_or_start`, which starts the
@@ -331,14 +365,20 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     transport = None
     cores: Optional[int] = None
     why = ""
+    declined = False
     try:
         handle = (connect or agent_counter._open_or_start)(reasons.append)
         if handle is None:
             why = reasons[0] if reasons else "no counter"
         else:
             transport = transport_of(handle)
-            cores, line = negotiate(transport, want, minimum, label, wait_s, job=job, say=say)
-            if cores is not None:
+            cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
+                                    reserve=reserve, try_only=try_only, say=say)
+            if cores == 0:
+                say(line)
+                cores = None
+                declined = True
+            elif cores is not None:
                 say(line)
             else:
                 why = line
@@ -356,7 +396,8 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
             # already going on without them.
             transport.close()
             transport = None
-        unleased(why)
+        if not declined:
+            unleased(why)
     try:
         yield cores
     finally:
@@ -466,6 +507,7 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
 
 
 def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAULT_WAIT_S, *,
+         reserve: bool = False, try_only: bool = False,
          stdin=None, stdout=None, **lease_options) -> int:
     """Hold a lease until `stdin` reaches end of file, for a client that is not
     Python and cannot keep the broker's pipe itself (a node script): the lease
@@ -474,7 +516,11 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
     and it is held until the parent closes the other end of the pipe — which
     is the parent's exit, however it exits. No job object: the work is the
     parent's, not this process's, so the broker counts the lease as burning
-    all it holds.
+    all it holds — unless `reserve` (`--reserve`) makes it a reservation
+    counted as burning none, for a parent that only keeps cores free (a
+    measurement window: what runs inside it then shows as foreign load
+    instead of hiding in the lease). `try_only` (`--try`): answered at once,
+    `LLM_CORES=` when the broker cannot serve it now (`negotiate`).
 
     From the answer on, SIGINT is ignored: the lease's end is the parent's
     (stdin's EOF), not the console's — a Ctrl+C reaches this process too, and
@@ -490,7 +536,8 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
     stdout = sys.stdout if stdout is None else stdout
     previous = None
     try:
-        with lease(want, minimum, label, wait_s, **lease_options) as granted:
+        with lease(want, minimum, label, wait_s, reserve=reserve, try_only=try_only,
+                   **lease_options) as granted:
             print(f"{LEASE_ENV}={granted or ''}", file=stdout, flush=True)
             previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
@@ -639,6 +686,12 @@ def _parser() -> argparse.ArgumentParser:
     keep.add_argument("--label", default="hold", help="the name the badge's status shows")
     keep.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, dest="wait_s",
                       help=f"seconds to wait for --min before holding it anyway (default {DEFAULT_WAIT_S:.0f})")
+    keep.add_argument("--reserve", action="store_true",
+                      help="a reservation: the cores are kept from other leases, but what runs in "
+                           "them counts as foreign load, not as this lease's")
+    keep.add_argument("--try", action="store_true", dest="try_only",
+                      help="answer at once: the cores now, or none (LLM_CORES=) — never queued "
+                           "behind others, never forced; --wait is ignored")
     cap = sub.add_parser("budget", help="cap all leases together at N cores, or lift the cap (off); "
                                         "without an argument print it")
     # Parsed in `main`, not by `type=`: Python before 3.11 runs the type on
@@ -668,7 +721,8 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
         if args.action == "hold":
             if args.want < 1 or not 1 <= args.minimum <= args.want or args.wait_s < 0:
                 parser.error("hold: need --want >= 1, 1 <= --min <= --want, --wait >= 0")
-            return hold(args.want, args.minimum, args.label, args.wait_s)
+            return hold(args.want, args.minimum, args.label, args.wait_s,
+                        reserve=args.reserve, try_only=args.try_only)
         command = list(args.command)
         if command and command[0] == "--":
             command = command[1:]
