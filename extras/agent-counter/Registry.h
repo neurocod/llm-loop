@@ -183,7 +183,6 @@ private:
 	// The `try` half of `handleLease`: one answer, a grant or a grant of no
 	// cores naming why (the wire comment above handleLease in the .cpp).
 	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName);
-	// The `grant` line of one granted lease.
 	QJsonObject grantReply(const CoreGrant& grant, const LeaseUse& use) const;
 	void handleBudget(QLocalSocket* socket, const QJsonObject& obj);
 	// The broker's budget as the wire spells it: a number, or null for none.
