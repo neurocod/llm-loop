@@ -302,8 +302,10 @@ def _npx_tool_refusal(tool: str, rest: list[str], cwd: Path,
         script, why = _existing_file(rest[at], cwd, ctx, "script")
         if why:
             return why
-        return _checked_script_refusal(script, rest[at + 1:], cwd, ctx,
-                                       judge_argv=judge_argv)
+        # The same dispatch as `node`'s: a package entry is judged as its
+        # tool, any other package (Vite's server) refused.
+        return _node_script_refusal(script, rest, at, cwd, ctx,
+                                    judge_argv=judge_argv)
     elif tool != "tsc":
         return f"{tool} (only vitest run, tsc and tsx)"
     return _args_refusal(rest, cwd, ctx)
@@ -448,8 +450,10 @@ def _node_options(words: list[str], cwd: Path, ctx: CommandContext
             if why:
                 return at, f"node {flag}: {why}"
         else:
-            return at, (f"node option {words[at]} (code the judge cannot read: "
-                        f"put it in a script under your scratch and run that)")
+            return at, (f"node option {words[at]} (code the judge cannot see "
+                        f"into, so not what it touches — shared data, other "
+                        f"checkouts, ports; run it inside the sandbox if it "
+                        f"only reads, or ask the orchestrator in your report)")
         at += 1
     return at, ""
 

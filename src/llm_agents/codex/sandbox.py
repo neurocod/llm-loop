@@ -755,8 +755,17 @@ def escalation_judge(record: AgentRecord) -> Optional[Callable[[dict], Verdict]]
     workspace = workspace_of(record).resolve()
     # What the agent may write, the temp folders included: the judge's
     # "outside the roots" checks guard against the worker's own files.
-    roots = tuple(dict.fromkeys(root.resolve() for root in (
+    own_roots = tuple(dict.fromkeys(root.resolve() for root in (
         *writable_roots(record), *sandbox_temp_dirs(record))))
+    policy = host_policy()
+    # The host's extra directories (`command_roots`): an escalated command
+    # writes them, so they count for the commands' path arguments AND for
+    # every "not worker-writable" check of a trusted executable, hook or
+    # rules file below (the admin directory, git, the brokers' grants). The
+    # commit message file (`own_roots`) and the host's flags see the agent's
+    # own roots only.
+    roots = tuple(dict.fromkeys((*own_roots, *(
+        Path(extra).resolve() for extra in policy.commands.command_roots()))))
     scratch = scratch_root(record)
     # The approvals and the brokers' empty hooks folder live in the slot's
     # admin directory: outside a slot worker's writable roots (a scratch
@@ -765,7 +774,6 @@ def escalation_judge(record: AgentRecord) -> Optional[Callable[[dict], Verdict]]
                             else (None, "not a worker in a pool slot"))
     commit_store = (tempfile.TemporaryDirectory(prefix="commit-approvals-", dir=admin)
                     if admin is not None else None)
-    policy = host_policy()
     git, git_refusal = (trusted_git(roots) if commit_store else (None, admin_refusal))
     broker_store = (tempfile.TemporaryDirectory(prefix="brokers-", dir=admin)
                     if commit_store else None)
@@ -777,14 +785,6 @@ def escalation_judge(record: AgentRecord) -> Optional[Callable[[dict], Verdict]]
         git, git_refusal, no_hooks)
     commit_grant, commit_refusal = _commit_grant(
         roots, policy, git, git_refusal, no_hooks)
-    # The host's extra directories (`command_roots`) count for the commands'
-    # path arguments and for the checks that a program or broker is NOT
-    # worker-writable (an escalated command writes them); the broker grants
-    # above, the commit message file (`own_roots`) and the host's flags see
-    # the agent's own roots only.
-    own_roots = roots
-    roots = tuple(dict.fromkeys((*roots, *(
-        Path(extra).resolve() for extra in policy.commands.command_roots()))))
     reserved = tuple((Path(place).resolve(), reason)
                      for place, reason in policy.commands.reserved_paths())
     context = CommandContext(

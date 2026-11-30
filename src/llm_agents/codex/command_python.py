@@ -42,8 +42,9 @@ _PYTHON_SWITCHES = frozenset({"-B", "-u", "-I", "-E", "-s"})
 _PYTHON_X = frozenset({"utf8", "utf8=1"})
 
 
-_INLINE = ("inline code the judge cannot read: put it in a script under your "
-           "scratch and run that")
+_INLINE = ("inline code: the judge cannot see what it touches (shared data, "
+           "other checkouts, ports); run it inside the sandbox if it only "
+           "reads, or ask the orchestrator in your report")
 
 
 def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
@@ -52,8 +53,10 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
             table: str = "the host policy's python entrypoints",
             declined_modules: Mapping[str, str] = {}) -> str:
     """`declined_modules`: modules declined by NAME wherever they resolve
-    (`pip`, a stdlib server), each with its reason; `-m` of anything else
-    is judged as the file it runs (`_module_refusal`)."""
+    (`pip`, a stdlib server), each with its reason or a judge of its
+    arguments (args -> reason or ""); `-m` of anything else is judged as
+    the file it runs (`_module_refusal`). A directory with a `__main__.py`
+    is judged as that file, as Python runs it."""
     words = argv[1:]
     unlisted = ctx.policy.commands.grant_unlisted
     if argv[0] == "py" and words and re.fullmatch(r"-3(\.\d+)?(-(32|64))?",
@@ -101,7 +104,13 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
             return (broker_launch_refusal(ctx.program_word or argv[0], words[:at],
                                           ctx, broker)
                     or broker.judge(words[at + 1:], cwd, ctx))
-    script, why = _existing_file(words[at], cwd, ctx, "script")
+    raw = words[at]
+    if unlisted and not _arg_path_refusal(raw, cwd, ctx):
+        folder = resolve_path(raw, cwd)[1]
+        if folder.is_dir() and (folder / "__main__.py").is_file():
+            # `python tools/cores run …`: Python runs the folder's __main__.py.
+            raw = str(folder / "__main__.py")
+    script, why = _existing_file(raw, cwd, ctx, "script")
     if why:
         return why
     try:
@@ -151,7 +160,10 @@ def _module_refusal(module: str, rest: list[str], cwd: Path, ctx: CommandContext
         return f"python -m {module!r}: not a module name"
     for name, reason in declined_modules.items():
         if module == name or module.startswith(name + "."):
-            return f"python -m {module}: {reason}"
+            # A reason, or a judge of the module's arguments (`pydoc -p`).
+            why = reason(rest) if callable(reason) else reason
+            if why:
+                return f"python -m {module}: {why}"
     found = _module_file(module, cwd)
     if found is not None:
         try:

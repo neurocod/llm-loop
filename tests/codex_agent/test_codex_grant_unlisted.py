@@ -44,6 +44,8 @@ def unlisted(tmp_path):
     "node --no-maglev-escape-analysis scripts/plain.mjs",
     "node --redirect-warnings src/w.txt scripts/plain.mjs",
     "npx tsx --no-maglev-escape-analysis scripts/plain.mjs",
+    "npx tsx node_modules/vitest/vitest.mjs run",
+    "npx tsx node_modules/typescript/bin/tsc --noEmit",
 ])
 def test_unlisted_scripts_modules_and_switches_are_granted(
         tmp_path, monkeypatch, unlisted, command):
@@ -63,7 +65,8 @@ def test_unlisted_scripts_modules_and_switches_are_granted(
     ("python '-Bmbin.agents.start'", "starts agents"),
     ("python -m pip install x", "python -m pip: installs into the shared interpreter"),
     ("python bin/team_launch_all.py", "launches"),
-    ("python -c 'print(1)'", "put it in a script under your scratch"),
+    ("python -c 'print(1)'", "the judge cannot see what it touches"),
+    ("npx tsx node_modules/vite/bin/vite.js", "only vitest's and TypeScript's entries"),
     ("python -Bc 'print(1)'", "python option -Bc"),
     ("python - x", "python option -"),
     ("python -X pycache_prefix=../elsewhere bin/other.py", "outside your writable roots"),
@@ -90,6 +93,9 @@ def test_a_module_resolves_from_the_cwd(tmp_path, monkeypatch, unlisted):
         verdict = ask(command, cwd=work / "bin")
         assert not verdict and "starts agents" in verdict.reason, (command, verdict)
     assert ask("python -m other", cwd=work / "bin")
+    # A folder runs its __main__.py, judged as that file.
+    folder = ask("python bin/agents")
+    assert not folder and "starts agents" in folder.reason, folder
 
 
 def test_a_command_root_takes_path_arguments_for_writing(tmp_path, monkeypatch, unlisted):

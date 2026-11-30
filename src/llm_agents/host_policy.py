@@ -105,7 +105,20 @@ class WorkerCommands:
     whatever it does inside, so a host's declined tables bind a
     cooperative worker as rules of conduct — their refusal texts say what
     a run would break, so that the worker does not route around them —
-    and are no fence against one that would."""
+    and are no fence against one that would.
+
+    Accepted residue of that choice (2026-11-30, after the second review;
+    the operator of the first host trusts top models, which resist prompt
+    attacks, in a closed repository where such attacks have almost nowhere
+    to come from): besides wrapper scripts, a `-m` module the judge
+    resolves through a junction into a sibling checkout, or where `a.py`
+    and a package `a/` both exist under the cwd (the judge takes `a.py`;
+    which one Python picks is not chased); an unknown node long option
+    taking its value as the next word (its arity is not known, so that
+    word may be read as the script), and config-loading node aliases the
+    code-option list does not name; `python setup.py install` (or a script
+    calling pip) into the shared interpreter. None of these is an ordinary
+    worker step; each would take a worker set on working around a refusal."""
     shapes: tuple = ()
     shapes_name: str = "the host policy's command shapes"
     npm_scripts: Mapping[str, Any] = field(default_factory=dict)
