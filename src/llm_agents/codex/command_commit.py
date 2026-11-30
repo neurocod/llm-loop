@@ -126,7 +126,7 @@ def _message_file_refusal(value: str, cwd: Path, ctx: CommandContext) -> str:
     if why:
         return why
     resolved = resolve_path(value, cwd)[1]
-    outside = tuple(root for root in ctx.roots if root != ctx.workspace)
+    outside = tuple(root for root in ctx.own if root != ctx.workspace)
     if within(resolved, (ctx.workspace,)) or not within(resolved, outside):
         return (f"commit.py -F {value}: the message file goes in your scratch "
                 f"directory or a --writable directory outside the tree")

@@ -42,10 +42,18 @@ _PYTHON_SWITCHES = frozenset({"-B", "-u", "-I", "-E", "-s"})
 _PYTHON_X = frozenset({"utf8", "utf8=1"})
 
 
+_INLINE = ("inline code the judge cannot read: put it in a script under your "
+           "scratch and run that")
+
+
 def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
             entries: Mapping[str, Entrypoint],
             declined: Mapping[str, str] = {},
-            table: str = "the host policy's python entrypoints") -> str:
+            table: str = "the host policy's python entrypoints",
+            declined_modules: Mapping[str, str] = {}) -> str:
+    """`declined_modules`: modules declined by NAME wherever they resolve
+    (`pip`, a stdlib server), each with its reason; `-m` of anything else
+    is judged as the file it runs (`_module_refusal`)."""
     words = argv[1:]
     unlisted = ctx.policy.commands.grant_unlisted
     if argv[0] == "py" and words and re.fullmatch(r"-3(\.\d+)?(-(32|64))?",
@@ -53,38 +61,37 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
         # The Windows launcher's version pick: `py -3 x.py` is `python x.py`.
         words = words[1:]
     at = 0
-    while at < len(words) and words[at].startswith("-") and words[at] != "-m":
+    module: Optional[str] = None
+    while at < len(words) and words[at].startswith("-"):
         word = words[at]
+        if word == "-m":
+            module = words[at + 1] if at + 1 < len(words) else ""
+            at += 2
+            break
         if word == "-X" and at + 1 < len(words) and words[at + 1] in _PYTHON_X:
             at += 2
             continue
         if word.startswith("-X") and word[2:] in _PYTHON_X:
             at += 1
             continue
-        if word not in _PYTHON_SWITCHES:
-            used = _open_switch(word) if unlisted else 0
-            if not used:
-                return f"python option {word} (-c runs code the judge cannot read)"
-            at += used
+        if word in _PYTHON_SWITCHES:
+            at += 1
             continue
-        at += 1
+        if not unlisted:
+            return f"python option {word} ({_INLINE})"
+        used, glued, why = _open_switch(words, at, cwd, ctx)
+        if why:
+            return why
+        at += used
+        if glued is not None:
+            module = glued
+            break
+    if module is not None:
+        return _module_refusal(module, words[at:], cwd, ctx, entries=entries,
+                               declined=declined, table=table,
+                               declined_modules=declined_modules)
     if at >= len(words):
         return "python with no script"
-    if words[at] == "-m":
-        module = words[at + 1] if at + 1 < len(words) else ""
-        if module == "pytest":
-            return _pytest_refusal(words[at + 2:], cwd, ctx)
-        if not unlisted:
-            return f"python -m {module} (only pytest)"
-        if not module:
-            return "python -m with no module"
-        # A module is the file it runs: `a.b` is `a/b.py` or `a/b/__main__.py`.
-        dotted = module.replace(".", "/")
-        reason = (_declined_reason(f"{dotted}.py", declined)
-                  or _declined_reason(f"{dotted}/__main__.py", declined))
-        if reason:
-            return f"python -m {module}: {reason}"
-        return _args_refusal(words[at + 2:], cwd, ctx)
     for broker in BROKERS:
         why = broker_spelling_refusal(words[at], broker)
         if why:
@@ -112,26 +119,99 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
     return entry.judge(words[at + 1:], cwd, ctx)
 
 
+_MODULE_NAME = re.compile(r"[A-Za-z_]\w*(\.[A-Za-z_]\w*)*")
+
+
+def _module_file(module: str, cwd: Path) -> Optional[Path]:
+    """The file `python -m <module>` runs when the module lies under `cwd`,
+    the first entry of the interpreter's sys.path for `-m`: `a/b.py`, or
+    the package's `a/b/__main__.py`. Found without importing anything; None
+    when it is not there (then it comes from the interpreter's own path)."""
+    base = cwd.joinpath(*module.split("."))
+    for candidate in (base.with_name(base.name + ".py"), base / "__main__.py"):
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
+
+
+def _module_refusal(module: str, rest: list[str], cwd: Path, ctx: CommandContext,
+                    *, entries: Mapping[str, Entrypoint], declined: Mapping[str, str],
+                    table: str, declined_modules: Mapping[str, str]) -> str:
+    """`python -m <module> <rest>`: pytest by its own judge; else, under
+    `grant_unlisted`, a module the host declines by name, then the file it
+    resolves to from the cwd (`_module_file`) judged exactly as `python
+    <that file>` (its declined family, its entry's judge), then — for a
+    module from the interpreter's own path — its name read as a tree path
+    against the declined table (`llm_agents.codex`, installed)."""
+    if module == "pytest":
+        return _pytest_refusal(rest, cwd, ctx)
+    if not ctx.policy.commands.grant_unlisted:
+        return f"python -m {module} (only pytest)"
+    if not _MODULE_NAME.fullmatch(module):
+        return f"python -m {module!r}: not a module name"
+    for name, reason in declined_modules.items():
+        if module == name or module.startswith(name + "."):
+            return f"python -m {module}: {reason}"
+    found = _module_file(module, cwd)
+    if found is not None:
+        try:
+            relative = "/".join(found.relative_to(ctx.workspace).parts)
+        except ValueError:
+            return _UNLISTED.judge(rest, cwd, ctx)
+        entry, why = _python_entrypoint(relative, entries, declined, table,
+                                        grant_unlisted=True)
+        if entry is None:
+            return f"python -m {module} runs {why}"
+        return entry.judge(rest, cwd, ctx)
+    dotted = module.replace(".", "/")
+    reason = (_declined_reason(f"{dotted}.py", declined)
+              or _declined_reason(f"{dotted}/__main__.py", declined))
+    if reason:
+        return f"python -m {module}: {reason}"
+    return _args_refusal(rest, cwd, ctx)
+
+
 # Short switches whose cluster ends in a value (`-Wignore`, `-W ignore`,
-# `-X dev`), and the ones that run code no file holds (`-c`, `-` for stdin).
+# `-X dev`), the one that names a module (`-Bm pytest`, `-mpytest`), and
+# the ones that run code no file holds (`-c`, `-` for stdin).
 _PYTHON_VALUED = frozenset("WX")
 _PYTHON_CODE = frozenset("c")
+# Long options taking the next word as their value.
+_PYTHON_LONG_VALUED = frozenset({"--check-hash-based-pycs"})
+# `-X key=value` settings whose value is a place Python writes.
+_PYTHON_X_PATHS = frozenset({"pycache_prefix"})
 
 
-def _open_switch(word: str) -> int:
-    """Under `WorkerCommands.grant_unlisted`: how many words a Python switch
-    takes (1, or 2 when its value is the next word), or 0 when it runs
-    inline code. A long option (`--check-hash-based-pycs`) takes none."""
+def _open_switch(words: list[str], at: int, cwd: Path, ctx: CommandContext
+                 ) -> tuple[int, Optional[str], str]:
+    """Under `WorkerCommands.grant_unlisted`: (words the switch at `at`
+    takes, the module a `-m` in its cluster names or None, refusal). `-c`
+    and `-` run inline code; an `-X pycache_prefix=` value is a write path."""
+    word = words[at]
+    following = words[at + 1] if at + 1 < len(words) else None
     if word == "-":
-        return 0
+        return 0, None, f"python option - ({_INLINE})"
     if word.startswith("--"):
-        return 1
+        return (2 if word in _PYTHON_LONG_VALUED else 1), None, ""
     for index, char in enumerate(word[1:], start=1):
         if char in _PYTHON_CODE:
-            return 0
+            return 0, None, f"python option {word} ({_INLINE})"
+        glued = word[index + 1:]
+        if char == "m":
+            if glued:
+                return 1, glued, ""
+            return 2, following or "", ""
         if char in _PYTHON_VALUED:
-            return 1 if word[index + 1:] else 2
-    return 1
+            value = glued or following or ""
+            if char == "X":
+                key, eq, place = value.partition("=")
+                if key in _PYTHON_X_PATHS:
+                    why = (_arg_path_refusal(place, cwd, ctx) if eq and place
+                           else f"python -X {key} with no path")
+                    if why:
+                        return 0, None, why
+            return (1 if glued else 2), None, ""
+    return 1, None, ""
 
 
 # The ini keys pytest's `-o`/`--override-ini` may set, and whether the value

@@ -23,6 +23,7 @@ from .command_arguments import (
     _args_refusal,
     _existing_file,
     _script_args_refusal,
+    _value_refusal,
 )
 from .command_shell import (
     Unparsed,
@@ -291,12 +292,17 @@ def _npx_tool_refusal(tool: str, rest: list[str], cwd: Path,
         if not rest or (rest[0] != "run" and "--run" not in rest):
             return "vitest without `run` watches and never exits"
     elif tool == "tsx":
-        if not rest or rest[0].startswith("-"):
-            return "tsx takes the script first"
-        script, why = _existing_file(rest[0], cwd, ctx, "script")
+        # tsx hands node's own options to node (`tsx --no-maglev-… x.ts`,
+        # webgame's bake scripts), judged as node's.
+        at, why = _node_options(rest, cwd, ctx)
         if why:
             return why
-        return _checked_script_refusal(script, rest[1:], cwd, ctx,
+        if at >= len(rest):
+            return "tsx with no script"
+        script, why = _existing_file(rest[at], cwd, ctx, "script")
+        if why:
+            return why
+        return _checked_script_refusal(script, rest[at + 1:], cwd, ctx,
                                        judge_argv=judge_argv)
     elif tool != "tsc":
         return f"{tool} (only vitest run, tsc and tsx)"
@@ -347,15 +353,29 @@ def _npx(argv: list[str], cwd: Path, ctx: CommandContext,
 
 _NODE_SWITCHES = frozenset({"--expose-gc", "--no-warnings",
                             "--enable-source-maps", "--check"})
-# Long options that run code no script file holds (or a module before it,
-# or an environment file's NODE_OPTIONS), or keep node from exiting; under `WorkerCommands.grant_unlisted` every other long option is granted
-# (`--no-maglev-escape-analysis`, `--stack-size=…`), short ones are not
-# (`-e`, `-p`, `-r`, `-i` are the code ones; `-pe` clusters them).
+# Long options that load code no script file holds (a module, a policy or
+# snapshot, OpenSSL's engines, an environment file's NODE_OPTIONS, a
+# package.json script's body), or keep node from exiting. Under
+# `WorkerCommands.grant_unlisted` every other long option is granted
+# (`--no-maglev-escape-analysis`), its `=value` judged as a path; short
+# ones are not (`-e`, `-p`, `-r`, `-i` are the code ones; `-pe` clusters).
 _NODE_CODE_SWITCHES = frozenset({
     "--eval", "--print", "--require", "--loader", "--experimental-loader",
     "--interactive", "--input-type", "--env-file", "--env-file-if-exists",
-    "--experimental-default-type", "--watch", "--watch-path", "--inspect",
-    "--inspect-brk", "--inspect-wait"})
+    "--experimental-default-type", "--openssl-config",
+    "--openssl-shared-config", "--snapshot-blob", "--build-snapshot",
+    "--build-snapshot-config", "--experimental-sea-config",
+    "--experimental-policy", "--experimental-config-file", "--run",
+    "--watch", "--watch-path", "--inspect", "--inspect-brk", "--inspect-wait"})
+# Long options whose value (glued with `=` or the next word) is a place node
+# writes: judged as a path in the roots. Another option followed by a bare
+# word cannot be told from a switch followed by the script (the residual:
+# node reads that word as the option's value and runs the next).
+_NODE_PATH_OPTIONS = frozenset({
+    "--redirect-warnings", "--diagnostic-dir", "--cpu-prof-dir",
+    "--heap-prof-dir", "--report-directory", "--report-dir",
+    "--report-filename", "--cpu-prof-name", "--heap-prof-name",
+    "--trace-event-file-pattern", "--localstorage-file", "--icu-data-dir"})
 _TSX_LOADERS = frozenset({"tsx", "tsx/esm"})
 # Packages whose entry `node node_modules/<package>/...` may start, as the
 # tool `_npx_tool_refusal` judges.
@@ -385,24 +405,9 @@ def _loader_refusal(value: str, cwd: Path, ctx: CommandContext) -> str:
 def _node(argv: list[str], cwd: Path, ctx: CommandContext,
           *, judge_argv: _ArgvJudge) -> str:
     words = argv[1:]
-    at = 0
-    while at < len(words) and words[at].startswith("-"):
-        flag, sep, value = words[at].partition("=")
-        if flag == "--import":
-            if not sep:
-                at += 1
-                value = words[at] if at < len(words) else ""
-            why = _loader_refusal(value, cwd, ctx)
-            if why:
-                return why
-        elif not (words[at] in _NODE_SWITCHES
-                  or flag == "--max-old-space-size"
-                  or (ctx.policy.commands.grant_unlisted
-                      and flag.startswith("--")
-                      and flag not in _NODE_CODE_SWITCHES)):
-            return f"node option {words[at]} (-e/-p/--require run code " \
-                   f"the judge cannot read)"
-        at += 1
+    at, why = _node_options(words, cwd, ctx)
+    if why:
+        return why
     if at >= len(words):
         return "node with no script"
     script, why = _existing_file(words[at], cwd, ctx, "script")
@@ -413,6 +418,45 @@ def _node(argv: list[str], cwd: Path, ctx: CommandContext,
         # it is (third review 2026-11-03: `node --check scripts/drive.mjs`
         # was declined as Vite's bake).
         return ""
+    return _node_script_refusal(script, words, at, cwd, ctx, judge_argv=judge_argv)
+
+
+def _node_options(words: list[str], cwd: Path, ctx: CommandContext
+                  ) -> tuple[int, str]:
+    """(index of the first word after node's own options, refusal): the
+    options of `node` and of `tsx`, which hands them to node."""
+    at = 0
+    while at < len(words) and words[at].startswith("-"):
+        flag, sep, value = words[at].partition("=")
+        if flag == "--import":
+            if not sep:
+                at += 1
+                value = words[at] if at < len(words) else ""
+            why = _loader_refusal(value, cwd, ctx)
+            if why:
+                return at, why
+        elif words[at] in _NODE_SWITCHES or flag == "--max-old-space-size":
+            pass
+        elif (ctx.policy.commands.grant_unlisted and flag.startswith("--")
+              and flag not in _NODE_CODE_SWITCHES):
+            if flag in _NODE_PATH_OPTIONS and not sep:
+                at += 1
+                value, sep = (words[at], "=") if at < len(words) else ("", "")
+                if not sep:
+                    return at, f"node {flag} with no value"
+            why = _value_refusal(value, cwd, ctx, is_path=True) if sep else ""
+            if why:
+                return at, f"node {flag}: {why}"
+        else:
+            return at, (f"node option {words[at]} (code the judge cannot read: "
+                        f"put it in a script under your scratch and run that)")
+        at += 1
+    return at, ""
+
+
+def _node_script_refusal(script: Path, words: list[str], at: int, cwd: Path,
+                         ctx: CommandContext, *, judge_argv: _ArgvJudge) -> str:
+    """The script `words[at]` (resolved: `script`) with its arguments."""
     rest = words[at + 1:]
     parts = [part.casefold() for part in script.parts]
     if "node_modules" in parts:

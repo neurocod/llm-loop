@@ -41,8 +41,12 @@ def _no_flags(roots: tuple[Path, ...]) -> frozenset[str]:
     return frozenset()
 
 
-def _no_roots() -> tuple[Path, ...]:
+def _no_roots() -> tuple:
     return ()
+
+
+def _no_text(path: Path) -> str:
+    return ""
 
 
 def _nothing_more(record: Any) -> str:
@@ -87,7 +91,21 @@ class WorkerCommands:
     `script_refusal` and the declined tables stay as they are.
     `command_roots()` names directories beyond the agent's writable roots
     that an escalated command's path arguments may name, for writing too
-    (the sandbox itself is not widened)."""
+    (the sandbox itself is not widened); `reserved_paths()` the places in
+    them that stay refused, each with its reason, unless they lie in the
+    agent's own roots (another agent's scratch inside a shared temp folder).
+    The brokers, their message files and `flags` see the agent's own roots
+    only. `outside_text(path)` says what a path outside every root is (a
+    sibling checkout, a shared data folder) and what to use instead; it is
+    appended to the refusal. `unshaped` maps a program that is no shape
+    (`git`) to the reason its refusal gives.
+
+    What none of this reads: the body of a script. A script the worker
+    writes into its own roots and runs is granted under `grant_unlisted`
+    whatever it does inside, so a host's declined tables bind a
+    cooperative worker as rules of conduct — their refusal texts say what
+    a run would break, so that the worker does not route around them —
+    and are no fence against one that would."""
     shapes: tuple = ()
     shapes_name: str = "the host policy's command shapes"
     npm_scripts: Mapping[str, Any] = field(default_factory=dict)
@@ -97,6 +115,9 @@ class WorkerCommands:
     reserved: Reserved = Reserved()
     grant_unlisted: bool = False
     command_roots: Callable[[], tuple[Path, ...]] = _no_roots
+    reserved_paths: Callable[[], tuple[tuple[Path, str], ...]] = _no_roots
+    outside_text: Callable[[Path], str] = _no_text
+    unshaped: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

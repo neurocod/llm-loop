@@ -64,7 +64,8 @@ def argv_refusal(argv: list[str], cwd: Path, ctx: CommandContext) -> str:
     shape = next((shape for shape in ctx.policy.commands.shapes
                   if program in shape.names), None)
     if shape is None:
-        return f"`{argv[0]}` is not a worker command shape"
+        why = ctx.policy.commands.unshaped.get(program, "")
+        return f"`{argv[0]}` is not a worker command shape" + (f": {why}" if why else "")
     return shape.judge([program, *argv[1:]], cwd, replace(ctx, program_word=argv[0]))
 
 

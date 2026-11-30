@@ -20,10 +20,12 @@ scripts themselves (each is a file of the tree the worker edits, run by a
 `python`/`node` looked up by name), and what the host names as its own
 residuals beside its table.
 
-Git is the exception, and not cooperative: a worker's rebase and commit run
-only through the brokers of the bridge's own checkout (`command_brokers`:
+Git is the one place the judge does more than read words: the ONLY git it
+grants is the brokers' of the bridge's own checkout (`command_brokers`:
 `python -I <literal path>`, a pinned interpreter, a pinned git, hooks from
-the bridge's side), never through a script or hooks of the worker's tree.
+the bridge's side), never a script or hooks of the worker's tree. That
+holds for what the judge grants; a script the worker writes and runs is
+another matter (below).
 
 Operator's decision 2026-11-03 (after both reviews of the denylist that
 preceded this): a worker's command leaves the sandbox only when every
@@ -40,8 +42,13 @@ A host may choose the other price for its SCRIPTS (`WorkerCommands.grant_unliste
 the shapes stay known programs read word by word, but a python script or
 module and an npm script its tables do not name are granted, so its tables
 list exceptions. A missing entry then costs nothing; a missing exception
-runs. And `WorkerCommands.command_roots` adds directories (a shared temp
-folder) that the commands' path arguments may name beside the agent's roots.
+runs. By design it also grants a script the worker wrote into its own roots,
+whose body no judge reads: under that choice the host's declined tables are
+rules of conduct for a cooperative worker, not a fence, and their refusal
+texts say what a run would break so that it does not route around them.
+`WorkerCommands.command_roots` adds directories (a shared temp folder) that
+the commands' path arguments may name beside the agent's roots, minus the
+host's `reserved_paths`.
 """
 
 from .command_arguments import (

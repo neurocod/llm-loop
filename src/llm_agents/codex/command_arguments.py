@@ -13,6 +13,7 @@ from ..host_policy import EMPTY, HostPolicy
 from .command_paths import (
     _DRIVE,
     _URL,
+    PathRefused,
     _without_long_prefix,
     path_refusal,
     resolve_path,
@@ -54,6 +55,18 @@ class CommandContext:
     slot_admin: Optional[Path] = None
     policy: HostPolicy = EMPTY
     host_flags: frozenset[str] = frozenset()
+    # The agent's own writable roots, before the host's `command_roots`
+    # joined `roots` (`sandbox.escalation_judge`); () when there are none
+    # (`own`). What the brokers' message files and the reserved places'
+    # exemption read.
+    own_roots: tuple[Path, ...] = ()
+    # Places inside `roots` that stay refused outside `own`, with the reason
+    # (`WorkerCommands.reserved_paths`).
+    reserved: tuple[tuple[Path, str], ...] = ()
+
+    @property
+    def own(self) -> tuple[Path, ...]:
+        return self.own_roots or self.roots
 
 
 # Flags whose VALUE is never a path, wherever they stand: try_patch's text,
@@ -98,9 +111,30 @@ def _path_like(value: str) -> bool:
 
 
 def _arg_path_refusal(value: str, base: Path, ctx: CommandContext) -> str:
+    """`path_refusal` against every root, then the reserved places
+    (`CommandContext.reserved`) outside the agent's own roots; an outside
+    path's refusal ends in the host's `outside_text`."""
     if _WILDCARD.search(_without_long_prefix(value)):
         return f"{value}: a wildcard in a path (the judge does not expand it)"
-    return path_refusal(value, base, ctx.roots, ctx.policy.protected_parts)
+    why = path_refusal(value, base, ctx.roots, ctx.policy.protected_parts)
+    try:
+        resolved = resolve_path(value, base)[1]
+    except PathRefused:
+        return why
+    if why:
+        if why.endswith(_OUTSIDE):
+            extra = ctx.policy.commands.outside_text(resolved)
+            if extra:
+                why = f"{why}: {extra}"
+        return why
+    if not within(resolved, ctx.own):
+        for place, reason in ctx.reserved:
+            if within(resolved, (place,)):
+                return f"{value} is under {place}: {reason}"
+    return ""
+
+
+_OUTSIDE = "is outside your writable roots"
 
 
 def _value_refusal(value: str, base: Path, ctx: CommandContext,

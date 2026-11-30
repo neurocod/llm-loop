@@ -777,18 +777,24 @@ def escalation_judge(record: AgentRecord) -> Optional[Callable[[dict], Verdict]]
         git, git_refusal, no_hooks)
     commit_grant, commit_refusal = _commit_grant(
         roots, policy, git, git_refusal, no_hooks)
-    # The host's extra directories count for the commands' path arguments
-    # only; the brokers above keep the agent's own roots.
+    # The host's extra directories (`command_roots`) count for the commands'
+    # path arguments and for the checks that a program or broker is NOT
+    # worker-writable (an escalated command writes them); the broker grants
+    # above, the commit message file (`own_roots`) and the host's flags see
+    # the agent's own roots only.
+    own_roots = roots
     roots = tuple(dict.fromkeys((*roots, *(
         Path(extra).resolve() for extra in policy.commands.command_roots()))))
+    reserved = tuple((Path(place).resolve(), reason)
+                     for place, reason in policy.commands.reserved_paths())
     context = CommandContext(
-        workspace=workspace, roots=roots,
+        workspace=workspace, roots=roots, own_roots=own_roots, reserved=reserved,
         scratch=scratch.resolve() if scratch is not None else None,
         allow_online_probes=record.allow_online_probes,
         commit_approvals=Path(commit_store.name) if commit_store else None,
         rebase=grant, rebase_refusal=grant_refusal,
         commit=commit_grant, commit_refusal=commit_refusal, slot_admin=admin,
-        policy=policy, host_flags=policy.commands.flags(roots))
+        policy=policy, host_flags=policy.commands.flags(own_roots))
     decline_tail = worker_decline_tail()
     automatic = _automatic()
 

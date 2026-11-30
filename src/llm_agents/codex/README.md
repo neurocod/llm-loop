@@ -11,7 +11,7 @@ The package: `protocol` — the wire, `registry` — the state, `gates` — gate
 read from the prompt, `events` — the log and event shapes, `turn` — one turn,
 `subagents` — its sub-agents and their outcome, `subagent_wait` — waiting for
 them, `sandbox` — permissions, `commands` — command parsing and the worker's
-allowlist, `service` — the service on the far end, `cli` — commands and
+command shapes, `service` — the service on the far end, `cli` — commands and
 output, `paths` — the leaf the others stand on.
 
 The tests need no network: the real `codex` is never started, and a stand-in
@@ -210,7 +210,7 @@ UAC prompt nobody is there to confirm. Every agent is told this
 The way out is escalation: the agent runs a command OUTSIDE the sandbox on
 request (`approvalPolicy: on-request`, judged by `sandbox.escalation_judge`).
 A **worker** (`--role worker`, `workspace-write`) needs no flag: the commands
-of its host's allowlist (`WorkerCommands.shapes`, judged by
+of its host's command shapes (`WorkerCommands.shapes`, judged by
 `commands.worker_command_refusal`) are granted, and what the host reserves for
 online tasks only with `spawn --allow-online-probes`; a host with
 `WorkerCommands.grant_unlisted` names only exceptions in its script tables. `--escalate '<regex>'`
