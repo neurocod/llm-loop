@@ -35,6 +35,13 @@ main tree, `& "Remove-Item"`, `-LiteralPath:C:/outside`, `@('a','C:\\x')`,
 a list of what is forbidden is never finished; a list of what is allowed is.
 The cost of a wrong "no" is a step the agent does inside the sandbox or asks
 the orchestrator for; a wrong "yes" runs with the user's full rights.
+
+A host may choose the other price for its SCRIPTS (`WorkerCommands.grant_unlisted`):
+the shapes stay known programs read word by word, but a python script or
+module and an npm script its tables do not name are granted, so its tables
+list exceptions. A missing entry then costs nothing; a missing exception
+runs. And `WorkerCommands.command_roots` adds directories (a shared temp
+folder) that the commands' path arguments may name beside the agent's roots.
 """
 
 from .command_arguments import (

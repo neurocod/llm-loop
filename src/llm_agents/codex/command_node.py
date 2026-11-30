@@ -152,11 +152,15 @@ def _npm_script_refusal(name: str, scripts: dict, forwarded: list[str],
     on the host's `npm_scripts`; its `pre<name>`/`post<name>` hooks, which
     npm runs around it unasked, must be listed too; and every body judged
     (`_npm_body_refusal`)."""
-    listed, table = ctx.policy.commands.npm_scripts, ctx.policy.commands.npm_name
-    if npm_script(name, listed) is None:
+    commands = ctx.policy.commands
+    listed, table = commands.npm_scripts, commands.npm_name
+    # Under `grant_unlisted` the table only describes; every body is still
+    # judged below, hooks included.
+    if npm_script(name, listed) is None and not commands.grant_unlisted:
         return f"npm run {name} is not on {table}"
     for hook in (f"pre{name}", f"post{name}"):
-        if hook in scripts and npm_script(hook, listed) is None:
+        if (hook in scripts and npm_script(hook, listed) is None
+                and not commands.grant_unlisted):
             return (f"{package} has {hook}, which npm runs around {name}, and "
                     f"it is not on {table}")
     for script in (f"pre{name}", name, f"post{name}"):
@@ -343,6 +347,15 @@ def _npx(argv: list[str], cwd: Path, ctx: CommandContext,
 
 _NODE_SWITCHES = frozenset({"--expose-gc", "--no-warnings",
                             "--enable-source-maps", "--check"})
+# Long options that run code no script file holds (or a module before it,
+# or an environment file's NODE_OPTIONS), or keep node from exiting; under `WorkerCommands.grant_unlisted` every other long option is granted
+# (`--no-maglev-escape-analysis`, `--stack-size=…`), short ones are not
+# (`-e`, `-p`, `-r`, `-i` are the code ones; `-pe` clusters them).
+_NODE_CODE_SWITCHES = frozenset({
+    "--eval", "--print", "--require", "--loader", "--experimental-loader",
+    "--interactive", "--input-type", "--env-file", "--env-file-if-exists",
+    "--experimental-default-type", "--watch", "--watch-path", "--inspect",
+    "--inspect-brk", "--inspect-wait"})
 _TSX_LOADERS = frozenset({"tsx", "tsx/esm"})
 # Packages whose entry `node node_modules/<package>/...` may start, as the
 # tool `_npx_tool_refusal` judges.
@@ -383,7 +396,10 @@ def _node(argv: list[str], cwd: Path, ctx: CommandContext,
             if why:
                 return why
         elif not (words[at] in _NODE_SWITCHES
-                  or flag == "--max-old-space-size"):
+                  or flag == "--max-old-space-size"
+                  or (ctx.policy.commands.grant_unlisted
+                      and flag.startswith("--")
+                      and flag not in _NODE_CODE_SWITCHES)):
             return f"node option {words[at]} (-e/-p/--require run code " \
                    f"the judge cannot read)"
         at += 1

@@ -41,6 +41,10 @@ def _no_flags(roots: tuple[Path, ...]) -> frozenset[str]:
     return frozenset()
 
 
+def _no_roots() -> tuple[Path, ...]:
+    return ()
+
+
 def _nothing_more(record: Any) -> str:
     return "every other program"
 
@@ -72,7 +76,18 @@ class WorkerCommands:
     host's logged refusal texts stay word for word. `script_refusal` judges
     a node/tsx script beyond its arguments' paths, (script, args, ctx,
     judge_argv) -> refusal or ""; `flags(roots)` are the host's own facts the
-    judges read off `CommandContext.host_flags`."""
+    judges read off `CommandContext.host_flags`.
+
+    `grant_unlisted` turns the tables from an allowlist into a list of
+    exceptions: a `python <script>` or `python -m <module>` that is neither
+    an entry nor declined, an `npm run` script that is not on `npm_scripts`,
+    and the Python and node switches that run no inline code are granted,
+    their arguments' paths still judged (`command_python._python`,
+    `command_node`). The shapes (which programs), npm bodies, the brokers,
+    `script_refusal` and the declined tables stay as they are.
+    `command_roots()` names directories beyond the agent's writable roots
+    that an escalated command's path arguments may name, for writing too
+    (the sandbox itself is not widened)."""
     shapes: tuple = ()
     shapes_name: str = "the host policy's command shapes"
     npm_scripts: Mapping[str, Any] = field(default_factory=dict)
@@ -80,6 +95,8 @@ class WorkerCommands:
     script_refusal: Optional[Callable[..., str]] = None
     flags: Callable[[tuple[Path, ...]], frozenset[str]] = _no_flags
     reserved: Reserved = Reserved()
+    grant_unlisted: bool = False
+    command_roots: Callable[[], tuple[Path, ...]] = _no_roots
 
 
 @dataclass(frozen=True)

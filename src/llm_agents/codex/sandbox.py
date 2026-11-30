@@ -777,6 +777,10 @@ def escalation_judge(record: AgentRecord) -> Optional[Callable[[dict], Verdict]]
         git, git_refusal, no_hooks)
     commit_grant, commit_refusal = _commit_grant(
         roots, policy, git, git_refusal, no_hooks)
+    # The host's extra directories count for the commands' path arguments
+    # only; the brokers above keep the agent's own roots.
+    roots = tuple(dict.fromkeys((*roots, *(
+        Path(extra).resolve() for extra in policy.commands.command_roots()))))
     context = CommandContext(
         workspace=workspace, roots=roots,
         scratch=scratch.resolve() if scratch is not None else None,

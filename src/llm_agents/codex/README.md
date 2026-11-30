@@ -212,7 +212,8 @@ request (`approvalPolicy: on-request`, judged by `sandbox.escalation_judge`).
 A **worker** (`--role worker`, `workspace-write`) needs no flag: the commands
 of its host's allowlist (`WorkerCommands.shapes`, judged by
 `commands.worker_command_refusal`) are granted, and what the host reserves for
-online tasks only with `spawn --allow-online-probes`. `--escalate '<regex>'`
+online tasks only with `spawn --allow-online-probes`; a host with
+`WorkerCommands.grant_unlisted` names only exceptions in its script tables. `--escalate '<regex>'`
 ADDS to the list for a worker; for everyone else (a reviewer, an agent without
 a role) it is still the only grant (`sandbox.escalation_pattern`). The regex
 must match each command of the line WHOLE (`command_escalate.escalate_refusal`),

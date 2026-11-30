@@ -47,6 +47,7 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
             declined: Mapping[str, str] = {},
             table: str = "the host policy's python entrypoints") -> str:
     words = argv[1:]
+    unlisted = ctx.policy.commands.grant_unlisted
     if argv[0] == "py" and words and re.fullmatch(r"-3(\.\d+)?(-(32|64))?",
                                                   words[0]):
         # The Windows launcher's version pick: `py -3 x.py` is `python x.py`.
@@ -61,15 +62,29 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
             at += 1
             continue
         if word not in _PYTHON_SWITCHES:
-            return f"python option {word} (-c runs code the judge cannot read)"
+            used = _open_switch(word) if unlisted else 0
+            if not used:
+                return f"python option {word} (-c runs code the judge cannot read)"
+            at += used
+            continue
         at += 1
     if at >= len(words):
         return "python with no script"
     if words[at] == "-m":
         module = words[at + 1] if at + 1 < len(words) else ""
-        if module != "pytest":
+        if module == "pytest":
+            return _pytest_refusal(words[at + 2:], cwd, ctx)
+        if not unlisted:
             return f"python -m {module} (only pytest)"
-        return _pytest_refusal(words[at + 2:], cwd, ctx)
+        if not module:
+            return "python -m with no module"
+        # A module is the file it runs: `a.b` is `a/b.py` or `a/b/__main__.py`.
+        dotted = module.replace(".", "/")
+        reason = (_declined_reason(f"{dotted}.py", declined)
+                  or _declined_reason(f"{dotted}/__main__.py", declined))
+        if reason:
+            return f"python -m {module}: {reason}"
+        return _args_refusal(words[at + 2:], cwd, ctx)
     for broker in BROKERS:
         why = broker_spelling_refusal(words[at], broker)
         if why:
@@ -85,11 +100,38 @@ def _python(argv: list[str], cwd: Path, ctx: CommandContext, *,
     try:
         relative = "/".join(script.relative_to(ctx.workspace).parts)
     except ValueError:
+        if unlisted:
+            # Inside the roots (`_existing_file`), outside the tree: the
+            # worker's own script in its scratch, which no table names.
+            return _UNLISTED.judge(words[at + 1:], cwd, ctx)
         return f"script {words[at]} is not in your working tree"
-    entry, why = _python_entrypoint(relative, entries, declined, table)
+    entry, why = _python_entrypoint(relative, entries, declined, table,
+                                    grant_unlisted=unlisted)
     if entry is None:
         return why
     return entry.judge(words[at + 1:], cwd, ctx)
+
+
+# Short switches whose cluster ends in a value (`-Wignore`, `-W ignore`,
+# `-X dev`), and the ones that run code no file holds (`-c`, `-` for stdin).
+_PYTHON_VALUED = frozenset("WX")
+_PYTHON_CODE = frozenset("c")
+
+
+def _open_switch(word: str) -> int:
+    """Under `WorkerCommands.grant_unlisted`: how many words a Python switch
+    takes (1, or 2 when its value is the next word), or 0 when it runs
+    inline code. A long option (`--check-hash-based-pycs`) takes none."""
+    if word == "-":
+        return 0
+    if word.startswith("--"):
+        return 1
+    for index, char in enumerate(word[1:], start=1):
+        if char in _PYTHON_CODE:
+            return 0
+        if char in _PYTHON_VALUED:
+            return 1 if word[index + 1:] else 2
+    return 1
 
 
 # The ini keys pytest's `-o`/`--override-ini` may set, and whether the value
@@ -221,6 +263,11 @@ class Entrypoint:
     judge: _ArgvJudge
 
 
+# What a script no table names is held to under `WorkerCommands.grant_unlisted`.
+_UNLISTED = Entrypoint("not on the host's table: granted by default, the paths "
+                       "its arguments name judged", _args_refusal)
+
+
 def _edits(args: list[str], cwd: Path, ctx: CommandContext) -> str:
     """A script that writes the files it names: every positional is one,
     a bare name included (`outside` alone may be a junction)."""
@@ -261,12 +308,14 @@ def _declined_reason(relative: str, declined: Mapping[str, str]) -> str:
 
 
 def _python_entrypoint(relative: str, entries: Mapping[str, Entrypoint],
-                       declined: Mapping[str, str], table: str
+                       declined: Mapping[str, str], table: str,
+                       *, grant_unlisted: bool = False
                        ) -> tuple[Optional[Entrypoint], str]:
     """The `entries` entry of a script (its path relative to the worker's
     tree, `/`-separated; case-folded, as Windows opens it), or None and why
-    not: `declined`'s reason, else that it is not on `table`. A listed entry
-    wins over its declined family."""
+    not: `declined`'s reason, else that it is not on `table` — or, with
+    `grant_unlisted`, `_UNLISTED`. A listed entry wins over its declined
+    family."""
     folded = relative.casefold()
     for path, entry in entries.items():
         if path.casefold() == folded:
@@ -274,5 +323,7 @@ def _python_entrypoint(relative: str, entries: Mapping[str, Entrypoint],
     reason = _declined_reason(relative, declined)
     if reason:
         return None, f"{relative}: {reason}"
+    if grant_unlisted:
+        return _UNLISTED, ""
     return None, (f"{relative} is not on {table} "
                   f"(run it inside the sandbox, where python works)")
