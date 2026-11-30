@@ -119,6 +119,12 @@ class PoolHost:
     # override it per call. Off unless the host opts in: a first `land` in
     # somebody else's repository must not publish anything.
     push_by_default: bool = False
+    # What `land` runs on the slot's tree before the main branch moves
+    # (`gate_landing`): (slot tree, main branch commit it lands onto, slot
+    # commit that would land) -> None when the tree may land, else the
+    # refusal text -- which checks went red and the command that repeats them.
+    # None: no gate, `land` fast-forwards whatever the slot holds.
+    landing_gate: Optional[Callable[[Path, str, str], Optional[str]]] = None
 
 
 EMPTY = PoolHost()
@@ -1956,6 +1962,94 @@ def cmd_share(args: argparse.Namespace) -> int:
     return 0
 
 
+LANDING_LOG = "landing-gate.log"    # .git/<LANDING_LOG>: one line per gated, refused or skipped land
+
+
+def moved_on(main: str, slot: Slot) -> str:
+    return (f"{main} moved on. Rebase the slot first: git -C {slot.path} rebase {main} "
+            f"(then re-run the gates there), and land again.")
+
+
+def log_landing(slot: Slot, head: str, base: str, verdict: str, note: str) -> None:
+    """Append one line to `.git/<LANDING_LOG>`: when, which slot and commits,
+    the verdict, and the gate's seconds or the skip's reason. A failed write
+    only warns: the log is the record of skips and timings, not a lock."""
+    line = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} {slot.name} {head[:10]} onto {base[:10]} "
+            f"{verdict} {one_line(note)}\n")
+    try:
+        with open(git_dir() / LANDING_LOG, "a", encoding="utf-8") as log:
+            log.write(line)
+    except OSError as error:
+        print(f"warning: {LANDING_LOG} not written ({error}): {line.rstrip()}", file=sys.stderr)
+
+
+def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
+    """The slot commit `land` may fast-forward to: the host's landing gate
+    (`PoolHost.landing_gate`) run on the slot's tree, green, or skipped on
+    purpose with a reason.
+
+    WHY. A slot's gates ran before the orchestrator rebased it, and git merges
+    text, not meaning: two landings in a row each green in its own slot left
+    the main branch unbuildable (MultiSkill bf8ec841bb -- one slot renamed a
+    test scene another had just started calling; a moved constant a test still
+    read from its old header). The tree that lands is the rebased one, so it is
+    the one judged, and before the main branch moves -- after, every slot
+    rebased onto it inherits the red.
+
+    In order: a slot the main branch cannot fast-forward to is refused before
+    anything runs (the gate would judge a tree that is not what lands); then
+    `--skip-landing-gate <reason>` lands without the gate, the reason logged;
+    then a slot with uncommitted changes to tracked files is refused, since the
+    gate builds the working tree and those changes stay behind; then the gate.
+    Its refusal leaves the main branch, the slot and its claim as they were.
+    A slot commit made while the gate ran is refused too: it was not judged.
+    Every outcome goes to `.git/<LANDING_LOG>` (`log_landing`).
+    """
+    main = HOST.main_branch
+    head = git(["rev-parse", slot.branch], cwd=main_dir()).stdout.strip()
+    skip = getattr(args, "skip_landing_gate", None)
+    if HOST.landing_gate is None:
+        if skip is not None:
+            print("warning: --skip-landing-gate: this pool has no landing gate", file=sys.stderr)
+        return head
+    if git(["merge-base", "--is-ancestor", base, head], cwd=main_dir(), check=False).returncode != 0:
+        raise Fail(f"{main} cannot fast-forward to {slot.branch}; the landing gate did not run.\n"
+                   f"{moved_on(main, slot)}")
+    if skip is not None:
+        if not skip.strip():
+            raise Fail("--skip-landing-gate needs a reason: it is written to the landing log")
+        log_landing(slot, head, base, "skipped", skip)
+        print(f"landing gate skipped for {slot.name}: {skip} (logged in .git/{LANDING_LOG})",
+              file=sys.stderr)
+        return head
+    top, why = slot_top(slot.path)
+    if top is None:
+        raise Fail(f"no git runs in {slot.path}: {why}")
+    entries = status_entries(slot.path, top)
+    tracked = None if entries is None else [path for code, path in entries if code != "??"]
+    if tracked is None or tracked:
+        what = "its status cannot be read" if tracked is None else ", ".join(tracked[:5])
+        raise Fail(f"{slot.name} has uncommitted changes to tracked files ({what}); the landing gate "
+                   f"would judge a tree that does not land. Commit or drop them, then land again "
+                   f"(or `land {slot.name} --skip-landing-gate \"<reason>\"`).")
+    print(f"landing gate: {slot.name} {head[:10]} onto {main} {base[:10]}", flush=True)
+    started = time.monotonic()
+    refusal = HOST.landing_gate(slot.path, base, head)
+    seconds = f"{time.monotonic() - started:.0f} s"
+    now = git(["rev-parse", slot.branch], cwd=main_dir()).stdout.strip()
+    if refusal is None and now != head:
+        refusal = f"{slot.branch} moved from {head[:10]} to {now[:10]} while the gate ran; that commit was not judged"
+    if refusal is not None:
+        log_landing(slot, head, base, "red", f"{seconds}: {refusal}")
+        raise Fail(f"landing gate refused {slot.name} after {seconds}; {main} stays at {base[:10]}.\n"
+                   f"{refusal.rstrip()}\n"
+                   f"Fix it in the slot and land again, or land anyway: "
+                   f"`land {slot.name} --skip-landing-gate \"<reason>\"`.")
+    log_landing(slot, head, base, "green", seconds)
+    print(f"landing gate: green in {seconds}", flush=True)
+    return head
+
+
 @excluding_worker()
 def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
     state = slot_state(slot)
@@ -1988,16 +2082,17 @@ def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
         raise Fail(f"the main checkout has {current or 'a detached HEAD'} checked out, not {main}; "
                    f"`land` fast-forwards the checked-out branch and would land into the wrong one")
     old_main = git(["rev-parse", main], cwd=main_dir()).stdout.strip()
-    merge = git(["merge", "--ff-only", slot.branch], cwd=main_dir(), check=False)
+    # The gated commit is what lands, by SHA: a commit made in the slot while
+    # the gate ran would otherwise ride along unjudged.
+    head = gate_landing(args, slot, old_main)
+    merge = git(["merge", "--ff-only", head], cwd=main_dir(), check=False)
     if merge.returncode != 0:
         detail = f"{merge.stdout}{merge.stderr}".rstrip()
         if not is_clean(main_dir()):
             raise Fail(f"{main} cannot fast-forward to {slot.branch}:\n{detail}\n"
                        f"The main checkout has uncommitted changes that this land would overwrite; "
                        f"commit or stash them there first, then land again.")
-        raise Fail(f"{main} cannot fast-forward to {slot.branch}:\n{detail}\n"
-                   f"{main} moved on. Rebase the slot first: git -C {slot.path} rebase {main} "
-                   f"(then re-run the gates there), and land again.")
+        raise Fail(f"{main} cannot fast-forward to {slot.branch}:\n{detail}\n{moved_on(main, slot)}")
     print(f"{main} -> {git(['rev-parse', '--short', main], cwd=main_dir()).stdout.strip()} "
           f"({len(state.unlanded)} commit(s) from {slot.name})")
     try:
@@ -2311,6 +2406,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("land", allow_abbrev=False, parents=[pushing, naming, overriding],
                        help=f"{main} := slot branch (ff-only), unlock the slot"
                             + (", push" if HOST.push_by_default else ""))
+    # Accepted by every host, like the push flags, so one script runs on any;
+    # listed only where there is a gate to skip.
+    p.add_argument("--skip-landing-gate", metavar="REASON",
+                   help="land without the host's landing gate; the reason goes to "
+                        f".git/{LANDING_LOG}" if HOST.landing_gate else argparse.SUPPRESS)
     p.set_defaults(func=cmd_land)
 
     sub.add_parser("push", allow_abbrev=False, help=f"push {main} to {remote}").set_defaults(func=cmd_push)

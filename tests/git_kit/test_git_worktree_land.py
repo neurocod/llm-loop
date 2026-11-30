@@ -726,6 +726,132 @@ def test_create_hook_obeys_the_host_push_default(repos, monkeypatch, push_by_def
     assert pushed == ([True] if push_by_default else [])
 
 
+# ------------------------------------------------------------- landing gate
+
+def gated_host(gate, **extra):
+    return worktree.PoolHost(landing_gate=gate, **extra)
+
+
+def landing_log(main):
+    path = main / ".git" / worktree.LANDING_LOG
+    return path.read_text(encoding="utf-8") if path.exists() else ""
+
+
+def test_a_green_gate_judges_the_slot_tree_and_lands(repos, monkeypatch, capsys):
+    main, slot, _ = repos
+    seen = []
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: seen.append((tree, base, head))))
+    base = run(main, "rev-parse", "main")
+    head = commit_file(slot, "one.txt", "first")
+    land()
+    assert seen == [(slot, base, head)]
+    assert run(main, "rev-parse", "main") == head
+    assert "landing gate: green" in capsys.readouterr().out
+    assert f"wt2 {head[:10]} onto {base[:10]} green" in landing_log(main)
+
+
+def test_a_red_gate_leaves_main_and_the_claim_alone(repos, monkeypatch):
+    main, slot, _ = repos
+    monkeypatch.setattr(worktree, "HOST", gated_host(
+        lambda tree, base, head: "gameserver: build failed\n  retry: python gate.py"))
+    run(main, "worktree", "lock", "--reason", "claimed", str(slot))
+    base = run(main, "rev-parse", "main")
+    head = commit_file(slot, "one.txt", "first")
+    with pytest.raises(worktree.Fail) as refused:
+        command("land", "wt2", "--no-push")
+    text = str(refused.value)
+    assert "landing gate refused wt2" in text and f"main stays at {base[:10]}" in text
+    assert "gameserver: build failed" in text and "retry: python gate.py" in text
+    assert "--skip-landing-gate" in text
+    assert run(main, "rev-parse", "main") == base
+    assert run(slot, "rev-parse", "HEAD") == head
+    assert "locked claimed" in run(main, "worktree", "list", "--porcelain")
+    assert f"wt2 {head[:10]} onto {base[:10]} red" in landing_log(main)
+
+
+def test_a_slot_main_cannot_fast_forward_to_is_refused_before_the_gate(repos, monkeypatch):
+    main, slot, _ = repos
+    called = []
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda *a: called.append(a)))
+    commit_file(slot, "one.txt", "slot")
+    commit_file(main, "two.txt", "main moved")
+    with pytest.raises(worktree.Fail, match="the landing gate did not run"):
+        command("land", "wt2", "--no-push")
+    assert called == []
+
+
+def test_skipping_the_gate_needs_a_reason_and_logs_it(repos, monkeypatch, capsys):
+    main, slot, _ = repos
+    called = []
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda *a: called.append(a)))
+    base = run(main, "rev-parse", "main")
+    head = commit_file(slot, "one.txt", "first")
+    with pytest.raises(worktree.Fail, match="needs a reason"):
+        command("land", "wt2", "--no-push", "--skip-landing-gate", " ")
+    assert run(main, "rev-parse", "main") == base
+    assert command("land", "wt2", "--no-push", "--skip-landing-gate", "docs only, measured by hand") == 0
+    assert called == []
+    assert run(main, "rev-parse", "main") == head
+    assert f"wt2 {head[:10]} onto {base[:10]} skipped docs only, measured by hand" in landing_log(main)
+
+
+def test_tracked_changes_refuse_the_gate_untracked_files_do_not(repos, monkeypatch):
+    main, slot, _ = repos
+    called = []
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda *a: called.append(a)))
+    base = run(main, "rev-parse", "main")
+    commit_file(slot, "one.txt", "first")
+    (slot / "one.txt").write_text("edited, not committed", encoding="utf-8")
+    with pytest.raises(worktree.Fail, match=r"uncommitted changes to tracked files \(one.txt\)"):
+        command("land", "wt2", "--no-push")
+    assert called == [] and run(main, "rev-parse", "main") == base
+    run(slot, "checkout", "--", "one.txt")
+    (slot / "scratch.log").write_text("untracked", encoding="utf-8")
+    land()
+    assert len(called) == 1
+
+
+def test_a_commit_made_while_the_gate_ran_is_refused(repos, monkeypatch):
+    main, slot, _ = repos
+
+    def gate(tree, base, head):
+        commit_file(tree, "late.txt", "made during the gate")
+
+    monkeypatch.setattr(worktree, "HOST", gated_host(gate))
+    base = run(main, "rev-parse", "main")
+    commit_file(slot, "one.txt", "first")
+    with pytest.raises(worktree.Fail, match="moved from .* while the gate ran"):
+        command("land", "wt2", "--no-push")
+    assert run(main, "rev-parse", "main") == base
+
+
+def python_build_gate(tree, base, head):
+    """A stand-in for a build: import every module of the tree, as a compiler
+    would resolve every name. A real gate's whole contract with `land`."""
+    proc = subprocess.run([sys.executable, "-c", "import app"], cwd=tree, capture_output=True, text=True)
+    return None if proc.returncode == 0 else f"build: {proc.stderr.strip().splitlines()[-1]}"
+
+
+def test_a_rebased_slot_that_no_longer_builds_does_not_land(repos, monkeypatch):
+    """The semantic conflict git merges cleanly: master renames a function the
+    slot's new caller still names. Each side imports alone; after the rebase
+    the slot's tree does not, and `land` refuses with master untouched."""
+    main, slot, _ = repos
+    monkeypatch.setattr(worktree, "HOST", gated_host(python_build_gate))
+    commit_file(main, "lib.py", "def nobody_around():\n    return 0\n")
+    run(slot, "rebase", "-q", "main")
+    commit_file(slot, "app.py", "from lib import nobody_around\n")
+    commit_file(main, "lib.py", "def empty_scene():\n    return 0\n")  # the other landing
+    renamed = run(main, "rev-parse", "main")
+    run(slot, "rebase", "-q", "main")                               # clean, textually
+    with pytest.raises(worktree.Fail, match="cannot import name 'nobody_around'"):
+        command("land", "wt2", "--no-push")
+    assert run(main, "rev-parse", "main") == renamed
+    commit_file(slot, "app.py", "from lib import empty_scene\n")
+    land()
+    assert run(main, "rev-parse", "main") == run(slot, "rev-parse", "HEAD")
+
+
 def test_the_help_lists_the_push_flag_that_changes_something(monkeypatch):
     def land_help():
         choices = worktree.build_parser()._subparsers._group_actions[0].choices
