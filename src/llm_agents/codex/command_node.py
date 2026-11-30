@@ -292,8 +292,7 @@ def _npx_tool_refusal(tool: str, rest: list[str], cwd: Path,
         if not rest or (rest[0] != "run" and "--run" not in rest):
             return "vitest without `run` watches and never exits"
     elif tool == "tsx":
-        # tsx hands node's own options to node (`tsx --no-maglev-… x.ts`,
-        # webgame's bake scripts), judged as node's.
+        # tsx forwards Node.js options, so apply the same checks here.
         at, why = _node_options(rest, cwd, ctx)
         if why:
             return why
