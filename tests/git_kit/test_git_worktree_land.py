@@ -795,6 +795,35 @@ def test_skipping_the_gate_needs_a_reason_and_logs_it(repos, monkeypatch, capsys
     assert f"wt2 {head[:10]} onto {base[:10]} skipped docs only, measured by hand" in landing_log(main)
 
 
+def test_a_skip_the_log_cannot_record_does_not_land(repos, monkeypatch):
+    main, slot, _ = repos
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda *a: None))
+    (main / ".git" / worktree.LANDING_LOG).mkdir()          # a directory: appending fails
+    base = run(main, "rev-parse", "main")
+    commit_file(slot, "one.txt", "first")
+    with pytest.raises(worktree.Fail, match="a skip that leaves no record does not land"):
+        command("land", "wt2", "--no-push", "--skip-landing-gate", "docs only")
+    assert run(main, "rev-parse", "main") == base
+
+
+def test_main_checkout_changes_the_land_would_overwrite_refuse_before_the_gate(repos, monkeypatch):
+    main, slot, _ = repos
+    called = []
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda *a: called.append(a)))
+    commit_file(main, "shared.txt", "base")
+    run(slot, "rebase", "-q", "main")
+    base = run(main, "rev-parse", "main")
+    commit_file(slot, "shared.txt", "slot")
+    (main / "shared.txt").write_text("edited in main", encoding="utf-8")
+    (main / "elsewhere.txt").write_text("untracked", encoding="utf-8")
+    with pytest.raises(worktree.Fail, match=r"uncommitted changes to shared\.txt.*did not run"):
+        command("land", "wt2", "--no-push")
+    assert called == [] and run(main, "rev-parse", "main") == base
+    run(main, "checkout", "--", "shared.txt")
+    land()
+    assert len(called) == 1
+
+
 def test_tracked_changes_refuse_the_gate_untracked_files_do_not(repos, monkeypatch):
     main, slot, _ = repos
     called = []

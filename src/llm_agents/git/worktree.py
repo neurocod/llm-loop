@@ -1970,17 +1970,43 @@ def moved_on(main: str, slot: Slot) -> str:
             f"(then re-run the gates there), and land again.")
 
 
-def log_landing(slot: Slot, head: str, base: str, verdict: str, note: str) -> None:
+def log_landing(slot: Slot, head: str, base: str, verdict: str, note: str, *, required: bool = False) -> None:
     """Append one line to `.git/<LANDING_LOG>`: when, which slot and commits,
     the verdict, and the gate's seconds or the skip's reason. A failed write
-    only warns: the log is the record of skips and timings, not a lock."""
+    of a verdict only warns (it records timings); `required` -- a skip, whose
+    line is the only audit that the gate did not run -- raises instead, so an
+    unrecorded skip never lands."""
     line = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} {slot.name} {head[:10]} onto {base[:10]} "
             f"{verdict} {one_line(note)}\n")
     try:
         with open(git_dir() / LANDING_LOG, "a", encoding="utf-8") as log:
             log.write(line)
     except OSError as error:
+        if required:
+            raise Fail(f"{LANDING_LOG} not written ({error}); a skip that leaves no record does not land. "
+                       f"Make {git_dir() / LANDING_LOG} writable, or land with the gate.") from error
         print(f"warning: {LANDING_LOG} not written ({error}): {line.rstrip()}", file=sys.stderr)
+
+
+def refuse_main_overlap(main: str, base: str, head: str) -> None:
+    """Refuse, before any gate runs, a land whose fast-forward the main
+    checkout's own uncommitted changes would block: a tracked file changed
+    there that the landing commits change too (git's own ff-only refusal,
+    asked for minutes earlier). Untracked files and changes elsewhere do not
+    block a fast-forward, so they do not refuse."""
+    entries = status_entries(main_dir())
+    if entries is None:
+        raise Fail(f"the main checkout's status cannot be read; {main} is not moved")
+    dirty = {path for code, path in entries if code != "??"}
+    if not dirty:
+        return
+    landing = set(git(["diff", "--name-only", "--no-renames", "-z", base, head],
+                      cwd=main_dir()).stdout.split("\0")) - {""}
+    blocked = sorted(dirty & landing)
+    if blocked:
+        raise Fail(f"{main} cannot fast-forward: the main checkout has uncommitted changes to "
+                   f"{', '.join(blocked[:5])}, which this land changes too; commit or stash them "
+                   f"there first, then land again. The landing gate did not run.")
 
 
 def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
@@ -1989,16 +2015,17 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
     purpose with a reason.
 
     WHY. A slot's gates ran before the orchestrator rebased it, and git merges
-    text, not meaning: two landings in a row each green in its own slot left
-    the main branch unbuildable (MultiSkill bf8ec841bb -- one slot renamed a
-    test scene another had just started calling; a moved constant a test still
-    read from its old header). The tree that lands is the rebased one, so it is
+    text, not meaning: two landings in a row, each green in its own slot, can
+    leave the main branch unbuildable (one slot renames a symbol another has
+    just started calling). The tree that lands is the rebased one, so it is
     the one judged, and before the main branch moves -- after, every slot
     rebased onto it inherits the red.
 
     In order: a slot the main branch cannot fast-forward to is refused before
-    anything runs (the gate would judge a tree that is not what lands); then
-    `--skip-landing-gate <reason>` lands without the gate, the reason logged;
+    anything runs (the gate would judge a tree that is not what lands), and so
+    is one the main checkout's own uncommitted changes would block
+    (`refuse_main_overlap`); then `--skip-landing-gate <reason>` lands without
+    the gate, the reason logged (an unwritable log refuses the skip);
     then a slot with uncommitted changes to tracked files is refused, since the
     gate builds the working tree and those changes stay behind; then the gate.
     Its refusal leaves the main branch, the slot and its claim as they were.
@@ -2015,10 +2042,11 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
     if git(["merge-base", "--is-ancestor", base, head], cwd=main_dir(), check=False).returncode != 0:
         raise Fail(f"{main} cannot fast-forward to {slot.branch}; the landing gate did not run.\n"
                    f"{moved_on(main, slot)}")
+    refuse_main_overlap(main, base, head)
     if skip is not None:
         if not skip.strip():
             raise Fail("--skip-landing-gate needs a reason: it is written to the landing log")
-        log_landing(slot, head, base, "skipped", skip)
+        log_landing(slot, head, base, "skipped", skip, required=True)
         print(f"landing gate skipped for {slot.name}: {skip} (logged in .git/{LANDING_LOG})",
               file=sys.stderr)
         return head
