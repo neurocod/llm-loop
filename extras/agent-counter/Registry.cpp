@@ -211,6 +211,18 @@ Registry::~Registry() {
 	releaseClaim();
 	for (const LeaseUse& use : std::as_const(m_leaseUse))
 		closeJob(use.job);
+	// The accepted sockets are children of `m_server`, which is destroyed after
+	// every later member — `m_clients` among them. A socket's destructor emits
+	// `disconnected`, and the connection to `onSocketClosed` lives until the
+	// QObject base goes, so a counter exiting with a client still attached (or
+	// one only `deleteLater`ed) looked it up in a hash already freed: the access
+	// violation in QHash's bucket search. Cut them loose here, while the members
+	// still exist.
+	for (QLocalSocket* socket : m_server.findChildren<QLocalSocket*>(Qt::FindDirectChildrenOnly)) {
+		socket->disconnect(this);
+		delete socket;
+	}
+	m_clients.clear();
 }
 
 bool Registry::claimName(const QString& name) {
@@ -321,14 +333,16 @@ bool Registry::idle() const {
 bool Registry::retireIfIdle() {
 	// A connection the OS has already completed may not have been dispatched
 	// yet — the beacon believes it is connected and has written its hello,
-	// while `m_clients` is still empty. Closing on that reading loses it, and
-	// the beacon never retries: that turn goes uncounted for its whole life.
+	// while `m_clients` is still empty. Closing on that reading loses it
+	// until the beacon's next write.
 	// One pump delivers everything already completed. What remains is the
 	// microseconds-wide window of a connect completing DURING the close, which
 	// nothing short of an acknowledged registration can close — and that would
 	// put a blocking read in the beacon's path, which is a worse trade for a
 	// badge (see src/llm_agents/agent_counter.py on why nothing there may block).
 	QCoreApplication::processEvents(QEventLoop::AllEvents);
+	if (!idle() || m_clock.elapsed() < m_keepAliveUntilMs)
+		return false;
 	m_server.close();
 	if (m_clients.isEmpty()) {
 		// The claim goes with the name, and before this call returns: the
@@ -489,6 +503,7 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 	const QJsonObject obj = doc.object();
 	const QString op = obj.value(QStringLiteral("op")).toString();
 	if (op == QLatin1String("hello")) {
+		m_keepAliveUntilMs = m_clock.elapsed() + kHelloGraceMs;
 		Client& client = m_clients[socket];
 		QString label = obj.value(QStringLiteral("label")).toString().left(kMaxLabelChars);
 		if (label.isEmpty())
@@ -504,9 +519,13 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 		// beacon sending a new op would lose its registration either way; an
 		// unknown FIELD is ignored. Each hello is the sender's whole state, so
 		// one without the field clears the figure.
-		client.entry.weekLeft = weekLeftFrom(obj.value(QStringLiteral("week_left")));
-		client.entry.weekLeftAt =
-		    client.entry.weekLeft ? QDateTime::currentDateTime() : QDateTime();
+		const auto weekLeft = weekLeftFrom(obj.value(QStringLiteral("week_left")));
+		// Replaying a quiet agent's figure must not supersede a newer report
+		// from another agent of the same provider.
+		if (weekLeft != client.entry.weekLeft) {
+			client.entry.weekLeft = weekLeft;
+			client.entry.weekLeftAt = weekLeft ? QDateTime::currentDateTime() : QDateTime();
+		}
 		if (!client.registered) {
 			client.registered = true;
 			client.entry.started = QDateTime::currentDateTime();

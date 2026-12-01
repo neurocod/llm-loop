@@ -1255,12 +1255,62 @@ int runSelfTest() {
 	selfTestLeases(name);
 	selfTestRunLabels(name);
 
+	registry.m_keepAliveUntilMs = 0;
 	check(registry.retireIfIdle(), "an idle registry agrees to retire");
 	{
 		Registry successor;
 		check(successor.start(name),
 		      "retiring frees the name before the process goes, so the next "
 		      "beacon starts a counter it can actually reach");
+		auto beacon = connectClient(name);
+		const QByteArray hello = R"({"op":"hello","label":"post-refusal"})";
+		say(beacon.get(), hello);
+		checkCount(successor, 1, "the returning agent is visible on the restarted counter");
+		successor.m_keepAliveUntilMs = 0;
+		say(beacon.get(), hello);
+		check(waitFor([&] { return successor.m_keepAliveUntilMs > successor.m_clock.elapsed(); }),
+		      "a periodic hello renews the retirement grace");
+		beacon->abort();
+		checkCount(successor, 0, "the agent disconnects between hellos");
+		check(!successor.retireIfIdle(), "a recent hello prevents retirement across a disconnect");
+		successor.m_keepAliveUntilMs = successor.m_clock.elapsed();
+		check(successor.retireIfIdle(), "without another hello the empty counter retires");
+	}
+
+	{
+		// A counter that exits with clients attached — `--quit`, or the name
+		// taken during the retirement gap — destroys its sockets with
+		// `m_server`, after `m_clients` is gone. Their close signals then
+		// reached `onSocketClosed` and searched a freed hash (the live
+		// counter's access violation at QHash's bucket search). The spy shares
+		// the registry as context, so it fires exactly when that callback
+		// would; without the fix it counts (or the process faults right here).
+		auto doomed = std::make_unique<Registry>();
+		const QString doomedName = name + QStringLiteral(".exit");
+		check(doomed->start(doomedName), "the exit test takes its own isolated name");
+		auto agent = connectClient(doomedName);
+		auto silent = connectClient(doomedName);
+		say(agent.get(), R"({"op":"hello","label":"still here"})");
+		checkCount(*doomed, 1, "an agent is counted on the counter about to exit");
+		check(waitFor([&] { return doomed->m_clients.size() == 2; }),
+		      "and a silent connection is accepted beside it");
+		bool destroying = false;
+		int lateCloses = 0;
+		const QList<QLocalSocket*> sockets = doomed->m_clients.keys();
+		for (QLocalSocket* socket : sockets) {
+			const auto spy = [&] {
+				if (destroying)
+					++lateCloses;
+			};
+			QObject::connect(socket, &QLocalSocket::disconnected, doomed.get(), spy);
+			QObject::connect(socket, &QLocalSocket::errorOccurred, doomed.get(), spy);
+		}
+		destroying = true;
+		doomed.reset();
+		check(lateCloses == 0,
+		      "a counter exiting with clients attached delivers no close to itself");
+		check(waitFor([&] { return agent->state() != QLocalSocket::ConnectedState; }),
+		      "and its clients see the pipe close");
 	}
 
 	if (g_failures == 0)

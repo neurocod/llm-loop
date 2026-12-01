@@ -73,6 +73,11 @@ constexpr int kCoresHoldMs = 1000;
 constexpr int kIdleHeldMinCores = 8;
 constexpr double kIdleHeldShare = 0.25;
 constexpr qint64 kIdleHeldMs = 30'000;
+
+// Mirrors HELLO_PERIOD_S in the Python beacon. Two periods give a quiet
+// agent another chance if its first write races a counter restart.
+constexpr int kHelloPeriodMs = 10'000;
+constexpr int kHelloGraceMs = 2 * kHelloPeriodMs;
 bool idleHeld(int cores, double usedCores);  // the share half; the time half is the caller's
 
 // How long a run (CoreLease::run) is still listed after its last lease ended
@@ -311,5 +316,6 @@ private:
 	// figure, and without this it would read as foreign.
 	double m_departedSeconds = 0.0;
 	QElapsedTimer m_clock;
+	qint64 m_keepAliveUntilMs = 0;
 	void* m_claim = nullptr;  // HANDLE, kept opaque so windows.h stays out of here
 };

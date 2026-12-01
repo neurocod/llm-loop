@@ -37,11 +37,9 @@
 
 namespace {
 
-// How long the counter waits at zero before exiting. It is not a performance
-// knob: a beacon that finds nobody starts a new counter in milliseconds, so
-// the only thing this buys is not churning a process between two agents that
-// follow each other closely.
-constexpr int kIdleQuitMs = 20000;
+// Leave a restarted counter listening for two beacon periods even before the
+// first agent reconnects. This also avoids churn between consecutive turns.
+constexpr int kIdleQuitMs = kHelloGraceMs;
 
 void borrowParentConsole() {
 #ifdef Q_OS_WIN

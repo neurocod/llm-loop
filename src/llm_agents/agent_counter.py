@@ -73,6 +73,10 @@ EXE_ENV = "AGENT_COUNTER_EXE"
 SPAWN_WAIT_S = 3.0
 RETRY_STEP_S = 0.05
 
+# Even a silent turn must find a restarted counter before its 20 s idle exit.
+# Ten seconds leaves a second opportunity if a write races the restart.
+HELLO_PERIOD_S = 10
+
 # `exe --pipe-name` answers in 0.04-0.05 s (Release and Debug, measured
 # 2026-11-07); the rest is headroom for a loaded machine. Asked once per exe
 # per process, so even a timeout costs one turn this much, not every turn.
@@ -200,9 +204,7 @@ class Beacon:
     single oversized hello could (`MAX_LABEL_CHARS`): Qt re-posts its pipe read
     from a thread-pool callback with no buffer cap (qwindowspipereader.cpp,
     `waitCallback`), so even a counter whose GUI thread is busy keeps draining.
-    And only a CHANGED figure is written: Codex repeats its report every
-    10–20 s (26 times in one turn of `.codex-agents/fix-a`), and a turn should
-    write a few lines, not one per provider notification.
+    Between periodic hellos only a changed figure triggers a write.
 
     A disabled or unreachable counter yields a Beacon with no handle, on which
     every call is a no-op, so callers report without asking first.
@@ -216,9 +218,71 @@ class Beacon:
         # `report_week_used` may run on a provider-stream thread while the
         # turn's own thread closes the handle in `announce`.
         self._lock = threading.Lock()
-        self._sent: Optional[int] = None
+        self._stop = threading.Event()
+        # Set by a write that found the pipe broken: reconnect now, not a
+        # whole period later.
+        self._wake = threading.Event()
+        self._heartbeat: Optional[threading.Thread] = None
         self._figures = 0
         self._why = ""
+        if handle is not None:
+            with self._lock:
+                self._write_locked()
+            self._heartbeat = threading.Thread(target=self._repeat_hello, daemon=True)
+            try:
+                self._heartbeat.start()
+            except RuntimeError as exc:
+                self._heartbeat = None
+                with self._lock:
+                    self._close_locked()
+                _complain(str(exc))
+
+    def _repeat_hello(self) -> None:
+        """Repeat the hello every HELLO_PERIOD_S, and reconnect once the pipe
+        is gone (a restarted counter). The reconnect may start a counter and
+        wait SPAWN_WAIT_S for it, so it runs here and OFF the lock: neither a
+        provider thread reporting a figure nor `close` ever waits for it."""
+        while True:
+            self._wake.wait(HELLO_PERIOD_S)
+            self._wake.clear()
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                if self._handle is not None and self._write_locked():
+                    continue
+            try:
+                handle = _open_or_start()
+            except Exception as exc:  # noqa: BLE001 - the next period retries
+                _complain(str(exc))
+                continue
+            if handle is None:
+                continue
+            with self._lock:
+                if self._stop.is_set() or self._handle is not None:
+                    # The turn ended meanwhile: no hello, so nothing was counted.
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                    if self._stop.is_set():
+                        return
+                    continue
+                self._handle = handle
+                # No wake on failure here: a counter that accepts and at once
+                # breaks would otherwise be restarted in a tight loop.
+                self._write_locked(wake=False)
+
+    def _write_locked(self, wake: bool = True) -> bool:
+        """Send the whole current hello; on failure drop the handle and (with
+        `wake`) have the heartbeat reconnect at once."""
+        try:
+            self._handle.write(_line(self._hello))
+            return True
+        except Exception:  # noqa: BLE001 - a decoration must not fail a turn
+            self._close_locked()
+            if wake:
+                self._wake.set()
+            return False
 
     def report_week_used(self, used: Optional[float], why: str = "") -> None:
         """The provider's weekly utilisation in PERCENT (both providers report
@@ -231,7 +295,7 @@ class Beacon:
         A report without a figure changes nothing: a weekly remainder moves
         slowly, and one empty report must not blank a figure already shown.
         """
-        if self._handle is None:
+        if self._heartbeat is None:
             return
         if (not isinstance(used, (int, float)) or isinstance(used, bool)
                 or not math.isfinite(used)):
@@ -240,14 +304,12 @@ class Beacon:
         left = min(100, max(0, math.floor(round(100.0 - float(used), 6))))
         with self._lock:
             self._figures += 1
-            if self._handle is None or left == self._sent:
+            if self._stop.is_set() or left == self._hello.get(WEEK_LEFT_FIELD):
                 return
-            try:
-                self._handle.write(_line(dict(self._hello, **{WEEK_LEFT_FIELD: left})))
-                self._sent = left
-            except Exception as exc:  # noqa: BLE001 - a decoration must not fail a turn
-                _complain(str(exc))
-                self._close_locked()
+            self._hello[WEEK_LEFT_FIELD] = left
+            # Without a handle the heartbeat's reconnect carries the figure.
+            if self._handle is not None:
+                self._write_locked()
 
     def _close_locked(self) -> None:
         if self._handle is not None:
@@ -262,6 +324,10 @@ class Beacon:
 
         Only for the providers that do report one: an untyped sender has no
         source, and saying so every turn would be noise about nothing."""
+        # Not joined: the heartbeat may be inside a reconnect, and it drops
+        # whatever it opens once it sees the stop.
+        self._stop.set()
+        self._wake.set()
         with self._lock:
             live = self._handle is not None
             self._close_locked()
@@ -427,16 +493,8 @@ def announce(label: str, *, agent_type: str = "unknown", disable_env: str | None
              "agent_type": agent_type if agent_type in KNOWN_AGENT_TYPES else "unknown"}
     try:
         handle = _open_or_start()
-        if handle is not None:
-            handle.write(_line(hello))
     except Exception as exc:  # noqa: BLE001 - see the docstring: nothing propagates
         _complain(str(exc))
-        if handle is not None:
-            try:
-                handle.close()
-            except OSError:
-                pass
-            handle = None
     beacon = Beacon(handle, hello, hello["agent_type"])
     try:
         yield beacon

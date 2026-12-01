@@ -60,6 +60,66 @@ class _Recorder:
         pass
 
 
+def test_beacon_period_matches_the_native_retirement_window():
+    header = REGISTRY_CPP.with_suffix(".h").read_text(encoding="utf-8").replace("'", "")
+    assert f"kHelloPeriodMs = {agent_counter.HELLO_PERIOD_S * 1000};" in header
+
+
+def test_broken_pipe_reannounces_on_the_replacement(monkeypatch):
+    hello = {"op": "hello", "label": "quiet worker", "agent_type": "codex"}
+    messages = []
+    closed = []
+
+    class Broken(_Recorder):
+        def write(self, data):
+            if self.messages:
+                raise BrokenPipeError()
+            super().write(data)
+
+        def close(self):
+            closed.append(True)
+
+    reannounced = threading.Event()
+
+    class Replacement(_Recorder):
+        def write(self, data):
+            super().write(data)
+            reannounced.set()
+
+    # The reconnect is the heartbeat's, so the reporting thread never waits
+    # for a counter to start; the long period proves it is not a periodic hello.
+    monkeypatch.setattr(agent_counter, "HELLO_PERIOD_S", 3600)
+    monkeypatch.setattr(agent_counter, "_open_or_start", lambda: Replacement(messages))
+    beacon = agent_counter.Beacon(Broken([]), hello.copy())
+    try:
+        beacon.report_week_used(24.0)
+        assert closed == [True]
+        assert reannounced.wait(agent_counter.SPAWN_WAIT_S)
+        assert messages == [dict(hello, week_left=76)]
+    finally:
+        beacon.close()
+
+
+def test_quiet_turn_sends_periodic_hellos(monkeypatch):
+    ready = threading.Event()
+    messages = []
+
+    class Receiver(_Recorder):
+        def write(self, data):
+            super().write(data)
+            if len(messages) >= 2:
+                ready.set()
+
+    monkeypatch.setattr(agent_counter, "HELLO_PERIOD_S", 0.01)
+    hello = {"op": "hello", "label": "quiet worker", "agent_type": "unknown"}
+    beacon = agent_counter.Beacon(Receiver(messages), hello)
+    try:
+        assert ready.wait(agent_counter.SPAWN_WAIT_S)
+    finally:
+        beacon.close()
+    assert messages == [hello] * len(messages)
+
+
 @pytest.fixture
 def recorded(monkeypatch):
     messages = []
