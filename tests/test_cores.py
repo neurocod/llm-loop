@@ -745,6 +745,34 @@ def test_hold_and_run_hand_their_run_to_the_lease(wire):
     assert ran.sent[0]["run"] == "suite"
 
 
+@windows_only
+def test_run_hands_its_explicit_run_and_start_to_the_child(wire, monkeypatch):
+    _labelled_env(monkeypatch, run="stale outer")
+    seen = []
+
+    def popen(argv, env):
+        seen.append(env)
+        return _Child([0])
+
+    counter = FakeCounter(_grant(1, run="suite"))
+    assert cores.run(["x"], want=1, run="suite", popen=popen, make_job=lambda say: None,
+                     **wire["options"](counter)) == 0
+    started = counter.sent[0]["run_started"]
+    assert started > _STARTED, "a new run starts now, not at the outer run's start"
+    assert seen[0][cores.RUN_ENV] == "suite"
+    assert float(seen[0][cores.RUN_STARTED_ENV]) == pytest.approx(started, abs=1e-3)
+    # The environment's own run keeps its start; an explicit "" names none.
+    same = FakeCounter(_grant(1, run="stale outer"))
+    assert cores.run(["x"], want=1, run="stale outer", popen=popen, make_job=lambda say: None,
+                     **wire["options"](same)) == 0
+    assert same.sent[0]["run_started"] == _STARTED
+    assert seen[1][cores.RUN_STARTED_ENV] == f"{_STARTED:.3f}"
+    none = FakeCounter(_grant(1))
+    assert cores.run(["x"], want=1, run="", popen=popen, make_job=lambda say: None,
+                     **wire["options"](none)) == 0
+    assert cores.RUN_ENV not in seen[2] and cores.RUN_STARTED_ENV not in seen[2]
+
+
 def test_labels_are_clipped_or_left_out_never_sent_bad():
     env = {cores.SLOT_ENV: "  ", cores.RUN_ENV: "r" * 200, cores.RUN_STARTED_ENV: "soon"}
     assert cores.run_labels(env=env) == {"run": "r" * cores.MAX_RUN_CHARS}
@@ -754,6 +782,12 @@ def test_labels_are_clipped_or_left_out_never_sent_bad():
     assert cores.run_labels(run="other", env=env) == {"slot": "wt2", "run": "other"}
     assert cores.run_labels(slot="", run="", env=env) == {}
     assert cores.run_labels(run="x", run_started=float("nan"), env={}) == {"run": "x"}
+    # The broker refuses (and the lease is lost) outside 0..MAX_EPOCH_S: never sent.
+    for bad in (-1.0, cores.MAX_EPOCH_S * 10, float("inf"), 10 ** 400):
+        assert cores.run_labels(run="x", run_started=bad, env={}) == {"run": "x"}
+    assert cores.run_labels(run="x", run_started=cores.MAX_EPOCH_S, env={})["run_started"] == 1e11
+    long_slot = cores.run_labels(slot="  " + "s" * 40 + "  ", env={})["slot"]
+    assert long_slot == "s" * cores.MAX_SLOT_CHARS
 
 
 def test_the_outer_labelled_run_wins_and_each_block_restores():

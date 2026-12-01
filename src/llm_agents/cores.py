@@ -251,12 +251,18 @@ def _clip(raw, limit: int) -> str:
     return str(raw).strip()[:limit].strip() if raw is not None else ""
 
 
+#: The broker refuses a `run_started` above this (year ~5100) or below 0 as a
+#: bad line — and a refused lease is LOST, so the client drops such a start
+#: instead of sending it: a cosmetic label must never cost the cores.
+MAX_EPOCH_S = 1e11
+
+
 def _epoch(raw) -> Optional[float]:
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return value if math.isfinite(value) and value >= 0 else None
+    return value if math.isfinite(value) and 0 <= value <= MAX_EPOCH_S else None
 
 
 def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
@@ -553,6 +559,28 @@ def _wait(child, job: Optional[Job], say: Callable[[str], None]) -> tuple[int, b
                     child.kill()
 
 
+def _child_run_env(lease_options: dict, *,
+                   clock: Callable[[], float] = time.time) -> dict:
+    """`RUN_ENV`/`RUN_STARTED_ENV` for `run`'s child (None = removed): an
+    explicit `run` that is not the environment's own replaces it, so the
+    child's leases and progress report under the run this lease names rather
+    than under a stale outer one. Its start is the `run_started` given, else
+    now — written into `lease_options` too, so lease and child agree. Without
+    an explicit `run` the environment passes on unchanged ({})."""
+    explicit = lease_options.get("run")
+    if explicit is None:
+        return {}
+    run_name = _clip(explicit, MAX_RUN_CHARS)
+    if not run_name:
+        return {RUN_ENV: None, RUN_STARTED_ENV: None}
+    labels = run_labels(slot="", run=run_name, run_started=lease_options.get("run_started"))
+    if "run_started" not in labels and run_name != _clip(os.environ.get(RUN_ENV), MAX_RUN_CHARS):
+        labels["run_started"] = lease_options["run_started"] = clock()
+    started = labels.get("run_started")
+    return {RUN_ENV: run_name,
+            RUN_STARTED_ENV: f"{started:.3f}" if started is not None else None}
+
+
 def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
         wait_s: float = DEFAULT_WAIT_S, *, popen=subprocess.Popen,
         make_job: Optional[Callable[[Callable[[str], None]], Optional[Job]]] = None,
@@ -573,12 +601,18 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
     """
     label = label or " ".join(command)
     say = lease_options.get("say", _say)
+    run_env = _child_run_env(lease_options)
     job = (make_job or _create_job)(say)
     try:
         try:
             with lease(want, minimum, label, wait_s, job=job.name if job else None,
                        **lease_options) as cores:
                 env = dict(os.environ)
+                for name, value in run_env.items():
+                    if value is None:
+                        env.pop(name, None)
+                    else:
+                        env[name] = value
                 if cores is not None:
                     env[LEASE_ENV] = str(cores)
                 # `npm` is `npm.cmd` on Windows: CreateProcess needs the full name.
