@@ -23,7 +23,8 @@ next to it, or put Qt's `bin` directory on `PATH`.
 Point the client at the result with `AGENT_COUNTER_EXE=<path>\AgentCounter.exe`,
 or name it in a host policy (`HostPolicy.counter_exes`). `AgentCounter.exe
 --selftest` runs the registry checks without a window; `--status` prints the
-current count. Set `AGENT_COUNTER_ENABLED=0` to keep the badge off the screen.
+current count; `--check-visible` says whether the running badge can be seen
+and why not (exit code in `--help`). Set `AGENT_COUNTER_ENABLED=0` to keep the badge off the screen.
 
 **Core leases.** The same process brokers CPU cores between heavy runs
 (rules: `CoreBroker.h`). `python -m llm_agents.cores run --want 8 --min 2 --

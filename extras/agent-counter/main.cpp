@@ -24,6 +24,8 @@
 #include "EventLog.h"
 #include "Registry.h"
 #include "SelfTest.h"
+#include "WindowCheck.h"
+#include "WindowProbe.h"
 
 #ifdef Q_OS_WIN
 #include <windows.h>
@@ -43,10 +45,13 @@ constexpr const char* kUsageHead =
     "  --status        print the count and the live agents\n"
     "  --status-json   print the structured status, including each agent's type\n"
     "  --quit          ask the running counter to exit (the badge cannot be clicked)\n"
+    "  --check-visible can the running counter's badge be seen? exit 0 yes or idle,\n"
+    "                  3 partly covered, 1 not seen, 2 no counter or no answer\n"
     "  --pipe-name     print the name this build listens on\n"
     "  --log-path      print where the counter logs its events (EventLog.h)\n"
     "  --selftest      the gate; no window\n"
     "  --badge-selftest [image.png]  offscreen UI checks and optional preview sheet\n"
+    "  --window-selftest  on-screen z-order probe with its own test windows\n"
     "  --crash-selftest [kind]  fault on purpose: a dump, no dialog; the kinds:\n";
 constexpr const char* kUsageTail =
     "  --help          this text\n"
@@ -150,6 +155,37 @@ int runClient(bool wantStatus, bool jsonStatus = false) {
 	return 0;
 }
 
+// `--check-visible`: the running counter checks its own badge (op
+// `visibility`, BadgeVisibility) — it owns the window and knows whether any
+// block should show. Prints "<state>: <reason>" and exits with
+// BadgeVisibility::exitCode, or 2 when there is no counter or no usable
+// answer (an older counter refuses the op by name). Reads only: the window
+// order and the focus stay as they are.
+int runCheckVisible() {
+	borrowParentConsole();
+	QLocalSocket socket;
+	socket.connectToServer(agentPipeName());
+	if (!socket.waitForConnected(500)) {
+		printf("no-counter: no AgentCounter is running\n");
+		return 2;
+	}
+	socket.write("{\"op\":\"visibility\"}\n");
+	socket.flush();
+	QByteArray reply;
+	while (!reply.contains('\n') && socket.waitForReadyRead(2000))
+		reply += socket.readAll();
+	const QJsonObject answer = QJsonDocument::fromJson(reply).object();
+	if (!answer.value(QStringLiteral("state")).isString()) {
+		printf("no-answer: the counter did not answer the visibility check (%s)\n",
+		       answer.value(QStringLiteral("error")).toString(QStringLiteral("no reply")).toUtf8().constData());
+		return 2;
+	}
+	const BadgeVisibility seen = BadgeVisibility::fromJson(answer);
+	printf("%s: %s\n", seen.state.toUtf8().constData(), seen.reason.toUtf8().constData());
+	printf("needed=%d topmost=%d covered=%d%%\n", seen.needed ? 1 : 0, seen.topmost ? 1 : 0, seen.coveredPercent);
+	return seen.exitCode();
+}
+
 }  // namespace
 
 int main(int argc, char* argv[]) {
@@ -197,6 +233,15 @@ int main(int argc, char* argv[]) {
 		printf("%s\n", EventLog::defaultPath().toUtf8().constData());
 		return 0;
 	}
+	if (args.contains(QStringLiteral("--check-visible"))) {
+		QCoreApplication app(argc, argv);
+		return runCheckVisible();
+	}
+	if (args.contains(QStringLiteral("--window-selftest"))) {
+		QApplication app(argc, argv);
+		borrowParentConsole();
+		return runWindowProbe();
+	}
 	if (args.contains(QStringLiteral("--status")) || args.contains(QStringLiteral("--status-json"))
 	    || args.contains(QStringLiteral("--quit"))) {
 		QCoreApplication app(argc, argv);
@@ -216,6 +261,8 @@ int main(int argc, char* argv[]) {
 
 	Badge badge;
 	badge.setPopupSource([&registry] { return registry.coreTableText(); });
+	badge.setEventLog([&registry](const QString& line) { registry.logEvent(line); });
+	registry.setVisibilitySource([&badge] { return badge.visibility().toJson(); });
 	QTimer idle;
 	idle.setSingleShot(true);
 	idle.setInterval(kIdleQuitMs);

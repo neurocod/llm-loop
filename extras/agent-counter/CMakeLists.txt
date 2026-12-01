@@ -41,6 +41,8 @@ qt_add_executable(AgentCounter WIN32
     EventLog.cpp
     Registry.cpp
     SelfTest.cpp
+    WindowCheck.cpp
+    WindowProbe.cpp
     # Headers listed as sources so AUTOMOC discovers Q_OBJECT classes.
     Badge.h
     BadgeTest.h
@@ -48,6 +50,8 @@ qt_add_executable(AgentCounter WIN32
     EventLog.h
     Registry.h
     SelfTest.h
+    WindowCheck.h
+    WindowProbe.h
 )
 
 target_link_libraries(AgentCounter PRIVATE
@@ -109,6 +113,8 @@ if(WIN32)
     # std::max/std::clamp in groupAgents fail to compile without it.
     target_compile_definitions(AgentCounter PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+    # DwmGetWindowAttribute: cloaking and painted frames (WindowCheck.cpp).
+    target_link_libraries(AgentCounter PRIVATE dwmapi)
 endif()
 
 if(MSVC)
