@@ -56,12 +56,44 @@ def test_reference_self_test():
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell defaults to ANSI")
-@pytest.mark.parametrize("gate", [
+@pytest.fixture(params=[
     [sys.executable, SCRIPT],
     pytest.param([BINARY], marks=pytest.mark.skipif(
         not os.path.isfile(BINARY), reason="native hook has not been built")),
 ], ids=["python", "native"])
+def content_hook(request, tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows PowerShell defaults to ANSI")
+    # The shell is discovered, never launched. Control the executable search
+    # independently of which PowerShell versions the test machine has installed.
+    (tmp_path / "powershell.exe").touch()
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_AGENT_REVIEW_GATE", raising=False)
+
+    def run(command, tool="PowerShell", shell=None, payload_shell=None, malformed=False):
+        tool_input = {"command": command}
+        if shell is not None:
+            tool_input["shell"] = shell
+        payload = {"tool_name": tool, "cwd": str(tmp_path), "tool_input": tool_input,
+                   "unused": "unused-value"}
+        if payload_shell is not None:
+            payload["shell"] = payload_shell
+        raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if malformed:
+            raw = raw.replace(b"unused-value", b"\xff")
+        result = subprocess.run(request.param, input=raw, capture_output=True,
+                                timeout=SHORT_TIMEOUT)
+        assert result.returncode == 0, result.stderr
+        if not result.stdout:
+            return None
+        decision = json.loads(result.stdout)["hookSpecificOutput"]
+        assert decision["hookEventName"] == "PreToolUse"
+        assert decision["permissionDecision"] == "deny"
+        return decision["permissionDecisionReason"]
+
+    return run
+
+
 @pytest.mark.parametrize("tool, command, data, denied", [
     ("PowerShell", "Get-Content note.md", "текст".encode(), True),
     ("PowerShell", "GC -Raw -LiteralPath 'note.md'", b"\xc3\xa9", True),
@@ -72,25 +104,141 @@ def test_reference_self_test():
     ("PowerShell", "gc note.md", b"\xef\xbb\xbf\xc3\xa9", False),
     ("PowerShell", "gc note.md", b"\xff\xfe\xe9\x00", False),
     ("PowerShell", "gc note.md", b"\xfe\xff\x00\xe9", False),
+    ("PowerShell", "gc note.md", b"\xff\xfe\x00\x00\xe9\x00\x00\x00", False),
+    ("PowerShell", "gc note.md", b"\x00\x00\xfe\xff\x00\x00\x00\xe9", False),
     ("PowerShell", "gc note.md # comment", b"\xc3\xa9", False),
     ("PowerShell", "gc missing.md", None, False),
     ("Bash", "cat note.md", b"\xc3\xa9", False),
+    ("PowerShell", "gc note.md", b"a" * 4095 + b"\x80", True),
+    ("PowerShell", "gc note.md", b"a" * 4096 + b"\x80", False),
 ], ids=["cyrillic", "literal", "cat", "type", "encoding", "ascii", "utf8-bom",
-        "utf16-le", "utf16-be", "unparsed", "missing", "bash"])
-def test_content_encoding(gate, tool, command, data, denied, tmp_path):
+        "utf16-le", "utf16-be", "utf32-le", "utf32-be", "unparsed", "missing", "bash",
+        "byte-4095", "byte-4096"])
+def test_content_encoding(content_hook, tool, command, data, denied, tmp_path):
     if data is not None:
         (tmp_path / "note.md").write_bytes(data)
-    payload = {"tool_name": tool, "cwd": str(tmp_path), "tool_input": {"command": command}}
-    result = subprocess.run(gate, input=json.dumps(payload), capture_output=True,
-                            text=True, encoding="utf-8", timeout=SHORT_TIMEOUT)
-    assert result.returncode == 0, result.stderr
+    reason = content_hook(command, tool)
+    assert bool(reason) == denied, reason
+
+
+@pytest.mark.parametrize("command, filename, denied", [
+    ("Get-Content -Path note.md", "note.md", True),
+    ("gc note.md -Raw", "note.md", True),
+    ("Get-Content note.md -TotalCount 2", "note.md", True),
+    ("Get-Content note.md -Tail 2", "note.md", True),
+    ("Get-Content note.md -Head 2", "note.md", True),
+    ("gc note.md | Select-Object -First 2", "note.md", True),
+    ("gc note.md | Select-Object -Last 2", "note.md", True),
+    ("gc note.md | Select-Object -First 2 | Out-String", "note.md", False),
+    ("gc note.md\r\n", "note.md", True),
+    ("gc заметки.md", "заметки.md", True),
+    ('gc "{path}"', "note.md", True),
+    ("gc {drive}note.md", "note.md", True),
+    ("gc {other_drive}note.md", "note.md", False),
+    ("gc 'can’t.md'", "can’t.md", False),
+], ids=["path", "raw", "total-count", "tail", "head", "select-first", "select-last",
+        "extra-pipe", "newline", "raw-unicode", "absolute", "drive-relative", "other-drive", "smart-quote"])
+def test_content_commands(content_hook, command, filename, denied, tmp_path):
+    path = tmp_path / filename
+    path.write_bytes(b"\x80")
+    other_drive = "Y:" if path.drive.upper() == "Z:" else "Z:"
+    reason = content_hook(command.format(path=path, drive=path.drive, other_drive=other_drive))
+    assert bool(reason) == denied, reason
     if denied:
-        decision = json.loads(result.stdout)["hookSpecificOutput"]
-        assert decision["hookEventName"] == "PreToolUse"
-        assert decision["permissionDecision"] == "deny"
-        assert "use the Read tool, or pass -Encoding utf8" in decision["permissionDecisionReason"]
+        assert "Read tool" in reason
+
+
+def test_content_shell_selection(content_hook, tmp_path):
+    (tmp_path / "note.md").write_bytes("текст".encode())
+    assert content_hook("gc note.md")
+    (tmp_path / "pwsh.exe").touch()
+    assert content_hook("gc note.md") is None
+
+
+def test_content_explicit_shell(content_hook, tmp_path):
+    (tmp_path / "note.md").write_bytes(b"\x80")
+    assert content_hook("gc note.md", payload_shell="pwsh.exe") is None
+    assert content_hook("gc note.md", shell="pwsh.exe") is None
+    assert content_hook("gc note.md", shell="unknown") is None
+    (tmp_path / "pwsh.exe").touch()
+    assert content_hook("gc note.md", shell=str(tmp_path / "powershell.exe"))
+
+
+def test_content_unknown_shell(content_hook, tmp_path):
+    (tmp_path / "powershell.exe").unlink()
+    (tmp_path / "note.md").write_bytes(b"\x80")
+    assert content_hook("gc note.md") is None
+
+
+def test_content_malformed_input(content_hook, tmp_path, monkeypatch):
+    # A locale decoder would accept 0xff, even in an unused JSON field.
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1251")
+    (tmp_path / "note.md").write_bytes(b"\x80")
+    assert content_hook("gc note.md", malformed=True) is None
+
+
+@pytest.mark.parametrize("data, encoding_options", [
+    ("текст".encode(), True),
+    ("текст".encode("cp1251"), True),
+    ("résumé".encode("utf-16-le"), False),
+    ("ґанок".encode("utf-16-le"), False),
+], ids=["utf8", "ansi", "utf16", "utf16-cyrillic"])
+def test_content_advice(content_hook, data, encoding_options, tmp_path):
+    (tmp_path / "note.md").write_bytes(data)
+    reason = content_hook("gc note.md")
+    assert "Use the Read tool" in reason
+    if encoding_options:
+        assert reason.index("Read tool") < reason.index("-Encoding utf8")
+        assert "-Encoding Default" in reason
     else:
-        assert result.stdout == ""
+        assert "-Encoding" not in reason
+    assert "allowAskUser" in reason
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Win32 drive classification")
+@pytest.mark.parametrize("cwd, drive_queries", [
+    (r"\\offline\share", []),
+    (r"\\?\UNC\offline\share", []),
+    (r"X:\offline", ["X:\\"]),
+], ids=["unc", "extended-unc", "mapped"])
+def test_content_remote_skips_file_status(cwd, drive_queries, monkeypatch):
+    gate = _gate_module()
+    queries = []
+    file_checks = []
+
+    def remote(root):
+        queries.append(root)
+        return 4  # DRIVE_REMOTE
+
+    def missing(path):
+        file_checks.append(path)
+        return False
+
+    monkeypatch.setattr(gate, "_CALLER_CWD", cwd)
+    monkeypatch.setattr(gate, "drive_type", remote)
+    monkeypatch.setattr(os.path, "isfile", missing)
+    # Synchronous here so a failure in the probe reaches the test.
+    monkeypatch.setattr(gate, "probe_with_deadline", gate.content_encoding_advice)
+    # Even looking up an unrelated remedy under the hook cwd would access the share.
+    monkeypatch.setattr(gate, "tool_path", lambda *args: pytest.fail("unexpected tool path lookup"))
+    assert gate.scan("gc note.md", "powershell", executable="powershell.exe") == []
+    assert queries == drive_queries
+    assert file_checks == []
+
+
+def test_content_probe_deadline(monkeypatch):
+    gate = _gate_module()
+    release = threading.Event()
+
+    def slow_reader(path, executable):
+        release.wait(2 * gate.CONTENT_PROBE_TIMEOUT)
+        return gate.ENCODING_FIX
+
+    monkeypatch.setattr(gate, "content_encoding_advice", slow_reader)
+    try:
+        assert gate.probe_with_deadline("note.md", "powershell.exe") is None
+    finally:
+        release.set()
 
 
 def test_reference_check_file_it_cannot_read_says_so(tmp_path):

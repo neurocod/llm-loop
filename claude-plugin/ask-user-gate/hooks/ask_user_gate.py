@@ -97,6 +97,7 @@ import string
 import sys
 import tempfile
 from dataclasses import dataclass
+from functools import lru_cache
 
 SELF = os.path.abspath(__file__)
 HERE = os.path.dirname(SELF)
@@ -381,11 +382,11 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
                       "chain ends in cannot be determined statically, so the "
                       "analyser cannot check that target and refuses to "
                       "delegate the decision at all.")
-    heredoc_fix = (f"write files with the Write tool, edit them with Edit, and "
-                   f"do scripted replacements with "
-                   f"{tool_path('replace_in_file.py')}. If the content must be "
-                   f"produced by a program, let the script write the file and "
-                   f"keep the command a call to that script.")
+    def heredoc_fix():
+        return (f"write files with the Write tool, edit them with Edit, and "
+                f"do scripted replacements with {tool_path('replace_in_file.py')}. "
+                f"If the content must be produced by a program, let the script "
+                f"write the file and keep the command a call to that script.")
 
     brace_fix = ("keep the payload out of the command line: write it to a file "
                  "with the Write tool and let the command be a call to that "
@@ -488,12 +489,12 @@ def scan_shell_syntax(command: str, shell: str, windows: bool,
                 i += 3  # here-string: one line, not a file body
                 continue
             report("<<", i, "heredoc (`<<`) -- a file written by the command body",
-                   heredoc_fix)
+                   heredoc_fix())
             i += 2
             continue
         if two in ("@'", '@"') and powershell:
             report("@'", i, "PowerShell here-string -- a file written by the "
-                            "command body", heredoc_fix)
+                            "command body", heredoc_fix())
             i += 2
             continue
         if c == ";":
@@ -644,37 +645,123 @@ def scan_task_follow(command: str) -> list[Finding]:
 # and the shell syntax scanner deliberately discards the contents of quotes.
 CONTENT_READ = re.compile(
     r"""[ \t]*(?:get-content|gc|cat|type)[ \t]+(?:-raw[ \t]+)?(?:(?:-literalpath|-path)[ \t]+)?"""
-    r"""("[^"$`\x00-\x1f]+"|'[^'\x00-\x1f]+'|[a-z0-9_.:/\\-]+)(?:[ \t]+-raw)?[ \t]*""",
+    r"""("[^"$`\x00-\x1f]+"|'[^'\x00-\x1f]+'|[a-z0-9_.:/\\\-\u0080-\U0010ffff]+)"""
+    r"(?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+[0-9]+))?[ \t]*"
+    r"(?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+[0-9]+[ \t]*)?(?:\r?\n)?",
     re.ASCII | re.IGNORECASE)
-ENCODING_FIX = "use the Read tool, or pass -Encoding utf8"
+READ_FIX = "Use the Read tool."
+ENCODING_FIX = ("Use the Read tool, or pass -Encoding utf8 for UTF-8 files "
+                "or -Encoding Default for files in the system ANSI code page.")
 # First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
 CONTENT_SAMPLE = 4096
+# Cold local drive/PATH/4 KiB probe took 70 and 78 ms (2026-12-01).
+CONTENT_PROBE_TIMEOUT = 0.5
 
 
-def needs_encoding(command: str) -> bool:
-    match = CONTENT_READ.fullmatch(command)
-    if not match:
+def drive_type(root: str) -> int:
+    import ctypes
+    return ctypes.windll.kernel32.GetDriveTypeW(root)
+
+
+def local_probe_path(path: str) -> bool:
+    # A relative argument can inherit a network share from the payload's cwd.
+    # UNC and device namespaces must never reach a filesystem status call.
+    drive, tail = os.path.splitdrive(path)
+    if os.name != "nt" or not re.fullmatch(r"[a-zA-Z]:", drive) or not tail.startswith(("/", "\\")):
         return False
-    word = match[1]
-    name = word[1:-1] if word[0] in "'\"" else word
-    if (name.startswith(("-", "~", "/", "\\")) or
-            any(ch in name for ch in "*?[]`") or re.search(r"[\u2018-\u201e]", name)):
-        return False
-    if ":" in name and not re.fullmatch(r"[a-zA-Z]:[/\\][^:]*", name):
-        return False
-    try:
-        path = os.path.join(caller_dir(), name)
-        if not os.path.isabs(path) or not os.path.isfile(path):
+    return drive_type(drive + "\\") not in (0, 1, 4)  # UNKNOWN, NO_ROOT_DIR, REMOTE
+
+
+@lru_cache(maxsize=1)
+def legacy_powershell_on_path() -> bool:
+    """Claude Code prefers pwsh.exe on PATH, then falls back to powershell.exe.
+
+    Source: https://code.claude.com/docs/en/tools-reference#enable-the-powershell-tool
+    CLAUDE_CODE_SHELL selects the Bash tool's shell only.
+    """
+    legacy_found = False
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        directory = entry[1:-1] if entry.startswith('"') and entry.endswith('"') else entry
+        if not directory:
+            continue
+        # A directory we cannot inspect might contain pwsh.exe.
+        if not local_probe_path(directory):
             return False
+        if os.path.isfile(os.path.join(directory, "pwsh.exe")):
+            return False
+        legacy_found = legacy_found or os.path.isfile(os.path.join(directory, "powershell.exe"))
+    return legacy_found
+
+
+def uses_legacy_powershell(executable: str) -> bool:
+    if executable:
+        return isinstance(executable, str) and os.path.basename(executable).lower() == "powershell.exe"
+    return legacy_powershell_on_path()
+
+
+def content_encoding_advice(path: str, executable: str) -> "str | None":
+    try:
+        if not local_probe_path(path) or not uses_legacy_powershell(executable):
+            return None
+        if not os.path.isfile(path):
+            return None
         with open(path, "rb") as stream:
             sample = stream.read(CONTENT_SAMPLE)
-        return not sample.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")) and not sample.isascii()
+        if sample.isascii() or sample.startswith((
+                b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
+            return None
+        # BOM-less encodings can share identical bytes. Non-whitespace C0
+        # controls (including NUL) may be halves of UTF-16 code units.
+        if any(byte < 32 and not 9 <= byte <= 13 for byte in sample):
+            return READ_FIX
+        return ENCODING_FIX
     except (OSError, ValueError):
-        return False
+        return None
+
+
+def probe_with_deadline(path: str, executable: str) -> "str | None":
+    import threading
+    result = []
+
+    def probe():
+        result.append(content_encoding_advice(path, executable))
+
+    # Even a fixed drive can redirect an open through a network junction.
+    # A timed-out daemon cannot hold the one-shot hook process open.
+    worker = threading.Thread(target=probe, daemon=True)
+    worker.start()
+    worker.join(CONTENT_PROBE_TIMEOUT)
+    return result[0] if result else None
+
+
+def needs_encoding(command: str, executable: str) -> "str | None":
+    match = CONTENT_READ.fullmatch(command)
+    if not match:
+        return None
+    word = match[1]
+    quoted = word[0] in "'\""
+    name = word[1:-1] if quoted else word
+    # Unicode space can split an unquoted argument. PowerShell also recognizes
+    # typographic dashes at the start of a parameter.
+    if not quoted and (any(ch.isspace() for ch in name) or name[0] in "–—―"):
+        return None
+    if (name.startswith(("-", "~", "/", "\\")) or
+            any(ch in name for ch in "*?[]`") or re.search(r"[\u2018-\u201e]", name)):
+        return None
+    cwd = caller_dir()
+    if ":" in name:
+        if not re.fullmatch(r"[a-zA-Z]:[^:]+", name):
+            return None
+        if name[2] not in "/\\":
+            # The payload gives us only the current drive's working directory.
+            if os.path.splitdrive(cwd)[0].lower() != name[:2].lower():
+                return None
+            name = name[2:]
+    return probe_with_deadline(os.path.join(cwd, name), executable)
 
 
 def scan(command: str, shell: str, windows: "bool | None" = None,
-         tool: str = "Bash", *, allow_marker: bool = True) -> list[Finding]:
+         tool: str = "Bash", *, allow_marker: bool = True, executable: str = "") -> list[Finding]:
     """All reasons this command would stop for a human, or an empty list."""
     if allow_marker and MARKER in command.translate(ASCII_LOWER):
         return []
@@ -703,9 +790,10 @@ def scan(command: str, shell: str, windows: "bool | None" = None,
     # the rest of the scan above this limit -- and it changes the refusal text on
     # BOTH halves, so it is a parity-corpus change, not a one-line edit.
     findings.extend(scan_shell_syntax(command, shell, windows, sleep_fix))
-    if not findings and windows and shell == "powershell" and needs_encoding(command):
-        findings.append(Finding("Windows PowerShell would decode this BOM-less file "
-                                "using the system code page", ENCODING_FIX))
+    if not findings and windows and shell == "powershell":
+        advice = needs_encoding(command, executable)
+        if advice:
+            findings.append(Finding("This BOM-less file contains non-ASCII bytes", advice))
     if shell == "bash":
         findings.extend(scan_sed_in_place(command))
         findings.extend(scan_task_follow(command))
@@ -725,9 +813,10 @@ def render(findings: list[Finding], *, include_escape_hatch: bool = True) -> str
     # A refusal made only of `hang` findings is not about a prompt, and saying
     # it is sends the reader after the wrong cause.
     hang_only = all(finding.hang for finding in findings)
-    if len(findings) == 1 and findings[0].fix == ENCODING_FIX:
-        return f"Blocked by {SELF}: {findings[0].reason}. {ENCODING_FIX}"
-    if hang_only:
+    encoding_only = len(findings) == 1 and findings[0].fix in (ENCODING_FIX, READ_FIX)
+    if encoding_only:
+        lines = [f"Blocked by {SELF}: reading this file requires an explicit encoding.", ""]
+    elif hang_only:
         lines = [f"Blocked by {SELF}: this command would outlive "
                  f"the job it watches, so it was not run.", ""]
     else:
@@ -741,7 +830,7 @@ def render(findings: list[Finding], *, include_escape_hatch: bool = True) -> str
             lines.append(f"    -> {finding.fix}")
     if include_escape_hatch:
         lines.append("")
-        if hang_only:
+        if hang_only or encoding_only:
             lines.append("If you want this exact command anyway, add the marker "
                          "`allowAskUser` to it (e.g. append ` # allowAskUser`) and "
                          "it will be passed through unchanged.")
@@ -1294,7 +1383,7 @@ def main() -> int:
     # blocked every command would be worse than the prompts it prevents.
     global _CALLER_CWD
     try:
-        payload = json.load(sys.stdin)
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
         tool_name = payload.get("tool_name", "")
         shell = shell_for_tool(tool_name)
         if shell is None:
@@ -1304,11 +1393,14 @@ def main() -> int:
             _CALLER_CWD = cwd
         # Monitor's other form is `ws` (a socket, no shell); missing `command`
         # then means there is nothing to scan, not that something went wrong.
-        command = payload.get("tool_input", {}).get("command", "")
+        tool_input = payload.get("tool_input", {})
+        command = tool_input.get("command", "")
         if not isinstance(command, str):
             return 0
         review = os.environ.get("CLAUDE_AGENT_REVIEW_GATE") == "1"
-        findings = scan(command, shell, tool=tool_name, allow_marker=not review)
+        executable = tool_input.get("shell") or payload.get("shell", "")
+        findings = scan(command, shell, tool=tool_name, allow_marker=not review,
+                        executable=executable)
     except Exception:
         return 0
 
