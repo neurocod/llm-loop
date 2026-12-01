@@ -244,7 +244,7 @@ struct Shared {
 	DWORD threadId;
 	DWORD flags;
 	LONG keep;
-	LONG saved;
+	volatile LONG saved;  // set by the watcher once the dump is published
 	DWORD textBytes;
 	wchar_t dumpPath[detail::kPathChars];  // in: exact or empty; out: the file written
 	wchar_t dumpDir[detail::kPathChars];
@@ -277,7 +277,6 @@ namespace serving {
 inline HANDLE g_parent = nullptr;
 inline state::Shared* g_shared = nullptr;
 inline detail::WriteDumpFn g_writeDump = nullptr;
-inline bool g_saved = false;
 
 inline void writeAll(HANDLE file, const char* data, size_t bytes) {
 	DWORD written = 0;
@@ -315,27 +314,60 @@ inline void writeModuleLine(HANDLE text, ULONG64 address) {
 	}
 }
 
+/**
+ * Write the dump under a temporary name that is deleted unless published:
+ * the file is delete-pending from its creation, so whatever ends this process
+ * before the publish (serve()'s deadline, the parent's death) removes it with
+ * the handle — nobody has to touch a possibly stalled filesystem for that.
+ * Once MiniDumpWriteDump succeeds the deletion is cancelled and the file
+ * renamed to its real name in place; from then on it is a whole dump, and a
+ * stall in the report or the pruning cannot take it back.
+ */
+inline bool writePublished(state::Shared* shared) {
+	wchar_t temporary[detail::kPathChars + 16];
+	swprintf(temporary, std::size(temporary), L"%ls.partial", shared->dumpPath);
+	const HANDLE file = CreateFileW(temporary, GENERIC_WRITE | DELETE, 0, nullptr, CREATE_ALWAYS,
+	                                FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return false;
+	FILE_DISPOSITION_INFO dispose = {TRUE};
+	SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose));
+	MINIDUMP_EXCEPTION_INFORMATION info = {};
+	info.ThreadId = shared->threadId;
+	info.ExceptionPointers = reinterpret_cast<EXCEPTION_POINTERS*>(shared->pointers);
+	// The pointers are the crashed process's: dbghelp reads them from there.
+	info.ClientPointers = TRUE;
+	bool published = g_writeDump(g_parent, GetProcessId(g_parent), file, MINIDUMP_TYPE(shared->flags),
+	                             shared->pointers ? &info : nullptr, nullptr, nullptr) != FALSE;
+	if (published) {
+		dispose.DeleteFile = FALSE;
+		alignas(FILE_RENAME_INFO) unsigned char renameBuffer[sizeof(FILE_RENAME_INFO)
+		                                                      + detail::kPathChars * sizeof(wchar_t)];
+		auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(renameBuffer);
+		*rename = {};
+		rename->ReplaceIfExists = TRUE;
+		rename->FileNameLength = DWORD(wcslen(shared->dumpPath) * sizeof(wchar_t));
+		memcpy(rename->FileName, shared->dumpPath, rename->FileNameLength + sizeof(wchar_t));
+		published = SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose))
+		            && SetFileInformationByHandle(file, FileRenameInfo, rename, sizeof(renameBuffer));
+		if (!published) {
+			dispose.DeleteFile = TRUE;  // undo the cancel: a half-published file goes too
+			SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose));
+		}
+	}
+	CloseHandle(file);
+	return published;
+}
+
 inline DWORD WINAPI dumpThread(LPVOID) {
 	guardThreadStack();
 	state::Shared* shared = g_shared;
 	if (!shared->dumpPath[0])
 		detail::formatDumpPath(shared->dumpPath, shared->dumpDir, shared->stem, GetProcessId(g_parent));
-	// FILE_SHARE_DELETE: serve() can mark a stalled, abandoned dump for
-	// deletion while this thread still holds it open.
-	const HANDLE file = CreateFileW(shared->dumpPath, GENERIC_WRITE, FILE_SHARE_DELETE, nullptr,
-	                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-	if (file != INVALID_HANDLE_VALUE) {
-		MINIDUMP_EXCEPTION_INFORMATION info = {};
-		info.ThreadId = shared->threadId;
-		info.ExceptionPointers = reinterpret_cast<EXCEPTION_POINTERS*>(shared->pointers);
-		// The pointers are the crashed process's: dbghelp reads them from there.
-		info.ClientPointers = TRUE;
-		g_saved = g_writeDump(g_parent, GetProcessId(g_parent), file, MINIDUMP_TYPE(shared->flags),
-		                      shared->pointers ? &info : nullptr, nullptr, nullptr) != FALSE;
-		CloseHandle(file);
-		if (!g_saved)
-			DeleteFileW(shared->dumpPath);
-		else if (shared->keep > 0 && shared->dumpDir[0])
+	if (writePublished(shared)) {
+		// Told at once: the parent reads it even if what follows stalls.
+		InterlockedExchange(&shared->saved, 1);
+		if (shared->keep > 0 && shared->dumpDir[0])
 			detail::pruneOldDumps(shared->dumpDir, shared->dumpPath, shared->keep);
 	}
 	if (shared->textPath[0]) {
@@ -357,8 +389,9 @@ inline DWORD WINAPI dumpThread(LPVOID) {
  * write the dump from outside. Called with the parsed handles; never returns.
  * The capture runs on a thread of its own while this one keeps watching the
  * parent and the deadline: a stalled MiniDumpWriteDump or file write must not
- * leave a watcher behind its parent. An abandoned dump is deleted (it is
- * partial).
+ * leave a watcher behind its parent. This thread then only exits — no file
+ * system call that could stall too: an unpublished dump goes with its
+ * delete-pending handle, a published one stays (writePublished).
  */
 [[noreturn]] inline void serve(HANDLE parent, HANDLE mapping, HANDLE request, HANDLE done,
                                HANDLE ready) {
@@ -389,12 +422,8 @@ inline DWORD WINAPI dumpThread(LPVOID) {
 	if (!worker)
 		quit(3);
 	const HANDLE finish[] = {worker, parent};
-	if (WaitForMultipleObjects(2, finish, FALSE, kServeDeadlineMs) != WAIT_OBJECT_0) {
-		if (shared->dumpPath[0])
-			DeleteFileW(shared->dumpPath);  // removed when the handle dies with us
+	if (WaitForMultipleObjects(2, finish, FALSE, kServeDeadlineMs) != WAIT_OBJECT_0)
 		quit(4);
-	}
-	shared->saved = serving::g_saved ? 1 : 0;
 	SetEvent(done);
 	quit(0);
 }
@@ -566,14 +595,15 @@ inline Outcome capture(const Request& job, wchar_t (*written)[N] = nullptr) {
 	SetEvent(g_request);
 	const HANDLE finish[] = {g_done, g_process};
 	const DWORD waited = WaitForMultipleObjects(2, finish, FALSE, detail::kCaptureWaitMs);
-	if (waited == WAIT_OBJECT_0) {
-		if (!g_shared->saved)
-			return Outcome::Failed;
+	// `saved` is set the moment the dump is published under its name, before
+	// the report and the pruning: a watcher that stalls or dies after that
+	// point still leaves a whole dump, and it is reported as one.
+	if (InterlockedCompareExchange(&g_shared->saved, 0, 0) != 0) {
 		if (written && !detail::copyWide(*written, g_shared->dumpPath))
 			(*written)[0] = 0;
 		return Outcome::Saved;
 	}
-	// Died before finishing: nothing was written, and the time is still ours.
+	// Died before publishing: nothing was written, and the time is still ours.
 	if (waited == WAIT_OBJECT_0 + 1 && WaitForSingleObject(g_done, 0) != WAIT_OBJECT_0)
 		return Outcome::Absent;
 	return Outcome::Failed;
@@ -772,6 +802,17 @@ inline void install(const wchar_t* tool) {
 			CreateDirectoryW(g_dumpDir, nullptr);
 			wcscat_s(g_dumpDir, L"\\dumps");
 		}
+	}
+	if (g_dumpDir[0]) {
+		// Absolute now, against THIS process's current directory: the watcher
+		// runs in the system directory, where a relative override would name
+		// another place (or nothing it may write).
+		wchar_t absolute[std::size(g_dumpDir)];
+		const DWORD full = GetFullPathNameW(g_dumpDir, DWORD(std::size(absolute)), absolute, nullptr);
+		if (full == 0 || full >= std::size(absolute))
+			g_dumpDir[0] = 0;  // no dumps rather than dumps somewhere else
+		else
+			wcscpy_s(g_dumpDir, absolute);
 	}
 	if (g_dumpDir[0])
 		CreateDirectoryW(g_dumpDir, nullptr);
