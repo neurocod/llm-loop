@@ -885,18 +885,31 @@ CRASHDUMP_NOINLINE inline void crashAccess() {
 	*nowhere = 1;
 }
 
-#ifdef _MSC_VER
+// Recursive on all paths: the specification, so the compilers' warning is off.
+#if defined(_MSC_VER)
 #pragma warning(push)
-#pragma warning(disable : 4717)  // recursive on all paths: the specification
+#pragma warning(disable : 4717)
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wpragmas"  // a GCC before 12 has no -Winfinite-recursion
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wunknown-warning-option"
+#endif
+#pragma GCC diagnostic ignored "-Winfinite-recursion"
 #endif
 CRASHDUMP_NOINLINE inline int crashStackStep(int depth) {
-	// A volatile local and a used result: under /O2 this must not become a loop.
+	// The call's result goes through a volatile and this frame's volatile local
+	// is read after it: the call is no tail call, so neither /O2 nor -O2 may
+	// turn the recursion into a loop (which would hang instead of overflow).
 	volatile char pad[512];
 	pad[0] = char(depth);
-	return pad[0] + crashStackStep(depth + 1);
+	volatile int below = crashStackStep(depth + 1);
+	return pad[0] + below;
 }
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
 #pragma warning(pop)
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
 #endif
 
 CRASHDUMP_NOINLINE inline void crashStack() {
@@ -905,6 +918,11 @@ CRASHDUMP_NOINLINE inline void crashStack() {
 }
 
 #ifdef _WIN32
+// heap-lock / loader-lock could not take their lock: no fault at all, rather
+// than an ordinary one that a dump test would pass as the locked kind.
+// Distinct from 2 (unknown kind) and 3 (did not fault).
+inline constexpr int kLockNotHeldExit = 4;
+
 inline DWORD WINAPI stackWorker(LPVOID guard) {
 	if (guard)
 		guardThreadStack();
@@ -934,7 +952,11 @@ CRASHDUMP_NOINLINE inline void crashWorkerStackBare() {
 // corrupted heap's own HeapAlloc faults: whatever a dump writer in THIS process
 // allocates (CreateFileW's path conversion does) waits for it.
 CRASHDUMP_NOINLINE inline void crashHeapLock() {
-	HeapLock(GetProcessHeap());
+	if (!HeapLock(GetProcessHeap())) {
+		std::fprintf(stderr, "crashdump: HeapLock failed (error %lu); no fault without the lock\n",
+		             static_cast<unsigned long>(GetLastError()));
+		std::exit(kLockNotHeldExit);
+	}
 	crashAccess();
 }
 
@@ -950,7 +972,15 @@ CRASHDUMP_NOINLINE inline void crashLoaderLock() {
 	}
 	ULONG disposition = 0;
 	ULONG_PTR cookie = 0;
-	lockLoader(0, &disposition, &cookie);
+	// Flags 0 wait for the lock; disposition 1 is LDR_LOCK_LOADER_LOCK_DISPOSITION_LOCK_ACQUIRED.
+	const LONG status = lockLoader(0, &disposition, &cookie);
+	if (status < 0 || disposition != 1) {
+		std::fprintf(stderr,
+		             "crashdump: LdrLockLoaderLock failed (status 0x%08lX, disposition %lu); "
+		             "no fault without the lock\n",
+		             static_cast<unsigned long>(status), static_cast<unsigned long>(disposition));
+		std::exit(kLockNotHeldExit);
+	}
 	crashAccess();
 }
 
@@ -975,6 +1005,15 @@ inline void exitAtStdinEnd() {
 	}
 	std::exit(0);
 }
+#else
+// The Windows-only faults keep their names elsewhere and do nothing: the
+// caller's "did not fault" path decides (selfTestIfAsked exits 3, GameServer's
+// crashNow aborts, which is a core file all the same).
+inline void notOnThisPlatform() {}
+inline void crashWorkerStack() { notOnThisPlatform(); }
+inline void crashWorkerStackBare() { notOnThisPlatform(); }
+inline void crashHeapLock() { notOnThisPlatform(); }
+inline void crashLoaderLock() { notOnThisPlatform(); }
 #endif
 
 struct Kind {
@@ -989,11 +1028,11 @@ struct Kind {
 inline constexpr Kind kKinds[] = {
     {"access", crashAccess, "a fault on the main thread (the default)", false},
     {"stack", crashStack, "an overflow on the main thread", false},
-#ifdef _WIN32
     {"worker-stack", crashWorkerStack, "an overflow on a started thread with guardThreadStack()", false},
     {"worker-stack-bare", crashWorkerStackBare, "the same without it (what a library's thread gets)", false},
     {"heap-lock", crashHeapLock, "a fault holding the process heap's lock", false},
     {"loader-lock", crashLoaderLock, "a fault holding the loader lock", false},
+#ifdef _WIN32
     // The process must end at once, not after kCaptureWaitMs.
     {"in-capture", crashInCapture, "the capture thread faults too: the process ends at once", true},
     {"no-helper", crashWithoutHelper, "the capture thread never started: no dump, a line", true},
@@ -1027,7 +1066,8 @@ inline void printKinds(std::FILE* out, const char* indent) {
 
 // `--crash-selftest [kind]`: fault on purpose (access by default) and never
 // return; without the flag return at once. An unknown kind exits 2, one that
-// did not fault 3. The kinds: selftest::kKinds.
+// did not fault 3, a lock kind that did not get its lock 4
+// (selftest::kLockNotHeldExit). The kinds: selftest::kKinds.
 inline void selfTestIfAsked(int argc, char** argv) {
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], kSelfTestFlag) != 0)
