@@ -9,6 +9,7 @@ import io
 import os
 import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,33 @@ def test_the_child_runs_inside_the_named_job(wire):
                      **wire["options"](counter))
     assert code == 0, "the child did not find itself in the job"
     assert counter.sent[0]["job"] == job.name
+
+
+@windows_only
+def test_ending_a_job_returns_once_its_whole_tree_has_exited(tmp_path):
+    """`Job.end` is what a build's abort waits on before it hands the tree
+    lock on: a True answer means no process of the job still runs."""
+    import subprocess
+
+    job = cores.Job.create()
+    try:
+        pid_file = tmp_path / "grandchild.pid"
+        child = job.start([sys.executable, "-c", _LEAVES_A_GRANDCHILD
+                           + "import time; time.sleep(60)", str(pid_file)],
+                          dict(os.environ), subprocess.Popen)
+        while not pid_file.exists() or not pid_file.read_text():
+            assert child.poll() is None, "the child ended before naming its grandchild"
+            time.sleep(0.02)
+        grandchild = _grandchild(pid_file)
+        try:
+            assert job.end(_DIES_MS / 1000) is True
+            assert grandchild[0].WaitForSingleObject(grandchild[1], 0) == 0, "the grandchild runs on"
+            assert child.poll() is not None, "the child runs on"
+        finally:
+            _reap(grandchild)
+        child.wait(timeout=_DIES_MS / 1000)
+    finally:
+        job.close()
 
 
 _LEAVES_A_GRANDCHILD = """

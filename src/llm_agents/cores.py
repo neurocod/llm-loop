@@ -164,6 +164,12 @@ class Job:
     def terminate(self, code: int = INTERRUPTED_EXIT) -> None:
         win_job.kernel32().TerminateJobObject(self._handle, code)
 
+    def end(self, timeout_s: float, code: int = INTERRUPTED_EXIT) -> bool:
+        """Terminate the job and wait, up to `timeout_s`, until its processes
+        have exited (`win_job.terminate_and_wait`): for a caller about to hand
+        its tree lock on, which must not leave a compiler still writing."""
+        return win_job.terminate_and_wait(self._handle, code, int(timeout_s * 1000))
+
     def close(self) -> None:
         if self._handle:
             win_job.kernel32().CloseHandle(self._handle)

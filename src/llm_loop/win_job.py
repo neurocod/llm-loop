@@ -73,6 +73,63 @@ def set_limits(handle: int, flags: int) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+_BASIC_PROCESS_ID_LIST = 3
+_SYNCHRONIZE = 0x00100000
+_WAIT_OBJECT_0 = 0
+# A job of a build holds MSBuild, cl /MP and link: a few dozen at most.
+_MAX_LISTED = 4096
+
+
+def terminate_and_wait(handle: int, code: int, timeout_ms: int) -> bool:
+    """Terminate every process of the job and wait, up to `timeout_ms`, until
+    each has EXITED — its process object signalled, so its files are closed.
+    `TerminateJobObject` alone only starts that, and the job's own
+    ActiveProcesses count reaches 0 before the processes are signalled
+    (measured 2026-12-01: 0 while a terminated grandchild still waited), so
+    the waits are on the processes themselves, opened BEFORE the termination
+    (afterwards their ids could already be reused); one the job gains in
+    between is ended too, not waited for. True when all of them exited in
+    time; False on the timeout or when Windows will not list them."""
+    import ctypes
+    from ctypes import wintypes
+
+    class IdList(ctypes.Structure):
+        _fields_ = [("NumberOfAssignedProcesses", wintypes.DWORD),
+                    ("NumberOfProcessIdsInList", wintypes.DWORD),
+                    ("ProcessIdList", ctypes.c_size_t * _MAX_LISTED)]
+
+    k32 = kernel32()
+    k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD, ctypes.c_void_p]
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.GetTickCount64.restype = ctypes.c_uint64
+    listed = IdList()
+    known = k32.QueryInformationJobObject(handle, _BASIC_PROCESS_ID_LIST, ctypes.byref(listed),
+                                          ctypes.sizeof(listed), None)
+    processes = []
+    if known:
+        for index in range(listed.NumberOfProcessIdsInList):
+            opened = k32.OpenProcess(_SYNCHRONIZE, False, listed.ProcessIdList[index])
+            if opened:  # not opened: it has exited already
+                processes.append(opened)
+    try:
+        k32.TerminateJobObject(handle, code)
+        if not known:
+            return False
+        deadline = k32.GetTickCount64() + timeout_ms
+        for opened in processes:
+            left = max(0, deadline - k32.GetTickCount64())
+            if k32.WaitForSingleObject(opened, left) != _WAIT_OBJECT_0:
+                return False
+        return True
+    finally:
+        for opened in processes:
+            k32.CloseHandle(opened)
+
+
 def create(name: Optional[str], flags: int) -> int:
     """A new job handle (named `name`, or anonymous for None) with `flags`;
     OSError when Windows will not make one. The handle is not inheritable:
