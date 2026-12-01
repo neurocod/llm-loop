@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -86,18 +87,62 @@ def test_broken_pipe_reannounces_on_the_replacement(monkeypatch):
             super().write(data)
             reannounced.set()
 
-    # The reconnect is the heartbeat's, so the reporting thread never waits
-    # for a counter to start; the long period proves it is not a periodic hello.
+    def never_start(*args, **kwargs):
+        raise AssertionError("a reconnect must not start a counter")
+
+    # The long period proves the re-announcement is not a periodic hello; the
+    # reconnect only connects (`--quit` stays quit while agents run).
     monkeypatch.setattr(agent_counter, "HELLO_PERIOD_S", 3600)
-    monkeypatch.setattr(agent_counter, "_open_or_start", lambda: Replacement(messages))
-    beacon = agent_counter.Beacon(Broken([]), hello.copy())
+    monkeypatch.setattr(agent_counter, "_open_or_start", never_start)
+    monkeypatch.setattr(agent_counter, "_spawn", never_start)
+    monkeypatch.setattr(agent_counter, "_connect", lambda: Replacement(messages))
+    first = []
+    beacon = agent_counter.Beacon(Broken(first), hello.copy())
     try:
+        assert _wait_for(lambda: first == [hello])
         beacon.report_week_used(24.0)
-        assert closed == [True]
         assert reannounced.wait(agent_counter.SPAWN_WAIT_S)
+        assert closed == [True]
         assert messages == [dict(hello, week_left=76)]
     finally:
         beacon.close()
+
+
+def _wait_for(condition, timeout=agent_counter.SPAWN_WAIT_S):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.005)
+    return True
+
+
+@pytest.mark.skipif(os.name != "nt", reason="a Windows named pipe")
+def test_close_returns_while_the_counter_does_not_read(monkeypatch):
+    """A suspended counter fills the pipe and blocks the write; the end of a
+    turn must still come within a bound, and the blocked write must end."""
+    import _winapi
+
+    name = rf"\\.\pipe\llm-agents-test-{uuid.uuid4().hex}"
+    server = _winapi.CreateNamedPipe(
+        name, _winapi.PIPE_ACCESS_DUPLEX, _winapi.PIPE_WAIT,  # byte mode
+        1, 0, 0, 0, _winapi.NULL)
+    client = open(name, "r+b", buffering=0)
+    try:
+        hello = {"op": "hello", "label": "x" * 200_000, "agent_type": "unknown"}
+        monkeypatch.setattr(agent_counter, "HELLO_PERIOD_S", 3600)
+        beacon = agent_counter.Beacon(client, hello)
+        assert _wait_for(lambda: beacon._writing)
+        started = time.monotonic()
+        beacon.close()
+        took = time.monotonic() - started
+        # CLOSE_FLUSH_S plus scheduling headroom on a loaded machine.
+        assert took < agent_counter.CLOSE_FLUSH_S + 2.0, took
+        beacon._heartbeat.join(5.0)
+        assert not beacon._heartbeat.is_alive(), "the blocked write was not cancelled"
+        assert client.closed
+    finally:
+        _winapi.CloseHandle(server)
 
 
 def test_quiet_turn_sends_periodic_hellos(monkeypatch):
@@ -158,7 +203,10 @@ def test_a_worker_turn_feeds_its_streams_weekly_figure_to_its_counter(recorded, 
     monkeypatch.setattr(worker, "launch", unexpected_launch)
     worker.work(store, name)
     assert store.get(name)["status"] == "completed", store.get(name)
-    assert [(m["agent_type"], m.get("week_left")) for m in recorded] == [("claude", None), ("claude", 60)]
+    # The first hello carries the figure when it was reported before the
+    # heartbeat's first write.
+    assert [(m["agent_type"], m.get("week_left")) for m in recorded] in (
+        [("claude", None), ("claude", 60)], [("claude", 60)])
 
 
 @windows_only
@@ -167,8 +215,12 @@ def test_the_weekly_remainder_rides_on_a_repeated_hello(recorded):
     CHANGED remainder is written (Codex repeats its report every 10-20 s)."""
     hello = {"op": "hello", "label": "claude:w", "agent_type": "claude"}
     with agent_counter.announce("claude:w", agent_type="claude") as beacon:
-        for used in (18.0, 18.0, 18.5, 0.55 * 100, 150.0, -5.0):
+        assert _wait_for(lambda: len(recorded) >= 1)
+        # Each report waits for its write: figures reported faster than the
+        # heartbeat writes collapse into the latest, by design.
+        for used, writes in ((18.0, 2), (18.0, 2), (18.5, 3), (0.55 * 100, 4), (150.0, 5), (-5.0, 6)):
             beacon.report_week_used(used)
+            assert _wait_for(lambda: len(recorded) >= writes)
     assert recorded == [hello] + [dict(hello, week_left=left) for left in (82, 81, 45, 0, 100)]
 
 
@@ -188,7 +240,7 @@ def test_a_shown_figure_survives_a_later_report_without_one(recorded, capsys):
     with agent_counter.announce("codex:w", agent_type="codex") as beacon:
         beacon.report_week_used(12.0)
         beacon.report_week_used(None, "no long window")
-    assert [message.get("week_left") for message in recorded] == [None, 88]
+    assert [message.get("week_left") for message in recorded] in ([None, 88], [88])
     assert "weekly-limit" not in capsys.readouterr().err
 
 

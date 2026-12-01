@@ -12,10 +12,14 @@
 //   (none)      become the counter, or exit quietly if one already runs
 //   --status     print the count and the live agents (for a human or a script)
 //   --status-json  print the structured status, including each agent's type
-//   --quit       ask the running counter to exit (the badge cannot be clicked)
+//   --quit       ask the running counter to exit (the badge cannot be clicked);
+//                running agents do not bring it back — they only reconnect to a
+//                counter something else started, and only a core lease request
+//                or a new turn starts one
 //   --pipe-name  print the name this build listens on, for the gate to compare
 //   --selftest   the gate; no window
 //   --badge-selftest [image.png]  offscreen UI checks and optional preview sheet
+//   --crash-selftest [access|stack]  fault on purpose: a dump, no dialog
 // ---------------------------------------------------------------------------
 #include <QApplication>
 #include <QJsonArray>
@@ -142,8 +146,7 @@ int runClient(bool wantStatus, bool jsonStatus = false) {
 
 int main(int argc, char* argv[]) {
 	crashdump::install(L"agent-counter");
-	if (crashdump::wantsSelfTest(argc, argv))
-		crashdump::crashSelfTest();
+	crashdump::selfTestIfAsked(argc, argv);
 	QStringList args;
 	for (int i = 1; i < argc; ++i)
 		args += QString::fromLocal8Bit(argv[i]);

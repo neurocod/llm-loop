@@ -18,11 +18,9 @@ three things the obvious alternatives do not:
   * no files. Nothing is written anywhere, so nothing is left behind to go stale
     and nothing has to be swept up after a crash.
 
-What it costs, stated plainly: if the counter process itself is killed while
-agents are running, they are not re-counted — after its hello this side speaks
-only to repeat it with a new weekly-limit figure (`Beacon`), and a heartbeat
-would need a thread it does not otherwise have. The badge is click-through and
-not in the taskbar, so that means someone went looking for it in a task manager.
+What it costs, stated plainly: one thread per turn (`Beacon`), which repeats
+the hello every period so that a counter restarted under running agents counts
+them again, and a lag of up to that period before it does.
 
 Nothing here may break a turn. Every failure is swallowed; the only trace is one
 line on stderr, once per process, because a counter that silently never counts is
@@ -77,6 +75,11 @@ RETRY_STEP_S = 0.05
 # Ten seconds leaves a second opportunity if a write races the restart.
 HELLO_PERIOD_S = 10
 
+# How long `close` lets the heartbeat finish a pending hello before cancelling
+# it. A counter that reads answers in well under a millisecond; one that does
+# not read must not hold the end of a turn for longer than this.
+CLOSE_FLUSH_S = 0.5
+
 # `exe --pipe-name` answers in 0.04-0.05 s (Release and Debug, measured
 # 2026-11-07); the rest is headroom for a loaded machine. Asked once per exe
 # per process, so even a timeout costs one turn this much, not every turn.
@@ -90,11 +93,8 @@ PIPE_NAME_TIMEOUT_S = 5.0
 WIN_ERROR_PIPE_BUSY = 231
 BUSY_WAIT_S = 1.0
 
-# Mirrors the counter's own cap, and not for tidiness: the write below is
-# synchronous on a blocking pipe handle, so a label big enough to fill the pipe
-# buffer would wait for the counter to read it — forever, if the counter is
-# wedged. Bounded here, one hello can never exceed one buffer, and the only
-# blocking call on a turn's path cannot block.
+# Mirrors the counter's own cap: a longer label would be cut there anyway, and
+# bounded here one hello never exceeds one pipe buffer.
 MAX_LABEL_CHARS = 120
 
 # The hello's optional weekly-limit REMAINDER (0..100, whole percent), read by
@@ -200,11 +200,11 @@ class Beacon:
     as a new op, because a counter built before the field drops a client on an
     unknown op and would stop counting this agent (Registry.cpp, handleLine).
 
-    Repeating a write on this blocking handle cannot stall the turn the way a
-    single oversized hello could (`MAX_LABEL_CHARS`): Qt re-posts its pipe read
-    from a thread-pool callback with no buffer cap (qwindowspipereader.cpp,
-    `waitCallback`), so even a counter whose GUI thread is busy keeps draining.
-    Between periodic hellos only a changed figure triggers a write.
+    Every write is the heartbeat thread's, and it writes outside the lock: a
+    counter that stops reading (suspended in a debugger, wedged) blocks that
+    thread alone, never the turn, a provider thread reporting a figure, or
+    `close`. A figure only updates the hello and wakes the heartbeat, so
+    figures reported faster than they are written collapse into the latest.
 
     A disabled or unreachable counter yields a Beacon with no handle, on which
     every call is a no-op, so callers report without asking first.
@@ -215,74 +215,82 @@ class Beacon:
         self._handle = handle
         self._hello = hello or {}
         self._agent_type = agent_type
-        # `report_week_used` may run on a provider-stream thread while the
-        # turn's own thread closes the handle in `announce`.
+        # Guards the hello, the handle and the flags below; never held across
+        # a write or a connect.
         self._lock = threading.Lock()
         self._stop = threading.Event()
-        # Set by a write that found the pipe broken: reconnect now, not a
-        # whole period later.
+        # A changed hello, a broken pipe or `close`: act now, not a period later.
         self._wake = threading.Event()
+        # The hello has changed since it was last written (the first one too).
+        self._dirty = True
+        # The heartbeat is inside a write on `_handle`: `close` must leave the
+        # handle to it, cancelling the write instead of closing under it.
+        self._writing = False
         self._heartbeat: Optional[threading.Thread] = None
         self._figures = 0
         self._why = ""
         if handle is not None:
-            with self._lock:
-                self._write_locked()
-            self._heartbeat = threading.Thread(target=self._repeat_hello, daemon=True)
+            self._heartbeat = threading.Thread(target=self._run, daemon=True)
             try:
                 self._heartbeat.start()
             except RuntimeError as exc:
                 self._heartbeat = None
-                with self._lock:
-                    self._close_locked()
+                self._close_handle()
                 _complain(str(exc))
 
-    def _repeat_hello(self) -> None:
-        """Repeat the hello every HELLO_PERIOD_S, and reconnect once the pipe
-        is gone (a restarted counter). The reconnect may start a counter and
-        wait SPAWN_WAIT_S for it, so it runs here and OFF the lock: neither a
-        provider thread reporting a figure nor `close` ever waits for it."""
+    def _run(self) -> None:
+        """The sole writer: the hello when it changed, again every
+        HELLO_PERIOD_S, and on a fresh connection after the pipe broke.
+
+        A reconnect only CONNECTS. Starting a counter is left to a turn's
+        `announce` and to a core lease, so `AgentCounter --quit` stays quit
+        while agents run, and a restarted counter still hears every running
+        beacon within one period."""
+        fresh = False
         while True:
-            self._wake.wait(HELLO_PERIOD_S)
+            with self._lock:
+                stopping = self._stop.is_set()
+                handle = self._handle
+                line = _line(self._hello) if handle is not None and self._dirty else None
+                if line is not None:
+                    self._dirty = False
+                    self._writing = True
+            if line is not None:
+                try:
+                    handle.write(line)
+                    failed = False
+                except Exception:  # noqa: BLE001 - a decoration must not fail a turn
+                    failed = True
+                with self._lock:
+                    self._writing = False
+                    if failed:
+                        self._close_handle_locked()
+                        self._dirty = True
+                        # A counter that accepts and at once breaks must not
+                        # be reconnected in a tight loop: only an established
+                        # connection's failure retries before the period.
+                        if not fresh:
+                            self._wake.set()
+                fresh = False
+            elif handle is None and not stopping:
+                try:
+                    handle = _connect()
+                except Exception:  # noqa: BLE001 - the next period retries
+                    handle = None
+                if handle is not None:
+                    with self._lock:
+                        if not self._stop.is_set():
+                            self._handle, handle = handle, None
+                            self._dirty = fresh = True
+                            continue
+                    _close_quietly(handle)
+            if stopping:
+                self._close_handle()
+                return
+            if not self._wake.wait(HELLO_PERIOD_S):
+                with self._lock:
+                    self._dirty = True
             self._wake.clear()
-            with self._lock:
-                if self._stop.is_set():
-                    return
-                if self._handle is not None and self._write_locked():
-                    continue
-            try:
-                handle = _open_or_start()
-            except Exception as exc:  # noqa: BLE001 - the next period retries
-                _complain(str(exc))
-                continue
-            if handle is None:
-                continue
-            with self._lock:
-                if self._stop.is_set() or self._handle is not None:
-                    # The turn ended meanwhile: no hello, so nothing was counted.
-                    try:
-                        handle.close()
-                    except OSError:
-                        pass
-                    if self._stop.is_set():
-                        return
-                    continue
-                self._handle = handle
-                # No wake on failure here: a counter that accepts and at once
-                # breaks would otherwise be restarted in a tight loop.
-                self._write_locked(wake=False)
-
-    def _write_locked(self, wake: bool = True) -> bool:
-        """Send the whole current hello; on failure drop the handle and (with
-        `wake`) have the heartbeat reconnect at once."""
-        try:
-            self._handle.write(_line(self._hello))
-            return True
-        except Exception:  # noqa: BLE001 - a decoration must not fail a turn
-            self._close_locked()
-            if wake:
-                self._wake.set()
-            return False
 
     def report_week_used(self, used: Optional[float], why: str = "") -> None:
         """The provider's weekly utilisation in PERCENT (both providers report
@@ -307,33 +315,69 @@ class Beacon:
             if self._stop.is_set() or left == self._hello.get(WEEK_LEFT_FIELD):
                 return
             self._hello[WEEK_LEFT_FIELD] = left
-            # Without a handle the heartbeat's reconnect carries the figure.
-            if self._handle is not None:
-                self._write_locked()
+            self._dirty = True
+        self._wake.set()
 
-    def _close_locked(self) -> None:
-        if self._handle is not None:
-            try:
-                self._handle.close()
-            except OSError:
-                pass
-            self._handle = None
+    def _close_handle_locked(self) -> None:
+        handle, self._handle = self._handle, None
+        _close_quietly(handle)
+
+    def _close_handle(self) -> None:
+        with self._lock:
+            self._close_handle_locked()
 
     def close(self) -> None:
         """Release the registration; say once if no weekly figure ever came.
 
-        Only for the providers that do report one: an untyped sender has no
-        source, and saying so every turn would be noise about nothing."""
-        # Not joined: the heartbeat may be inside a reconnect, and it drops
-        # whatever it opens once it sees the stop.
-        self._stop.set()
-        self._wake.set()
+        Gives the heartbeat CLOSE_FLUSH_S to write a pending hello (the last
+        weekly figure of the turn), then cancels whatever write is still
+        pending and returns: it never waits on the counter.
+
+        The weekly line only for the providers that do report a figure: an
+        untyped sender has no source, and saying so every turn would be noise
+        about nothing."""
         with self._lock:
+            self._stop.set()
             live = self._handle is not None
-            self._close_locked()
+        self._wake.set()
+        heartbeat = self._heartbeat
+        if heartbeat is not None and heartbeat is not threading.current_thread():
+            heartbeat.join(CLOSE_FLUSH_S)
+            with self._lock:
+                if self._writing:
+                    # The heartbeat closes the handle once its write fails.
+                    _cancel_pending_io(self._handle)
+                else:
+                    self._close_handle_locked()
+        else:
+            self._close_handle()
         if live and self._figures == 0 and self._agent_type in KNOWN_AGENT_TYPES:
             _complain_week(self._agent_type,
                            self._why or "the provider stream carried none this turn")
+
+
+def _close_quietly(handle: Optional[object]) -> None:
+    if handle is not None:
+        try:
+            handle.close()
+        except OSError:
+            pass
+
+
+def _cancel_pending_io(handle: Optional[object]) -> None:
+    """Fail a write blocked on `handle` from another thread (CancelIoEx also
+    reaches synchronous I/O); its writer then sees an error. Best effort: a
+    fake or already-closed handle is left alone."""
+    if handle is None or os.name != "nt":
+        return
+    try:
+        import ctypes
+        import msvcrt
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CancelIoEx.argtypes = (ctypes.c_void_p, ctypes.c_void_p)
+        kernel32.CancelIoEx(ctypes.c_void_p(msvcrt.get_osfhandle(handle.fileno())), None)
+    except Exception:  # noqa: BLE001 - see the docstring
+        pass
 
 
 def _connect() -> Optional[object]:
