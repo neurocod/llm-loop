@@ -111,6 +111,16 @@ inline bool copyWide(wchar_t (&to)[N], const wchar_t* from) {
 	return true;
 }
 
+// `<dir>\<stem>-<pid>-<yyyyMMdd-HHmmss>.dmp`, the local time now: the one name
+// both writers give a dump named from a directory and a stem.
+inline void formatDumpPath(wchar_t (&to)[kPathChars], const wchar_t* dir, const wchar_t* stem,
+                           DWORD pid) {
+	SYSTEMTIME now;
+	GetLocalTime(&now);
+	swprintf(to, kPathChars, L"%ls\\%ls-%lu-%04u%02u%02u-%02u%02u%02u.dmp", dir, stem, pid,
+	         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+}
+
 // Keep the newest `keep` *.dmp of `dir`, never `current`. One pass per
 // deletion over the whole directory: no list to allocate, and a directory is
 // never longer than `keep` plus whatever another writer left between runs.
@@ -308,14 +318,8 @@ inline void writeModuleLine(HANDLE text, ULONG64 address) {
 inline DWORD WINAPI dumpThread(LPVOID) {
 	guardThreadStack();
 	state::Shared* shared = g_shared;
-	if (!shared->dumpPath[0]) {
-		SYSTEMTIME now;
-		GetLocalTime(&now);
-		swprintf(shared->dumpPath, std::size(shared->dumpPath),
-		         L"%ls\\%ls-%lu-%04u%02u%02u-%02u%02u%02u.dmp", shared->dumpDir, shared->stem,
-		         GetProcessId(g_parent), now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute,
-		         now.wSecond);
-	}
+	if (!shared->dumpPath[0])
+		detail::formatDumpPath(shared->dumpPath, shared->dumpDir, shared->stem, GetProcessId(g_parent));
 	// FILE_SHARE_DELETE: serve() can mark a stalled, abandoned dump for
 	// deletion while this thread still holds it open.
 	const HANDLE file = CreateFileW(shared->dumpPath, GENERIC_WRITE, FILE_SHARE_DELETE, nullptr,
@@ -644,11 +648,7 @@ inline void capture() {
 		inProcess = outcome == watcher::Outcome::Absent;
 	}
 	if (inProcess && g_writeDump) {
-		SYSTEMTIME now;
-		GetLocalTime(&now);
-		swprintf(g_dumpPath, std::size(g_dumpPath), L"%ls\\%ls-%lu-%04u%02u%02u-%02u%02u%02u.dmp",
-		         g_dumpDir, g_stem, GetCurrentProcessId(), now.wYear, now.wMonth, now.wDay,
-		         now.wHour, now.wMinute, now.wSecond);
+		formatDumpPath(g_dumpPath, g_dumpDir, g_stem, GetCurrentProcessId());
 		// CreateFileW and dbghelp allocate from the process heap and take the
 		// loader lock: a fault that holds either waits here kCaptureWaitMs.
 		const HANDLE file = CreateFileW(g_dumpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
