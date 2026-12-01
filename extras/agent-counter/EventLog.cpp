@@ -1,5 +1,7 @@
 #include "EventLog.h"
 
+#include "CrashDump.h"
+
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -139,7 +141,10 @@ EventLog::EventLog(Sink sink) : m_state(std::make_shared<State>()) {
 	// Detached, holding the state by a shared pointer: a writer stuck in the
 	// sink must not hold the counter's exit (the destructor waits a bounded
 	// time, then leaves it), and it must not outlive what it reads either.
-	std::thread([state = m_state] { state->run(); }).detach();
+	std::thread([state = m_state] {
+		crashdump::guardThreadStack();
+		state->run();
+	}).detach();
 }
 
 EventLog::~EventLog() {
