@@ -1,5 +1,7 @@
 #include "Registry.h"
 
+#include "EventLog.h"
+
 #include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -99,6 +101,21 @@ void insertLabels(QJsonObject& message, const QString& slot, const QString& run)
 		message.insert(QStringLiteral("run"), run);
 }
 
+// The event log's tail of a lease line: who asked, as far as it said.
+QString logLabels(const QString& slot, const QString& run, const QString& label) {
+	QString out;
+	if (!slot.isEmpty())
+		out += QLatin1Char(' ') + logField("slot", slot);
+	if (!run.isEmpty())
+		out += QLatin1Char(' ') + logField("run", run);
+	return out + QLatin1Char(' ') + logField("label", label);
+}
+
+// Seconds with one decimal, for the event log.
+QString logSeconds(double seconds) {
+	return QString::number(seconds, 'f', 1);
+}
+
 // "12s", "3m05s", "2h04m": the table's ages and waits.
 QString shortAge(double seconds) {
 	const qint64 s = std::max<qint64>(0, static_cast<qint64>(seconds));
@@ -193,6 +210,52 @@ Registry::Registry(QObject* parent) : QObject(parent) {
 	m_coresHold.setSingleShot(true);
 	m_coresHold.setInterval(kCoresHoldMs);
 	connect(&m_coresHold, &QTimer::timeout, this, &Registry::changed);
+}
+
+void Registry::attachLog(EventLog* log) {
+	m_log = log;
+	logEvent(QStringLiteral("counter-start pid=%1 machine=%2 ")
+	             .arg(QCoreApplication::applicationPid())
+	             .arg(m_broker.machine())
+	         + logField("pipe", m_name));
+}
+
+void Registry::logEvent(const QString& line) const {
+	if (m_log != nullptr)
+		m_log->write(line);
+}
+
+void Registry::logSummaryIfDue() {
+	if (m_log == nullptr || (m_broker.leases().isEmpty() && m_broker.queue().isEmpty())
+	    || m_clock.elapsed() - m_lastSummaryMs < kEventLogSummaryMs)
+		return;
+	m_lastSummaryMs = m_clock.elapsed();
+	QString line = QStringLiteral("summary leased=%1/%2 free=%3 idle=%4 foreign=%5 leases=%6 queue=%7 agents=%8")
+	                   .arg(m_broker.leased())
+	                   .arg(m_broker.total())
+	                   .arg(m_broker.freeCores())
+	                   .arg(logSeconds(m_broker.idleCores()))
+	                   .arg(logSeconds(m_broker.foreignCores()))
+	                   .arg(m_broker.leases().size())
+	                   .arg(m_broker.queue().size())
+	                   .arg(count());
+	// What the leases burned over the last meter interval, where measured:
+	// "held 16, burned 1.2" is the idle stretch this line exists to show.
+	double burned = 0.0;
+	int unmeasured = 0;
+	for (const CoreLease& lease : m_broker.leases()) {
+		const LeaseUse use = m_leaseUse.value(lease.id);
+		if (use.lastCores >= 0.0)
+			burned += use.lastCores;
+		else if (!lease.reserve)
+			unmeasured += lease.cores;
+	}
+	line += QStringLiteral(" burned=%1").arg(logSeconds(burned));
+	if (unmeasured > 0)
+		line += QStringLiteral(" unmeasured=%1").arg(unmeasured);
+	if (const qint64 dropped = m_log->dropped(); dropped > 0)
+		line += QStringLiteral(" log_dropped=%1").arg(dropped);
+	logEvent(line);
 }
 
 void Registry::useFakeMeter(int total) {
@@ -349,6 +412,7 @@ bool Registry::retireIfIdle() {
 		// successor cannot start until it is gone, and the beacon waiting to be
 		// counted is the one paying for every millisecond in between.
 		releaseClaim();
+		logEvent(QStringLiteral("counter-retire idle"));
 		return true;
 	}
 	// Somebody connected in the gap and has not spoken yet. Keep serving —
@@ -357,6 +421,7 @@ bool Registry::retireIfIdle() {
 	if (m_server.listen(m_name))
 		return false;
 	releaseClaim();
+	logEvent(QStringLiteral("counter-retire name-taken"));
 	return true;
 }
 
@@ -384,9 +449,16 @@ void Registry::onSocketClosed(QLocalSocket* socket) {
 		return;  // both signals fired; the first one already took it
 	const bool counted = it->registered;
 	const quint64 leaseId = it->leaseId;
+	const AgentEntry entry = it->entry;
 	m_clients.erase(it);
 	socket->deleteLater();
 	updateTicker();
+	if (counted)
+		logEvent(QStringLiteral("agent-left ") + logField("label", entry.label)
+		         + QStringLiteral(" type=%1 age=%2 agents=%3")
+		               .arg(entry.agentType)
+		               .arg(entry.started.secsTo(QDateTime::currentDateTime()))
+		               .arg(count()));
 	// The return of a lease is this and nothing else: the kernel closing a
 	// dead client's handle lands here exactly as a polite exit does.
 	if (leaseId != 0)
@@ -404,14 +476,34 @@ void Registry::releaseLease(quint64 leaseId) {
 		// machine's next sample covers no more than one).
 		const double stretchS =
 		    std::clamp((m_clock.elapsed() - use->accountedMs) / 1000.0, 0.0, kMeterMs / 1000.0);
-		for (const CoreLease& lease : m_broker.leases())
-			if (lease.id == leaseId)
-				m_departedSeconds += accountLease(leaseId, lease.cores, stretchS);
+		const QDateTime now = QDateTime::currentDateTime();
+		for (const CoreLease& lease : m_broker.leases()) {
+			if (lease.id != leaseId)
+				continue;
+			m_departedSeconds += accountLease(leaseId, lease.cores, stretchS);
+			// cpu_s only where measured: a lease without a job is assumed to
+			// burn all it holds, and that figure would be made up.
+			QString line = QStringLiteral("release id=%1 cores=%2 age=%3")
+			                   .arg(leaseId)
+			                   .arg(lease.cores)
+			                   .arg(logSeconds(lease.granted.msecsTo(now) / 1000.0));
+			if (lease.reserve)
+				line += QStringLiteral(" reserve");
+			else if (use->job != nullptr)
+				line += QStringLiteral(" cpu_s=%1").arg(logSeconds(use->cpuSeconds));
+			else
+				line += QStringLiteral(" cpu_s=?");
+			logEvent(line + logLabels(lease.slot, lease.run, lease.label));
+		}
+		for (const CoreRequest& request : m_broker.queue())
+			if (request.id == leaseId)
+				logEvent(QStringLiteral("leave id=%1 waited=%2").arg(leaseId).arg(
+				             logSeconds(request.asked.msecsTo(now) / 1000.0))
+				         + logLabels(request.slot, request.run, request.label));
 		// After the last reading: this handle may be the job's last, and a
 		// kill-on-close job ends whatever the dead client left running.
 		closeJob(use->job);
 		if (const auto run = m_runs.find(use->runKey); run != m_runs.end()) {
-			const QDateTime now = QDateTime::currentDateTime();
 			run->lastSeen = now;
 			// A waiter that leaves before its grant waited too: its wait
 			// counts in the run's total as a granted one's does (creditGrant).
@@ -529,6 +621,8 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 		if (!client.registered) {
 			client.registered = true;
 			client.entry.started = QDateTime::currentDateTime();
+			logEvent(QStringLiteral("agent-joined ") + logField("label", client.entry.label)
+			         + QStringLiteral(" type=%1 agents=%2").arg(client.entry.agentType).arg(count()));
 		}
 		emit changed();
 	} else if (op == QLatin1String("status")) {
@@ -543,6 +637,10 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 	} else if (op == QLatin1String("progress")) {
 		handleProgress(socket, obj);
 	} else if (op == QLatin1String("quit")) {
+		logEvent(QStringLiteral("counter-quit asked agents=%1 leases=%2 queue=%3")
+		             .arg(count())
+		             .arg(m_broker.leases().size())
+		             .arg(m_broker.queue().size()));
 		emit quitRequested();
 	} else {
 		// Refused BY NAME: a newer client asking for an op this build lacks
@@ -637,6 +735,15 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	request.reserve = reserve;
 	request.slot = *slot;
 	request.run = *run;
+	logEvent(QStringLiteral("ask id=%1 want=%2 min=%3 wait=%4%5%6 job=%7")
+	             .arg(request.id)
+	             .arg(request.want)
+	             .arg(request.min)
+	             .arg(tryOnly ? QStringLiteral("0") : logSeconds(request.waitMs / 1000.0))
+	             .arg(tryOnly ? QStringLiteral(" try") : QString())
+	             .arg(reserve ? QStringLiteral(" reserve") : QString())
+	             .arg(jobValue.isUndefined() ? QStringLiteral("no") : QStringLiteral("yes"))
+	         + logLabels(request.slot, request.run, request.label));
 	if (tryOnly) {
 		handleTryLease(socket, request, jobValue.toString(), *runStarted);
 		return;
@@ -662,6 +769,12 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 			queued.insert(QStringLiteral("reserve"), true);
 		insertLabels(queued, request.slot, request.run);
 		reply(socket, queued);
+		logEvent(QStringLiteral("queued id=%1 ahead=%2 free=%3 total=%4 leased=%5")
+		             .arg(request.id)
+		             .arg(i)
+		             .arg(free)
+		             .arg(m_broker.total())
+		             .arg(m_broker.leased()));
 		break;
 	}
 	emit changed();
@@ -693,6 +806,12 @@ void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
 		                    {QStringLiteral("foreign"), std::round(m_broker.foreignCores() * 10) / 10}};
 		insertLabels(refused, request.slot, request.run);
 		reply(socket, refused);
+		logEvent(QStringLiteral("refused id=%1 try why=%2 ahead=%3 free=%4 total=%5")
+		             .arg(request.id)
+		             .arg(why)
+		             .arg(ahead)
+		             .arg(m_broker.freeCores())
+		             .arg(m_broker.total()));
 		return;
 	}
 	m_clients[socket].leaseId = request.id;
@@ -706,6 +825,7 @@ void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
 	use.runKey = touchRun(request.slot, request.run, runStarted);
 	m_leaseUse.insert(request.id, use);
 	creditGrant(*grant);
+	logGrant(*grant, use, true);
 	QJsonObject answer = grantReply(*grant, use);
 	answer.insert(QStringLiteral("try"), true);
 	reply(socket, answer);
@@ -726,6 +846,28 @@ QJsonObject Registry::grantReply(const CoreGrant& grant, const LeaseUse& use) co
 		if (lease.id == grant.id)
 			insertLabels(answer, lease.slot, lease.run);
 	return answer;
+}
+
+void Registry::logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnly) const {
+	if (m_log == nullptr)
+		return;
+	for (const CoreLease& lease : m_broker.leases()) {
+		if (lease.id != grant.id)
+			continue;
+		logEvent(QStringLiteral("grant id=%1 cores=%2%3%4%5 waited=%6 free=%7 foreign=%8 leased=%9")
+		             .arg(grant.id)
+		             .arg(grant.cores)
+		             .arg(grant.forced ? QStringLiteral(" forced") : QString())
+		             .arg(tryOnly ? QStringLiteral(" try") : QString())
+		             .arg(grant.reserve ? QStringLiteral(" reserve")
+		                  : use.job != nullptr ? QString()
+		                                       : QStringLiteral(" unmeasured"))
+		             .arg(logSeconds(grant.waitedMs / 1000.0))
+		             .arg(grant.freeBefore)
+		             .arg(logSeconds(m_broker.foreignCores()))
+		             .arg(m_broker.leased())
+		         + logLabels(lease.slot, lease.run, lease.label));
+	}
 }
 
 QString Registry::touchRun(const QString& slot, const QString& run, const QDateTime& started) {
@@ -819,6 +961,10 @@ void Registry::handleProgress(QLocalSocket* socket, const QJsonObject& obj) {
 	RunRecord& record = m_runs[touchRun(*slot, *run, *started)];
 	record.done = *donePlusOne - 1;
 	record.total = *total;
+	QString line = QStringLiteral("progress %1/%2").arg(record.done).arg(record.total);
+	if (!slot->isEmpty())
+		line += QLatin1Char(' ') + logField("slot", *slot);
+	logEvent(line + QLatin1Char(' ') + logField("run", *run));
 	QJsonObject answer{{QStringLiteral("op"), QStringLiteral("progress")},
 	                   {QStringLiteral("done"), record.done},
 	                   {QStringLiteral("total"), record.total}};
@@ -856,6 +1002,10 @@ void Registry::handleBudget(QLocalSocket* socket, const QJsonObject& obj) {
 			return;
 		}
 		m_broker.setBudget(cores.value_or(0));
+		logEvent(QStringLiteral("budget cores=%1 total=%2 leased=%3")
+		             .arg(cores ? QString::number(*cores) : QStringLiteral("none"))
+		             .arg(m_broker.total())
+		             .arg(m_broker.leased()));
 		// A lifted or raised budget may let the queue's head in now.
 		settleLeases();
 	}
@@ -897,6 +1047,12 @@ void Registry::refuse(QLocalSocket* socket, const QString& error, const QJsonObj
 	message.insert(QStringLiteral("op"), QStringLiteral("error"));
 	message.insert(QStringLiteral("error"), error);
 	const bool leasing = it->leaseId != 0;
+	// `got` is the client's text (an op this build lacks): logged quoted.
+	logEvent(QStringLiteral("error ") + logField("error", error)
+	         + (leasing ? QStringLiteral(" lease=%1").arg(it->leaseId) : QString())
+	         + (detail.contains(QStringLiteral("got"))
+	                ? QLatin1Char(' ') + logField("got", detail.value(QStringLiteral("got")).toString().left(kMaxLabelChars))
+	                : QString()));
 	reply(socket, message);  // `it` stays valid: a drop from `reply` is queued
 	if (leasing)
 		return;
@@ -905,6 +1061,9 @@ void Registry::refuse(QLocalSocket* socket, const QString& error, const QJsonObj
 	const bool counted = it->registered;
 	it->registered = false;
 	it->closing = true;
+	if (counted)
+		logEvent(QStringLiteral("agent-left ") + logField("label", it->entry.label)
+		         + QStringLiteral(" type=%1 refused agents=%2").arg(it->entry.agentType).arg(count()));
 	socket->disconnectFromServer();
 	if (counted)
 		emit changed();
@@ -919,6 +1078,7 @@ void Registry::settleLeases() {
 		use.accountedMs = nowMs;
 		use.jobSeconds = std::max(0.0, jobCpuSeconds(use.job));
 		creditGrant(grant);
+		logGrant(grant, use, false);
 		QLocalSocket* socket = m_leaseSockets.value(grant.id);
 		if (socket == nullptr)
 			continue;
@@ -1205,6 +1365,7 @@ void Registry::onTick() {
 
 void Registry::onMeterTick() {
 	pruneRuns();
+	logSummaryIfDue();
 	const double idle = m_meter.sample();
 	if (idle >= 0.0) {
 		meterStep(idle, m_meter.intervalSeconds());

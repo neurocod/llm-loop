@@ -42,6 +42,12 @@ table opens under it: each run's slot, progress, cores held/burned, queue
 waits and age, then the queue in order; `python -m llm_agents.cores status
 --table` prints the same text.
 
+**What happened.** The counter logs every lease asked, queued, granted,
+refused and released, every agent joining and leaving, and a summary line
+while leases exist, to `%LOCALAPPDATA%\agent-counter\agent-counter.log`
+(rotation and the never-blocks rule: `EventLog.h`). `python -m llm_agents.cores
+log --tail 50` prints its end, with no counter running.
+
 **Icons.** No provider logo ships here: by default the badge paints neutral
 marks of its own (a disc with a letter). To show real icons, configure with
 `-DAGENT_COUNTER_ICON_DIR=<dir>` naming a directory with `claude.png` and

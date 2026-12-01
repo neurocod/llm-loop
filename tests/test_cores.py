@@ -955,3 +955,56 @@ def test_the_command_line_asks_for_the_table(monkeypatch):
     monkeypatch.setattr(cores, "status", lambda table=False: seen.append(table) or 0)
     assert cores.main(["status"]) == 0 and cores.main(["status", "--table"]) == 0
     assert seen == [False, True]
+
+
+# --- log --tail: the counter's event log, read back without a counter ---
+
+EVENT_LOG_CPP = REGISTRY_CPP.with_name("EventLog.cpp")
+
+
+def test_the_log_path_is_spelled_the_same_in_both_halves():
+    """A disagreement is silent: `log` would report "no log yet" forever."""
+    source = EVENT_LOG_CPP.read_text(encoding="utf-8")
+    assert f'"/{cores.LOG_DIR_NAME}/{cores.LOG_FILE_NAME}"' in source
+    assert f'QStringLiteral("{cores.LOG_BACKUP_SUFFIX}")' in source
+    assert cores.log_path({"LOCALAPPDATA": r"C:\Users\x\AppData\Local"}) == Path(
+        r"C:\Users\x\AppData\Local", "agent-counter", "agent-counter.log")
+    assert cores.log_path({}) is None
+
+
+def _log_tail(tail, path):
+    out, lines = io.StringIO(), []
+    code = cores.log_tail(tail, path=path, say=lines.append, out=out)
+    return code, out.getvalue().splitlines(), lines
+
+
+def test_the_log_tail_reads_into_the_backup_when_the_file_is_short(tmp_path):
+    path = tmp_path / "agent-counter.log"
+    path.with_name("agent-counter.log.1").write_text("".join(f"old {i}\n" for i in range(5)), encoding="utf-8")
+    path.write_text("new 0\nnew 1\n", encoding="utf-8")
+    assert _log_tail(3, path) == (0, ["old 4", "new 0", "new 1"], [])
+    assert _log_tail(1, path) == (0, ["new 1"], [])
+    assert _log_tail(0, path)[1] == [f"old {i}" for i in range(5)] + ["new 0", "new 1"]
+
+
+def test_the_log_tail_of_a_just_rotated_log_reads_the_backup_alone(tmp_path):
+    path = tmp_path / "agent-counter.log"
+    path.with_name("agent-counter.log.1").write_text("only\n", encoding="utf-8")
+    assert _log_tail(10, path) == (0, ["only"], [])
+
+
+def test_no_log_yet_is_one_line_and_exit_1(tmp_path):
+    code, out, lines = _log_tail(10, tmp_path / "agent-counter.log")
+    assert (code, out) == (1, []) and len(lines) == 1 and "no event log yet" in lines[0]
+
+
+def test_the_command_line_hands_log_its_tail_and_prints_the_path(monkeypatch, tmp_path, capsys):
+    seen = []
+    monkeypatch.setattr(cores, "log_tail", lambda tail: seen.append(tail) or 0)
+    assert cores.main(["log"]) == 0 and cores.main(["log", "--tail", "5"]) == 0
+    assert seen == [cores.DEFAULT_LOG_TAIL, 5]
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert cores.main(["log", "--path"]) == 0
+    assert capsys.readouterr().out.strip() == str(tmp_path / "agent-counter" / "agent-counter.log")
+    with pytest.raises(SystemExit):
+        cores.main(["log", "--tail", "-1"])

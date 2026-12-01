@@ -9,15 +9,23 @@
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <functional>
 #include <memory>
+#include <thread>
 
+#include "EventLog.h"
 #include "Registry.h"
 
 #ifdef Q_OS_WIN
@@ -1001,6 +1009,189 @@ void selfTestRunLabels(const QString& base) {
 	      "a label holding %2 is shown as written");
 }
 
+// The event log: the writer alone (rotation, a failing and a stalled sink),
+// then one line per event of a registry driven over the pipe. Outside the
+// anonymous namespace: befriended.
+void selfTestEventLog(const QString& base) {
+	QTemporaryDir dir;
+	check(dir.isValid(), "the log test has a temporary directory");
+	auto readText = [](const QString& path) {
+		QFile file(path);
+		return file.open(QIODevice::ReadOnly) ? QString::fromUtf8(file.readAll()) : QString();
+	};
+	{
+		// 60 lines of ~45 bytes against a 1000-byte cap.
+		const QString path = dir.filePath(QStringLiteral("rotate/agent-counter.log"));
+		{
+			EventLog log(path, 1000);
+			for (int i = 0; i < 60; ++i)
+				log.write(QStringLiteral("line %1").arg(i, 3, 10, QChar('0')));
+			check(log.flush(kWaitMs) && log.dropped() == 0, "the log writes every line it is given");
+		}
+		const QString current = readText(path);
+		const QString backup = readText(path + QStringLiteral(".1"));
+		const QStringList lines = (backup + current).split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+		check(QFileInfo(path).size() <= 1000 && QFileInfo(path + QStringLiteral(".1")).size() <= 1000
+		          && !backup.isEmpty() && current.endsWith(QLatin1String("line 059\n")),
+		      "past its cap the log rotates to one .1 backup, neither file past the cap");
+		bool contiguous = !lines.isEmpty();
+		for (qsizetype i = 0; i < lines.size(); ++i)
+			contiguous = contiguous
+			             && lines[i].endsWith(QStringLiteral("line %1").arg(60 - lines.size() + i, 3, 10, QChar('0')));
+		check(contiguous && !QFileInfo::exists(path + QStringLiteral(".2")),
+		      "the backup and the file hold the newest lines in order, and only one backup is kept");
+		check(QRegularExpression(QStringLiteral(R"(^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} line)"))
+		          .match(lines.value(0)).hasMatch(),
+		      "each line starts with its local time to the millisecond");
+	}
+	{
+		// A directory where the file should be: every open fails.
+		EventLog log(dir.path());
+		QElapsedTimer clock;
+		clock.start();
+		for (int i = 0; i < 5; ++i)
+			log.write(QStringLiteral("lost"));
+		check(log.flush(kWaitMs) && log.dropped() == 5 && clock.elapsed() < kWaitMs,
+		      "a log that cannot write drops its lines and counts them, never raises");
+	}
+	{
+		// A sink stuck on the disk: the broker's thread must not wait for it.
+		std::atomic<bool> release{false};
+		std::atomic<int> written{0};
+		EventLog log([&](const QList<QByteArray>& lines) {
+			while (!release.load())
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			written += static_cast<int>(lines.size());
+			return static_cast<int>(lines.size());
+		});
+		QElapsedTimer clock;
+		clock.start();
+		const int total = kEventLogMaxQueued + 100;
+		for (int i = 0; i < total; ++i)
+			log.write(QStringLiteral("stalled %1").arg(i));
+		const qint64 spent = clock.elapsed();
+		// 4196 writes measured a few ms; 2 s is past any scheduling hiccup and
+		// far below the minutes a stalled disk would cost.
+		check(spent < 2000 && log.dropped() > 0 && !log.flush(50),
+		      "a stalled writer neither stalls write() nor grows the queue past its bound: lines drop");
+		release = true;
+		check(log.flush(kWaitMs) && written + log.dropped() == total,
+		      "once the writer moves again every line is written or counted as dropped");
+	}
+	check(logField("label", QStringLiteral("npm test")) == QLatin1String(R"(label="npm test")")
+	          && logField("run", QStringLiteral("a\nb\"c")) == QLatin1String(R"(run="a\nb\"c")")
+	          && logField("slot", QStringLiteral("wt3")) == QLatin1String("slot=wt3")
+	          && logField("label", QString()) == QLatin1String(R"(label="")"),
+	      "a log field is quoted when it holds a space, and a newline in it cannot split the line");
+
+	// Every event, over the pipe, on a made-up 4-core machine.
+	const QString path = dir.filePath(QStringLiteral("events/agent-counter.log"));
+	const QString name = base + QStringLiteral(".log");
+	EventLog log(path);
+	Registry registry;
+	registry.useFakeMeter(4);
+	check(registry.start(name), "the event-log test takes its own isolated name");
+	registry.attachLog(&log);
+	registry.m_broker.addIdleSample(1.0);
+	QByteArray agentLines, holderLines, waiterLines, leaverLines, tryLines;
+	auto agent = connectClient(name);
+	say(agent.get(), R"({"op":"hello","label":"review","agent_type":"codex"})");
+	checkCount(registry, 1, "the logged agent registers");
+	auto holder = connectClient(name);
+	say(holder.get(), R"({"op":"lease","want":3,"min":3,"label":"build X","slot":"wt9","run":"log run"})");
+	readLine(holder.get(), holderLines, "the logged lease is granted");
+	auto waiter = connectClient(name);
+	say(waiter.get(), R"({"op":"lease","want":2,"min":2,"label":"test X","slot":"wt9","run":"log run","wait_s":60})");
+	readLine(waiter.get(), waiterLines, "the logged waiter is queued");
+	auto trier = connectClient(name);
+	say(trier.get(), R"({"op":"lease","want":1,"try":true,"label":"maybe"})");
+	readLine(trier.get(), tryLines, "the logged try is refused");
+	{
+		QByteArray lines;
+		auto bad = connectClient(name);
+		say(bad.get(), R"({"op":"lease","want":0})");
+		readLine(bad.get(), lines, "the logged bad lease is refused");
+		auto reporter = connectClient(name);
+		say(reporter.get(), R"({"op":"progress","slot":"wt9","run":"log run","done":3,"total":7})");
+		lines.clear();
+		readLine(reporter.get(), lines, "the logged progress is answered");
+		auto setter = connectClient(name);
+		say(setter.get(), R"({"op":"budget","cores":3})");
+		lines.clear();
+		readLine(setter.get(), lines, "the logged budget is answered");
+		auto lifter = connectClient(name);
+		say(lifter.get(), R"({"op":"budget","cores":null})");
+		lines.clear();
+		readLine(lifter.get(), lines, "the logged budget lift is answered");
+	}
+	registry.logSummaryIfDue();
+	registry.logSummaryIfDue();  // the second is not due: one summary per kEventLogSummaryMs
+	holder->abort();
+	readLine(waiter.get(), waiterLines, "the logged waiter is served once the holder goes");
+	auto leaver = connectClient(name);
+	say(leaver.get(), R"({"op":"lease","want":4,"min":4,"label":"gone","wait_s":60})");
+	readLine(leaver.get(), leaverLines, "the logged leaver is queued");
+	leaver->abort();
+	check(waitFor([&] { return registry.m_broker.queue().isEmpty(); }), "the logged leaver leaves");
+	waiter->abort();
+	agent->abort();
+	check(waitFor([&] { return registry.idle(); }), "the logged registry empties");
+	{
+		bool quitAsked = false;
+		QObject::connect(&registry, &Registry::quitRequested, &registry, [&] { quitAsked = true; });
+		auto quitter = connectClient(name);
+		say(quitter.get(), R"({"op":"quit"})");
+		check(waitFor([&] { return quitAsked; }), "the logged quit is asked");
+		quitter->abort();
+		trier->abort();
+	}
+	check(waitFor([&] { return registry.m_clients.isEmpty(); }), "the logged registry's connections drain");
+	registry.m_keepAliveUntilMs = 0;
+	check(registry.retireIfIdle(), "the logged registry retires");
+	check(log.flush(kWaitMs) && log.dropped() == 0, "the event log drains without a drop");
+	const QString text = readText(path);
+	const QStringList events = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+	auto has = [&](const QString& pattern) {
+		const QRegularExpression re(QStringLiteral(R"(^\S+ \S+ )") + pattern);
+		for (const QString& line : events)
+			if (re.match(line).hasMatch())
+				return true;
+		return false;
+	};
+	auto countOf = [&](const QString& head) {
+		int n = 0;
+		for (const QString& line : events)
+			if (line.section(QLatin1Char(' '), 2, 2) == head)
+				++n;
+		return n;
+	};
+	check(has(QStringLiteral(R"(counter-start pid=\d+ machine=4 pipe=)")), "logged: the counter's start");
+	check(has(QStringLiteral(R"(agent-joined label=review type=codex agents=1)")), "logged: an agent registering");
+	check(has(QStringLiteral(R"(ask id=\d+ want=3 min=3 wait=300\.0 job=no slot=wt9 run="log run" label="build X")")),
+	      "logged: a lease asked, with its want, min, patience and labels");
+	check(has(QStringLiteral(R"(grant id=\d+ cores=3 unmeasured waited=0\.0 free=4 foreign=0\.0 leased=3 slot=wt9)")),
+	      "logged: a grant, with its cores, wait and the machine it was decided on");
+	check(has(QStringLiteral(R"(queued id=\d+ ahead=0 free=1 total=4 leased=3)")), "logged: a request queued, with its place");
+	check(has(QStringLiteral(R"(refused id=\d+ try why=queue ahead=1 )")), "logged: a try refused, and why");
+	check(has(QStringLiteral(R"(error error=bad-lease)")), "logged: a malformed request refused");
+	check(has(QStringLiteral(R"(progress 3/7 slot=wt9 run="log run")")), "logged: progress");
+	check(has(QStringLiteral(R"(budget cores=3 )")) && has(QStringLiteral(R"(budget cores=none )")),
+	      "logged: a budget set and lifted");
+	check(has(QStringLiteral(R"(summary leased=3/4 free=1 idle=4\.0 foreign=0\.0 leases=1 queue=1 agents=1 burned=0\.0 unmeasured=3)"))
+	          && countOf(QStringLiteral("summary")) == 1,
+	      "logged: one summary while leases exist, naming leased, free, idle, foreign and the queue");
+	check(has(QStringLiteral(R"(release id=\d+ cores=3 age=\d+\.\d cpu_s=\? slot=wt9 run="log run" label="build X")")),
+	      "logged: a release, with what it held and for how long");
+	check(has(QStringLiteral(R"(grant id=\d+ cores=2 unmeasured waited=\d+\.\d )")), "logged: the waiter's late grant");
+	check(has(QStringLiteral(R"(leave id=\d+ waited=\d+\.\d label=gone)")), "logged: a waiter leaving the queue");
+	check(has(QStringLiteral(R"(agent-left label=review type=codex age=\d+ agents=0)")), "logged: an agent leaving");
+	check(has(QStringLiteral(R"(counter-quit asked )")), "logged: a quit asked");
+	check(has(QStringLiteral(R"(counter-retire idle)")), "logged: the counter retiring");
+	// The gate's own sample of the format, for a reader of its output.
+	for (const QString& line : events)
+		printf("      | %s\n", line.toUtf8().constData());
+}
+
 int runSelfTest() {
 	const QString name = agentPipeName() + QStringLiteral(".selftest");
 
@@ -1254,6 +1445,7 @@ int runSelfTest() {
 	brokerRules();
 	selfTestLeases(name);
 	selfTestRunLabels(name);
+	selfTestEventLog(name);
 
 	registry.m_keepAliveUntilMs = 0;
 	check(registry.retireIfIdle(), "an idle registry agrees to retire");

@@ -38,12 +38,14 @@ qt_add_executable(AgentCounter WIN32
     Badge.cpp
     BadgeTest.cpp
     CoreBroker.cpp
+    EventLog.cpp
     Registry.cpp
     SelfTest.cpp
     # Headers listed as sources so AUTOMOC discovers Q_OBJECT classes.
     Badge.h
     BadgeTest.h
     CoreBroker.h
+    EventLog.h
     Registry.h
     SelfTest.h
 )

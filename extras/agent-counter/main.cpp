@@ -17,10 +17,12 @@
 #include <QStringList>
 #include <QTimer>
 #include <cstdio>
+#include <memory>
 
 #include "Badge.h"
 #include "BadgeTest.h"
 #include "CrashDump.h"
+#include "EventLog.h"
 #include "Registry.h"
 #include "SelfTest.h"
 
@@ -41,6 +43,7 @@ constexpr const char* kUsage =
     "  --status-json   print the structured status, including each agent's type\n"
     "  --quit          ask the running counter to exit (the badge cannot be clicked)\n"
     "  --pipe-name     print the name this build listens on\n"
+    "  --log-path      print where the counter logs its events (EventLog.h)\n"
     "  --selftest      the gate; no window\n"
     "  --badge-selftest [image.png]  offscreen UI checks and optional preview sheet\n"
     "  --crash-selftest [access|stack|in-capture|no-helper]  fault on purpose: a dump, no dialog\n"
@@ -182,6 +185,14 @@ int main(int argc, char* argv[]) {
 		printf("%s\n", agentPipeName().toUtf8().constData());
 		return 0;
 	}
+	if (args.contains(QStringLiteral("--log-path"))) {
+		// The other reader of the path besides `cores log` itself: a human
+		// looking for the file. Empty line = no LOCALAPPDATA, no log.
+		QCoreApplication app(argc, argv);
+		borrowParentConsole();
+		printf("%s\n", EventLog::defaultPath().toUtf8().constData());
+		return 0;
+	}
 	if (args.contains(QStringLiteral("--status")) || args.contains(QStringLiteral("--status-json"))
 	    || args.contains(QStringLiteral("--quit"))) {
 		QCoreApplication app(argc, argv);
@@ -197,6 +208,13 @@ int main(int argc, char* argv[]) {
 	Registry registry;
 	if (!registry.start(agentPipeName()))
 		return 0;  // another instance owns the name: it is the counter, we are not
+	// Only the instance that IS the counter logs: a loser of the name above
+	// would otherwise write a start line for a counter that never ran.
+	std::unique_ptr<EventLog> log;
+	if (const QString path = EventLog::defaultPath(); !path.isEmpty()) {
+		log = std::make_unique<EventLog>(path);
+		registry.attachLog(log.get());
+	}
 
 	Badge badge;
 	badge.setPopupSource([&registry] { return registry.coreTableText(); });
@@ -223,5 +241,12 @@ int main(int argc, char* argv[]) {
 	// already trying to: without this the counter would sit forever after a
 	// start that nobody followed up on.
 	idle.start();
-	return app.exec();
+	const int code = app.exec();
+	if (log) {
+		log->write(QStringLiteral("counter-exit code=%1 log_dropped=%2").arg(code).arg(log->dropped()));
+		// Detached before the registry goes: its destructor must not log
+		// into a log already destroyed. The log's own destructor flushes.
+		registry.attachLog(nullptr);
+	}
+	return code;
 }

@@ -5,6 +5,7 @@
     python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L] [--run R] [--reserve] [--try]
     python -m llm_agents.cores progress --run R --done D --total T [--slot S]
     python -m llm_agents.cores budget [N|off]
+    python -m llm_agents.cores log [--tail N] [--path]
 
 A test suite, a compiler and a probe batch started side by side each take
 every core, none knowing of the others, and a timeout under that load stops
@@ -67,6 +68,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator, Optional, Sequence
@@ -879,6 +881,56 @@ def progress(run: Optional[str], done: int, total: int, *, slot: Optional[str] =
         return 1
 
 
+#: Where the counter logs its events (`extras/agent-counter/EventLog.h`,
+#: `EventLog::defaultPath`, which spells it a second time — the cross-check
+#: test pins the two), and its one backup.
+LOG_DIR_NAME = "agent-counter"
+LOG_FILE_NAME = "agent-counter.log"
+LOG_BACKUP_SUFFIX = ".1"
+
+#: `log` without `--tail`: about a quarter of an hour of a busy broker, a
+#: screen or two.
+DEFAULT_LOG_TAIL = 40
+
+
+def log_path(env=None) -> Optional[Path]:
+    """The counter's event log, or None without LOCALAPPDATA (then it keeps none)."""
+    env = os.environ if env is None else env
+    local = env.get("LOCALAPPDATA", "")
+    return Path(local) / LOG_DIR_NAME / LOG_FILE_NAME if local else None
+
+
+def log_tail(tail: int = DEFAULT_LOG_TAIL, *, path: Optional[Path] = None,
+             say: Callable[[str], None] = _say, out=None) -> int:
+    """Print the last `tail` lines of the event log (0 = all of it), reading
+    into the `.1` backup when the file itself holds fewer — a rotation must
+    not cut "what happened" in half. Needs no counter: the log outlives it.
+    1 with one line when there is no log yet."""
+    out = sys.stdout if out is None else out
+    path = log_path() if path is None else path
+    if path is None:
+        say("no event log: LOCALAPPDATA is not set")
+        return 1
+    files = [path.with_name(path.name + LOG_BACKUP_SUFFIX), path]
+    if not any(file.is_file() for file in files):
+        say(f"no event log yet at {path} (the counter writes it while it runs)")
+        return 1
+    kept: deque[str] = deque(maxlen=tail if tail > 0 else None)
+    for file in files:
+        try:
+            with open(file, encoding="utf-8", errors="replace") as text:
+                kept.extend(line.rstrip("\n") for line in text)
+        except FileNotFoundError:
+            continue  # rotated between the check and the read: its lines are in `.1` now
+        except OSError as exc:
+            say(f"cannot read {file}: {exc}")
+            return 1
+    for line in kept:
+        print(line, file=out)
+    out.flush()
+    return 0
+
+
 def _budget_arg(raw: str) -> Optional[int]:
     if raw == "off":
         return None
@@ -933,6 +985,10 @@ def _parser() -> argparse.ArgumentParser:
     # an absent optional positional's default too, so no default can mean
     # "not given" there.
     cap.add_argument("cores", nargs="?", default=None, help="N >= 1, or off")
+    history = sub.add_parser("log", help="print the tail of the counter's event log (no counter needed)")
+    history.add_argument("--tail", type=int, default=DEFAULT_LOG_TAIL,
+                         help=f"lines to print, 0 = all (default {DEFAULT_LOG_TAIL})")
+    history.add_argument("--path", action="store_true", help="print where the log is, and nothing else")
     return parser
 
 
@@ -948,6 +1004,17 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
             return status(table=args.table)
         if args.action == "progress":
             return progress(args.run, args.done, args.total, slot=args.slot)
+        if args.action == "log":
+            if args.tail < 0:
+                parser.error("log: --tail is a number of lines >= 0")
+            if args.path:
+                where = log_path()
+                if where is None:
+                    _say("no event log: LOCALAPPDATA is not set")
+                    return 1
+                print(where, flush=True)
+                return 0
+            return log_tail(args.tail)
         if args.action == "budget":
             if args.cores is None:
                 return budget(None, change=False)

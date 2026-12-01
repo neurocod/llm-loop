@@ -16,10 +16,12 @@
 #include <QTimer>
 #include <QVector>
 
+#include <limits>
 #include <optional>
 
 #include "CoreBroker.h"
 
+class EventLog;
 class QJsonObject;
 class QJsonValue;
 class QLocalSocket;
@@ -153,6 +155,11 @@ public:
 	// forever and block `retireIfIdle`.
 	void setHelloTimeoutMs(int ms) { m_helloTimeoutMs = ms; }
 
+	// Log every event from here on into `log` (not owned; null = none, the
+	// selftest's default) and write the `counter-start` line. The live
+	// counter attaches one once it holds the name (main.cpp).
+	void attachLog(EventLog* log);
+
 signals:
 	void changed();
 	void quitRequested();
@@ -166,6 +173,7 @@ private:
 	// (`useFakeMeter`) and feeds the broker's samples itself.
 	friend void selfTestLeases(const QString& base);
 	friend void selfTestRunLabels(const QString& base);
+	friend void selfTestEventLog(const QString& base);
 
 	struct Client {
 		QByteArray buffer;
@@ -237,6 +245,7 @@ private:
 	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName,
 	                    const QDateTime& runStarted);
 	QJsonObject grantReply(const CoreGrant& grant, const LeaseUse& use) const;
+	void logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnly) const;
 	void handleBudget(QLocalSocket* socket, const QJsonObject& obj);
 	// The `progress` op (the wire comment above it in the .cpp).
 	void handleProgress(QLocalSocket* socket, const QJsonObject& obj);
@@ -291,6 +300,11 @@ private:
 	// The selftest's machine: `total` cores and no real meter, so samples
 	// come only from the test (`m_broker.addIdleSample`).
 	void useFakeMeter(int total);
+	// One line into the event log, if one is attached (EventLog.h).
+	void logEvent(const QString& line) const;
+	// The `summary` line, when anything is leased or queued and the last one
+	// is kEventLogSummaryMs old (called from the meter tick).
+	void logSummaryIfDue();
 
 	QLocalServer m_server;
 	QString m_name;
@@ -317,5 +331,9 @@ private:
 	double m_departedSeconds = 0.0;
 	QElapsedTimer m_clock;
 	qint64 m_keepAliveUntilMs = 0;
+	EventLog* m_log = nullptr;
+	// m_clock at the last `summary`; far in the past so the first tick with
+	// a lease writes one at once.
+	qint64 m_lastSummaryMs = std::numeric_limits<qint64>::min() / 2;
 	void* m_claim = nullptr;  // HANDLE, kept opaque so windows.h stays out of here
 };
