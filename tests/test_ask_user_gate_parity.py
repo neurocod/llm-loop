@@ -61,7 +61,12 @@ def test_reference_self_test():
     pytest.param([BINARY], marks=pytest.mark.skipif(
         not os.path.isfile(BINARY), reason="native hook has not been built")),
 ], ids=["python", "native"])
-def content_hook(request, tmp_path, monkeypatch):
+def content_program(request):
+    return request.param
+
+
+@pytest.fixture
+def content_hook(content_program, tmp_path, monkeypatch):
     if os.name != "nt":
         pytest.skip("Windows PowerShell defaults to ANSI")
     # The shell is discovered, never launched. Control the executable search
@@ -70,18 +75,13 @@ def content_hook(request, tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.delenv("CLAUDE_AGENT_REVIEW_GATE", raising=False)
 
-    def run(command, tool="PowerShell", shell=None, payload_shell=None, malformed=False):
-        tool_input = {"command": command}
-        if shell is not None:
-            tool_input["shell"] = shell
-        payload = {"tool_name": tool, "cwd": str(tmp_path), "tool_input": tool_input,
+    def run(command, tool="PowerShell", malformed=False):
+        payload = {"tool_name": tool, "cwd": str(tmp_path), "tool_input": {"command": command},
                    "unused": "unused-value"}
-        if payload_shell is not None:
-            payload["shell"] = payload_shell
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if malformed:
             raw = raw.replace(b"unused-value", b"\xff")
-        result = subprocess.run(request.param, input=raw, capture_output=True,
+        result = subprocess.run(content_program, input=raw, capture_output=True,
                                 timeout=SHORT_TIMEOUT)
         assert result.returncode == 0, result.stderr
         if not result.stdout:
@@ -129,6 +129,12 @@ def test_content_encoding(content_hook, tool, command, data, denied, tmp_path):
     ("Get-Content note.md -Head 2", "note.md", True),
     ("gc note.md | Select-Object -First 2", "note.md", True),
     ("gc note.md | Select-Object -Last 2", "note.md", True),
+    ("gc note.md -TotalCount 0", "note.md", False),
+    ("gc note.md -Head 0", "note.md", False),
+    ("gc note.md -Tail 00", "note.md", False),
+    ("gc note.md -Head 2 | Select-Object -First 0", "note.md", False),
+    ("gc note.md | Select-Object -Last 0", "note.md", False),
+    ("gc note.md -Head 01", "note.md", True),
     ("gc note.md | Select-Object -First 2 | Out-String", "note.md", False),
     ("gc note.md\r\n", "note.md", True),
     ("gc заметки.md", "заметки.md", True),
@@ -137,6 +143,7 @@ def test_content_encoding(content_hook, tool, command, data, denied, tmp_path):
     ("gc {other_drive}note.md", "note.md", False),
     ("gc 'can’t.md'", "can’t.md", False),
 ], ids=["path", "raw", "total-count", "tail", "head", "select-first", "select-last",
+        "zero-total", "zero-head", "zero-tail", "zero-first", "zero-last", "positive-leading-zero",
         "extra-pipe", "newline", "raw-unicode", "absolute", "drive-relative", "other-drive", "smart-quote"])
 def test_content_commands(content_hook, command, filename, denied, tmp_path):
     path = tmp_path / filename
@@ -153,13 +160,12 @@ def test_content_shell_selection(content_hook, tmp_path):
     assert content_hook("gc note.md") is None
 
 
-def test_content_explicit_shell(content_hook, tmp_path):
+def test_content_uncertain_pwsh_status(content_hook, tmp_path, monkeypatch):
     (tmp_path / "note.md").write_bytes(b"\x80")
-    assert content_hook("gc note.md", payload_shell="pwsh.exe") is None
-    assert content_hook("gc note.md", shell="pwsh.exe") is None
-    assert content_hook("gc note.md", shell="unknown") is None
-    (tmp_path / "pwsh.exe").touch()
-    assert content_hook("gc note.md", shell=str(tmp_path / "powershell.exe"))
+    # The second pwsh.exe query reports ERROR_INVALID_NAME even though
+    # the first directory already supplied powershell.exe.
+    monkeypatch.setenv("PATH", os.pathsep.join((str(tmp_path), str(tmp_path / "bad<name"))))
+    assert content_hook("gc note.md") is None
 
 
 def test_content_unknown_shell(content_hook, tmp_path):
@@ -175,12 +181,17 @@ def test_content_malformed_input(content_hook, tmp_path, monkeypatch):
     assert content_hook("gc note.md", malformed=True) is None
 
 
-def test_content_deny_reason(content_hook, tmp_path):
+@pytest.mark.parametrize("review", [False, True], ids=["interactive", "review"])
+def test_content_deny_reason(content_hook, content_program, tmp_path, monkeypatch, review):
     (tmp_path / "note.md").write_bytes("résumé".encode("utf-16-le"))
-    assert content_hook("gc note.md") == (
-        "Non-ASCII file read without -Encoding (Windows PowerShell decodes it as ANSI): use the Read tool.\n\n"
-        "If you want this exact command anyway, add the marker `allowAskUser` to it "
-        "(e.g. append ` # allowAskUser`) and it will be passed through unchanged.")
+    reason = (f"Blocked by {content_program[-1]}: Non-ASCII file read without -Encoding "
+              "(Windows PowerShell decodes it as ANSI): use the Read tool.")
+    if review:
+        monkeypatch.setenv("CLAUDE_AGENT_REVIEW_GATE", "1")
+    else:
+        reason += ("\n\nIf you want this exact command anyway, add the marker `allowAskUser` to it "
+                   "(e.g. append ` # allowAskUser`) and it will be passed through unchanged.")
+    assert content_hook("gc note.md") == reason
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 drive classification")
@@ -209,24 +220,35 @@ def test_content_remote_skips_file_status(cwd, drive_queries, monkeypatch):
     monkeypatch.setattr(gate, "probe_with_deadline", gate.file_needs_encoding)
     # Even looking up an unrelated remedy under the hook cwd would access the share.
     monkeypatch.setattr(gate, "tool_path", lambda *args: pytest.fail("unexpected tool path lookup"))
-    assert gate.scan("gc note.md", "powershell", executable="powershell.exe") == []
+    assert gate.scan("gc note.md", "powershell") == []
     assert queries == drive_queries
     assert file_checks == []
 
 
-def test_content_probe_deadline(monkeypatch):
-    gate = _gate_module()
-    release = threading.Event()
+def test_content_probe_deadline(content_hook, tmp_path):
+    import ctypes
+    import _overlapped
+    import _winapi
 
-    def slow_reader(path, executable):
-        release.wait(2 * gate.CONTENT_PROBE_TIMEOUT)
-        return True
-
-    monkeypatch.setattr(gate, "file_needs_encoding", slow_reader)
+    path = tmp_path / "note.md"
+    path.write_bytes(b"\x80")
+    assert content_hook("gc note.md")
+    # A batch oplock holds a competing open pending until the owner acknowledges
+    # the break or closes its handle. Keep it open past the child process exit.
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, 7, 0, _winapi.OPEN_EXISTING,
+                                _winapi.FILE_FLAG_OVERLAPPED, 0)
+    overlap = _overlapped.Overlapped()
     try:
-        assert gate.probe_with_deadline("note.md", "powershell.exe") is False
+        returned = ctypes.c_ulong()
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        ok = kernel.DeviceIoControl(ctypes.c_void_p(handle), 0x90008, None, 0, None, 0,
+                                    ctypes.byref(returned), ctypes.c_void_p(overlap.address))
+        assert not ok and ctypes.get_last_error() == 997  # ERROR_IO_PENDING
+        assert _winapi.WaitForSingleObject(overlap.event, 0) == _winapi.WAIT_TIMEOUT
+        assert content_hook("gc note.md") is None
+        assert _winapi.WaitForSingleObject(overlap.event, 0) == _winapi.WAIT_OBJECT_0
     finally:
-        release.set()
+        _winapi.CloseHandle(handle)
 
 
 def test_reference_check_file_it_cannot_read_says_so(tmp_path):

@@ -59,7 +59,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <future>
 #include <iterator>
 #include <optional>
@@ -837,8 +836,8 @@ std::vector<Finding> scanTaskFollow(const std::string& command) {
 	return {};
 }
 
-bool localProbePath(const fs::path& path) {
 #ifdef _WIN32
+bool localProbePath(const fs::path& path) {
 	// Reject network shares and device namespaces lexically, including when
 	// a relative argument inherited its root from the hook payload's cwd.
 	const auto drive = path.root_name().native();
@@ -846,17 +845,12 @@ bool localProbePath(const fs::path& path) {
 		return false;
 	const UINT type = GetDriveTypeW((drive + L"\\").c_str());
 	return type != DRIVE_REMOTE && type != DRIVE_UNKNOWN && type != DRIVE_NO_ROOT_DIR;
-#else
-	(void)path;
-	return false;
-#endif
 }
 
 // Claude Code prefers pwsh.exe on PATH, then falls back to powershell.exe.
 // https://code.claude.com/docs/en/tools-reference#enable-the-powershell-tool
 // CLAUDE_CODE_SHELL selects the Bash tool's shell only.
 bool legacyPowerShellOnPath() {
-#ifdef _WIN32
 	std::wstring value(32768, L'\0');
 	const DWORD size = GetEnvironmentVariableW(L"PATH", value.data(), static_cast<DWORD>(value.size()));
 	if (!size || size >= value.size())
@@ -874,37 +868,46 @@ bool legacyPowerShellOnPath() {
 		const fs::path dir(entry);
 		if (!localProbePath(dir))
 			return false;
+		// MSVC filesystem::status folds ERROR_INVALID_NAME into not_found.
+		// Open for attributes to follow links and retain the actual error.
+		const HANDLE pwsh = CreateFileW((dir / L"pwsh.exe").c_str(), FILE_READ_ATTRIBUTES,
+			FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+			FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+		if (pwsh == INVALID_HANDLE_VALUE) {
+			const DWORD error = GetLastError();
+			if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND && error != ERROR_DIRECTORY)
+				return false;
+		} else {
+			BY_HANDLE_FILE_INFORMATION info{};
+			const BOOL known = GetFileInformationByHandle(pwsh, &info);
+			CloseHandle(pwsh);
+			if (!known || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY))
+				return false;
+		}
 		std::error_code ec;
-		if (fs::is_regular_file(dir / L"pwsh.exe", ec))
-			return false;
 		legacyFound = legacyFound || fs::is_regular_file(dir / L"powershell.exe", ec);
 	}
 	return legacyFound;
-#else
-	return false;
-#endif
 }
 
-bool usesLegacyPowerShell(std::string_view executable) {
-	if (!executable.empty())
-		return toLowerAscii(pathToUtf8(pathFromUtf8(executable).filename())) == "powershell.exe";
-	static const bool legacy = legacyPowerShellOnPath();
-	return legacy;
-}
-
-bool fileNeedsEncoding(const fs::path& path, const std::string& executable) {
-	if (!localProbePath(path) || !usesLegacyPowerShell(executable))
+bool fileNeedsEncoding(const fs::path& path) {
+	if (!localProbePath(path) || !legacyPowerShellOnPath())
 		return false;
 	std::error_code error;
 	if (!fs::is_regular_file(path, error))
 		return false;
 	// First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
 	char buffer[4096];
-	std::ifstream file(path, std::ios::binary);
-	file.read(buffer, sizeof buffer);
-	if (file.bad())
+	const HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
 		return false;
-	const std::string_view sample(buffer, static_cast<size_t>(file.gcount()));
+	DWORD count = 0;
+	const BOOL read = ReadFile(file, buffer, sizeof buffer, &count, nullptr);
+	CloseHandle(file);
+	if (!read)
+		return false;
+	const std::string_view sample(buffer, count);
 	using namespace std::string_view_literals;
 	// Keep embedded NULs in UTF-32 BOMs and check the longer marks first.
 	if (sample.starts_with("\x00\x00\xfe\xff"sv) || sample.starts_with("\xff\xfe\x00\x00"sv) ||
@@ -914,22 +917,25 @@ bool fileNeedsEncoding(const fs::path& path, const std::string& executable) {
 	return std::any_of(sample.begin(), sample.end(), [](unsigned char c) { return c >= 128; });
 }
 
-bool probeWithDeadline(fs::path path, std::string executable) {
+bool gProbeTimedOut = false;
+
+bool probeWithDeadline(fs::path path) {
 	// The slower Python twin took 70 and 78 ms for a cold local drive/PATH/4 KiB probe
 	// (2026-12-01). Even a fixed drive can redirect an open through a network junction.
 	constexpr auto deadline = std::chrono::milliseconds(500);
-	std::packaged_task<bool()> task([path = std::move(path), executable = std::move(executable)] {
-		return fileNeedsEncoding(path, executable);
-	});
+	std::packaged_task<bool()> task([path = std::move(path)] { return fileNeedsEncoding(path); });
 	auto result = task.get_future();
 	// A packaged_task future, unlike the last std::async future, never joins on destruction.
 	std::thread(std::move(task)).detach();
-	return result.wait_for(deadline) == std::future_status::ready && result.get();
+	if (result.wait_for(deadline) == std::future_status::ready)
+		return result.get();
+	gProbeTimedOut = true;
+	return false;
 }
 
 // shlexSplit consumes Windows backslashes and scanShellSyntax masks quoted
 // paths. Only inspect a file after matching the entire literal invocation.
-bool needsEncoding(std::string_view command, std::string_view executable) {
+bool needsEncoding(std::string_view command) {
 	const auto prefix = ctre::starts_with<
 		R"READ([ \t]*(?:get-content|gc|cat|type)[ \t]+(?:-raw[ \t]+)?(?:(?:-literalpath|-path)[ \t]+)?)READ", ctre::case_insensitive>(command);
 	if (!prefix)
@@ -942,10 +948,10 @@ bool needsEncoding(std::string_view command, std::string_view executable) {
 		return false;
 	command.remove_prefix(pathWord.size());
 	const auto options = ctre::starts_with<
-		R"((?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+[0-9]+))?[ \t]*)",
+		R"((?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+0*[1-9][0-9]*))?[ \t]*)",
 		ctre::case_insensitive>(command);
 	command.remove_prefix(options.size());
-	if (!ctre::match<R"((?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+[0-9]+[ \t]*)?(?:\r?\n)?)",
+	if (!ctre::match<R"((?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+0*[1-9][0-9]*[ \t]*)?(?:\r?\n)?)",
 			ctre::case_insensitive>(command))
 		return false;
 	std::string_view name = pathWord.to_view();
@@ -980,13 +986,15 @@ bool needsEncoding(std::string_view command, std::string_view executable) {
 			name.remove_prefix(2);
 		}
 	}
-	return probeWithDeadline(cwd / pathFromUtf8(name), std::string(executable));
+	return probeWithDeadline(cwd / pathFromUtf8(name));
 }
+
+#endif  // _WIN32
 
 // All reasons this command would stop for a human, or an empty list.
 std::vector<Finding> scan(const std::string& command, std::string_view shell,
 		std::optional<bool> windows = std::nullopt, std::string_view tool = "Bash",
-		bool allowMarker = true, std::string_view executable = {}) {
+		bool allowMarker = true) {
 	if (allowMarker && toLowerAscii(command).find(kMarker) != std::string::npos)
 		return {};
 	const bool onWindows = windows ? *windows : isWindowsHost();
@@ -1001,10 +1009,12 @@ std::vector<Finding> scan(const std::string& command, std::string_view shell,
 	}
 	const std::vector<Finding> syntax = scanShellSyntax(command, shell, onWindows, sleepFix);
 	findings.insert(findings.end(), syntax.begin(), syntax.end());
-	if (findings.empty() && onWindows && shell == "powershell" && needsEncoding(command, executable)) {
+#ifdef _WIN32
+	if (findings.empty() && onWindows && shell == "powershell" && needsEncoding(command)) {
 		findings.push_back(Finding{"Non-ASCII file read without -Encoding "
 			"(Windows PowerShell decodes it as ANSI): use the Read tool.", "", false});
 	}
+#endif
 	if (shell == "bash") {
 		const std::vector<Finding> sed = scanSedInPlace(command);
 		findings.insert(findings.end(), sed.begin(), sed.end());
@@ -1025,7 +1035,7 @@ std::string render(const std::vector<Finding>& findings, bool includeEscapeHatch
 	const std::string escapeHatch = "If you want this exact command anyway, add the marker "
 		"`allowAskUser` to it (e.g. append ` # allowAskUser`) and it will be passed through unchanged.";
 	if (findings.size() == 1 && findings.front().fix.empty())
-		return findings.front().reason + (includeEscapeHatch ? "\n\n" + escapeHatch : "");
+		return "Blocked by " + kSelf + ": " + findings.front().reason + (includeEscapeHatch ? "\n\n" + escapeHatch : "");
 	std::string out = hangOnly
 		? "Blocked by " + kSelf + ": this command would outlive the job it watches, so it was "
 			"not run.\n\n"
@@ -1923,11 +1933,8 @@ int run(int argc, char** argv) {
 	const char* reviewGate = std::getenv("CLAUDE_AGENT_REVIEW_GATE");
 	includeEscapeHatch = !reviewGate || std::strcmp(reviewGate, "1") != 0;
 #endif
-	std::string executable = toolInput->memberString("shell");
-	if (executable.empty())
-		executable = payload.memberString("shell");
 	const std::vector<Finding> findings = scan(commandValue->text, *payloadShell, std::nullopt,
-		toolName, includeEscapeHatch, executable);
+		toolName, includeEscapeHatch);
 	if (findings.empty())
 		return 0;
 
@@ -1943,11 +1950,20 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
 	_setmode(_fileno(stdout), _O_BINARY);
 #endif
+	int code = 0;
 	try {
-		return run(argc, argv);
+		code = run(argc, argv);
 	} catch (...) {
 		// Same contract as the reference's bare `except`: never turn a bug in
 		// the gate into a wall in front of every shell call.
-		return 0;
 	}
+#ifdef _WIN32
+	if (gProbeTimedOut) {
+		// The detached probe can still be inside a junction. Skip CRT teardown
+		// and static destruction while that thread is live.
+		std::fflush(stdout);
+		TerminateProcess(GetCurrentProcess(), 0);
+	}
+#endif
+	return code;
 }

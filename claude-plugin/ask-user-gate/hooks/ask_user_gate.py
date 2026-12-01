@@ -93,6 +93,7 @@ import json
 import os
 import re
 import shlex
+import stat
 import string
 import sys
 import tempfile
@@ -646,8 +647,8 @@ def scan_task_follow(command: str) -> list[Finding]:
 CONTENT_READ = re.compile(
     r"""[ \t]*(?:get-content|gc|cat|type)[ \t]+(?:-raw[ \t]+)?(?:(?:-literalpath|-path)[ \t]+)?"""
     r"""("[^"$`\x00-\x1f]+"|'[^'\x00-\x1f]+'|[a-z0-9_.:/\\\-\u0080-\U0010ffff]+)"""
-    r"(?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+[0-9]+))?[ \t]*"
-    r"(?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+[0-9]+[ \t]*)?(?:\r?\n)?",
+    r"(?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+0*[1-9][0-9]*))?[ \t]*"
+    r"(?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+0*[1-9][0-9]*[ \t]*)?(?:\r?\n)?",
     re.ASCII | re.IGNORECASE)
 # First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
 CONTENT_SAMPLE = 4096
@@ -684,21 +685,20 @@ def legacy_powershell_on_path() -> bool:
         # A directory we cannot inspect might contain pwsh.exe.
         if not local_probe_path(directory):
             return False
-        if os.path.isfile(os.path.join(directory, "pwsh.exe")):
+        try:
+            if stat.S_ISREG(os.stat(os.path.join(directory, "pwsh.exe")).st_mode):
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
             return False
         legacy_found = legacy_found or os.path.isfile(os.path.join(directory, "powershell.exe"))
     return legacy_found
 
 
-def uses_legacy_powershell(executable: str) -> bool:
-    if executable:
-        return isinstance(executable, str) and os.path.basename(executable).lower() == "powershell.exe"
-    return legacy_powershell_on_path()
-
-
-def file_needs_encoding(path: str, executable: str) -> bool:
+def file_needs_encoding(path: str) -> bool:
     try:
-        if not local_probe_path(path) or not uses_legacy_powershell(executable):
+        if not local_probe_path(path) or not legacy_powershell_on_path():
             return False
         if not os.path.isfile(path):
             return False
@@ -710,12 +710,12 @@ def file_needs_encoding(path: str, executable: str) -> bool:
         return False
 
 
-def probe_with_deadline(path: str, executable: str) -> bool:
+def probe_with_deadline(path: str) -> bool:
     import threading
     result = []
 
     def probe():
-        result.append(file_needs_encoding(path, executable))
+        result.append(file_needs_encoding(path))
 
     # Even a fixed drive can redirect an open through a network junction.
     # A timed-out daemon cannot hold the one-shot hook process open.
@@ -725,7 +725,7 @@ def probe_with_deadline(path: str, executable: str) -> bool:
     return result[0] if result else False
 
 
-def needs_encoding(command: str, executable: str) -> bool:
+def needs_encoding(command: str) -> bool:
     match = CONTENT_READ.fullmatch(command)
     if not match:
         return False
@@ -748,11 +748,11 @@ def needs_encoding(command: str, executable: str) -> bool:
             if os.path.splitdrive(cwd)[0].lower() != name[:2].lower():
                 return False
             name = name[2:]
-    return probe_with_deadline(os.path.join(cwd, name), executable)
+    return probe_with_deadline(os.path.join(cwd, name))
 
 
 def scan(command: str, shell: str, windows: "bool | None" = None,
-         tool: str = "Bash", *, allow_marker: bool = True, executable: str = "") -> list[Finding]:
+         tool: str = "Bash", *, allow_marker: bool = True) -> list[Finding]:
     """All reasons this command would stop for a human, or an empty list."""
     if allow_marker and MARKER in command.translate(ASCII_LOWER):
         return []
@@ -781,7 +781,7 @@ def scan(command: str, shell: str, windows: "bool | None" = None,
     # the rest of the scan above this limit -- and it changes the refusal text on
     # BOTH halves, so it is a parity-corpus change, not a one-line edit.
     findings.extend(scan_shell_syntax(command, shell, windows, sleep_fix))
-    if not findings and windows and shell == "powershell" and needs_encoding(command, executable):
+    if not findings and windows and shell == "powershell" and needs_encoding(command):
         findings.append(Finding("Non-ASCII file read without -Encoding "
                                 "(Windows PowerShell decodes it as ANSI): use the Read tool.", ""))
     if shell == "bash":
@@ -807,7 +807,7 @@ def render(findings: list[Finding], *, include_escape_hatch: bool = True) -> str
                     "`allowAskUser` to it (e.g. append ` # allowAskUser`) and "
                     "it will be passed through unchanged.")
     if len(findings) == 1 and not findings[0].fix:
-        return findings[0].reason + ("\n\n" + escape_hatch if include_escape_hatch else "")
+        return f"Blocked by {SELF}: {findings[0].reason}" + ("\n\n" + escape_hatch if include_escape_hatch else "")
     if hang_only:
         lines = [f"Blocked by {SELF}: this command would outlive "
                  f"the job it watches, so it was not run.", ""]
@@ -1388,9 +1388,7 @@ def main() -> int:
         if not isinstance(command, str):
             return 0
         review = os.environ.get("CLAUDE_AGENT_REVIEW_GATE") == "1"
-        executable = tool_input.get("shell") or payload.get("shell", "")
-        findings = scan(command, shell, tool=tool_name, allow_marker=not review,
-                        executable=executable)
+        findings = scan(command, shell, tool=tool_name, allow_marker=not review)
     except Exception:
         return 0
 
