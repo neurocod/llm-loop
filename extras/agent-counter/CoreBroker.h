@@ -204,12 +204,17 @@ void closeJob(void* job);
 // Total user + kernel CPU seconds of the job, or a negative value.
 double jobCpuSeconds(void* job);
 
-// A run's owning process (the `run_pid` its leases and progress name), opened
-// for SYNCHRONIZE only: the handle pins the process object, so a reused pid
-// can never pass for the run's owner while the broker holds it. Null when the
-// pid opens nothing — already gone, another user's, or not Windows — and the
-// run's end is then judged by silence (kRunSilentEndMs, Registry.h).
-void* openProcess(qint64 pid);
+// A run's owning process (the `run_pid` its leases and progress name): the
+// handle pins the process object, so a reused pid cannot pass for the owner
+// while the broker holds it. Before it is held, the owner may already have
+// exited and its pid gone to another process — so the process must have been
+// created by `runStarted` (the owner names the run's start AFTER it starts:
+// `labelled_run`), with kOwnerClockSlackMs for the two readings of one clock.
+// Null when the pid opens nothing, fails that check, `runStarted` is invalid
+// (nothing to check against), or not Windows — the run's end is then judged
+// by silence (kRunSilentEndMs, Registry.h).
+constexpr qint64 kOwnerClockSlackMs = 1000;
+void* openProcess(qint64 pid, const QDateTime& runStarted);
 void closeProcess(void* process);
 // True once the process has exited; false while it runs, or for null.
 bool processExited(void* process);

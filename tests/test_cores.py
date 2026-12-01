@@ -792,6 +792,7 @@ def test_run_hands_its_explicit_run_and_start_to_the_child(wire, monkeypatch):
     assert seen[0][cores.RUN_ENV] == "suite"
     assert float(seen[0][cores.RUN_STARTED_ENV]) == pytest.approx(started, abs=1e-3)
     assert seen[0][cores.RUN_PID_ENV] == str(os.getpid()), "a new run's owner is the wrapper"
+    assert counter.sent[0]["run_pid"] == os.getpid(), "and the wrapper's own lease names it"
     # The environment's own run keeps its start and owner; an explicit "" names none.
     same = FakeCounter(_grant(1, run="stale outer"))
     assert cores.run(["x"], want=1, run="stale outer", popen=popen, make_job=lambda say: None,
@@ -829,6 +830,7 @@ def test_labels_are_clipped_or_left_out_never_sent_bad():
         assert cores.run_labels(env={cores.RUN_ENV: "r", cores.RUN_PID_ENV: bad}) == {"run": "r"}
     assert cores.run_labels(env={cores.RUN_ENV: "r", cores.RUN_PID_ENV: str(cores.MAX_PID)})[
         "run_pid"] == cores.MAX_PID
+    assert cores.run_labels(run="other", run_pid=77, env=env)["run_pid"] == 77, "given, it is sent"
 
 
 def test_the_outer_labelled_run_wins_and_each_block_restores():

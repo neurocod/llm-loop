@@ -290,13 +290,14 @@ def _pid(raw) -> Optional[int]:
 
 
 def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
-               run_started: Optional[float] = None, env=None) -> dict:
+               run_started: Optional[float] = None, env=None,
+               run_pid: Optional[int] = None) -> dict:
     """The label fields a request carries: `slot`/`run` as given, else from
     the environment (`SLOT_ENV`, `RUN_ENV`); an explicit "" means none.
     `run_started` as given, else `RUN_STARTED_ENV` — but only for the run the
     environment names, since that time is ITS start. Without a run, no start.
-    `run_pid` from `RUN_PID_ENV`, on the same terms: the owner of the run
-    the environment names, and of no other."""
+    `run_pid` as given, else `RUN_PID_ENV`, on the same terms: the owner of
+    the run the environment names, and of no other."""
     env = os.environ if env is None else env
     fields: dict = {}
     slot = _clip(env.get(SLOT_ENV) if slot is None else slot, MAX_SLOT_CHARS)
@@ -310,7 +311,8 @@ def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
             _epoch(env.get(RUN_STARTED_ENV)) if run == env_run else None)
         if started is not None:
             fields["run_started"] = started
-        owner = _pid(env.get(RUN_PID_ENV)) if run == env_run else None
+        owner = _pid(run_pid) if run_pid is not None else (
+            _pid(env.get(RUN_PID_ENV)) if run == env_run else None)
         if owner is not None:
             fields["run_pid"] = owner
     return fields
@@ -322,6 +324,8 @@ def labelled_run(run: str, *, env=None,
     """Name the block's run for every lease and progress report under it,
     children included (`RUN_ENV`, `RUN_STARTED_ENV` = now, `RUN_PID_ENV` =
     this process, whose exit the counter reads as the run's end), restored after.
+    The owner is the PROCESS, not the block: a process that goes on after the
+    block keeps its run "between leases" on the badge until it exits.
     The OUTER run wins: inside a block whose environment already names one,
     nothing changes and that run is yielded — a build inside a test inside a
     mutation batch belongs to the batch. Yields the run in effect (None for an
@@ -349,7 +353,7 @@ def labelled_run(run: str, *, env=None,
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
               job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
               slot: Optional[str] = None, run: Optional[str] = None,
-              run_started: Optional[float] = None,
+              run_started: Optional[float] = None, run_pid: Optional[int] = None,
               say: Callable[[str], None] = _say,
               clock: Callable[[], float] = time.monotonic,
               sleep: Callable[[float], None] = time.sleep) -> tuple[Optional[int], str]:
@@ -368,13 +372,13 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
     — queued, or forced at once — so each is checked for the counter's echo
     in its first answer, and a missing echo is a (0, line) naming the fix.
 
-    `slot`/`run`/`run_started`: the lease's labels (`run_labels`, which
-    fills them from the environment). Echoed the same way, but a missing
-    echo only SAYS `PREDATES_LABELS` and the lease goes on: a label is
-    cosmetic, the cores are not."""
+    `slot`/`run`/`run_started`/`run_pid`: the lease's labels (`run_labels`,
+    which fills them from the environment). Echoed the same way (`run_pid`
+    is not echoed), but a missing echo only SAYS `PREDATES_LABELS` and the
+    lease goes on: a label is cosmetic, the cores are not."""
     request = {"op": "lease", "want": want, "min": minimum, "label": label,
                "wait_s": 0.0 if try_only else wait_s}
-    labels = run_labels(slot, run, run_started)
+    labels = run_labels(slot, run, run_started, run_pid=run_pid)
     request.update(labels)
     echo_checked = False
     if job is not None:
@@ -447,14 +451,14 @@ def _inherited() -> Optional[int]:
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
           job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
           slot: Optional[str] = None, run: Optional[str] = None,
-          run_started: Optional[float] = None,
+          run_started: Optional[float] = None, run_pid: Optional[int] = None,
           say: Callable[[str], None] = _say,
           connect: Optional[Callable[[Callable[[str], None]], Optional[object]]] = None,
           transport_of: Callable[[object], object] = PipeTransport) -> Iterator[Optional[int]]:
     """Hold a lease for the block: yields K, or None for "no broker, use the
     machine's defaults". Says exactly one line, plus a "waiting" one if queued
     and `PREDATES_LABELS` from a counter that drops labels (`negotiate`, which
-    also takes `slot`/`run`/`run_started`).
+    also takes `slot`/`run`/`run_started`/`run_pid`).
 
     Inside a lease already (`LEASE_ENV` set by an outer `run`), no new one is
     asked: the outer lease already counts these cores, and a second would
@@ -521,7 +525,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
                                     reserve=reserve, try_only=try_only, slot=slot, run=run,
-                                    run_started=run_started, say=say)
+                                    run_started=run_started, run_pid=run_pid, say=say)
             if cores == 0:
                 say(line)
                 cores = None
@@ -596,7 +600,8 @@ def _child_run_env(lease_options: dict, *,
     explicit `run` that is not the environment's own replaces it, so the
     child's leases and progress report under the run this lease names rather
     than under a stale outer one. Its start is the `run_started` given, else
-    now — written into `lease_options` too, so lease and child agree. Without
+    now — written into `lease_options` too (with `run_pid` for a new run), so
+    lease and child agree. Without
     an explicit `run` the environment passes on unchanged ({})."""
     explicit = lease_options.get("run")
     if explicit is None:
@@ -613,8 +618,10 @@ def _child_run_env(lease_options: dict, *,
              RUN_STARTED_ENV: f"{started:.3f}" if started is not None else None}
     if not own_run:
         # A new run's owner is this wrapper, which outlives the child; the
-        # outer run's pid must not pass to it.
+        # outer run's pid must not pass to it. Its own lease names it too,
+        # or a child that never leases leaves the run to silence.
         child[RUN_PID_ENV] = str(os.getpid())
+        lease_options["run_pid"] = os.getpid()
     return child
 
 

@@ -223,13 +223,30 @@ double jobCpuSeconds(void* job) {
 #endif
 }
 
-void* openProcess(qint64 pid) {
+void* openProcess(qint64 pid, const QDateTime& runStarted) {
 #ifdef Q_OS_WIN
-	if (pid <= 0 || pid > 0xffffffffLL)
+	if (pid <= 0 || pid > 0xffffffffLL || !runStarted.isValid())
 		return nullptr;
-	return OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+	const HANDLE process =
+	    OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+	if (process == nullptr)
+		return nullptr;
+	FILETIME created{}, exited{}, kernel{}, user{};
+	if (!GetProcessTimes(process, &created, &exited, &kernel, &user)) {
+		CloseHandle(process);
+		return nullptr;
+	}
+	// FILETIME: 100 ns ticks since 1601-01-01 UTC; 11644473600 s to 1970.
+	const qint64 ticks = (static_cast<qint64>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+	const qint64 createdMs = ticks / 10'000 - 11'644'473'600'000LL;
+	if (createdMs > runStarted.toMSecsSinceEpoch() + kOwnerClockSlackMs) {
+		CloseHandle(process);  // born after the run began: not its owner
+		return nullptr;
+	}
+	return process;
 #else
 	Q_UNUSED(pid);
+	Q_UNUSED(runStarted);
 	return nullptr;
 #endif
 }

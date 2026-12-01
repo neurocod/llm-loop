@@ -415,8 +415,18 @@ bool Registry::idle() const {
 	// A set budget is state only this process holds: retiring would drop it
 	// silently, and the next run would take the whole machine the operator
 	// asked to keep free.
+	// So is a run whose owner still runs: a counter retiring between two of
+	// its leases would restart the run's totals in its successor. The idle
+	// timer in main.cpp retries, so the owner's exit lets it go.
 	return count() == 0 && m_broker.leases().isEmpty() && m_broker.queue().isEmpty()
-	       && m_broker.budget() == 0;
+	       && m_broker.budget() == 0 && !ownedRunAlive();
+}
+
+bool Registry::ownedRunAlive() const {
+	for (const RunRecord& record : m_runs)
+		if (record.owner != nullptr && !processExited(record.owner))
+			return true;
+	return false;
 }
 
 bool Registry::retireIfIdle() {
@@ -716,8 +726,9 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 //   "slot":"wt3"   the checkout; "run":"mutations core" the run the lease
 //   serves; "run_started":1764590000.5 that run's start, Unix seconds;
 //   "run_pid":4242 the run's owning process, whose exit ends the run
-//   (kRunSilentEndMs). Not echoed: a counter that predates it ignores it
-//   and the run's end is judged by silence there, which costs no lease.
+//   (kRunSilentEndMs; checked against the line's `run_started`,
+//   openProcess). Not echoed: a counter that predates it ignores it — it
+//   has no run states at all — which costs no lease.
 // `slot` and `run` are echoed in `queued` and every `grant` (a try's too),
 // like the flags, so a client can tell a counter that predates them — the
 // client keeps its lease then: a label missing costs the reader, not the run.
@@ -944,9 +955,11 @@ QString Registry::touchRun(const QString& slot, const QString& run, const QDateT
 	// The first pid that opens is the owner for good: every lease of a run
 	// names the same one (the process that began it, `labelled_run`), and a
 	// later line cannot hand the run to another process. One that does not
-	// open — gone already, not ours — leaves the run to silence.
+	// open — gone already, not ours, born after the line's own `run_started`
+	// (a reused pid), or named without a start to check — leaves the run to
+	// silence.
 	if (!record.ownerKnown && ownerPid > 0) {
-		record.owner = openProcess(ownerPid);
+		record.owner = openProcess(ownerPid, started);
 		record.ownerKnown = record.owner != nullptr;
 	}
 	record.lastSeen = now;
@@ -976,9 +989,10 @@ void Registry::pruneRuns() {
 			closeProcess(it->owner);
 			it->owner = nullptr;
 		}
+		// An owner still running proves the run alive, however long silent:
+		// dropping it would restart its totals at its next lease.
 		const QDateTime lastSign = it->exited.isValid() ? std::max(it->lastSeen, it->exited) : it->lastSeen;
-		if (!live.contains(it.key()) && lastSign.msecsTo(now) >= kRunKeepMs) {
-			closeProcess(it->owner);
+		if (it->owner == nullptr && !live.contains(it.key()) && lastSign.msecsTo(now) >= kRunKeepMs) {
 			it = m_runs.erase(it);
 		} else {
 			++it;
@@ -1209,14 +1223,21 @@ QJsonObject Registry::coreStatus() const {
 	}
 	// A run's state (kRunSilentEndMs): what it holds or waits for decides
 	// "live" whatever else is known; then the owner's exit, then silence.
+	// A sign of the run AFTER its owner was seen gone — a detached child's
+	// lease end or progress — outlives the exit, so such a run is judged by
+	// silence as an owner-less one is.
 	enum class RunState { Live, Between, Ended };
+	auto endedByExit = [](const RunRecord& record) {
+		return record.exited.isValid() && record.lastSeen <= record.exited;
+	};
 	auto stateOf = [&](const QString& key, const RunRecord& record) {
 		const RunNow live = runNow.value(key);
 		if (live.cores > 0 || live.waiting > 0)
 			return RunState::Live;
-		if (record.exited.isValid())
+		if (endedByExit(record))
 			return RunState::Ended;
-		if (!record.ownerKnown && record.lastSeen.msecsTo(now) >= kRunSilentEndMs)
+		if ((!record.ownerKnown || record.exited.isValid())
+		    && record.lastSeen.msecsTo(now) >= kRunSilentEndMs)
 			return RunState::Ended;
 		return RunState::Between;
 	};
@@ -1261,8 +1282,8 @@ QJsonObject Registry::coreStatus() const {
 		case RunState::Ended:
 			entry.insert(QStringLiteral("state"), QStringLiteral("ended"));
 			entry.insert(QStringLiteral("ended_by"),
-			             record.exited.isValid() ? QStringLiteral("exit") : QStringLiteral("silence"));
-			entry.insert(QStringLiteral("ended_s"), record.exited.isValid()
+			             endedByExit(record) ? QStringLiteral("exit") : QStringLiteral("silence"));
+			entry.insert(QStringLiteral("ended_s"), endedByExit(record)
 			                                            ? record.exited.msecsTo(now) / 1000.0
 			                                            : silentS);
 			break;
@@ -1416,16 +1437,13 @@ CoreTable coreTableLines(const QJsonObject& cores) {
 		            shortAge(number(lease, "age_s")), notes.join(QStringLiteral(", ")));
 	}
 	CoreTable table;
-	if (!rows.isEmpty() || !endedRows.isEmpty()) {
-		lines << QString();
-		lines << row(QStringLiteral("SLOT"), QStringLiteral("RUN"), QStringLiteral("PROGRESS"),
-		             QStringLiteral("HELD/BURN"), QStringLiteral("WAITING"), QStringLiteral("WAITED"),
-		             QStringLiteral("AGE"), QString());
+	auto header = [&row](const QString& first) {
+		return row(first, QStringLiteral("RUN"), QStringLiteral("PROGRESS"), QStringLiteral("HELD/BURN"),
+		           QStringLiteral("WAITING"), QStringLiteral("WAITED"), QStringLiteral("AGE"), QString());
+	};
+	if (!rows.isEmpty()) {
+		lines << QString() << header(QStringLiteral("SLOT"));
 		lines << rows;
-		for (const QString& ended : std::as_const(endedRows)) {
-			table.struck.insert(static_cast<int>(lines.size()));
-			lines << ended;
-		}
 	}
 	if (!queued.isEmpty()) {
 		lines << QString() << QStringLiteral("QUEUE (served in this order)");
@@ -1445,8 +1463,17 @@ CoreTable coreTableLines(const QJsonObject& cores) {
 			                   .arg(shortAge(number(request, "age_s")));
 		}
 	}
-	if (rows.isEmpty() && endedRows.isEmpty() && queued.isEmpty())
+	if (rows.isEmpty() && queued.isEmpty())
 		lines << QString() << QStringLiteral("nothing leased, nobody waiting");
+	// Below the queue, so a popup too short for everything folds ended runs
+	// into "+N more" first (RunsPopup::setTable); "ENDED" heads the SLOT column.
+	if (!endedRows.isEmpty()) {
+		lines << QString() << header(QStringLiteral("ENDED"));
+		for (const QString& ended : std::as_const(endedRows)) {
+			table.struck.insert(static_cast<int>(lines.size()));
+			lines << ended;
+		}
+	}
 	table.lines = lines;
 	return table;
 }

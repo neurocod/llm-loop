@@ -991,42 +991,74 @@ void selfTestRunLabels(const QString& base) {
 		auto plain = connectClient(name);
 		say(plain.get(), R"({"op":"lease","want":1,"label":"plain lease"})");
 		readLine(plain.get(), plainLines, "an unlabelled lease is answered");
-		const QJsonArray runs = registry.coreStatus().value(QStringLiteral("runs")).toArray();
+		// One captured status for every reading below: two would be timed
+		// apart and could straddle a second.
+		const QJsonObject status = registry.coreStatus();
+		const QJsonArray runs = status.value(QStringLiteral("runs")).toArray();
 		check(runs.size() == 2
 		          && runs.last().toObject().value(QStringLiteral("run")).toString() == QLatin1String("old quiet"),
 		      "an ended run is listed last in status, though it started first");
-		const CoreTable rows = registry.coreTableNow();
-		auto lineOf = [&rows](const char* part) {
-			for (qsizetype i = 0; i < rows.lines.size(); ++i)
-				if (rows.lines[i].contains(QLatin1String(part)))
+		const CoreTable rows = coreTableLines(status);
+		auto lineIn = [](const CoreTable& table, const char* part) {
+			for (qsizetype i = 0; i < table.lines.size(); ++i)
+				if (table.lines[i].contains(QLatin1String(part)))
 					return static_cast<int>(i);
 			return -1;
 		};
-		const int endedAt = lineOf("old quiet");
-		check(endedAt > lineOf("young quiet") && endedAt > lineOf("plain lease") && lineOf("young quiet") > 0
+		const int endedAt = lineIn(rows, "old quiet");
+		check(lineIn(rows, "young quiet") > 0 && lineIn(rows, "plain lease") >= 0
+		          && endedAt > lineIn(rows, "young quiet") && endedAt > lineIn(rows, "plain lease")
 		          && rows.struck == QSet<int>{endedAt}
 		          && rows.lines[endedAt].contains(QLatin1String("ended (silent 2m0"))
-		          && rows.text() == registry.coreTableText(),
+		          && rows.text() == status.value(QStringLiteral("table")).toString(),
 		      "in the table the ended run is the last row, below the unlabelled lease, and the "
 		      "only struck one; its note says how it was judged ended");
 		plain->abort();
 		check(waitFor([&] { return registry.cores().leased == 0; }), "the unlabelled lease returns");
+		{
+			const CoreTable queuedToo = coreTableLines(QJsonObject{
+			    {QStringLiteral("runs"),
+			     QJsonArray{QJsonObject{{QStringLiteral("run"), QStringLiteral("gone run")},
+			                            {QStringLiteral("state"), QStringLiteral("ended")},
+			                            {QStringLiteral("ended_by"), QStringLiteral("exit")}}}},
+			    {QStringLiteral("queued"),
+			     QJsonArray{QJsonObject{{QStringLiteral("label"), QStringLiteral("waiter")},
+			                            {QStringLiteral("want"), 2}}}}});
+			check(lineIn(queuedToo, "gone run") > lineIn(queuedToo, "QUEUE") && lineIn(queuedToo, "QUEUE") > 0
+			          && queuedToo.struck == QSet<int>{lineIn(queuedToo, "gone run")},
+			      "ended runs come below the queue: a short popup folds them first");
+		}
 #ifdef Q_OS_WIN
+		// The owner's start is checked against the run's (openProcess): the
+		// line names its own run_started, as `labelled_run` does.
+		auto ownedLine = [](const char* run, qint64 pid, qint64 startedS) {
+			return QStringLiteral(R"({"op":"progress","run":"%1","done":0,"total":3,"run_pid":%2,"run_started":%3})")
+			    .arg(QLatin1String(run))
+			    .arg(pid)
+			    .arg(startedS)
+			    .toUtf8();
+		};
+		// Time passing for one run: every instant it holds moves back alike.
+		auto age = [&registry](const char* run, qint64 ms) {
+			for (auto& record : registry.m_runs)
+				if (record.run == QLatin1String(run)) {
+					record.lastSeen = record.lastSeen.addMSecs(-ms);
+					if (record.exited.isValid())
+						record.exited = record.exited.addMSecs(-ms);
+				}
+		};
 		// An owner that runs keeps its run between leases however long it is
-		// silent; its exit ends the run at the next prune.
+		// silent, is never pruned, and keeps the counter from retiring; its
+		// exit ends the run at the next prune.
 		QProcess owner;
 		owner.start(QStringLiteral("cmd.exe"), {QStringLiteral("/q"), QStringLiteral("/k")});
 		check(owner.waitForStarted(kWaitMs), "the selftest starts an owner process");
-		report(QStringLiteral(R"({"op":"progress","run":"owned","done":0,"total":3,"run_pid":%1})")
-		           .arg(owner.processId())
-		           .toUtf8()
-		           .constData());
-		for (auto& record : registry.m_runs)
-			if (record.run == QLatin1String("owned"))
-				record.lastSeen = record.lastSeen.addMSecs(-kRunSilentEndMs);
+		report(ownedLine("owned", owner.processId(), QDateTime::currentSecsSinceEpoch() + 1).constData());
+		age("owned", kRunKeepMs);
 		registry.pruneRuns();
 		check(stateOf("owned") == QLatin1String("between"),
 		      "a run whose owner process runs is between leases, however long silent");
+		check(!registry.idle(), "and its counter does not retire under it");
 		owner.kill();
 		check(owner.waitForFinished(kWaitMs), "the owner process ends");
 		registry.pruneRuns();
@@ -1038,7 +1070,30 @@ void selfTestRunLabels(const QString& base) {
 		      "its owner's exit ends the run, timed from when the exit was seen");
 		check(registry.coreTableText().contains(QRegularExpression(QStringLiteral("ended \\ds ago"))),
 		      "the table says how long ago an exited run ended");
+		check(registry.idle(), "with the owner gone the counter may retire");
+		// A detached child reports after the owner's exit: its sign outlives
+		// the exit, so the run is judged by silence again.
+		pumpFor(20);
+		report(R"({"op":"progress","run":"owned","done":1,"total":3})");
+		check(stateOf("owned") == QLatin1String("between"),
+		      "activity after the owner's exit puts the run back between leases");
+		age("owned", kRunSilentEndMs);
+		check(runOf("owned").value(QStringLiteral("ended_by")).toString() == QLatin1String("silence"),
+		      "and silence ends it again, as an owner-less run");
+		// A pid whose process was born after the run began is not its owner
+		// (a reused pid): the run is left to silence.
+		QProcess stranger;
+		stranger.start(QStringLiteral("cmd.exe"), {QStringLiteral("/q"), QStringLiteral("/k")});
+		check(stranger.waitForStarted(kWaitMs), "the selftest starts a stranger process");
+		report(ownedLine("reused", stranger.processId(), 1700000000).constData());
+		age("reused", kRunSilentEndMs);
+		check(runOf("reused").value(QStringLiteral("ended_by")).toString() == QLatin1String("silence"),
+		      "a run_pid born after run_started is refused as the owner: silence decides");
+		stranger.kill();
+		stranger.waitForFinished(kWaitMs);
 #endif
+		for (const auto& record : std::as_const(registry.m_runs))
+			closeProcess(record.owner);
 		registry.m_runs.clear();
 	}
 	{

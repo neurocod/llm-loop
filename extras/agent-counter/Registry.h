@@ -109,7 +109,8 @@ constexpr qint64 kRunSilentEndMs = 120'000;
 // The human table of the broker (`status`'s `cores` object, as
 // Registry::coreStatus builds it): a machine line, one row per run — a named
 // run with all its leases, or a lease that named no run — and the queue in
-// order. Ended runs (`state` "ended") come last and are the `struck` lines:
+// order. Ended runs (`state` "ended") come last, below the queue, and are the
+// `struck` lines:
 // the popup draws them struck through, the plain text says "ended … ago". The
 // badge's popup and `cores status --table` show exactly this text, so it is
 // built once, here.
@@ -164,7 +165,7 @@ public:
 	QString coreTableText() const;
 	CoreTable coreTableNow() const;
 	// Nothing to serve: no agent counted, no lease held, nobody queued, no
-	// budget set.
+	// budget set, no run whose owner process still runs.
 	bool idle() const;
 
 	// Stop listening and answer whether the process may exit now.
@@ -300,9 +301,12 @@ private:
 	// A granted lease's figures added to its run.
 	void creditGrant(const CoreGrant& grant);
 	// Notes owners that exited (RunRecord::exited), then drops runs with
-	// nothing leased or queued whose last sign — lease end, progress or the
-	// owner's exit — is kRunKeepMs old.
+	// nothing leased or queued and no running owner whose last sign — lease
+	// end, progress or the owner's exit — is kRunKeepMs old.
 	void pruneRuns();
+	// A run whose owner process still runs: its record must outlive quiet
+	// stretches, so the counter does not retire under it (`idle`).
+	bool ownedRunAlive() const;
 	// The broker's budget as the wire spells it: a number, or null for none.
 	QJsonValue budgetValue() const;
 	// Answer `{"op":"error","error":<error>,...}` and close once it is

@@ -43,6 +43,11 @@ table opens under it: each run's slot, progress, cores held/burned, queue
 waits and age, then the queue in order; `python -m llm_agents.cores status
 --table` prints the same text. A row without cores is a run between leases;
 a struck-through row at the bottom is a run that has ended.
+A lease or progress report may name the run's owning process (`run_pid`,
+`LLM_RUN_PID`, set by `labelled_run`): its exit ends the run; without one the
+run ends after 120 s of silence.
+`--status-json` gives each run a `state` — `live`, `between` (`between_s`) or
+`ended` (`ended_s`, `ended_by` `exit` or `silence`).
 
 **What happened.** The counter logs every lease asked, queued, granted,
 refused and released, every agent joining and leaving, and a summary line
