@@ -32,9 +32,23 @@ from typing import BinaryIO, Iterator, Union
 
 # Lock files this process holds -> (pid, holding thread).
 _HELD: dict[str, tuple[int, int]] = {}
-_HELD_GUARD = threading.Lock()
 # Lock file -> the fd holding its lock, for the fork hook below.
 _HELD_FDS: dict[str, int] = {}
+# Guards both maps, and is held across every OS lock taken, recorded or
+# released — including `is_held`'s probe — AND across `fork` (the hooks
+# below). Without the fork half, a fork from another thread between an OS
+# lock succeeding and its fd reaching `_HELD_FDS` gave a child the locked
+# file description that the child hook never saw: outliving its parent, that
+# child kept the lock.
+_GUARD = threading.Lock()
+
+
+def _before_fork() -> None:
+    _GUARD.acquire()
+
+
+def _after_fork_in_parent() -> None:
+    _GUARD.release()
 
 
 def _forget_held_after_fork() -> None:
@@ -44,8 +58,8 @@ def _forget_held_after_fork() -> None:
     the lock after its parent died. The fd is pointed at the null device
     rather than closed — the parent's `with` block may still close it in the
     child — and never `LOCK_UN`ed, which would free the parent's lock while
-    it still runs."""
-    global _HELD, _HELD_GUARD, _HELD_FDS
+    it still runs. The guard, copied held by `_before_fork`, is replaced."""
+    global _HELD, _GUARD, _HELD_FDS
     for fd in _HELD_FDS.values():
         try:
             null = os.open(os.devnull, os.O_RDWR)
@@ -56,11 +70,24 @@ def _forget_held_after_fork() -> None:
         except OSError:
             pass
     _HELD, _HELD_FDS = {}, {}
-    _HELD_GUARD = threading.Lock()
+    _GUARD = threading.Lock()
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_held_after_fork)
+    os.register_at_fork(before=_before_fork,
+                        after_in_parent=_after_fork_in_parent,
+                        after_in_child=_forget_held_after_fork)
+
+
+def _pad(stream: BinaryIO) -> None:
+    """Give an empty lock file the byte that is locked. Older bridges wrote
+    it before locking; one of them meeting an empty file whose byte 0 this
+    version holds would fail the write with OSError (Windows: a locked
+    range) before its own contention check, instead of reading "held"."""
+    stream.seek(0, 2)
+    if stream.tell() == 0:
+        stream.write(b"0")
+        stream.flush()
 
 
 def _try_lock(stream: BinaryIO) -> bool:
@@ -102,19 +129,22 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
     path = Path(path)
     key = os.path.abspath(path)
     me = (os.getpid(), threading.get_ident())
-    with _HELD_GUARD:
+    with _GUARD:
         owner = _HELD.get(key)
     if owner is not None and owner[0] == me[0]:
         yield reentrant and owner == me
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a+b") as stream:
-        if not _try_lock(stream):
+        _pad(stream)
+        with _GUARD:
+            locked = _try_lock(stream)
+            if locked:
+                _HELD[key] = me
+                _HELD_FDS[key] = stream.fileno()
+        if not locked:
             yield False
             return
-        with _HELD_GUARD:
-            _HELD[key] = me
-            _HELD_FDS[key] = stream.fileno()
         try:
             yield True
         finally:
@@ -122,16 +152,16 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
             # (POSIX: one open file description); unlocking it would free
             # the parent's.
             if os.getpid() == me[0]:
-                with _HELD_GUARD:
+                with _GUARD:
                     _HELD.pop(key, None)
                     _HELD_FDS.pop(key, None)
-                _unlock(stream)
+                    _unlock(stream)
 
 
 def is_held(path: Union[str, Path]) -> bool:
     """Whether some process holds `owned(path)` now (this one included)."""
     path = Path(path)
-    with _HELD_GUARD:
+    with _GUARD:
         owner = _HELD.get(os.path.abspath(path))
     if owner is not None and owner[0] == os.getpid():
         return True
@@ -140,7 +170,10 @@ def is_held(path: Union[str, Path]) -> bool:
     except FileNotFoundError:
         return False
     with stream:
-        if not _try_lock(stream):
-            return True
-        _unlock(stream)
-        return False
+        # The probe holds the lock for a moment: under the guard, so no fork
+        # copies it out.
+        with _GUARD:
+            if not _try_lock(stream):
+                return True
+            _unlock(stream)
+            return False

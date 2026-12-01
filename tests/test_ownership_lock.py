@@ -77,6 +77,80 @@ def test_the_holding_thread_re_enters_only_when_asked(tmp_path):
     assert not ownership_lock.is_held(path)
 
 
+def _old_style_contender(path: Path) -> bool:
+    """The Claude worker's lock as earlier releases took it: pad an empty
+    file with one byte, then lock byte 0; False on contention."""
+    with path.open("a+b") as stream:
+        stream.seek(0, 2)
+        if stream.tell() == 0:
+            stream.write(b"0")
+            stream.flush()
+        stream.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return False
+        return True
+
+
+def test_an_older_bridge_meeting_a_held_lock_reads_it_as_held(tmp_path):
+    """Mixed versions share one lock file: an older worker writes the pad
+    byte only into an EMPTY file, and writing it over a byte this version
+    holds raised before its contention check (Windows)."""
+    path = tmp_path / "x.lock"
+    with ownership_lock.owned(path) as owned:
+        assert owned
+        assert not _old_style_contender(path)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_a_fork_waits_for_a_lock_being_taken_to_be_recorded(
+        tmp_path, monkeypatch):
+    """A fork between the OS lock succeeding and its fd being recorded gave
+    the child a locked description its fork hook never saw."""
+    path = tmp_path / "x.lock"
+    inside, release = threading.Event(), threading.Event()
+    real_try_lock = ownership_lock._try_lock
+
+    def slow_try_lock(stream):
+        taken = real_try_lock(stream)
+        inside.set()
+        release.wait(30.0)
+        return taken
+
+    monkeypatch.setattr(ownership_lock, "_try_lock", slow_try_lock)
+    forked = threading.Event()
+
+    def take():
+        with ownership_lock.owned(path):
+            pass
+
+    def fork():
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        forked.set()
+        os.waitpid(pid, 0)
+
+    taker = threading.Thread(target=take)
+    taker.start()
+    assert inside.wait(30.0)
+    forker = threading.Thread(target=fork)
+    forker.start()
+    try:
+        assert not forked.wait(0.5), "fork ran while a lock was being taken"
+    finally:
+        release.set()
+        taker.join(30.0)
+        forker.join(30.0)
+    assert forked.is_set()
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
 @pytest.mark.parametrize("reentrant", [False, True])
 def test_a_forked_child_does_not_inherit_the_lock(tmp_path, reentrant):
