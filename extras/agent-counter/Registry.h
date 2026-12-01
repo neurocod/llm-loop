@@ -10,12 +10,14 @@
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QJsonObject>
 #include <QLocalServer>
 #include <QObject>
 #include <QString>
 #include <QTimer>
 #include <QVector>
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -167,6 +169,11 @@ public:
 	void stopLog(int exitCode);
 	// The selftest's short summary cadence, set before startLog.
 	void setSummaryIntervalMs(int ms) { m_summaryTick.setInterval(ms); }
+	// One line into the event log, if one is attached (EventLog.h).
+	void logEvent(const QString& line) const;
+	// The answer to op `visibility` (`--check-visible`): the badge's check
+	// as JSON (BadgeVisibility::toJson). Unset = a counter without a badge.
+	void setVisibilitySource(std::function<QJsonObject()> source) { m_visibilitySource = std::move(source); }
 
 signals:
 	void changed();
@@ -308,14 +315,13 @@ private:
 	// The selftest's machine: `total` cores and no real meter, so samples
 	// come only from the test (`m_broker.addIdleSample`).
 	void useFakeMeter(int total);
-	// One line into the event log, if one is attached (EventLog.h).
-	void logEvent(const QString& line) const;
 	// The `summary` line, when anything is leased or queued (m_summaryTick).
 	void onSummaryTick();
 
 	QLocalServer m_server;
 	QString m_name;
 	QHash<QLocalSocket*, Client> m_clients;
+	std::function<QJsonObject()> m_visibilitySource;
 	QTimer m_tick;
 	int m_helloTimeoutMs = 2000;
 	CoreBroker m_broker{logicalCoreCount()};

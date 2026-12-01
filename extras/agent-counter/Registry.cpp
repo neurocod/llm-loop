@@ -641,6 +641,14 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 		// become one of the things it counts.
 		sendStatus(socket);
 		socket->disconnectFromServer();
+	} else if (op == QLatin1String("visibility")) {
+		// `--check-visible`: the badge's own check (WindowCheck.h), asked of
+		// the process that owns the window; like `status`, it registers nothing.
+		reply(socket, m_visibilitySource ? m_visibilitySource()
+		                                 : QJsonObject{{QStringLiteral("state"), QStringLiteral("no-window")},
+		                                               {QStringLiteral("reason"),
+		                                                QStringLiteral("this counter has no badge")}});
+		socket->disconnectFromServer();
 	} else if (op == QLatin1String("lease")) {
 		handleLease(socket, obj);
 	} else if (op == QLatin1String("budget")) {

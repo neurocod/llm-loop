@@ -9,12 +9,14 @@
 #include <QElapsedTimer>
 #include <QFont>
 #include <QPixmap>
+#include <QSet>
 #include <QTimer>
 #include <QWidget>
 
 #include <functional>
 
 #include "Registry.h"
+#include "WindowCheck.h"
 
 // A provider block shows its weekly figure under the count WHENEVER the
 // provider reported one — no threshold (user decision 2026-11-06, replacing
@@ -32,7 +34,9 @@ QString coresText(const CoreSummary& cores);
 
 // When the hover popup is open, from the polled cursor alone: the badge is
 // click-through (WindowTransparentForInput), so it gets no enter/leave events
-// and the cursor's position is read on a timer instead. Opens once the
+// and the cursor's position is read on a timer instead. "Over the badge" is
+// what one SEES under the cursor (`shownAt`), not its rectangle: a badge that
+// an opaque window hides does not open its popup. Opens once the
 // cursor has stayed over the badge kOpenMs — a pass across the top of the
 // screen to a tab or a title bar must not flash a window; stays open while
 // the cursor is over the badge or the popup; closes the moment it is over
@@ -95,6 +99,22 @@ public:
 	// machine (CoreBroker::settle).
 	void setState(const QVector<AgentGroup>& groups, const CoreSummary& cores = {});
 
+	// Whether the badge can be seen now (WindowCheck.h); `needed` = it has a
+	// block to show.
+	BadgeVisibility visibility() const;
+	// Where the watchdog writes its state changes (Registry::logEvent).
+	void setEventLog(std::function<void(const QString&)> log) { m_log = std::move(log); }
+	// One watchdog step, run every kWatchMs while the badge shows (public for
+	// the window probe, WindowProbe.cpp): a badge that opaque windows cover
+	// COMPLETELY is put back on top of the topmost band without activation and
+	// checked again, and so is a badge that left the topmost band; a partial,
+	// translucent or unclear cover is left alone, and so is everything while
+	// a cover fills its monitor or the shell is in a quiet state. Once per
+	// cover: one that comes back is yielded to. Every change of state is one
+	// log line.
+	void watchVisibility();
+	static constexpr int kWatchMs = 2000;
+
 protected:
 	void paintEvent(QPaintEvent* event) override;
 
@@ -114,4 +134,13 @@ private:
 	QTimer m_hoverPoll;
 	QElapsedTimer m_clock;
 	qint64 m_refreshedMs = 0;  // m_clock at the popup's last text
+	QTimer m_watch;
+	std::function<void(const QString&)> m_log;
+	// The watchdog's last logged state; "visible" before the first check, so
+	// an ordinary show logs nothing.
+	QString m_watchedState = QStringLiteral("visible");
+	QString m_loggedUnclear;    // the unclear covers last named in the log
+	// The covers already raised over once while this showing lasts (0 = the
+	// badge only left the band); cleared by the idle hide.
+	QSet<quintptr> m_repaired;
 };
