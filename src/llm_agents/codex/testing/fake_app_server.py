@@ -447,27 +447,55 @@ def on_interrupt(request_id, params):
 STEER_TURN = ""
 
 
+# How each "steer" scenario's first turn names itself: the id in the
+# `turn/start` reply ("" = none, as an old server), the id its `turn/started`
+# names (None = never sent), and the id the stand-in really runs. Different
+# where a test pins which source the client trusts.
+STEER_IDS = {
+    "steer": ("t-steer", "t-steer", "t-steer"),
+    "steer-refuse": ("t-steer", "t-steer", "t-steer"),
+    "steer-complete-first": ("t-steer", "t-steer", "t-steer"),
+    "steer-slow-reply": ("t-steer", "t-steer", "t-steer"),
+    "steer-no-started": ("t-steer", None, "t-steer"),
+    "steer-started-only": ("", "t-steer", "t-steer"),
+    "steer-mismatch": ("t-steer", None, "t-other"),
+}
+STEERS_SEEN = 0
+
+
 def start_steered_turn(request_id):
     """The first turn of a "steer" scenario: accepted and started, then left
     running — the stand-in goes back to reading, as the real server keeps
     reading while a turn runs — until a `turn/steer` ends it (`on_steer`).
     `turn_active` in WORK tells the test the turn is under way."""
     global STEER_TURN
-    STEER_TURN = "t-steer"
-    out({"jsonrpc": "2.0", "id": request_id,
-         "result": {"turn": {"id": STEER_TURN, "status": "inProgress"}}})
-    note("turn/started", {"threadId": "th-fake", "turn": {
-        "id": STEER_TURN, "status": "inProgress"}})
+    replied, announced, STEER_TURN = STEER_IDS[SCENARIO]
+    out({"jsonrpc": "2.0", "id": request_id, "result": {"turn": {
+        **({"id": replied} if replied else {}), "status": "inProgress"}}})
+    if announced is not None:
+        note("turn/started", {"threadId": "th-fake", "turn": {
+            "id": announced, "status": "inProgress"}})
     with open(os.path.join(WORK, "turn_active"), "w", encoding="utf-8") as handle:
         handle.write(STEER_TURN)
 
 
+def end_steered_turn(text):
+    global STEER_TURN
+    root_says(text)
+    root_done(STEER_TURN)
+    STEER_TURN = ""
+
+
 def on_steer(request_id, params):
     """`turn/steer` with the server's refusals (turn_processor.rs, rust-v0.172.0:
-    an invalid request naming the reason). "steer-refuse" refuses as a turn
-    that ended just before the note does, then completes; otherwise the note
-    joins the turn, whose answer quotes it, and the turn completes."""
-    global STEER_TURN
+    an invalid request naming the reason). An accepted note becomes a
+    `userMessage` item carrying its `clientUserMessageId` as `clientId`, and
+    the turn's answer quotes it. Per scenario: "-refuse" refuses as a turn
+    that ended just before the note, then ends; "-complete-first" ends the
+    turn BEFORE replying, then goes silent; "-slow-reply" never answers the
+    first note (and does not end), answering the second as usual."""
+    global STEERS_SEEN
+    STEERS_SEEN += 1
 
     def refuse(message):
         out({"jsonrpc": "2.0", "id": request_id,
@@ -476,22 +504,26 @@ def on_steer(request_id, params):
     if SCENARIO == "steer-refuse" or not STEER_TURN:
         refuse("no active turn to steer")
         if STEER_TURN:
-            root_says("## Findings\nended before the note")
-            root_done(STEER_TURN)
-            STEER_TURN = ""
+            end_steered_turn("## Findings\nended before the note")
         return
     expected = params.get("expectedTurnId")
     if expected != STEER_TURN:
         refuse(f"expected active turn id `{expected}` but found `{STEER_TURN}`")
+        end_steered_turn("## Findings\nnot steered")
         return
-    out({"jsonrpc": "2.0", "id": request_id, "result": {"turnId": STEER_TURN}})
+    if SCENARIO == "steer-slow-reply" and STEERS_SEEN == 1:
+        return
     text = " ".join(str(part.get("text") or "")
                     for part in params.get("input") or [])
+    reply = {"jsonrpc": "2.0", "id": request_id, "result": {"turnId": STEER_TURN}}
+    if SCENARIO != "steer-complete-first":
+        out(reply)
     note("item/completed", {"threadId": "th-fake", "turnId": STEER_TURN, "item": {
-        "type": "userMessage", "content": [{"type": "text", "text": text}]}})
-    root_says("heard: " + text)
-    root_done(STEER_TURN)
-    STEER_TURN = ""
+        "type": "userMessage", "clientId": params.get("clientUserMessageId"),
+        "content": [{"type": "text", "text": text}]}})
+    end_steered_turn("heard: " + text)
+    if SCENARIO == "steer-complete-first":
+        out(reply)
 
 
 def run_turn():

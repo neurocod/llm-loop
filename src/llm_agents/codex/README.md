@@ -64,12 +64,16 @@ case of one attempt is spelled out at `turn.DEFAULT_TURN_TIMEOUT_S`. The
 summary, `status` and `logs` name the interrupted ones — for a worker, those
 are edits in the tree its report does not cover.
 
-**`send` starts a turn, `steer` adds to the running one.** `send` is refused
-while the agent's turn runs (two turns of one thread in one tree race). To
-correct a worker mid-task, `steer <name> <text>`: the process running the turn
-sends it as `turn/steer`, and the model reads it before its next request,
-inside the same turn (`steer.SteeringServer`). Exit 1 means the note is still
-queued (no main turn active); the agent's next `send` carries it.
+**`send` starts a turn, `steer` adds to the running one.** A turn holds the
+agent's lock (`store.AgentStore.turn_lock`) from `spawn`/`send` to its last
+retry or follow-up, so a second `send` or `spawn` of the name is refused
+while it runs and allowed the moment a killed one dies. To correct a worker
+mid-task, `steer <name> <text>`: the process running the turn sends it as
+`turn/steer`, and the model reads it before its next request, inside the same
+turn. Delivery is AT LEAST ONCE: a note not seen read goes into the next
+turn's input, marked as a possible repeat when it had been sent
+(`steer` module). `steer` prints the note's fate; exit 1 means it is still
+queued.
 
 **What the agent knows without the prompt.** A repository's
 `.codex/config.toml` can load its agent instructions as a project doc

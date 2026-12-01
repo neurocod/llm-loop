@@ -17,10 +17,12 @@ same reason: a test that writes `last.md` by hand stops guarding the name.
 from __future__ import annotations
 
 import json
+import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Optional
+from typing import BinaryIO, Callable, Iterable, Iterator, Optional
 
 from .events import TurnTrace, iter_log, last_turn_trace
 from .paths import state_dir
@@ -28,6 +30,42 @@ from .paths import state_dir
 EVENTS_FILE = "events.jsonl"
 ANSWER_FILE = "last.md"
 STEER_DIR = "steer"
+LOCK_FILE = "turn.lock"
+
+# Lock files this process holds -> the holding thread (`turn_lock`): byte
+# locks belong to a handle, so without this a second `send` from another
+# thread of the same process would be told apart only by luck of the OS.
+_HELD: dict[str, int] = {}
+_HELD_GUARD = threading.Lock()
+
+
+def _try_lock(stream: BinaryIO) -> bool:
+    """Lock byte 0 of `stream` without waiting; False when another handle
+    holds it. Released by the OS when the process dies."""
+    stream.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock(stream: BinaryIO) -> None:
+    stream.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_UN)
+    except OSError:
+        pass
 
 
 class AgentStore:
@@ -59,6 +97,68 @@ class AgentStore:
     def steer_dir(self) -> Path:
         """Messages queued for the agent's running turn (`steer.SteerInbox`)."""
         return self.dir / STEER_DIR
+
+    @property
+    def lock_path(self) -> Path:
+        """The file whose OS lock says a process is running this agent's turn
+        (`turn_lock`); never archived, since its holder may be live."""
+        return self.dir / LOCK_FILE
+
+    def has_artifacts(self) -> bool:
+        """Whether an earlier agent of this name left a log, an answer or
+        queued messages behind (`archive` moves them)."""
+        return any(path.exists() for path in
+                   (self.events_path, self.answer_path, self.steer_dir))
+
+    # --- the one writer ---------------------------------------------------
+
+    @contextmanager
+    def turn_lock(self) -> Iterator[bool]:
+        """Hold this agent's turn for the block; yields False when another
+        process — or another thread of this one — holds it.
+
+        The single-writer rule for a thread: one turn of it at a time, from
+        `spawn`/`send` through every retry and follow-up of `turn.run_turn`.
+        The lock is the OS's on an open file, so a killed holder releases it
+        at once — no stale pid, no lease, no silence to age out. Re-entered
+        by the thread that holds it, so `cli` can take it before
+        `run_turn` takes it again."""
+        key = os.path.abspath(self.lock_path)
+        me = threading.get_ident()
+        with _HELD_GUARD:
+            owner = _HELD.get(key)
+        if owner is not None:
+            yield owner == me
+            return
+        self.dir.mkdir(parents=True, exist_ok=True)
+        with self.lock_path.open("a+b") as stream:
+            if not _try_lock(stream):
+                yield False
+                return
+            with _HELD_GUARD:
+                _HELD[key] = me
+            try:
+                yield True
+            finally:
+                with _HELD_GUARD:
+                    _HELD.pop(key, None)
+                _unlock(stream)
+
+    def turn_running(self) -> bool:
+        """Whether some process holds `turn_lock` now (this one included)."""
+        key = os.path.abspath(self.lock_path)
+        with _HELD_GUARD:
+            if key in _HELD:
+                return True
+        try:
+            stream = self.lock_path.open("r+b")
+        except FileNotFoundError:
+            return False
+        with stream:
+            if not _try_lock(stream):
+                return True
+            _unlock(stream)
+            return False
 
     # --- the event log ----------------------------------------------------
 

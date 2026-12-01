@@ -26,6 +26,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1846,14 +1847,21 @@ def test_send_is_refused_while_a_turn_runs_and_steer_joins_that_turn(
     app-server, one `turn/steer` naming the active turn, its text in that
     turn's answer (the stand-in quotes what it was steered with)."""
     worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer")
-    with pytest.raises(SystemExit, match=r"turn running since .*use `steer w"):
+    lock = re.escape(str(AgentStore("w").lock_path))
+    with pytest.raises(SystemExit, match=rf"turn running since .*holds {lock}"
+                                         rf".*use `steer w"):
         _cli(capsys, "send", "w", "a second task")
-    assert _cli_code("steer", "w", "also check the README", "--wait", "15") == 0
+    with pytest.raises(SystemExit, match="use `steer w"):
+        _cli(capsys, "spawn", "w", "replace it", "--cwd", str(tmp_path),
+             "--sandbox", "read-only")
+    assert "RUNNING since" in _cli(capsys, "status", "--running")
+    printed = _steer(capsys, "also check the README")
+    assert printed[0] == 0 and "accepted into turn t-steer" in printed[1]
     worker.join(30.0)
     outcome = box["outcome"]
     assert (outcome.status, outcome.error) == ("completed", "")
     assert outcome.text == "heard: also check the README"
-    assert outcome.steer_left == 0
+    assert outcome.steer_left == []
     sent = wire.received(tmp_path)
     assert [m["method"] for m in sent if m.get("method") in (
         "initialize", "turn/start")] == ["initialize", "turn/start"]
@@ -1865,10 +1873,112 @@ def test_send_is_refused_while_a_turn_runs_and_steer_joins_that_turn(
                                    "text": "also check the README"}]
     assert steers[0]["clientUserMessageId"]
     assert steer.SteerInbox("w").pending() == []
-    assert ("--- steered into turn t-steer: also check the README"
-            in _cli(capsys, "logs", "w"))
+    logs = _cli(capsys, "logs", "w")
+    assert "--- steer accepted by turn t-steer: also check the README" in logs
+    assert "--- steer read by turn t-steer: also check the README" in logs
     # Once the turn is over, `send` runs again.
     assert _cli(capsys, "send", "w", "next", "--quiet").strip() == "fake answer"
+
+
+# `steer --wait` in these tests: each whole test, its `steer` and fate
+# included, ran in 0.30-0.73 s (measured 2026-12-01, 0.1 s polls); 10 s is
+# over ten times that, and only a broken delivery ever waits it out.
+STEER_TEST_WAIT = "10"
+
+
+def _steer(capsys, text):
+    """`steer w <text>` as the CLI runs it: (exit code, what it printed)."""
+    capsys.readouterr()
+    code = _cli_code("steer", "w", text, "--wait", STEER_TEST_WAIT)
+    return code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize("scenario", ["steer-no-started", "steer-started-only"])
+def test_steer_finds_the_active_turn_from_either_source(
+        tmp_path, monkeypatch, capsys, scenario):
+    """The active turn's id comes from `turn/started` — or, when that is late
+    or missing, from the `turn/start` reply (`TurnRunner.turn_start_answered`,
+    which the turn about sub-agents shares through `SteeringServer.request`).
+    The stand-in gives the id through ONE of the two."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, scenario)
+    code, printed = _steer(capsys, "use the other API")
+    assert code == 0, printed
+    worker.join(30.0)
+    assert box["outcome"].text == "heard: use the other API"
+
+
+def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
+    """`subagent_wait._sub_agent_turn` discards its `turn/start` reply; sent
+    through the steering wrapper, the reply still names the active turn."""
+    class Stub:
+        finished = False
+
+        def request(self, method, params, timeout=0, on_event=None):
+            return {"turn": {"id": "t-wrap"}}
+
+    runner = TurnRunner()
+    steering = steer.SteeringServer(Stub(), steer.SteerInbox("unused"),
+                                    runner.steer_target,
+                                    runner.turn_start_answered, lambda _m: None)
+    steering.request(protocol.M_TURN_START, {})
+    assert runner.active_turn == "t-wrap"
+
+
+def test_a_steer_naming_another_turn_is_refused_and_kept(
+        tmp_path, monkeypatch, capsys):
+    """The server checks `expectedTurnId` against its active turn; on a
+    mismatch it refuses, and the note stays queued for the next turn."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer-mismatch")
+    code, printed = _steer(capsys, "mind the cache")
+    assert code == 1
+    assert "refused by turn t-steer" in printed
+    assert "expected active turn id `t-steer` but found `t-other`" in printed
+    worker.join(30.0)
+    assert [note.text for note in steer.SteerInbox("w").pending()] == [
+        "mind the cache"]
+
+
+def test_a_turn_that_ends_before_the_steer_reply_is_not_waited_past(
+        tmp_path, monkeypatch, capsys):
+    """The turn completed while the wrapper awaited the steer's reply; the
+    completion was dispatched inside that request, and the pump used to wait
+    for one MORE message — on a silent server, until the turn's deadline,
+    reporting the completed answer as a timeout."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch,
+                                      "steer-complete-first")
+    began = time.monotonic()
+    code, _printed = _steer(capsys, "one more thing")
+    assert code == 0
+    worker.join(30.0)
+    outcome = box["outcome"]
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.text == "heard: one more thing"
+    # The turn's own bound is 20 s (`_start_steered_turn`).
+    assert time.monotonic() - began < 10.0
+
+
+def test_an_unanswered_steer_does_not_block_the_next_and_returns_as_a_repeat(
+        tmp_path, monkeypatch, capsys):
+    """A reply that never comes is not a refusal: the server may hold the
+    note. The next note is still sent, and the unanswered one is carried
+    into the next turn under `REPEAT_PREFIX` — at least once, never claimed
+    exactly once."""
+    monkeypatch.setattr(steer, "STEER_REPLY_TIMEOUT_S", 0.3)
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer-slow-reply")
+    first = steer.SteerInbox("w").put("first")
+    steer.SteerInbox("w").put("second")
+    worker.join(30.0)
+    outcome = box["outcome"]
+    assert outcome.text == "heard: second"
+    assert outcome.steer_left == [first.path.name]
+    logs = _cli(capsys, "logs", "w")
+    assert "--- steer unanswered, kept, by turn t-steer" in logs
+    assert "--- steer read by turn t-steer: second" in logs
+    _cli(capsys, "send", "w", "next", "--quiet")
+    assert wire.turn_starts(tmp_path)[-1]["params"]["input"] == [
+        {"type": "text", "text": "next"},
+        {"type": "text", "text": steer.REPEAT_PREFIX + "first"}]
+    assert "carried, marked as a possible repeat" in _cli(capsys, "logs", "w")
 
 
 def test_a_steer_the_turn_refuses_is_kept_and_carried_into_the_next_turn(
@@ -1878,25 +1988,120 @@ def test_a_steer_the_turn_refuses_is_kept_and_carried_into_the_next_turn(
     stays queued, the summary says so, and the next `send` carries it as
     input after the prompt."""
     worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer-refuse")
-    assert _cli_code("steer", "w", "late note", "--wait", "1") == 1
+    code, printed = _steer(capsys, "late note")
+    assert code == 1
+    assert "refused by turn t-steer (no active turn to steer)" in printed
     worker.join(30.0)
     outcome = box["outcome"]
     assert outcome.text == "## Findings\nended before the note"
-    assert outcome.steer_left == 1
-    assert [note.text for note in steer.SteerInbox("w").pending()] == ["late note"]
+    left = steer.SteerInbox("w").pending()
+    assert [note.text for note in left] == ["late note"]
+    assert outcome.steer_left == [left[0].path.name]
     capsys.readouterr()
     cli.print_outcome("w", outcome, quiet=True)
-    assert "1 `steer` message(s) came after" in capsys.readouterr().out
-    logs = _cli(capsys, "logs", "w")
-    assert "--- steer refused by turn t-steer" in logs
-    assert "no active turn to steer" in logs
+    assert (f"1 `steer` message(s) not seen read by this turn (refused, "
+            f"unanswered, or queued too late): {left[0].path.name}"
+            in capsys.readouterr().out)
+    assert ("--- steer refused, kept queued, by turn t-steer (no active turn "
+            "to steer): late note" in _cli(capsys, "logs", "w"))
     with pytest.raises(SystemExit, match="has no turn running"):
         _cli(capsys, "steer", "w", "too late")
     _cli(capsys, "send", "w", "next", "--quiet")
     assert wire.turn_starts(tmp_path)[-1]["params"]["input"] == [
         {"type": "text", "text": "next"}, {"type": "text", "text": "late note"}]
     assert steer.SteerInbox("w").pending() == []
-    assert "--- carried as input of turn t1: late note" in _cli(capsys, "logs", "w")
+    assert ("--- steer carried as input of turn t1: late note"
+            in _cli(capsys, "logs", "w"))
+
+
+def test_drop_then_spawn_does_not_inherit_the_old_agents_queue(
+        tmp_path, monkeypatch, capsys):
+    """`drop` forgets the thread, so the next `spawn` of the name displaces
+    none — and used to skip the archive, handing the new agent the old one's
+    queued note as its first turn's input."""
+    worker, _box = _start_steered_turn(tmp_path, monkeypatch, "steer-refuse")
+    assert _steer(capsys, "for the old agent")[0] == 1
+    worker.join(30.0)
+    _cli(capsys, "drop", "w")
+    _cli(capsys, "spawn", "w", "fresh task", "--cwd", str(tmp_path),
+         "--sandbox", "read-only", "--quiet")
+    assert wire.turn_starts(tmp_path)[-1]["params"]["input"] == [
+        {"type": "text", "text": "fresh task"}]
+    assert steer.SteerInbox("w").pending() == []
+    archived = list((tmp_path / "w").glob("steer.*"))
+    assert len(archived) == 1 and len(list(archived[0].glob("*.json"))) == 1
+
+
+def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys):
+    """The turn lock is the OS's: a holder killed hard frees it, so the
+    agent is not blocked until its log ages out (32-47 min by the silence
+    rule), and `status` calls the open turn killed the same moment."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
+                               thread_id="th-fake"))
+    AgentStore("w").append_events([{"_meta": events.TURN_META, "name": "w",
+                                     "at": "2026-12-01 10:00:00",
+                                     "timeout": 1800.0, "owned": True}])
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import sys, time\n"
+         f"sys.path.insert(0, {str(SRC)!r})\n"
+         "from llm_agents.codex.store import AgentStore\n"
+         "with AgentStore('w').turn_lock() as held:\n"
+         "    print(held, flush=True)\n"
+         "    time.sleep(600)\n"],
+        stdout=subprocess.PIPE, text=True,
+        env={**os.environ, paths.STATE_DIR_ENV: str(tmp_path)})
+    try:
+        assert holder.stdout.readline().strip() == "True"
+        assert AgentStore("w").turn_running()
+        assert "RUNNING since 2026-12-01 10:00:00" in _cli(capsys, "status", "w")
+        with pytest.raises(SystemExit, match="holds"):
+            _cli(capsys, "send", "w", "more")
+    finally:
+        holder.kill()
+        holder.wait(30)
+    assert not AgentStore("w").turn_running()
+    assert "never ended" in _cli(capsys, "status", "w")
+
+
+def test_the_lock_decides_when_two_sends_pass_the_check_together(
+        tmp_path, monkeypatch):
+    """Two `send`s can both find the agent idle (the check, then reading a
+    prompt from stdin, then the turn); the lock taken after that is what
+    lets only one through — in `cli` and again in `run_turn` itself."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    # Harmless if a mutant lets the turn run: never the real CLI.
+    wire.install_fake_server(monkeypatch, tmp_path, "ok")
+    monkeypatch.setattr(cli, "_busy_note", lambda name: "")
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with AgentStore("w").turn_lock() as owned:
+            assert owned
+            held.set()
+            release.wait(30.0)
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    assert held.wait(30.0)
+    try:
+        with pytest.raises(SystemExit, match="turn running"):
+            with cli._owning("w"):
+                pass
+        with pytest.raises(SystemExit, match="another process is running"):
+            turn.run_turn(record=AgentRecord(name="w", cwd=str(tmp_path),
+                                             sandbox="read-only"),
+                          prompt="p", resume=False, timeout=30.0)
+    finally:
+        release.set()
+        holder.join(30.0)
+
+
+@pytest.mark.parametrize("value", ["inf", "nan", "-1"])
+def test_a_timeout_must_be_a_finite_number_of_seconds(value):
+    with pytest.raises(SystemExit):
+        cli.build_parser().parse_args(["send", "w", "x", "--timeout", value])
 
 
 def test_a_textless_turn_does_not_erase_the_previous_answer(tmp_path, monkeypatch):

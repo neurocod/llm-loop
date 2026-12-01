@@ -69,13 +69,17 @@ SUB_AGENTS_END = "end"
 OPENER_META = "opener"
 OPENER_THREAD_OPEN = "thread_open"
 OPENER_DONE = "done"
-# A queued `steer` note (`steer.SteeringServer`), one line per fate: sent into
-# the running turn (`STEER_DELIVERED`), refused by it and kept
-# (`STEER_REFUSED`, with `reason`), or sent as a later turn's input
-# (`STEER_CARRIED`); each carries the note's `id`, `turn` and `text`.
+# A queued `steer` note, one line per fate (`steer` module docstring): the
+# server took it into the running turn (`STEER_ACCEPTED`), its item showed it
+# read (`STEER_CONSUMED`), the server refused it (`STEER_REFUSED`, `reason`),
+# its reply never came (`STEER_UNKNOWN`, `reason`), or a later turn took it
+# as input (`STEER_CARRIED`, `repeat` when it had been sent before); each
+# carries the note's `id`, `file`, `turn` and `text`.
 STEER_META = "steer"
-STEER_DELIVERED = "delivered"
+STEER_ACCEPTED = "accepted"
+STEER_CONSUMED = "consumed"
 STEER_REFUSED = "refused"
+STEER_UNKNOWN = "unknown"
 STEER_CARRIED = "carried"
 
 
@@ -178,6 +182,9 @@ class TurnTrace:
     started: str = ""        # the `at` stamp of the opening line
     timeout_s: float = 0.0   # the bound that turn was started with, 0 if unknown
     ended: bool = False
+    # The turn ran under the agent's turn lock (`AgentStore.turn_lock`), so
+    # whether it is still running is the lock's to say, not the log's age.
+    owned: bool = False
     status: str = ""
     commands: int = 0
     file_changes: int = 0
@@ -317,7 +324,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         meta = message.get("_meta")
         if meta == TURN_META:
             trace = TurnTrace(started=str(message.get("at") or ""),
-                              timeout_s=float(message.get("timeout") or 0))
+                              timeout_s=float(message.get("timeout") or 0),
+                              owned=bool(message.get("owned")))
             main = ""
             continue
         main = codex_app_learn_main_thread(message, main)

@@ -11,9 +11,21 @@ delivered stays on disk rather than being lost.
 What `turn/steer` does on the far end (codex-cli 0.172.0): the text joins the
 active turn's pending input and is read before the turn's NEXT model request —
 after the current response and its tool calls — as a user message inside the
-same turn, which then ends with one `turn/completed`. The server refuses it
-with no turn active, with a different turn active than `expectedTurnId`
-names, and on a review or compact turn.
+same turn, whose `userMessage` item carries our `clientUserMessageId` as its
+`clientId` (app-server-protocol v2/item.rs). A turn that ENDS with the note
+still pending records it into the thread's history (`on_task_finished`,
+core/src/tasks/mod.rs), but an interrupted turn, or a server we stop at our
+timeout, drops it. The server refuses a note with no turn active, with a
+different turn active than `expectedTurnId` names, and on a review or
+compact turn.
+
+Hence delivery is AT LEAST ONCE, never exactly once. A note leaves the inbox
+only when its item shows it read (`STEER_CONSUMED`) or a new turn took it as
+input (`STEER_CARRIED`). One that was sent and then not seen read — accepted
+and the turn ended, or the reply never came (`STEER_UNKNOWN`) — goes into the
+next turn's input under `REPEAT_PREFIX`, so the model knows it may have heard
+it already. An explicit refusal (`STEER_REFUSED`) means the server does not
+hold it: carried plainly.
 """
 
 from __future__ import annotations
@@ -28,8 +40,11 @@ from typing import Callable, Optional
 
 from llm_loop import appserver
 
-from .events import STEER_CARRIED, STEER_DELIVERED, STEER_META, STEER_REFUSED
-from .protocol import M_TURN_STEER
+from .events import (
+    STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
+    STEER_UNKNOWN, completed_item,
+)
+from .protocol import M_TURN_START, M_TURN_STEER, N_ITEM_STARTED
 from .store import AgentStore
 
 # How often a running turn looks into its inbox, in seconds: also the longest
@@ -43,17 +58,37 @@ STEER_POLL_S = 1.0
 
 # How long `turn/steer` may go unanswered. The server answers it at once while
 # the turn runs (`llm_loop.providers.APP_SERVER_RESPONSE_TIMEOUT`, the same
-# request); a longer wait is a turn already ending, and the note stays queued.
+# request); a longer wait is a turn already ending. Never past the caller's
+# own deadline (`SteeringServer.deliver`).
 STEER_REPLY_TIMEOUT_S = 15.0
+
+# Put before a note carried into a new turn after it was SENT to an earlier
+# one: the server may have read it there already (module docstring).
+REPEAT_PREFIX = ("[Sent while your previous turn ran; you may have received "
+                 "this already. If so, ignore the repeat.]\n")
 
 
 @dataclass(frozen=True)
 class SteerNote:
     """One queued message: its file, its id (`clientUserMessageId` on the
-    wire) and its text."""
+    wire), its text, and the turn it was last sent to ("" if never)."""
     path: Path
     id: str
     text: str
+    sent: str = ""
+
+    def write(self, sent: str) -> "SteerNote":
+        """Rewrite the note, atomically, as sent to `sent` ("" = not sent)."""
+        _write_json(self.path, {"id": self.id, "text": self.text,
+                                **({"sent": sent} if sent else {})})
+        return SteerNote(self.path, self.id, self.text, sent)
+
+
+def _write_json(path: Path, data: dict) -> None:
+    """Written aside and renamed into place: a reader never sees half."""
+    partial = path.with_suffix(".tmp")
+    partial.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(partial, path)
 
 
 class SteerInbox:
@@ -64,15 +99,10 @@ class SteerInbox:
         self.dir = AgentStore(name).steer_dir
 
     def put(self, text: str) -> SteerNote:
-        """Queue `text`. Written aside and renamed into place, so a reader
-        never sees half a note."""
         self.dir.mkdir(parents=True, exist_ok=True)
         note_id = uuid.uuid4().hex
         path = self.dir / f"{time.time_ns():020d}-{note_id}.json"
-        partial = path.with_suffix(".tmp")
-        partial.write_text(json.dumps({"id": note_id, "text": text},
-                                      ensure_ascii=False), encoding="utf-8")
-        os.replace(partial, path)
+        _write_json(path, {"id": note_id, "text": text})
         return SteerNote(path, note_id, text)
 
     def pending(self) -> list[SteerNote]:
@@ -89,55 +119,73 @@ class SteerInbox:
             path = self.dir / name
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
-                notes.append(SteerNote(path, str(data["id"]), str(data["text"])))
+                notes.append(SteerNote(path, str(data["id"]), str(data["text"]),
+                                       str(data.get("sent") or "")))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return notes
 
 
+def turn_id_of(result: Optional[dict]) -> str:
+    """The turn id a `turn/start` reply names ("" when none)."""
+    return str(((result or {}).get("turn") or {}).get("id") or "")
+
+
 def carried_input(notes: list[SteerNote]) -> list[dict]:
     """The `turn/start` input items for notes that missed the turn they were
-    sent to: each one after the prompt, in its own words."""
-    return [{"type": "text", "text": note.text} for note in notes]
+    sent to: each one after the prompt, under `REPEAT_PREFIX` when it was
+    sent before."""
+    return [{"type": "text",
+             "text": (REPEAT_PREFIX if note.sent else "") + note.text}
+            for note in notes]
 
 
 def mark_carried(notes: list[SteerNote], turn_id: str,
                  log: Callable[[dict], None]) -> None:
     """Notes that went out as a new turn's input: logged, then removed."""
     for note in notes:
-        log(_line(STEER_CARRIED, note, turn_id))
+        log(steer_line(STEER_CARRIED, note, turn_id,
+                       **({"repeat": True} if note.sent else {})))
         note.path.unlink(missing_ok=True)
 
 
-def _line(phase: str, note: SteerNote, turn_id: str, **fields) -> dict:
+def steer_line(phase: str, note: SteerNote, turn_id: str, **fields) -> dict:
+    """The `STEER_META` line for one fate of `note`."""
     return {"_meta": STEER_META, "phase": phase, "id": note.id,
-            "turn": turn_id, "text": note.text, **fields,
-            "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+            "file": note.path.name, "turn": turn_id, "text": note.text,
+            **fields, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
 class SteeringServer:
     """An app-server connection whose waits look into the agent's inbox.
 
     Stands in for `protocol.AppServer` in `subagent_wait`'s loops (its
-    `Server`): `pump` still reads one message and raises `TimeoutError` only
-    past the caller's deadline, but it waits in slices of `STEER_POLL_S` and,
-    between them, sends each queued note as `turn/steer` into the main
-    thread's active turn (`active()` gives (thread, turn), "" for the turn
-    when none runs). A note is removed only once the server accepted it. A
-    refusal — the turn just ended, or cannot be steered — keeps it, and
-    nothing more is sent until another turn is active: the next turn of this
-    run takes it then, or the next `send` carries it as input (`carried_input`).
+    `Server`): `pump` still handles at least one message per call and raises
+    `TimeoutError` only past the caller's deadline, but it waits in slices of
+    `STEER_POLL_S` and, between them, sends each queued note as `turn/steer`
+    into the main thread's active turn (`active()` gives (thread, turn), ""
+    for the turn when none runs). A `turn/start` it carries tells
+    `started(turn_id)` the id its reply names.
+
+    A note's fates are its `STEER_META` lines (module docstring): accepted
+    and kept until read, refused and kept unsent (nothing more is sent until
+    another turn is active), unanswered and kept as sent — which does not
+    hold up the next note.
     """
 
     def __init__(self, server, inbox: SteerInbox,
                  active: Callable[[], tuple[str, str]],
+                 started: Callable[[str], None],
                  log: Callable[[dict], None]) -> None:
         self._server = server
         self._inbox = inbox
         self._active = active
+        self._started = started
         self._log = log
         self._next_look = 0.0
         self._refused_turn = ""
+        # Notes sent from this connection and not yet seen read, by id.
+        self._sent: dict[str, SteerNote] = {}
 
     @property
     def finished(self) -> bool:
@@ -145,43 +193,99 @@ class SteeringServer:
 
     def request(self, method: str, params: dict, *,
                 on_event: Optional[Callable[[dict], None]] = None) -> dict:
-        return self._server.request(method, params, on_event=on_event)
+        result = self._server.request(method, params,
+                                      on_event=self._watch(on_event))
+        if method == M_TURN_START:
+            self._started(turn_id_of(result))
+        return result
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:
         return self._server.send_request(method, params)
 
     def pump(self, deadline: float, on_event: Callable[[dict], None]) -> None:
+        dispatched = [0]
+
+        def counted(message: dict) -> None:
+            dispatched[0] += 1
+            on_event(message)
+
         while True:
             now = time.monotonic()
             if now >= self._next_look:
                 self._next_look = now + STEER_POLL_S
-                self.deliver(on_event)
+                self.deliver(deadline, counted)
+                if dispatched[0]:
+                    # Events read while a steer awaited its reply — maybe the
+                    # turn's completion: the caller judges them before
+                    # anything more is read.
+                    return
             try:
-                self._server.pump(min(deadline, self._next_look), on_event)
+                self._server.pump(min(deadline, self._next_look),
+                                  self._watch(on_event))
                 return
             except TimeoutError:
                 if time.monotonic() >= deadline:
                     raise
 
-    def deliver(self, on_event: Callable[[dict], None]) -> None:
-        """Send every queued note into the active main turn, oldest first."""
+    def _watch(self, on_event: Optional[Callable[[dict], None]]
+               ) -> Callable[[dict], None]:
+        """`on_event`, after noting any of our notes an item shows read."""
+        def watched(message: dict) -> None:
+            if self._sent:
+                self._consumed(message)
+            if on_event is not None:
+                on_event(message)
+        return watched
+
+    def _consumed(self, message: dict) -> None:
+        item = completed_item(message)
+        if item is None and message.get("method") == N_ITEM_STARTED:
+            item = (message.get("params") or {}).get("item")
+        if not isinstance(item, dict) or item.get("type") != "userMessage":
+            return
+        note = self._sent.pop(str(item.get("clientId") or ""), None)
+        if note is None:
+            return
+        params = message.get("params") or {}
+        self._log(steer_line(STEER_CONSUMED, note,
+                             str(params.get("turnId") or note.sent)))
+        note.path.unlink(missing_ok=True)
+
+    def deliver(self, deadline: float, on_event: Callable[[dict], None]) -> None:
+        """Send every queued, unsent note into the active main turn, oldest
+        first, each reply awaited no longer than the caller's deadline."""
         thread, turn = self._active()
         if not thread or not turn or turn == self._refused_turn:
             return
         for note in self._inbox.pending():
+            if note.sent:
+                continue  # sent before: carried, marked, by the next turn
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            note = note.write(turn)
+            self._sent[note.id] = note
             try:
                 result = self._server.request(
                     M_TURN_STEER,
                     {"threadId": thread, "expectedTurnId": turn,
                      "clientUserMessageId": note.id,
                      "input": [{"type": "text", "text": note.text}]},
-                    timeout=STEER_REPLY_TIMEOUT_S, on_event=on_event)
-            except (appserver.RpcError, TimeoutError) as exc:
-                # Not `appserver.Closed`: a dead server is the turn's failure,
-                # reported by the loop that pumps it.
+                    timeout=min(STEER_REPLY_TIMEOUT_S, remaining),
+                    on_event=self._watch(on_event))
+            except appserver.RpcError as exc:
+                # The server said no: it does not hold the note.
+                # (`appserver.Closed` is not caught: a dead server is the
+                # turn's failure, reported by the loop that pumps it.)
+                self._sent.pop(note.id, None)
+                note.write("")
                 self._refused_turn = turn
-                self._log(_line(STEER_REFUSED, note, turn, reason=str(exc)))
+                self._log(steer_line(STEER_REFUSED, note, turn, reason=exc.detail))
                 return
-            self._log(_line(STEER_DELIVERED, note,
-                            str(result.get("turnId") or turn)))
-            note.path.unlink(missing_ok=True)
+            except TimeoutError as exc:
+                self._log(steer_line(STEER_UNKNOWN, note, turn, reason=str(exc)))
+                continue
+            # Logged after a `STEER_CONSUMED` line when the item outran the
+            # reply; the note file stays until that line.
+            self._log(steer_line(STEER_ACCEPTED, note,
+                                 str(result.get("turnId") or turn)))

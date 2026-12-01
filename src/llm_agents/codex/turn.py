@@ -32,7 +32,9 @@ from .subagent_wait import (
     SubAgentWait, await_main_and_sub_agents, settle_sub_agents,
 )
 from .subagents import SubAgentAccount, SubAgentTracker
-from .steer import SteerInbox, SteeringServer, carried_input, mark_carried
+from .steer import (
+    SteerInbox, SteeringServer, carried_input, mark_carried, turn_id_of,
+)
 from .beacon import announce
 from .events import (
     END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
@@ -225,9 +227,10 @@ class TurnOutcome:
     # (`protocol.AppServer.file_decisions`), every attempt's: the agent heard
     # them as "rejected", so the caller is told whose refusal it was.
     declined_edits: list[dict] = field(default_factory=list)
-    # `steer` notes still queued when the turn ended: they came too late for
-    # it, and the agent's next turn carries them as input.
-    steer_left: int = 0
+    # File names of the `steer` notes still queued when the turn ended —
+    # refused, unanswered or accepted but never seen read: the agent's next
+    # turn carries them as input (`steer.carried_input`).
+    steer_left: list[str] = field(default_factory=list)
 
 
 class TurnRunner:
@@ -392,6 +395,14 @@ class TurnRunner:
     def steer_target(self) -> tuple[str, str]:
         """(main thread, its active turn) for `steer.SteeringServer`."""
         return self.outcome.thread_id, self.active_turn
+
+    def turn_start_answered(self, turn_id: str) -> None:
+        """A main `turn/start` was accepted as `turn_id`: the active turn,
+        unless its `turn/started` already named it or it already completed
+        (both may arrive before the reply is read). The fallback for a late
+        or missing `turn/started`."""
+        if not self.done and not self.active_turn:
+            self.active_turn = turn_id
 
     def log_network_wait(self) -> None:
         self.outcome.network_wait_s = self.network.seconds(time.monotonic())
@@ -580,8 +591,29 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
 
     `record.gates` are then run by the wrapper itself — `_check_gates`;
     `run_gate` is a parameter for the same reason as `sleep`.
+
+    The whole call, retries and follow-ups included, holds the agent's turn
+    lock (`AgentStore.turn_lock`); SystemExit when another holder has it.
     """
     store = AgentStore(record.name)
+    with store.turn_lock() as owned:
+        if not owned:
+            raise SystemExit(f"agent {record.name!r}: another process is "
+                             f"running its turn (it holds {store.lock_path})")
+        return _run_owned_turn(
+            record=record, prompt=prompt, resume=resume, timeout=timeout,
+            effort=effort, expect=expect, on_thread=on_thread, sleep=sleep,
+            reachable=reachable, run_gate=run_gate, store=store)
+
+
+def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
+                    timeout: float, effort: str, expect: str,
+                    on_thread: Optional[Callable[[str], None]],
+                    sleep: Callable[[float], None],
+                    reachable: Callable[[], bool],
+                    run_gate: Optional[gates_module.GateRunner],
+                    store: AgentStore) -> TurnOutcome:
+    """`run_turn` under the agent's turn lock (`AgentStore.turn_lock`)."""
     started = time.monotonic()
 
     # The on-screen counter is told here rather than in `cli`, so a turn started
@@ -591,9 +623,11 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
     with _contained(record) as (live, job), \
             announce(f"{record.name}@{host_root().name}") as counter, \
             store.event_log() as log:
+        # `owned`: this turn ran under the lock, so once the lock is free an
+        # unended trace is a killed process (`cli._turn_liveness`).
         log({"_meta": TURN_META, "name": record.name, "resume": resume,
              "prompt": prompt, "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-             "timeout": timeout})
+             "timeout": timeout, "owned": True})
         # The attempts of THIS turn, oldest first: a service drop is resent
         # (`_retry_service_drops` appends), and the last entry is always the
         # one that was running — including when an exception escapes.
@@ -648,7 +682,8 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
     outcome = attempts[-1].outcome
     outcome.duration_s = time.monotonic() - started
     outcome.log_path = str(store.events_path)
-    outcome.steer_left = len(SteerInbox(record.name).pending())
+    outcome.steer_left = [note.path.name for note in
+                          SteerInbox(record.name).pending()]
     outcome.sub_agents = SubAgentAccount.fold(
         [runner.outcome.sub_agents for runner in attempts])
     outcome.text = outcome.sub_agents.under_answer(outcome.text, record.name)
@@ -1117,16 +1152,16 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             turn_params["effort"] = effort
         if sandbox_policy is not None:
             turn_params["sandboxPolicy"] = sandbox_policy
-        started = server.request(M_TURN_START, turn_params,
-                                 on_event=runner.on_event)
-        started_id = str(((started or {}).get("turn") or {}).get("id") or "")
-        if not runner.done and not runner.active_turn:
-            # Its `turn/started` may come later, or (an old server) not at all.
-            runner.active_turn = started_id
-        mark_carried(carried, started_id, log)
-        await_main_and_sub_agents(
-            SteeringServer(server, inbox, runner.steer_target, log), runner,
-            turn_params, timeout, sandbox.report_path(record), wait)
+        # Every main `turn/start` of the attempt goes through the steering
+        # wrapper, the one about sub-agents included: it learns the turn id
+        # from the reply (`TurnRunner.turn_start_answered`).
+        steering = SteeringServer(server, inbox, runner.steer_target,
+                                  runner.turn_start_answered, log)
+        started = steering.request(M_TURN_START, turn_params,
+                                   on_event=runner.on_event)
+        mark_carried(carried, turn_id_of(started), log)
+        await_main_and_sub_agents(steering, runner, turn_params, timeout,
+                                  sandbox.report_path(record), wait)
     except TimeoutError as exc:
         runner.outcome.status = "timeout"
         runner.outcome.error = str(exc)
