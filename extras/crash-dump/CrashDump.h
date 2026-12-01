@@ -654,12 +654,18 @@ inline void writeStderrWide(const wchar_t* text) {
 		writeStderr(buffer);
 }
 
-inline void crashAccess();
+}  // namespace detail
+
+namespace selftest {
+inline void crashAccess();  // `in-capture`'s own fault; defined with the other kinds below
+}  // namespace selftest
+
+namespace detail {
 
 // Runs on the capture thread, whose stack is untouched by the fault.
 inline void capture() {
 	if (g_faultInCapture)
-		crashAccess();
+		selftest::crashAccess();
 	const DWORD code = g_pointers && g_pointers->ExceptionRecord
 	                       ? g_pointers->ExceptionRecord->ExceptionCode
 	                       : 0;
@@ -851,13 +857,30 @@ inline void guardThreadStack() {}
 
 #endif
 
-namespace detail {
+/**
+ * Deliberate faults for `--crash-selftest [kind]`, one row of kKinds per kind,
+ * and that row is all that names it: selfTestIfAsked() dispatches by it, its
+ * refusal and printKinds() (a host's usage text) list from it, and a host with
+ * fault handlers of its own (GameServer's `--crashtest`) runs the rows that are
+ * not `installOnly` by name. A new kind is one row here.
+ *
+ * Every body is noinline, so the top frame of a dump names it: the hosts'
+ * dump tests look for crashAccess and crashStackStep by name (a release build
+ * may enter crashAccess from crashHeapLock as a tail call).
+ * CRASH_DUMP_NO_WATCHER=1 runs any of them with the in-process capture.
+ */
+namespace selftest {
 
-// Dereference null. Not inlined, so the dump's top frame names it.
-#ifdef _MSC_VER
-__declspec(noinline)
+#if defined(_MSC_VER)
+#define CRASHDUMP_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define CRASHDUMP_NOINLINE __attribute__((noinline))
+#else
+#define CRASHDUMP_NOINLINE
 #endif
-inline void crashAccess() {
+
+// Dereference null.
+CRASHDUMP_NOINLINE inline void crashAccess() {
 	volatile int* nowhere = nullptr;
 	*nowhere = 1;
 }
@@ -865,9 +888,8 @@ inline void crashAccess() {
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable : 4717)  // recursive on all paths: the specification
-__declspec(noinline)
 #endif
-inline int crashStackStep(int depth) {
+CRASHDUMP_NOINLINE inline int crashStackStep(int depth) {
 	// A volatile local and a used result: under /O2 this must not become a loop.
 	volatile char pad[512];
 	pad[0] = char(depth);
@@ -877,22 +899,48 @@ inline int crashStackStep(int depth) {
 #pragma warning(pop)
 #endif
 
+CRASHDUMP_NOINLINE inline void crashStack() {
+	volatile int sink = crashStackStep(0);
+	(void)sink;
+}
+
 #ifdef _WIN32
-// The two worker kinds: an overflow on a thread this process started, with
-// and without guardThreadStack() at its entry.
-inline DWORD WINAPI crashWorkerStack(LPVOID guard) {
+inline DWORD WINAPI stackWorker(LPVOID guard) {
 	if (guard)
 		guardThreadStack();
 	volatile int sink = crashStackStep(0);
 	return DWORD(sink);
 }
 
-// The fault happens while the faulting thread holds `lock`: the heap's or
-// the loader's, which an in-process dump would need.
-#ifdef _MSC_VER
-__declspec(noinline)
-#endif
-inline void crashUnderLoaderLock() {
+inline void overflowOnWorker(bool guard) {
+	const HANDLE worker = CreateThread(nullptr, 0, stackWorker,
+	                                   guard ? reinterpret_cast<void*>(1) : nullptr, 0, nullptr);
+	if (worker)
+		WaitForSingleObject(worker, INFINITE);
+}
+
+// An overflow on a thread this process started, as a pool's worker would hit
+// it: with guardThreadStack() at its entry, and without, as a library's thread
+// has it.
+CRASHDUMP_NOINLINE inline void crashWorkerStack() {
+	overflowOnWorker(true);
+}
+
+CRASHDUMP_NOINLINE inline void crashWorkerStackBare() {
+	overflowOnWorker(false);
+}
+
+// A fault while this thread holds the process heap's lock, which is where a
+// corrupted heap's own HeapAlloc faults: whatever a dump writer in THIS process
+// allocates (CreateFileW's path conversion does) waits for it.
+CRASHDUMP_NOINLINE inline void crashHeapLock() {
+	HeapLock(GetProcessHeap());
+	crashAccess();
+}
+
+// A fault while this thread holds the loader lock (a DllMain's situation):
+// naming a module or opening dbghelp in THIS process would wait for it.
+CRASHDUMP_NOINLINE inline void crashLoaderLock() {
 	using LockFn = LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*);
 	const auto lockLoader = reinterpret_cast<LockFn>(reinterpret_cast<void*>(
 	    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrLockLoaderLock")));
@@ -906,75 +954,95 @@ inline void crashUnderLoaderLock() {
 	crashAccess();
 }
 
-#ifdef _MSC_VER
-__declspec(noinline)
-#endif
-inline void crashUnderHeapLock() {
-	HeapLock(GetProcessHeap());
+inline void crashInCapture() {
+	detail::g_faultInCapture = true;
 	crashAccess();
+}
+
+inline void crashWithoutHelper() {
+	detail::g_captureThread = nullptr;  // parked for good, never signalled
+	crashAccess();
+}
+
+// No fault: read stdin to its end, then exit 0. A test sees the watcher alive
+// meanwhile, and then that it leaves with us.
+inline void exitAtStdinEnd() {
+	char buffer[256];
+	DWORD got = 0;
+	const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+	while (in && in != INVALID_HANDLE_VALUE && ReadFile(in, buffer, sizeof(buffer), &got, nullptr)
+	       && got > 0) {
+	}
+	std::exit(0);
 }
 #endif
 
-}  // namespace detail
+struct Kind {
+	const char* name;
+	void (*run)();  // faults and never returns; a return means it did not fault
+	const char* about;
+	// Exercises this header's install() itself: a host with handlers of its
+	// own does not offer it.
+	bool installOnly;
+};
+
+inline constexpr Kind kKinds[] = {
+    {"access", crashAccess, "a fault on the main thread (the default)", false},
+    {"stack", crashStack, "an overflow on the main thread", false},
+#ifdef _WIN32
+    {"worker-stack", crashWorkerStack, "an overflow on a started thread with guardThreadStack()", false},
+    {"worker-stack-bare", crashWorkerStackBare, "the same without it (what a library's thread gets)", false},
+    {"heap-lock", crashHeapLock, "a fault holding the process heap's lock", false},
+    {"loader-lock", crashLoaderLock, "a fault holding the loader lock", false},
+    // The process must end at once, not after kCaptureWaitMs.
+    {"in-capture", crashInCapture, "the capture thread faults too: the process ends at once", true},
+    {"no-helper", crashWithoutHelper, "the capture thread never started: no dump, a line", true},
+    {"clean-exit", exitAtStdinEnd, "no fault: exit 0 at stdin EOF (the watcher must follow)", true},
+#endif
+};
+
+#undef CRASHDUMP_NOINLINE
+
+/** The row named `name`, or null. */
+inline const Kind* find(const char* name) {
+	for (const Kind& kind : kKinds)
+		if (std::strcmp(kind.name, name) == 0)
+			return &kind;
+	return nullptr;
+}
+
+/** The names as `a|b|c`, for a refusal. */
+inline void printNames(std::FILE* out) {
+	for (const Kind& kind : kKinds)
+		std::fprintf(out, "%s%s", &kind == kKinds ? "" : "|", kind.name);
+}
+
+/** One `<indent><name>  <about>` line per kind, for a host's usage text. */
+inline void printKinds(std::FILE* out, const char* indent) {
+	for (const Kind& kind : kKinds)
+		std::fprintf(out, "%s%-18s %s\n", indent, kind.name, kind.about);
+}
+
+}  // namespace selftest
 
 // `--crash-selftest [kind]`: fault on purpose (access by default) and never
-// return; without the flag return at once. An unknown kind exits 2.
-//   access, stack        a fault / an overflow on the main thread
-//   worker-stack         an overflow on a started thread with guardThreadStack()
-//   worker-stack-bare    the same without it (what a library's thread gets)
-//   heap-lock            a fault holding the process heap's lock
-//   loader-lock          a fault holding the loader lock
-//   in-capture           the capture thread faults too: the process must end
-//                        at once, not after kCaptureWaitMs
-//   no-helper            the capture thread never started: no dump, a line
-//   clean-exit           no fault: exit 0 at stdin EOF (the watcher must follow)
-// CRASH_DUMP_NO_WATCHER=1 runs any of them with the in-process capture.
+// return; without the flag return at once. An unknown kind exits 2, one that
+// did not fault 3. The kinds: selftest::kKinds.
 inline void selfTestIfAsked(int argc, char** argv) {
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], kSelfTestFlag) != 0)
 			continue;
-		const char* kind = i + 1 < argc ? argv[i + 1] : "access";
-		if (std::strcmp(kind, "stack") == 0) {
-			volatile int sink = detail::crashStackStep(0);
-			(void)sink;
-		} else if (std::strcmp(kind, "access") == 0 || std::strncmp(kind, "--", 2) == 0) {
-			detail::crashAccess();
-#ifdef _WIN32
-		} else if (std::strcmp(kind, "worker-stack") == 0
-		           || std::strcmp(kind, "worker-stack-bare") == 0) {
-			void* guard = std::strcmp(kind, "worker-stack") == 0 ? reinterpret_cast<void*>(1) : nullptr;
-			const HANDLE worker = CreateThread(nullptr, 0, detail::crashWorkerStack, guard, 0, nullptr);
-			if (worker)
-				WaitForSingleObject(worker, INFINITE);
-		} else if (std::strcmp(kind, "heap-lock") == 0) {
-			detail::crashUnderHeapLock();
-		} else if (std::strcmp(kind, "loader-lock") == 0) {
-			detail::crashUnderLoaderLock();
-		} else if (std::strcmp(kind, "clean-exit") == 0) {
-			// No fault: read stdin to its end, then exit 0. A test sees the
-			// watcher alive meanwhile, and then that it leaves with us.
-			char buffer[256];
-			DWORD got = 0;
-			const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-			while (in && in != INVALID_HANDLE_VALUE && ReadFile(in, buffer, sizeof(buffer), &got, nullptr)
-			       && got > 0) {
-			}
-			std::exit(0);
-		} else if (std::strcmp(kind, "in-capture") == 0) {
-			detail::g_faultInCapture = true;
-			detail::crashAccess();
-		} else if (std::strcmp(kind, "no-helper") == 0) {
-			detail::g_captureThread = nullptr;  // parked for good, never signalled
-			detail::crashAccess();
-#endif
-		} else {
-			std::fprintf(stderr,
-			             "crashdump: unknown %s kind \"%s\" (access|stack|worker-stack|"
-			             "worker-stack-bare|heap-lock|loader-lock|in-capture|no-helper|clean-exit)\n",
-			             kSelfTestFlag, kind);
+		const char* name =
+		    i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0 ? argv[i + 1] : "access";
+		const selftest::Kind* kind = selftest::find(name);
+		if (!kind) {
+			std::fprintf(stderr, "crashdump: unknown %s kind \"%s\" (", kSelfTestFlag, name);
+			selftest::printNames(stderr);
+			std::fprintf(stderr, ")\n");
 			std::exit(2);
 		}
-		std::fprintf(stderr, "crashdump: %s %s did not fault\n", kSelfTestFlag, kind);
+		kind->run();
+		std::fprintf(stderr, "crashdump: %s %s did not fault\n", kSelfTestFlag, name);
 		std::exit(3);
 	}
 }

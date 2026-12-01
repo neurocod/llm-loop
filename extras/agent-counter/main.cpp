@@ -7,7 +7,7 @@
 // count is the number of live connections and needs neither pids nor polling.
 // Whole design, including what was rejected: the beacon's module docstring.
 // A core lease is the same kind of connection (`src/llm_agents/cores.py`).
-// Modes: kUsage below (`--help`).
+// Modes: kUsageHead below (`--help`).
 // ---------------------------------------------------------------------------
 #include <QApplication>
 #include <QJsonArray>
@@ -35,7 +35,9 @@ namespace {
 // first agent reconnects. This also avoids churn between consecutive turns.
 constexpr int kIdleQuitMs = kHelloGraceMs;
 
-constexpr const char* kUsage =
+// The usage text around the crash kinds, which come from their one table
+// (crashdump::selftest::kKinds).
+constexpr const char* kUsageHead =
     "AgentCounter [mode]\n"
     "  (none)          become the counter, or exit quietly if one already runs\n"
     "  --status        print the count and the live agents\n"
@@ -45,9 +47,8 @@ constexpr const char* kUsage =
     "  --log-path      print where the counter logs its events (EventLog.h)\n"
     "  --selftest      the gate; no window\n"
     "  --badge-selftest [image.png]  offscreen UI checks and optional preview sheet\n"
-    "  --crash-selftest [kind]  fault on purpose: a dump, no dialog (access, stack, worker-stack,\n"
-    "                          worker-stack-bare, heap-lock, loader-lock, in-capture, no-helper,\n"
-    "                          clean-exit)\n"
+    "  --crash-selftest [kind]  fault on purpose: a dump, no dialog; the kinds:\n";
+constexpr const char* kUsageTail =
     "  --help          this text\n"
     "Running agents only reconnect to a counter, never start one: after --quit or\n"
     "a crash the badge stays absent until a new turn, a core lease request or a\n"
@@ -162,7 +163,9 @@ int main(int argc, char* argv[]) {
 	// not run it.
 	if (args.contains(QStringLiteral("--help")) || args.contains(QStringLiteral("-h"))) {
 		borrowParentConsole();
-		fputs(kUsage, stdout);
+		fputs(kUsageHead, stdout);
+		crashdump::selftest::printKinds(stdout, "      ");
+		fputs(kUsageTail, stdout);
 		return 0;
 	}
 
