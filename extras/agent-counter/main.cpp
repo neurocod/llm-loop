@@ -17,7 +17,6 @@
 #include <QStringList>
 #include <QTimer>
 #include <cstdio>
-#include <memory>
 
 #include "Badge.h"
 #include "BadgeTest.h"
@@ -208,13 +207,7 @@ int main(int argc, char* argv[]) {
 	Registry registry;
 	if (!registry.start(agentPipeName()))
 		return 0;  // another instance owns the name: it is the counter, we are not
-	// Only the instance that IS the counter logs: a loser of the name above
-	// would otherwise write a start line for a counter that never ran.
-	std::unique_ptr<EventLog> log;
-	if (const QString path = EventLog::defaultPath(); !path.isEmpty()) {
-		log = std::make_unique<EventLog>(path);
-		registry.attachLog(log.get());
-	}
+	registry.startLog(EventLog::defaultPath());
 
 	Badge badge;
 	badge.setPopupSource([&registry] { return registry.coreTableText(); });
@@ -242,11 +235,6 @@ int main(int argc, char* argv[]) {
 	// start that nobody followed up on.
 	idle.start();
 	const int code = app.exec();
-	if (log) {
-		log->write(QStringLiteral("counter-exit code=%1 log_dropped=%2").arg(code).arg(log->dropped()));
-		// Detached before the registry goes: its destructor must not log
-		// into a log already destroyed. The log's own destructor flushes.
-		registry.attachLog(nullptr);
-	}
+	registry.stopLog(code);
 	return code;
 }

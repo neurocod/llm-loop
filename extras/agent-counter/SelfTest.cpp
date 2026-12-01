@@ -1044,6 +1044,70 @@ void selfTestEventLog(const QString& base) {
 		          .match(lines.value(0)).hasMatch(),
 		      "each line starts with its local time to the millisecond");
 	}
+#ifdef Q_OS_WIN
+	{
+		// A reader holding the file without delete sharing (an editor, an old
+		// `cores log`) across a rotation: the backup must survive and no line
+		// may drop; once it lets go and the retry is due, the log rotates.
+		const QString path = dir.filePath(QStringLiteral("held/agent-counter.log"));
+		const QString backupPath = path + QStringLiteral(".1");
+		QDir().mkpath(QFileInfo(path).absolutePath());
+		{
+			QFile seed(backupPath);
+			check(seed.open(QIODevice::WriteOnly) && seed.write("the old backup\n") == 15,
+			      "the held-reader test seeds a backup");
+		}
+		constexpr int kRetryMs = 300;
+		EventLog log(path, 1000, kRetryMs);
+		log.write(QStringLiteral("line 000"));
+		check(log.flush(kWaitMs), "the held-reader test's first line lands");
+		const HANDLE reader = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+		                                  GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+		                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		check(reader != INVALID_HANDLE_VALUE, "the held-reader test holds the log without delete sharing");
+		for (int i = 1; i < 60; ++i)
+			log.write(QStringLiteral("line %1").arg(i, 3, 10, QChar('0')));
+		check(log.flush(kWaitMs) && log.dropped() == 0 && readText(backupPath) == QLatin1String("the old backup\n")
+		          && readText(path).endsWith(QLatin1String("line 059\n")) && QFileInfo(path).size() > 1000,
+		      "a rotation refused by a reader keeps the backup and every line, the file past its cap meanwhile");
+		CloseHandle(reader);
+		std::this_thread::sleep_for(std::chrono::milliseconds(kRetryMs + 100));
+		log.write(QStringLiteral("line 060"));
+		check(log.flush(kWaitMs) && log.dropped() == 0, "the released log writes on");
+		const QString backup = readText(backupPath);
+		check(backup.contains(QLatin1String(" line 000\n"))
+		          && backup.endsWith(QLatin1String(" line 059\n")) && readText(path).endsWith(QLatin1String(" line 060\n"))
+		          && QFileInfo(path).size() <= 1000,
+		      "once the reader lets go and the retry is due, the overgrown file rotates whole");
+	}
+	{
+		// A write the disk refuses (here a byte-range lock another handle
+		// holds over the file's end; live, a full disk): the line is dropped
+		// and counted, never counted written because a buffer took it.
+		const QString path = dir.filePath(QStringLiteral("refused/agent-counter.log"));
+		QDir().mkpath(QFileInfo(path).absolutePath());
+		{
+			QFile seed(path);
+			check(seed.open(QIODevice::WriteOnly) && seed.write("seed\n") == 5, "the refused-write test seeds its file");
+		}
+		const HANDLE locker = CreateFileW(reinterpret_cast<LPCWSTR>(QDir::toNativeSeparators(path).utf16()),
+		                                  GENERIC_READ | GENERIC_WRITE,
+		                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+		                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		OVERLAPPED at{};
+		check(locker != INVALID_HANDLE_VALUE
+		          && LockFileEx(locker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, 0, &at),
+		      "the refused-write test locks the file's end against the log");
+		EventLog log(path);
+		for (int i = 0; i < 3; ++i)
+			log.write(QStringLiteral("refused"));
+		const bool flushed = log.flush(kWaitMs);
+		UnlockFileEx(locker, 0, MAXDWORD, 0, &at);  // before the read: the lock bars reads too
+		CloseHandle(locker);
+		check(flushed && log.dropped() == 3 && readText(path) == QLatin1String("seed\n"),
+		      "a write the disk refuses counts as dropped, not as written");
+	}
+#endif
 	{
 		// A directory where the file should be: every open fails.
 		EventLog log(dir.path());
@@ -1057,26 +1121,33 @@ void selfTestEventLog(const QString& base) {
 	{
 		// A sink stuck on the disk: the broker's thread must not wait for it.
 		std::atomic<bool> release{false};
+		std::atomic<bool> entered{false};
 		std::atomic<int> written{0};
 		EventLog log([&](const QList<QByteArray>& lines) {
+			entered = true;
 			while (!release.load())
 				std::this_thread::sleep_for(std::chrono::milliseconds(5));
 			written += static_cast<int>(lines.size());
 			return static_cast<int>(lines.size());
 		});
+		// One priming line first, and the flood only once the writer is stuck
+		// on it: otherwise the writer could take part of the flood as its
+		// first batch, and how much drops would depend on the scheduler.
+		log.write(QStringLiteral("priming"));
+		check(waitFor([&] { return entered.load(); }), "the stalled writer has taken its priming line");
 		QElapsedTimer clock;
 		clock.start();
-		const int total = kEventLogMaxQueued + 100;
-		for (int i = 0; i < total; ++i)
+		const int flood = kEventLogMaxQueued + 100;
+		for (int i = 0; i < flood; ++i)
 			log.write(QStringLiteral("stalled %1").arg(i));
 		const qint64 spent = clock.elapsed();
 		// 4196 writes measured a few ms; 2 s is past any scheduling hiccup and
 		// far below the minutes a stalled disk would cost.
-		check(spent < 2000 && log.dropped() > 0 && !log.flush(50),
-		      "a stalled writer neither stalls write() nor grows the queue past its bound: lines drop");
+		check(spent < 2000 && log.dropped() == 100 && !log.flush(50),
+		      "a stalled writer neither stalls write() nor grows the queue past its bound: exactly the excess drops");
 		release = true;
-		check(log.flush(kWaitMs) && written + log.dropped() == total,
-		      "once the writer moves again every line is written or counted as dropped");
+		check(log.flush(kWaitMs) && written == 1 + kEventLogMaxQueued && log.dropped() == 100,
+		      "once the writer moves again every queued line is written");
 	}
 	check(logField("label", QStringLiteral("npm test")) == QLatin1String(R"(label="npm test")")
 	          && logField("run", QStringLiteral("a\nb\"c")) == QLatin1String(R"(run="a\nb\"c")")
@@ -1087,11 +1158,16 @@ void selfTestEventLog(const QString& base) {
 	// Every event, over the pipe, on a made-up 4-core machine.
 	const QString path = dir.filePath(QStringLiteral("events/agent-counter.log"));
 	const QString name = base + QStringLiteral(".log");
-	EventLog log(path);
 	Registry registry;
 	registry.useFakeMeter(4);
+	// The summary on its own timer, as live, at a cadence a test can wait for.
+	constexpr int kSummaryMs = 200;
+	registry.setSummaryIntervalMs(kSummaryMs);
+	// The live counter's wiring (main.cpp): the name first, then the log.
 	check(registry.start(name), "the event-log test takes its own isolated name");
-	registry.attachLog(&log);
+	registry.startLog(path);
+	check(registry.m_log != nullptr, "the event-log test's registry opened its log");
+	EventLog& log = *registry.m_log;
 	registry.m_broker.addIdleSample(1.0);
 	QByteArray agentLines, holderLines, waiterLines, leaverLines, tryLines;
 	auto agent = connectClient(name);
@@ -1124,8 +1200,13 @@ void selfTestEventLog(const QString& base) {
 		lines.clear();
 		readLine(lifter.get(), lines, "the logged budget lift is answered");
 	}
-	registry.logSummaryIfDue();
-	registry.logSummaryIfDue();  // the second is not due: one summary per kEventLogSummaryMs
+	auto summaries = [&] {
+		log.flush(kWaitMs);
+		return static_cast<int>(readText(path).count(QStringLiteral(" summary ")));
+	};
+	// Leases and a queue exist: the timer writes summaries (two, so the
+	// cadence repeats rather than firing once).
+	check(waitFor([&] { return summaries() >= 2; }), "a summary is written on the timer while leases exist");
 	holder->abort();
 	readLine(waiter.get(), waiterLines, "the logged waiter is served once the holder goes");
 	auto leaver = connectClient(name);
@@ -1136,6 +1217,11 @@ void selfTestEventLog(const QString& base) {
 	waiter->abort();
 	agent->abort();
 	check(waitFor([&] { return registry.idle(); }), "the logged registry empties");
+	{
+		const int before = summaries();
+		waitFor([] { return false; }, 3 * kSummaryMs);
+		check(summaries() == before, "no summary while nothing is leased or queued");
+	}
 	{
 		bool quitAsked = false;
 		QObject::connect(&registry, &Registry::quitRequested, &registry, [&] { quitAsked = true; });
@@ -1149,6 +1235,8 @@ void selfTestEventLog(const QString& base) {
 	registry.m_keepAliveUntilMs = 0;
 	check(registry.retireIfIdle(), "the logged registry retires");
 	check(log.flush(kWaitMs) && log.dropped() == 0, "the event log drains without a drop");
+	registry.stopLog(0);  // as main.cpp after the event loop; `log` is gone from here on
+	check(registry.m_log == nullptr, "the stopped log is closed");
 	const QString text = readText(path);
 	const QStringList events = text.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
 	auto has = [&](const QString& pattern) {
@@ -1178,8 +1266,8 @@ void selfTestEventLog(const QString& base) {
 	check(has(QStringLiteral(R"(budget cores=3 )")) && has(QStringLiteral(R"(budget cores=none )")),
 	      "logged: a budget set and lifted");
 	check(has(QStringLiteral(R"(summary leased=3/4 free=1 idle=4\.0 foreign=0\.0 leases=1 queue=1 agents=1 burned=0\.0 unmeasured=3)"))
-	          && countOf(QStringLiteral("summary")) == 1,
-	      "logged: one summary while leases exist, naming leased, free, idle, foreign and the queue");
+	          && countOf(QStringLiteral("summary")) >= 2,
+	      "logged: summaries while leases exist, naming leased, free, idle, foreign and the queue");
 	check(has(QStringLiteral(R"(release id=\d+ cores=3 age=\d+\.\d cpu_s=\? slot=wt9 run="log run" label="build X")")),
 	      "logged: a release, with what it held and for how long");
 	check(has(QStringLiteral(R"(grant id=\d+ cores=2 unmeasured waited=\d+\.\d )")), "logged: the waiter's late grant");
@@ -1187,6 +1275,8 @@ void selfTestEventLog(const QString& base) {
 	check(has(QStringLiteral(R"(agent-left label=review type=codex age=\d+ agents=0)")), "logged: an agent leaving");
 	check(has(QStringLiteral(R"(counter-quit asked )")), "logged: a quit asked");
 	check(has(QStringLiteral(R"(counter-retire idle)")), "logged: the counter retiring");
+	check(events.value(events.size() - 1).section(QLatin1Char(' '), 2) == QLatin1String("counter-exit code=0 log_dropped=0"),
+	      "logged last: the counter's exit, with its code");
 	// The gate's own sample of the format, for a reader of its output.
 	for (const QString& line : events)
 		printf("      | %s\n", line.toUtf8().constData());

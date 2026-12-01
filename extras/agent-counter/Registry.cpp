@@ -210,14 +210,27 @@ Registry::Registry(QObject* parent) : QObject(parent) {
 	m_coresHold.setSingleShot(true);
 	m_coresHold.setInterval(kCoresHoldMs);
 	connect(&m_coresHold, &QTimer::timeout, this, &Registry::changed);
+	m_summaryTick.setInterval(kEventLogSummaryMs);
+	connect(&m_summaryTick, &QTimer::timeout, this, &Registry::onSummaryTick);
 }
 
-void Registry::attachLog(EventLog* log) {
-	m_log = log;
+void Registry::startLog(const QString& path) {
+	if (path.isEmpty() || m_log != nullptr)
+		return;
+	m_log = std::make_unique<EventLog>(path);
 	logEvent(QStringLiteral("counter-start pid=%1 machine=%2 ")
 	             .arg(QCoreApplication::applicationPid())
 	             .arg(m_broker.machine())
 	         + logField("pipe", m_name));
+	m_summaryTick.start();
+}
+
+void Registry::stopLog(int exitCode) {
+	if (m_log == nullptr)
+		return;
+	m_summaryTick.stop();
+	logEvent(QStringLiteral("counter-exit code=%1 log_dropped=%2").arg(exitCode).arg(m_log->dropped()));
+	m_log.reset();
 }
 
 void Registry::logEvent(const QString& line) const {
@@ -225,11 +238,9 @@ void Registry::logEvent(const QString& line) const {
 		m_log->write(line);
 }
 
-void Registry::logSummaryIfDue() {
-	if (m_log == nullptr || (m_broker.leases().isEmpty() && m_broker.queue().isEmpty())
-	    || m_clock.elapsed() - m_lastSummaryMs < kEventLogSummaryMs)
+void Registry::onSummaryTick() {
+	if (m_log == nullptr || (m_broker.leases().isEmpty() && m_broker.queue().isEmpty()))
 		return;
-	m_lastSummaryMs = m_clock.elapsed();
 	QString line = QStringLiteral("summary leased=%1/%2 free=%3 idle=%4 foreign=%5 leases=%6 queue=%7 agents=%8")
 	                   .arg(m_broker.leased())
 	                   .arg(m_broker.total())
@@ -1365,7 +1376,6 @@ void Registry::onTick() {
 
 void Registry::onMeterTick() {
 	pruneRuns();
-	logSummaryIfDue();
 	const double idle = m_meter.sample();
 	if (idle >= 0.0) {
 		meterStep(idle, m_meter.intervalSeconds());

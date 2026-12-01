@@ -16,7 +16,7 @@
 #include <QTimer>
 #include <QVector>
 
-#include <limits>
+#include <memory>
 #include <optional>
 
 #include "CoreBroker.h"
@@ -155,10 +155,18 @@ public:
 	// forever and block `retireIfIdle`.
 	void setHelloTimeoutMs(int ms) { m_helloTimeoutMs = ms; }
 
-	// Log every event from here on into `log` (not owned; null = none, the
-	// selftest's default) and write the `counter-start` line. The live
-	// counter attaches one once it holds the name (main.cpp).
-	void attachLog(EventLog* log);
+	// Open the event log at `path` (empty = keep none) and log every event
+	// from here on, starting with `counter-start`, plus a `summary` every
+	// kEventLogSummaryMs while anything is leased or queued. Called once the
+	// name is held (main.cpp): a loser of the name would otherwise log a start
+	// for a counter that never ran. Without it (the other selftests) nothing
+	// is logged.
+	void startLog(const QString& path);
+	// Write `counter-exit`, then close the log: it waits up to
+	// kEventLogExitFlushMs for the queue (EventLog.h). Idempotent.
+	void stopLog(int exitCode);
+	// The selftest's short summary cadence, set before startLog.
+	void setSummaryIntervalMs(int ms) { m_summaryTick.setInterval(ms); }
 
 signals:
 	void changed();
@@ -302,9 +310,8 @@ private:
 	void useFakeMeter(int total);
 	// One line into the event log, if one is attached (EventLog.h).
 	void logEvent(const QString& line) const;
-	// The `summary` line, when anything is leased or queued and the last one
-	// is kEventLogSummaryMs old (called from the meter tick).
-	void logSummaryIfDue();
+	// The `summary` line, when anything is leased or queued (m_summaryTick).
+	void onSummaryTick();
 
 	QLocalServer m_server;
 	QString m_name;
@@ -331,9 +338,9 @@ private:
 	double m_departedSeconds = 0.0;
 	QElapsedTimer m_clock;
 	qint64 m_keepAliveUntilMs = 0;
-	EventLog* m_log = nullptr;
-	// m_clock at the last `summary`; far in the past so the first tick with
-	// a lease writes one at once.
-	qint64 m_lastSummaryMs = std::numeric_limits<qint64>::min() / 2;
+	std::unique_ptr<EventLog> m_log;
+	// Its own timer, not the meter's: the selftest's fake meter stops that
+	// one, and the summary must run on the same clock there as live.
+	QTimer m_summaryTick;
 	void* m_claim = nullptr;  // HANDLE, kept opaque so windows.h stays out of here
 };

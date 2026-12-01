@@ -10,6 +10,7 @@ import os
 import signal
 import sys
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -1008,3 +1009,73 @@ def test_the_command_line_hands_log_its_tail_and_prints_the_path(monkeypatch, tm
     assert capsys.readouterr().out.strip() == str(tmp_path / "agent-counter" / "agent-counter.log")
     with pytest.raises(SystemExit):
         cores.main(["log", "--tail", "-1"])
+
+
+@pytest.mark.parametrize("first_rotation", [True, False])
+def test_a_rotation_between_the_tails_two_opens_loses_no_file(tmp_path, first_rotation):
+    """The counter rotates while `log` opens its two files: the lines of the
+    file that was current must still be printed, once, in order — also on
+    the first rotation, when there was no backup to open before it."""
+    path = tmp_path / "agent-counter.log"
+    backup = path.with_name("agent-counter.log.1")
+    if not first_rotation:
+        backup.write_bytes(b"older\n")
+    path.write_bytes(b"old 0\nold 1\n")
+    calls = []
+
+    def rotating_opener(file):
+        opened = cores.open_log_shared(file)
+        if not calls:  # the counter rotates right after the first open
+            os.replace(path, backup)
+            path.write_bytes(b"new 0\n")
+        calls.append(file)
+        return opened
+
+    out, said = io.StringIO(), []
+    assert cores.log_tail(0, path=path, say=said.append, out=out, opener=rotating_opener) == 0
+    assert out.getvalue().splitlines() == ["old 0", "old 1", "new 0"] and said == []
+
+
+@windows_only
+def test_the_tails_reader_does_not_hold_off_a_rotation(tmp_path):
+    """Python's `open` shares no delete: the counter's rename would fail for
+    as long as `log` reads (`EventLog.cpp` then appends past its cap)."""
+    path = tmp_path / "agent-counter.log"
+    path.write_bytes(b"held\n")
+    reader = cores.open_log_shared(path)
+    try:
+        os.replace(path, path.with_name("agent-counter.log.1"))
+        assert reader.read() == b"held\n"
+    finally:
+        reader.close()
+    assert cores.open_log_shared(path) is None
+
+
+def test_the_tail_prints_what_the_console_cannot_spell_replaced(tmp_path):
+    path = tmp_path / "agent-counter.log"
+    path.write_bytes('ask label="\u0441\u0431\u043e\u0440\u043a\u0430"\n'.encode("utf-8") + b"\xff\n")
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1252", errors="strict")
+    assert cores.log_tail(0, path=path, say=pytest.fail, out=out) == 0
+    assert raw.getvalue().decode("cp1252").splitlines() == ['ask label="??????"', "?"]
+
+
+def test_a_run_without_a_label_is_named_by_its_executable_never_its_arguments(monkeypatch):
+    """The label lands on disk in the counter's event log: `--token SECRET`
+    must not."""
+    seen = []
+
+    @contextmanager
+    def fake_lease(want, minimum, label, wait_s, **options):
+        seen.append(label)
+        yield 1
+
+    def no_start(argv, env):
+        raise OSError("not started")
+
+    monkeypatch.setattr(cores, "lease", fake_lease)
+    command = [str(Path("C:/tools/deploy.exe")), "--token", "SECRET"]
+    assert cores.run(command, want=1, popen=no_start, make_job=lambda say: None, say=lambda line: None) == 127
+    assert cores.run(command, want=1, label="deploy prod", popen=no_start, make_job=lambda say: None,
+                     say=lambda line: None) == 127
+    assert seen == ["deploy.exe", "deploy prod"]

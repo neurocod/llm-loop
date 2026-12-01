@@ -28,6 +28,13 @@
 // morning", at 16 MiB of disk at most.
 constexpr qint64 kEventLogCapBytes = 8 * 1024 * 1024;
 
+// A rotation refused (the file or its backup held open by a reader without
+// delete sharing: an editor, an old `cores log`) is retried no sooner than
+// this; meanwhile lines go on into the file past its cap. A reader lets go
+// within seconds to minutes; 10 s keeps the overrun to a few lines of a busy
+// broker and the retries to six a minute, each one reopen of the file.
+constexpr int kEventLogRotationRetryMs = 10'000;
+
 // Lines waiting for the writer thread. A healthy writer drains a burst within
 // milliseconds; this only bounds the memory a writer stuck on the disk can
 // cost (4096 lines, ~600 KB). The selftest's flood of refused lines on one
@@ -54,8 +61,9 @@ public:
 	using Sink = std::function<int(const QList<QByteArray>& lines)>;
 
 	// Appends to `path`, rotating at `capBytes`; the directory is made on the
-	// first write.
-	explicit EventLog(const QString& path, qint64 capBytes = kEventLogCapBytes);
+	// first write. A refused rotation is retried `rotationRetryMs` later.
+	explicit EventLog(const QString& path, qint64 capBytes = kEventLogCapBytes,
+	                  int rotationRetryMs = kEventLogRotationRetryMs);
 	// Any sink: the selftest's stalled and failing writers.
 	explicit EventLog(Sink sink);
 	// Waits up to kEventLogExitFlushMs for the queue, then lets the writer go.

@@ -589,6 +589,14 @@ def _child_run_env(lease_options: dict, *,
             RUN_STARTED_ENV: f"{started:.3f}" if started is not None else None}
 
 
+def command_label(command: Sequence[str]) -> str:
+    """A run's default label: its executable's name, never its arguments.
+    The label is shown on the badge and written to the counter's event log
+    on disk, and an argument may be a secret (`--token ...`); a caller who
+    wants more says so with `--label`."""
+    return Path(command[0]).name if command else "run"
+
+
 def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
         wait_s: float = DEFAULT_WAIT_S, *, popen=subprocess.Popen,
         make_job: Optional[Callable[[Callable[[str], None]], Optional[Job]]] = None,
@@ -607,7 +615,7 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
     whether this one compiled or not. The price, named: a build root killed
     from outside reads the same as a failed one, and its leftovers are kept.
     """
-    label = label or " ".join(command)
+    label = label or command_label(command)
     say = lease_options.get("say", _say)
     run_env = _child_run_env(lease_options)
     job = (make_job or _create_job)(say)
@@ -900,33 +908,101 @@ def log_path(env=None) -> Optional[Path]:
     return Path(local) / LOG_DIR_NAME / LOG_FILE_NAME if local else None
 
 
+def open_log_shared(path: Path):
+    """Open `path` for binary reading, letting the counter rename or replace
+    it meanwhile; None when it does not exist.
+
+    Python's own `open` on Windows shares read and write but not delete, and
+    a reader holding the log so would make every rotation the counter tries
+    fail (it then appends past its cap and retries later, `EventLog.cpp`) —
+    so the reader asks for FILE_SHARE_DELETE itself."""
+    if os.name != "nt":
+        try:
+            return open(path, "rb")
+        except FileNotFoundError:
+            return None
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel.CreateFileW
+    create.restype = wintypes.HANDLE
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                       wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    generic_read, share_all, open_existing, normal = 0x80000000, 0x7, 3, 0x80
+    handle = create(str(path), generic_read, share_all, None, open_existing, normal, None)
+    if handle is None or handle == wintypes.HANDLE(-1).value:
+        error = ctypes.get_last_error()
+        if error in (2, 3):  # ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+            return None
+        raise ctypes.WinError(error)
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
+    except OSError:
+        kernel.CloseHandle(wintypes.HANDLE(handle))
+        raise
+    return open(fd, "rb")
+
+
+def _same_file(a, b) -> bool:
+    first, second = os.fstat(a.fileno()), os.fstat(b.fileno())
+    return (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino)
+
+
+def _open_log_pair(path: Path, opener):
+    """(backup, current) as open files or None, consistent with each other.
+    The current file is opened FIRST: a rotation after that only renames the
+    file already held to `.1`, so opening `.1` next finds that same file —
+    seen by identity, and the new current file is opened in its place.
+    Opening `.1` first would let a rotation between the two opens skip the
+    old current file's lines entirely."""
+    current = opener(path)
+    backup = opener(path.with_name(path.name + LOG_BACKUP_SUFFIX))
+    if current is not None and backup is not None and _same_file(current, backup):
+        backup.close()
+        backup, current = current, opener(path)
+    return backup, current
+
+
 def log_tail(tail: int = DEFAULT_LOG_TAIL, *, path: Optional[Path] = None,
-             say: Callable[[str], None] = _say, out=None) -> int:
+             say: Callable[[str], None] = _say, out=None, opener=open_log_shared) -> int:
     """Print the last `tail` lines of the event log (0 = all of it), reading
     into the `.1` backup when the file itself holds fewer — a rotation must
     not cut "what happened" in half. Needs no counter: the log outlives it.
-    1 with one line when there is no log yet."""
+    1 with one line when there is no log yet. A label is a client's text in
+    any script: what `out`'s encoding cannot spell is printed replaced, never
+    raised."""
     out = sys.stdout if out is None else out
     path = log_path() if path is None else path
     if path is None:
         say("no event log: LOCALAPPDATA is not set")
         return 1
-    files = [path.with_name(path.name + LOG_BACKUP_SUFFIX), path]
-    if not any(file.is_file() for file in files):
+    try:
+        backup, current = _open_log_pair(path, opener)
+    except OSError as exc:
+        say(f"cannot read {path}: {exc}")
+        return 1
+    if backup is None and current is None:
         say(f"no event log yet at {path} (the counter writes it while it runs)")
         return 1
-    kept: deque[str] = deque(maxlen=tail if tail > 0 else None)
-    for file in files:
-        try:
-            with open(file, encoding="utf-8", errors="replace") as text:
-                kept.extend(line.rstrip("\n") for line in text)
-        except FileNotFoundError:
-            continue  # rotated between the check and the read: its lines are in `.1` now
-        except OSError as exc:
-            say(f"cannot read {file}: {exc}")
-            return 1
+    kept: deque[bytes] = deque(maxlen=tail if tail > 0 else None)
+    try:
+        for file in (backup, current):
+            if file is not None:
+                kept.extend(line.rstrip(b"\r\n") for line in file)
+    except OSError as exc:
+        say(f"cannot read {path}: {exc}")
+        return 1
+    finally:
+        for file in (backup, current):
+            if file is not None:
+                file.close()
+    reconfigure = getattr(out, "reconfigure", None)
+    if reconfigure is not None:
+        reconfigure(errors="replace")
     for line in kept:
-        print(line, file=out)
+        print(line.decode("utf-8", errors="replace"), file=out)
     out.flush()
     return 0
 
@@ -950,7 +1026,7 @@ def _parser() -> argparse.ArgumentParser:
     go.add_argument("--want", type=int, required=True, help="cores the command can use")
     go.add_argument("--min", type=int, default=1, dest="minimum",
                     help="fewer than this is not worth running with: wait for it (default 1)")
-    go.add_argument("--label", default="", help="the name the badge's status shows (default: the command)")
+    go.add_argument("--label", default="", help="the name the badge's status shows (default: the command's executable name, never its arguments)")
     go.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, dest="wait_s",
                     help=f"seconds to wait for --min before running with it anyway (default {DEFAULT_WAIT_S:.0f})")
     go.add_argument("--keep-descendants", action="store_true",
