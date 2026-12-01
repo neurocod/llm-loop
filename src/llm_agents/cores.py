@@ -1,8 +1,9 @@
 """Lease CPU cores from the counter for one heavy child process.
 
-    python -m llm_agents.cores run --want 8 --min 2 -- npm test
-    python -m llm_agents.cores status
-    python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L] [--reserve] [--try]
+    python -m llm_agents.cores run --want 8 --min 2 [--run R] -- npm test
+    python -m llm_agents.cores status [--table]
+    python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L] [--run R] [--reserve] [--try]
+    python -m llm_agents.cores progress --run R --done D --total T [--slot S]
     python -m llm_agents.cores budget [N|off]
 
 A test suite, a compiler and a probe batch started side by side each take
@@ -44,12 +45,21 @@ a run without a broker (`HostPolicy.no_broker`), since an unleased run takes
 every core beside the leased ones and nobody sees it. Then the lease raises
 `NoBroker` with the host's exit code, and `run`/`hold` start nothing and exit
 with it. The empty policy never refuses.
+
+Leases are LABELLED for the people reading the badge, not for the broker's
+rules (allocation ignores them): which checkout asked (`SLOT_ENV`), which run
+the lease belongs to (`RUN_ENV`, begun at `RUN_STARTED_ENV`). A runner wraps
+itself in `labelled_run`, so every lease its children take — a build inside a
+test inside a mutation batch — reports as that one outer run, and reports how
+far it has got with `progress`. A counter that predates labels still leases;
+one line says so.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import shutil
 import signal
@@ -84,6 +94,26 @@ ANSWER_SLACK_S = 15.0
 POLL_S = 0.05
 
 WIN_ERROR_BROKEN_PIPE = 109
+
+# The labels (module docstring) a process tree's leases and progress reports
+# carry by default. A label the counter would refuse — empty, too long, a
+# start time that is not a number — is clipped or left out here instead: a
+# cosmetic field must never cost the lease (`bad-lease`).
+SLOT_ENV = "LLM_SLOT"
+RUN_ENV = "LLM_RUN"
+RUN_STARTED_ENV = "LLM_RUN_STARTED"
+MAX_SLOT_CHARS = 32
+MAX_RUN_CHARS = 120
+
+# A progress report is sent once per step of a run that must not wait on it:
+# one connect (`agent_counter._connect`, at most its busy wait) and this long
+# for the answer, which the counter gives within its own event loop turn.
+PROGRESS_ANSWER_S = 1.0
+
+PREDATES_LABELS = ("the running counter predates run labels: rebuild AgentCounter and "
+                   "`AgentCounter --quit` the old one (the lease goes on unlabelled)")
+PREDATES_PROGRESS = ("the running counter predates progress: rebuild AgentCounter and "
+                     "`AgentCounter --quit` the old one")
 
 # The exit code of a run interrupted (Ctrl+C) before its child started: the
 # shell convention for SIGINT, 128 + 2.
@@ -217,8 +247,72 @@ def _machine_cores() -> int:
     return os.cpu_count() or 1
 
 
+def _clip(raw, limit: int) -> str:
+    return str(raw).strip()[:limit].strip() if raw is not None else ""
+
+
+def _epoch(raw) -> Optional[float]:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
+               run_started: Optional[float] = None, env=None) -> dict:
+    """The label fields a request carries: `slot`/`run` as given, else from
+    the environment (`SLOT_ENV`, `RUN_ENV`); an explicit "" means none.
+    `run_started` as given, else `RUN_STARTED_ENV` — but only for the run the
+    environment names, since that time is ITS start. Without a run, no start."""
+    env = os.environ if env is None else env
+    fields: dict = {}
+    slot = _clip(env.get(SLOT_ENV) if slot is None else slot, MAX_SLOT_CHARS)
+    if slot:
+        fields["slot"] = slot
+    env_run = _clip(env.get(RUN_ENV), MAX_RUN_CHARS)
+    run = env_run if run is None else _clip(run, MAX_RUN_CHARS)
+    if run:
+        fields["run"] = run
+        started = _epoch(run_started) if run_started is not None else (
+            _epoch(env.get(RUN_STARTED_ENV)) if run == env_run else None)
+        if started is not None:
+            fields["run_started"] = started
+    return fields
+
+
+@contextmanager
+def labelled_run(run: str, *, env=None,
+                 clock: Callable[[], float] = time.time) -> Iterator[Optional[str]]:
+    """Name the block's run for every lease and progress report under it,
+    children included (`RUN_ENV`, `RUN_STARTED_ENV` = now), restored after.
+    The OUTER run wins: inside a block whose environment already names one,
+    nothing changes and that run is yielded — a build inside a test inside a
+    mutation batch belongs to the batch. Yields the run in effect (None for an
+    empty `run` with no outer one)."""
+    env = os.environ if env is None else env
+    outer = _clip(env.get(RUN_ENV), MAX_RUN_CHARS)
+    run = _clip(run, MAX_RUN_CHARS)
+    if outer or not run:
+        yield outer or None
+        return
+    before = {name: env.get(name) for name in (RUN_ENV, RUN_STARTED_ENV)}
+    env[RUN_ENV] = run
+    env[RUN_STARTED_ENV] = f"{clock():.3f}"
+    try:
+        yield run
+    finally:
+        for name, value in before.items():
+            if value is None:
+                env.pop(name, None)
+            else:
+                env[name] = value
+
+
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
               job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
+              slot: Optional[str] = None, run: Optional[str] = None,
+              run_started: Optional[float] = None,
               say: Callable[[str], None] = _say,
               clock: Callable[[], float] = time.monotonic,
               sleep: Callable[[float], None] = time.sleep) -> tuple[Optional[int], str]:
@@ -235,9 +329,17 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
     queued or forced (`CoreBroker::tryGrant`), `wait_s` sent as 0. A counter
     built before either IGNORES the field and would serve an ordinary lease
     — queued, or forced at once — so each is checked for the counter's echo
-    in its first answer, and a missing echo is a (0, line) naming the fix."""
+    in its first answer, and a missing echo is a (0, line) naming the fix.
+
+    `slot`/`run`/`run_started`: the lease's labels (`run_labels`, which
+    fills them from the environment). Echoed the same way, but a missing
+    echo only SAYS `PREDATES_LABELS` and the lease goes on: a label is
+    cosmetic, the cores are not."""
     request = {"op": "lease", "want": want, "min": minimum, "label": label,
                "wait_s": 0.0 if try_only else wait_s}
+    labels = run_labels(slot, run, run_started)
+    request.update(labels)
+    echo_checked = False
     if job is not None:
         request["job"] = job
     if reserve:
@@ -265,6 +367,10 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
                 return 0, (f"the running counter predates {'/'.join(missing)} leases, so {label} "
                            f"takes no cores: rebuild AgentCounter and `AgentCounter --quit` the "
                            f"old one")
+            if not echo_checked:
+                echo_checked = True
+                if any(key in labels and key not in message for key in ("slot", "run")):
+                    say(PREDATES_LABELS)
         if op == "grant" and try_only and message.get("cores") == 0:
             return 0, (f"no cores now for {label} ({message.get('why')}: free "
                        f"{message.get('free')} of {message.get('total')}, "
@@ -303,11 +409,15 @@ def _inherited() -> Optional[int]:
 @contextmanager
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
           job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
+          slot: Optional[str] = None, run: Optional[str] = None,
+          run_started: Optional[float] = None,
           say: Callable[[str], None] = _say,
           connect: Optional[Callable[[Callable[[str], None]], Optional[object]]] = None,
           transport_of: Callable[[object], object] = PipeTransport) -> Iterator[Optional[int]]:
     """Hold a lease for the block: yields K, or None for "no broker, use the
-    machine's defaults". Says exactly one line, plus a "waiting" one if queued.
+    machine's defaults". Says exactly one line, plus a "waiting" one if queued
+    and `PREDATES_LABELS` from a counter that drops labels (`negotiate`, which
+    also takes `slot`/`run`/`run_started`).
 
     Inside a lease already (`LEASE_ENV` set by an outer `run`), no new one is
     asked: the outer lease already counts these cores, and a second would
@@ -373,7 +483,8 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         else:
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
-                                    reserve=reserve, try_only=try_only, say=say)
+                                    reserve=reserve, try_only=try_only, slot=slot, run=run,
+                                    run_started=run_started, say=say)
             if cores == 0:
                 say(line)
                 cores = None
@@ -552,39 +663,50 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
     return 0
 
 
-def status() -> int:
-    """Print the counter's core figures as JSON; never starts a counter."""
-    if os.name != "nt":
-        _say("no counter off Windows")
-        return 1
-    handle = agent_counter._connect()
+def status(table: bool = False, *, connect: Optional[Callable[[], Optional[object]]] = None,
+           transport_of: Callable[[object], object] = PipeTransport,
+           say: Callable[[str], None] = _say, out=None) -> int:
+    """Print the counter's core figures as JSON — or, with `table`, the
+    human table the badge's popup shows, verbatim; never starts a counter."""
+    out = sys.stdout if out is None else out
+    if connect is None:
+        if os.name != "nt":
+            say("no counter off Windows")
+            return 1
+        connect = agent_counter._connect
+    handle = connect()
     if handle is None:
-        _say("no counter is running")
+        say("no counter is running")
         return 1
-    transport = PipeTransport(handle)
+    transport = transport_of(handle)
     try:
-        transport.send({"op": "status"})
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            message = transport.poll()
-            if message is not None:
-                print(json.dumps(message.get("cores", {}), indent=1))
-                return 0 if "cores" in message else 1
-            time.sleep(POLL_S)
-        _say("the counter did not answer")
-        return 1
+        message = _ask(transport, {"op": "status"})
     except (Closed, OSError, ValueError) as exc:
-        _say(f"status failed: {exc}")
+        say(f"status failed: {exc}")
         return 1
     finally:
         transport.close()
+    if message is None:
+        say("the counter did not answer")
+        return 1
+    figures = message.get("cores")
+    if not table:
+        print(json.dumps(figures if figures is not None else {}, indent=1), file=out, flush=True)
+        return 0 if figures is not None else 1
+    text = figures.get("table") if isinstance(figures, dict) else None
+    if not isinstance(text, str):
+        say("the running counter predates the table: rebuild AgentCounter")
+        return 1
+    print(text, file=out, end="" if text.endswith("\n") else "\n", flush=True)
+    return 0
 
 
-def _ask(transport, message: dict, *, clock: Callable[[], float] = time.monotonic,
+def _ask(transport, message: dict, *, timeout: float = 5.0,
+         clock: Callable[[], float] = time.monotonic,
          sleep: Callable[[float], None] = time.sleep) -> Optional[dict]:
-    """Send one line and return the first answer, or None within 5 s."""
+    """Send one line and return the first answer, or None within `timeout` s."""
     transport.send(message)
-    deadline = clock() + 5.0
+    deadline = clock() + timeout
     while clock() < deadline:
         answer = transport.poll()
         if answer is not None:
@@ -652,6 +774,71 @@ def budget(cores: Optional[int], *, change: bool = True,
     return 0
 
 
+_progress_said: set[str] = set()
+
+
+def progress(run: Optional[str], done: int, total: int, *, slot: Optional[str] = None,
+             run_started: Optional[float] = None,
+             connect: Optional[Callable[[], Optional[object]]] = None,
+             transport_of: Callable[[object], object] = PipeTransport,
+             say: Callable[[str], None] = _say,
+             clock: Callable[[], float] = time.monotonic,
+             sleep: Callable[[float], None] = time.sleep) -> int:
+    """Tell the counter how far `run` has got: `done` of `total` steps (a
+    mutant, a suite, a probe). 0 when the counter took it, else 1.
+
+    A report must never fail or slow the run that sends it, so this never
+    raises, never STARTS a counter (no counter: nothing to tell, and silence),
+    connects once (`agent_counter._connect`) and waits `PROGRESS_ANSWER_S`
+    for the answer. A counter that predates the op, or refuses a field, is
+    said once per process, not once per step. `run`/`slot`/`run_started`:
+    `run_labels`, so None takes the environment's."""
+    def once(line: str) -> None:
+        if line not in _progress_said:
+            _progress_said.add(line)
+            say(line)
+
+    try:
+        labels = run_labels(slot, run, run_started)
+        if "run" not in labels:
+            once(f"progress: no run named (--run, or {RUN_ENV}): nothing reported")
+            return 1
+        if (not all(isinstance(n, int) and not isinstance(n, bool) for n in (done, total))
+                or total < 1 or not 0 <= done <= total):
+            say(f"progress: need 0 <= done <= total, total >= 1 (got {done!r} of {total!r})")
+            return 1
+        if connect is None:
+            if os.name != "nt" or os.environ.get(agent_counter.DISABLE_ENV, "").strip() == "0":
+                return 1
+            connect = agent_counter._connect
+        handle = connect()
+        if handle is None:
+            return 1
+        transport = transport_of(handle)
+        try:
+            answer = _ask(transport, {"op": "progress", **labels, "done": done, "total": total},
+                          timeout=PROGRESS_ANSWER_S, clock=clock, sleep=sleep)
+        finally:
+            transport.close()
+        if answer is None:
+            once(f"the counter did not answer a progress report within {PROGRESS_ANSWER_S:.0f} s")
+            return 1
+        if answer.get("op") == "error":
+            if answer.get("error") == "unknown-op":
+                once(PREDATES_PROGRESS)
+            else:
+                once(f"the counter refused the progress report ({answer.get('error')}: "
+                     f"{answer.get('detail', '')})")
+            return 1
+        if answer.get("op") != "progress":
+            once(f"unexpected answer to a progress report: {answer!r}")
+            return 1
+        return 0
+    except Exception as exc:  # noqa: BLE001 - the docstring: never fails the run
+        once(f"progress not reported ({type(exc).__name__}: {exc})")
+        return 1
+
+
 def _budget_arg(raw: str) -> Optional[int]:
     if raw == "off":
         return None
@@ -677,8 +864,15 @@ def _parser() -> argparse.ArgumentParser:
     go.add_argument("--keep-descendants", action="store_true",
                     help="a build: what the command leaves running once it has exited "
                          "(MSBuild nodes, mspdbsrv) is kept, not killed with the job")
+    go.add_argument("--run", default=None, help=f"the run this lease belongs to (default: {RUN_ENV})")
     go.add_argument("command", nargs=argparse.REMAINDER, help="-- then the command")
-    sub.add_parser("status", help="print the broker's leases, queue and load as JSON")
+    look = sub.add_parser("status", help="print the broker's leases, queue and load as JSON")
+    look.add_argument("--table", action="store_true", help="print the badge popup's table instead")
+    step = sub.add_parser("progress", help="tell the counter how far a run has got (never fails the run)")
+    step.add_argument("--run", default=None, help=f"the run (default: {RUN_ENV})")
+    step.add_argument("--done", type=int, required=True, help="steps done")
+    step.add_argument("--total", type=int, required=True, help="steps in all")
+    step.add_argument("--slot", default=None, help=f"the checkout (default: {SLOT_ENV})")
     keep = sub.add_parser("hold", help="hold a core lease for a non-Python parent until stdin closes")
     keep.add_argument("--want", type=int, required=True, help="cores the parent can use")
     keep.add_argument("--min", type=int, default=1, dest="minimum",
@@ -686,6 +880,7 @@ def _parser() -> argparse.ArgumentParser:
     keep.add_argument("--label", default="hold", help="the name the badge's status shows")
     keep.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, dest="wait_s",
                       help=f"seconds to wait for --min before holding it anyway (default {DEFAULT_WAIT_S:.0f})")
+    keep.add_argument("--run", default=None, help=f"the run this lease belongs to (default: {RUN_ENV})")
     keep.add_argument("--reserve", action="store_true",
                       help="a reservation: the cores are kept from other leases, but what runs in "
                            "them counts as foreign load, not as this lease's")
@@ -710,7 +905,9 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
     args = parser.parse_args(argv)
     with host_policy.installed(policy or host_policy.EMPTY, root):
         if args.action == "status":
-            return status()
+            return status(table=args.table)
+        if args.action == "progress":
+            return progress(args.run, args.done, args.total, slot=args.slot)
         if args.action == "budget":
             if args.cores is None:
                 return budget(None, change=False)
@@ -722,7 +919,7 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
             if args.want < 1 or not 1 <= args.minimum <= args.want or args.wait_s < 0:
                 parser.error("hold: need --want >= 1, 1 <= --min <= --want, --wait >= 0")
             return hold(args.want, args.minimum, args.label, args.wait_s,
-                        reserve=args.reserve, try_only=args.try_only)
+                        reserve=args.reserve, try_only=args.try_only, run=args.run)
         command = list(args.command)
         if command and command[0] == "--":
             command = command[1:]
@@ -731,7 +928,7 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
         if args.want < 1 or not 1 <= args.minimum <= args.want or args.wait_s < 0:
             parser.error("run: need --want >= 1, 1 <= --min <= --want, --wait >= 0")
         return run(command, args.want, args.minimum, args.label, args.wait_s,
-                   keep_descendants=args.keep_descendants)
+                   keep_descendants=args.keep_descendants, run=args.run)
 
 
 if __name__ == "__main__":

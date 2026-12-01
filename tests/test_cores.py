@@ -52,6 +52,8 @@ class FakeCounter:
 def wire(monkeypatch):
     """`lease`/`run` options routing to one FakeCounter; lines said are kept."""
     monkeypatch.delenv(cores.LEASE_ENV, raising=False)
+    for name in (cores.SLOT_ENV, cores.RUN_ENV, cores.RUN_STARTED_ENV):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(agent_counter.DISABLE_ENV, "1")
     state = {"lines": []}
 
@@ -572,9 +574,11 @@ def test_the_command_line_hands_hold_its_ask(monkeypatch):
     assert cores.main(["hold", "--want", "3"]) == 0
     assert cores.main(["hold", "--want", "3", "--min", "2", "--wait", "50", "--label", "probe x"]) == 0
     assert cores.main(["hold", "--want", "4", "--reserve", "--try"]) == 0
-    plain = {"reserve": False, "try_only": False}
+    assert cores.main(["hold", "--want", "2", "--run", "probe y"]) == 0
+    plain = {"reserve": False, "try_only": False, "run": None}
     assert seen == [((3, 1, "hold", cores.DEFAULT_WAIT_S), plain), ((3, 2, "probe x", 50.0), plain),
-                    ((4, 1, "hold", cores.DEFAULT_WAIT_S), {"reserve": True, "try_only": True})]
+                    ((4, 1, "hold", cores.DEFAULT_WAIT_S), {"reserve": True, "try_only": True, "run": None}),
+                    ((2, 1, "hold", cores.DEFAULT_WAIT_S), dict(plain, run="probe y"))]
 
 
 @windows_only
@@ -691,3 +695,201 @@ def test_the_command_line_refuses_an_impossible_lease(argv, capsys):
     with pytest.raises(SystemExit) as exit_:
         cores.main(argv)
     assert exit_.value.code == 2
+
+
+# --- run labels: which slot, which run (cosmetic: allocation ignores them) ---
+
+_STARTED = 1764590000.5
+
+
+def _labelled_env(monkeypatch, slot="wt4", run="mutations car", started=str(_STARTED)):
+    monkeypatch.setenv(cores.SLOT_ENV, slot)
+    monkeypatch.setenv(cores.RUN_ENV, run)
+    monkeypatch.setenv(cores.RUN_STARTED_ENV, started)
+
+
+@windows_only
+def test_a_lease_carries_the_environments_labels_and_an_echo_keeps_it_quiet(wire, monkeypatch):
+    _labelled_env(monkeypatch)
+    counter = FakeCounter(_grant(2, slot="wt4", run="mutations car"))
+    with cores.lease(2, 1, "build", 60, **wire["options"](counter)) as granted:
+        assert granted == 2
+    assert counter.sent == [{"op": "lease", "want": 2, "min": 1, "label": "build", "wait_s": 60,
+                             "slot": "wt4", "run": "mutations car", "run_started": _STARTED}]
+    assert wire["lines"] == ["2 of 16 for build (asked 2, min 1; free 2, foreign 0.0)"]
+
+
+@windows_only
+@pytest.mark.parametrize("answers", [(_grant(3),),
+                                     ({"op": "queued", "ahead": 0, "free": 1, "total": 16}, _grant(3))],
+                         ids=["granted", "queued"])
+def test_a_counter_that_drops_the_labels_is_named_once_and_the_lease_kept(wire, answers):
+    counter = FakeCounter(*answers)
+    with cores.lease(3, 1, "b", 60, slot="wt1", run="selftest", **wire["options"](counter)) as granted:
+        assert granted == 3 and not counter.closed, "a missing label echo must not cost the lease"
+    assert wire["lines"].count(cores.PREDATES_LABELS) == 1
+    assert wire["lines"][-1].startswith("3 of 16 for b")
+    assert {key: counter.sent[0].get(key) for key in ("slot", "run")} == {"slot": "wt1", "run": "selftest"}
+
+
+@windows_only
+def test_hold_and_run_hand_their_run_to_the_lease(wire):
+    counter = FakeCounter(_grant(1, run="probe x"))
+    stdin, stdout = _Stdin(counter), io.StringIO()
+    assert cores.hold(1, 1, "p", 0, run="probe x", stdin=stdin, stdout=stdout,
+                      **wire["options"](counter)) == 0
+    assert counter.sent[0]["run"] == "probe x" and cores.PREDATES_LABELS not in wire["lines"]
+    ran = FakeCounter(_grant(1, run="suite"))
+    assert cores.run(["x"], want=1, run="suite", popen=lambda argv, env: _Child([0]),
+                     make_job=lambda say: None, **wire["options"](ran)) == 0
+    assert ran.sent[0]["run"] == "suite"
+
+
+def test_labels_are_clipped_or_left_out_never_sent_bad():
+    env = {cores.SLOT_ENV: "  ", cores.RUN_ENV: "r" * 200, cores.RUN_STARTED_ENV: "soon"}
+    assert cores.run_labels(env=env) == {"run": "r" * cores.MAX_RUN_CHARS}
+    env = {cores.SLOT_ENV: "wt2", cores.RUN_ENV: "outer", cores.RUN_STARTED_ENV: "12.5"}
+    assert cores.run_labels(env=env) == {"slot": "wt2", "run": "outer", "run_started": 12.5}
+    # Another run's start is not this run's; an explicit "" names none.
+    assert cores.run_labels(run="other", env=env) == {"slot": "wt2", "run": "other"}
+    assert cores.run_labels(slot="", run="", env=env) == {}
+    assert cores.run_labels(run="x", run_started=float("nan"), env={}) == {"run": "x"}
+
+
+def test_the_outer_labelled_run_wins_and_each_block_restores():
+    env = {cores.RUN_STARTED_ENV: "5"}  # a stale start without a run is restored, not trusted
+    with cores.labelled_run("mutations car", env=env, clock=lambda: 100.0) as outer:
+        assert outer == "mutations car"
+        assert env == {cores.RUN_ENV: "mutations car", cores.RUN_STARTED_ENV: "100.000"}
+        with cores.labelled_run("clientcore_tests", env=env, clock=lambda: 200.0) as inner:
+            assert inner == "mutations car", "the outer run wins"
+            assert env == {cores.RUN_ENV: "mutations car", cores.RUN_STARTED_ENV: "100.000"}
+        assert env[cores.RUN_ENV] == "mutations car"
+    assert env == {cores.RUN_STARTED_ENV: "5"}
+    with pytest.raises(RuntimeError):
+        with cores.labelled_run("boom", env=env):
+            raise RuntimeError
+    assert env == {cores.RUN_STARTED_ENV: "5"}
+    with cores.labelled_run("  ", env=env) as nothing:
+        assert nothing is None and cores.RUN_ENV not in env
+
+
+def test_labelled_run_defaults_to_this_process_environment(monkeypatch):
+    monkeypatch.delenv(cores.RUN_ENV, raising=False)
+    with cores.labelled_run("selftest physics"):
+        assert os.environ[cores.RUN_ENV] == "selftest physics"
+        assert cores.run_labels(slot="")["run_started"] > 0
+    assert cores.RUN_ENV not in os.environ
+
+
+# --- progress: one short report, never a failure of the run that sends it ---
+
+def _progress(monkeypatch, counter, *args, handle=object(), **kwargs):
+    monkeypatch.setattr(cores, "_progress_said", set())
+    for name in (cores.SLOT_ENV, cores.RUN_ENV, cores.RUN_STARTED_ENV):
+        monkeypatch.delenv(name, raising=False)
+    lines, ticks = [], iter(range(1_000_000))
+    code = cores.progress(*args, connect=lambda: handle, transport_of=lambda _: counter,
+                          say=lines.append, clock=lambda: next(ticks) * 0.01, sleep=lambda s: None,
+                          **kwargs)
+    return code, lines
+
+
+def test_a_progress_report_is_sent_and_answered(monkeypatch):
+    counter = FakeCounter(None, {"op": "progress", "run": "mutations car", "slot": "wt4",
+                                 "done": 37, "total": 148})
+    code, lines = _progress(monkeypatch, counter, "mutations car", 37, 148, slot="wt4",
+                            run_started=_STARTED)
+    assert (code, lines) == (0, [])
+    assert counter.sent == [{"op": "progress", "run": "mutations car", "slot": "wt4", "done": 37,
+                             "total": 148, "run_started": _STARTED}]
+    assert counter.closed
+
+
+def test_a_counter_that_predates_progress_is_said_once_per_process(monkeypatch):
+    monkeypatch.setattr(cores, "_progress_said", set())
+    lines = []
+    for _ in range(3):
+        old = FakeCounter({"op": "error", "error": "unknown-op", "got": "progress"})
+        assert cores.progress("r", 1, 2, connect=lambda: object(), transport_of=lambda _: old,
+                              say=lines.append) == 1
+    assert lines == [cores.PREDATES_PROGRESS]
+
+
+@pytest.mark.parametrize("answers, said", [
+    ((), "did not answer"),
+    (({"op": "error", "error": "bad-progress", "detail": "done > total"},), "refused the progress"),
+    ((cores.Closed,), "progress not reported (Closed"),
+], ids=["silent", "refused", "closed"])
+def test_a_progress_report_that_fails_returns_1_with_one_line_and_never_raises(monkeypatch, answers, said):
+    code, lines = _progress(monkeypatch, FakeCounter(*answers), "r", 0, 1)
+    assert code == 1 and len(lines) == 1 and said in lines[0], lines
+
+
+def test_progress_without_a_counter_is_silent_and_never_starts_one(monkeypatch):
+    code, lines = _progress(monkeypatch, FakeCounter(), "r", 1, 1, handle=None)
+    assert (code, lines) == (1, [])
+
+    def explode(*a, **k):
+        raise AssertionError("progress started a counter")
+
+    monkeypatch.setattr(agent_counter, "_open_or_start", explode)
+    monkeypatch.setattr(agent_counter, "_connect", lambda: None)
+    monkeypatch.setenv(agent_counter.DISABLE_ENV, "1")
+    assert cores.progress("r", 1, 1, say=lines.append) == 1 and lines == []
+
+    def broken():
+        raise OSError("pipe broke")
+
+    monkeypatch.setattr(agent_counter, "_connect", broken)
+    assert cores.progress("r", 1, 1, say=lines.append, connect=broken) == 1
+    assert len(lines) == 1 and "pipe broke" in lines[0]
+
+
+@pytest.mark.parametrize("args", [(None, 1, 2), ("r", 3, 2), ("r", 0, 0), ("r", -1, 2), ("r", True, 2)])
+def test_a_progress_report_without_a_run_or_with_bad_counts_is_not_sent(monkeypatch, args):
+    counter = FakeCounter()
+    code, lines = _progress(monkeypatch, counter, *args)
+    assert code == 1 and counter.sent == [] and len(lines) == 1
+
+
+def test_the_command_line_hands_progress_and_run_their_labels(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cores, "progress", lambda *a, **k: seen.append((a, k)) or 0)
+    monkeypatch.setattr(cores, "run", lambda *a, **k: seen.append(k["run"]) or 0)
+    assert cores.main(["progress", "--run", "mutations car", "--done", "3", "--total", "9"]) == 0
+    assert cores.main(["progress", "--done", "0", "--total", "1", "--slot", "wt2"]) == 0
+    assert cores.main(["run", "--want", "1", "--run", "suite", "--", "x"]) == 0
+    assert seen == [(("mutations car", 3, 9), {"slot": None}), ((None, 0, 1), {"slot": "wt2"}), "suite"]
+
+
+# --- status --table: the badge popup's text, verbatim ---
+
+def _status(counter, table, handle=object()):
+    out, lines = io.StringIO(), []
+    code = cores.status(table, connect=lambda: handle, transport_of=lambda _: counter,
+                        say=lines.append, out=out)
+    return code, out.getvalue(), lines
+
+
+def test_status_table_prints_the_counters_table_verbatim():
+    table = "slot  run            done\nwt4   mutations car  37/148\n"
+    counter = FakeCounter({"op": "status", "cores": {"total": 16, "table": table}})
+    assert _status(counter, True) == (0, table, [])
+    assert counter.sent == [{"op": "status"}] and counter.closed
+    code, out, _ = _status(FakeCounter({"op": "status", "cores": {"total": 16, "table": table}}), False)
+    assert code == 0 and '"total": 16' in out
+
+
+def test_status_table_from_a_counter_that_predates_it_is_one_line_and_exit_1():
+    code, out, lines = _status(FakeCounter({"op": "status", "cores": {"total": 16}}), True)
+    assert (code, out) == (1, "")
+    assert lines == ["the running counter predates the table: rebuild AgentCounter"]
+    assert _status(FakeCounter(), True, handle=None)[0] == 1
+
+
+def test_the_command_line_asks_for_the_table(monkeypatch):
+    seen = []
+    monkeypatch.setattr(cores, "status", lambda table=False: seen.append(table) or 0)
+    assert cores.main(["status"]) == 0 and cores.main(["status", "--table"]) == 0
+    assert seen == [False, True]
