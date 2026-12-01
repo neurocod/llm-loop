@@ -340,7 +340,7 @@ private:
 	// itself; for a reserve, 0. Advances the reading.
 	double accountLease(quint64 id, int cores, double stretchS);
 	void sendStatus(QLocalSocket* socket);
-	QJsonObject coreStatus() const;
+	QJsonObject coreStatus(const QDateTime& now = QDateTime::currentDateTime()) const;
 	void onTick();
 	void onMeterTick();
 	// One meter interval of `intervalS` seconds at `idleFraction`: the

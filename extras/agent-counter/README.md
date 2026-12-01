@@ -48,6 +48,8 @@ A lease or progress report may name the run's owning process (`run_pid`,
 run ends after 120 s of silence.
 `--status-json` gives each run a `state` — `live`, `between` (`between_s`) or
 `ended` (`ended_s`, `ended_by` `exit` or `silence`).
+For an ended run, AGE (`age_s`) stops at the observed owner exit or the last
+sign of activity for a silent run. Only `ended_s` counts time since then.
 
 **What happened.** The counter logs every lease asked, queued, granted,
 refused and released, every agent joining and leaving, and a summary line

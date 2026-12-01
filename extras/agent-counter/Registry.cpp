@@ -1159,8 +1159,7 @@ void Registry::settleLeases() {
 		emit changed();
 }
 
-QJsonObject Registry::coreStatus() const {
-	const QDateTime now = QDateTime::currentDateTime();
+QJsonObject Registry::coreStatus(const QDateTime& now) const {
 	// What each named run holds and waits for NOW, gathered from its leases
 	// and queued requests.
 	struct RunNow {
@@ -1258,7 +1257,9 @@ QJsonObject Registry::coreStatus() const {
 		const RunNow live = runNow.value(key);
 		const RunState state = stateOf(key, record);
 		const double silentS = record.lastSeen.msecsTo(now) / 1000.0;
-		QJsonObject entry{{QStringLiteral("age_s"), static_cast<double>(record.started.secsTo(now))},
+		const QDateTime ageUntil = state != RunState::Ended ? now
+		    : endedByExit(record) ? record.exited : record.lastSeen;
+		QJsonObject entry{{QStringLiteral("age_s"), static_cast<double>(record.started.secsTo(ageUntil))},
 		                  {QStringLiteral("leases"), record.grants},
 		                  // Every request's wait, summed: the ended ones (granted
 		                  // or left, creditGrant / releaseLease) and those going on.
@@ -1283,9 +1284,7 @@ QJsonObject Registry::coreStatus() const {
 			entry.insert(QStringLiteral("state"), QStringLiteral("ended"));
 			entry.insert(QStringLiteral("ended_by"),
 			             endedByExit(record) ? QStringLiteral("exit") : QStringLiteral("silence"));
-			entry.insert(QStringLiteral("ended_s"), endedByExit(record)
-			                                            ? record.exited.msecsTo(now) / 1000.0
-			                                            : silentS);
+			entry.insert(QStringLiteral("ended_s"), ageUntil.msecsTo(now) / 1000.0);
 			break;
 		}
 		if (live.cores > 0 && !live.unmeasured)
