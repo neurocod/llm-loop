@@ -2168,28 +2168,80 @@ def test_a_note_for_a_replaced_agent_is_set_aside_not_delivered(
     assert "--- steer set aside, addressed elsewhere" in _cli(capsys, "logs", "w")
 
 
-def test_steer_does_not_queue_for_an_agent_replaced_while_it_wrote(
+def test_a_published_note_is_reported_not_withdrawn_when_the_agent_changes(
         tmp_path, monkeypatch, capsys):
-    """Between the check and the write the turn may end and a `spawn`
-    replace the agent: the note is withdrawn and the call refused, rather
-    than left in the new agent's inbox."""
-    worker, _box = _start_steered_turn(tmp_path, monkeypatch, "steer")
+    """Once written, a note is the worker's: it may be delivered before the
+    caller's re-check sees the agent changed. The caller used to delete it
+    and say "not queued — send again", asking for a resend of a note the
+    turn had already read. It reports the recorded fate instead."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer")
 
-    class Replacing(steer.SteerInbox):
+    class DeliveredThenReplaced(steer.SteerInbox):
         def put(self, text, thread=""):
             note = super().put(text, thread)
+            deadline = time.monotonic() + 20.0
+            while note.path.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
             Registry().put(AgentRecord(name="w", cwd=str(tmp_path),
                                        sandbox="read-only", thread_id="th-new"))
             return note
 
-    monkeypatch.setattr(cli, "SteerInbox", Replacing)
-    with pytest.raises(SystemExit, match="was replaced while the note was written"):
-        _cli(capsys, "steer", "w", "too late", "--wait", STEER_TEST_WAIT)
-    assert steer.SteerInbox("w").pending() == []
-    # End the stand-in's turn with a note for the thread it runs.
-    monkeypatch.setattr(cli, "SteerInbox", steer.SteerInbox)
-    steer.SteerInbox("w").put("finish", "th-fake")
+    monkeypatch.setattr(cli, "SteerInbox", DeliveredThenReplaced)
+    code, printed = _steer(capsys, "already read")
+    assert code == 0, printed
+    assert "turn t-steer" in printed
     worker.join(30.0)
+    assert box["outcome"].text == "heard: already read"
+
+
+def test_setting_aside_a_note_that_vanished_meanwhile_is_not_an_error(
+        tmp_path, monkeypatch):
+    """A note listed for the stale folder may be gone by the move (taken
+    by another reader of the inbox); the turn goes on."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    inbox = steer.SteerInbox("w")
+    note = inbox.put("for another thread", "th-old")
+    real_replace = os.replace
+
+    def vanished(source, target):
+        if Path(source) == note.path:
+            note.path.unlink()
+            raise FileNotFoundError(source)
+        return real_replace(source, target)
+
+    monkeypatch.setattr(steer.os, "replace", vanished)
+    lines = []
+    assert inbox.for_thread("th-fake", lines.append) == []
+    assert lines == []
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_a_forked_child_does_not_keep_a_dead_parents_turn_locked(
+        tmp_path, monkeypatch):
+    """A child shares its parent's locked file description; outliving a
+    parent that died without unlocking, it used to keep the agent locked."""
+    holder = subprocess.Popen(
+        [sys.executable, "-c",
+         "import os, sys, time\n"
+         f"sys.path.insert(0, {str(SRC)!r})\n"
+         "from llm_agents.codex.store import AgentStore\n"
+         "with AgentStore('w').turn_lock() as held:\n"
+         "    assert held\n"
+         "    child = os.fork()\n"
+         "    if child == 0:\n"
+         "        time.sleep(60)\n"
+         "        os._exit(0)\n"
+         "    print(child, flush=True)\n"
+         "    os._exit(0)\n"],
+        stdout=subprocess.PIPE, text=True,
+        env={**os.environ, paths.STATE_DIR_ENV: str(tmp_path)})
+    child = int(holder.stdout.readline())
+    holder.wait(30)
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    try:
+        assert not AgentStore("w").turn_running()
+    finally:
+        os.kill(child, 9)
 
 
 @pytest.mark.parametrize("value", ["inf", "nan", "-1"])

@@ -127,7 +127,10 @@ class SteerInbox:
             if note.thread and note.thread != thread:
                 aside = self.dir / STALE_DIR
                 aside.mkdir(exist_ok=True)
-                os.replace(note.path, aside / note.path.name)
+                try:
+                    os.replace(note.path, aside / note.path.name)
+                except FileNotFoundError:
+                    continue  # gone since it was listed: not this turn's
                 log(steer_line(STEER_STALE, note, turn,
                                reason=f"addressed to thread {note.thread}, "
                                       f"this agent runs {thread}"))

@@ -459,15 +459,21 @@ def cmd_steer(args: argparse.Namespace) -> int:
     # Addressed to the thread seen running: a replacement agent of the same
     # name (another thread) never takes it (`steer.SteeringServer`).
     note = SteerInbox(args.name).put(text, record.thread_id)
+    # Published: from here the note is the worker side's alone — it may
+    # already be delivered, or being set aside — so this side never deletes
+    # it, and reports what became of it instead.
     current = registry.get(args.name)
     if not store.turn_running() or current is None \
             or current.thread_id != record.thread_id:
-        # The turn ended, or the agent was replaced, between the check and
-        # the write: nothing will deliver this note to the thread it names.
-        note.path.unlink(missing_ok=True)
-        raise SystemExit(f"agent {args.name!r}: its turn ended or the agent "
-                         f"was replaced while the note was written; not "
-                         f"queued — use `send {args.name} ...`")
+        fate = _steer_fate(store, note.id, offset)
+        if fate is not None:
+            return _report_steer_fate(args.name, note, fate)
+        sys.stdout.write(
+            f"[codex:{args.name}] note {note.path.name}: the turn ended or the "
+            f"agent was replaced while it was written; it stays queued for "
+            f"thread {record.thread_id} — the next turn of that thread takes "
+            f"it, a turn of another thread sets it aside unread\n")
+        return 1
     end = time.monotonic() + args.wait
     while True:
         fate = _steer_fate(store, note.id, offset)
@@ -488,6 +494,12 @@ def cmd_steer(args: argparse.Namespace) -> int:
             f"stays queued for the next main turn or the agent's next "
             f"`send` — {note.path}\n")
         return 1
+    return _report_steer_fate(args.name, note, fate)
+
+
+def _report_steer_fate(name: str, note, fate: tuple[str, str, str]) -> int:
+    """Print a note's recorded fate; 0 when the server took it."""
+    head = f"[codex:{name}] note {note.path.name}"
     phase, turn_id, reason = fate
     said = {
         STEER_ACCEPTED: f"accepted into turn {turn_id}: read before the "

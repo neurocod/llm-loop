@@ -40,11 +40,29 @@ LOCK_FILE = "turn.lock"
 # and run a turn under a lock it never took.
 _HELD: dict[str, tuple[int, int]] = {}
 _HELD_GUARD = threading.Lock()
+# Lock file -> the fd holding its lock, for the fork hook below.
+_HELD_FDS: dict[str, int] = {}
 
 
 def _forget_held_after_fork() -> None:
-    global _HELD, _HELD_GUARD
-    _HELD = {}
+    """In a forked child: forget the parent's locks, and drop the child's
+    reference to each locked file. A POSIX flock belongs to the open file
+    description the child shares, so a long-lived child would otherwise keep
+    the agent locked after its parent died. The fd is pointed at the null
+    device rather than closed — the parent's `with` block may still close
+    it in the child — and never `LOCK_UN`ed, which would free the parent's
+    lock while it still runs."""
+    global _HELD, _HELD_GUARD, _HELD_FDS
+    for fd in _HELD_FDS.values():
+        try:
+            null = os.open(os.devnull, os.O_RDWR)
+            try:
+                os.dup2(null, fd)
+            finally:
+                os.close(null)
+        except OSError:
+            pass
+    _HELD, _HELD_FDS = {}, {}
     _HELD_GUARD = threading.Lock()
 
 
@@ -150,6 +168,7 @@ class AgentStore:
                 return
             with _HELD_GUARD:
                 _HELD[key] = me
+                _HELD_FDS[key] = stream.fileno()
             try:
                 yield True
             finally:
@@ -159,6 +178,7 @@ class AgentStore:
                 if os.getpid() == me[0]:
                     with _HELD_GUARD:
                         _HELD.pop(key, None)
+                        _HELD_FDS.pop(key, None)
                     _unlock(stream)
 
     def turn_running(self) -> bool:
