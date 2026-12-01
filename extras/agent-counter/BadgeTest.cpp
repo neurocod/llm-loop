@@ -230,15 +230,16 @@ int runBadgeSelfTest(const QString& previewPath) {
 		const QRect screen(0, 0, 1920, 1040);
 		const QRect badgeRect(926, 0, 68, 30);
 		const QRect below = popupGeometry(badgeRect, QSize(600, 200), screen);
-		check(below.top() > badgeRect.bottom()
+		check(below.top() == badgeRect.bottom() + 1
 		          && std::abs(below.center().x() - badgeRect.center().x()) <= 1
 		          && !below.intersects(badgeRect),
-		      "the popup sits centred under the badge, not over it");
+		      "the popup sits centred under the badge, touching it: no gap the cursor could "
+		      "be over neither in");
 		const QRect clamped = popupGeometry(QRect(1880, 0, 40, 30), QSize(600, 200), screen);
 		check(clamped.right() == screen.right() && screen.contains(clamped),
 		      "near the screen's edge it is shifted inside the screen");
 		const QRect above = popupGeometry(QRect(926, 1000, 68, 30), QSize(600, 200), screen);
-		check(above.bottom() < 1000 && screen.contains(above), "with no room below it opens above");
+		check(above.bottom() == 999 && screen.contains(above), "with no room below it opens above, touching");
 	}
 	RunsPopup popup;
 	popup.setText(QStringLiteral("CPU 12/16 leased\n\nSLOT  RUN\nwt3   mutations car"));
@@ -249,6 +250,17 @@ int runBadgeSelfTest(const QString& previewPath) {
 	check(popupImage.pixelColor(2, popupImage.height() / 2).alpha() == 255
 	          && popupImage.pixelColor(popupImage.width() / 2, 2).alpha() == 255,
 	      "the popup is opaque, unlike the badge");
+	{
+		RunsPopup bounded;
+		QStringList many;
+		for (int i = 0; i < 100; ++i)
+			many << QStringLiteral("row %1 ").arg(i).repeated(20);
+		bounded.setText(many.join(QLatin1Char('\n')), QSize(400, 200));
+		check(bounded.height() <= 200 && bounded.width() <= 400
+		          && bounded.text().contains(QLatin1String(" more (cores status --table)"))
+		          && bounded.text().startsWith(QLatin1String("row 0")),
+		      "a table taller than the room folds its tail into a \"+N more\" line and is clipped");
+	}
 
 	if (!previewPath.isEmpty()) {
 		// Render the real widget at 3x on both desktop backgrounds; do not

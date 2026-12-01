@@ -45,7 +45,7 @@ struct HoverTracker {
 	bool step(bool overBadge, bool overPopup, qint64 nowMs);
 };
 
-// Where the popup goes: centred under the badge with a small gap, inside
+// Where the popup goes: centred under the badge and touching it, inside
 // `screen` (shifted left/right to fit; above the badge when there is no room
 // below, which only a badge on a short screen's bottom edge would need).
 QRect popupGeometry(const QRect& badge, const QSize& popup, const QRect& screen);
@@ -58,8 +58,9 @@ class RunsPopup : public QWidget {
 	Q_OBJECT
 public:
 	RunsPopup();
-	// Resizes to fit the text.
-	void setText(const QString& text);
+	// Resizes to fit the text, but never past `bound` (when valid): rows
+	// beyond it fold into a "+N more" line, the width is clipped.
+	void setText(const QString& text, const QSize& bound = {});
 	QString text() const { return m_text; }
 
 protected:

@@ -168,12 +168,13 @@ bool HoverTracker::step(bool overBadge, bool overPopup, qint64 nowMs) {
 }
 
 QRect popupGeometry(const QRect& badge, const QSize& popup, const QRect& screen) {
-	constexpr int kGapPx = 4;
+	// Touching the badge, no gap: the cursor moving from the badge onto the
+	// popup must never be over neither, or HoverTracker closes it on the way.
 	int x = badge.center().x() - popup.width() / 2;
 	x = std::max(screen.left(), std::min(x, screen.right() + 1 - popup.width()));
-	int y = badge.bottom() + 1 + kGapPx;
+	int y = badge.bottom() + 1;
 	if (y + popup.height() > screen.bottom() + 1)
-		y = badge.top() - kGapPx - popup.height();
+		y = badge.top() - popup.height();
 	return QRect(QPoint(x, std::max(screen.top(), y)), popup);
 }
 
@@ -198,15 +199,29 @@ RunsPopup::RunsPopup()
 	m_font.setPointSize(9);
 }
 
-void RunsPopup::setText(const QString& text) {
-	m_text = text;
+void RunsPopup::setText(const QString& text, const QSize& bound) {
 	const QFontMetrics metrics(m_font);
+	QStringList lines = text.split(QLatin1Char('\n'));
+	// Twenty runs and a long queue must not grow a window past the screen:
+	// the rows that do not fit become one "+N more" line (`cores status
+	// --table` has them all). The width is clipped instead — the columns
+	// that matter are on the left.
+	if (bound.isValid()) {
+		const int fits = std::max(2, (bound.height() - 2 * kPopupPad) / metrics.lineSpacing());
+		if (lines.size() > fits) {
+			const qsizetype hidden = lines.size() - (fits - 1);
+			lines = lines.mid(0, fits - 1);
+			lines << QStringLiteral("+%1 more (cores status --table)").arg(hidden);
+		}
+	}
+	m_text = lines.join(QLatin1Char('\n'));
 	int width = 0;
-	const QStringList lines = text.split(QLatin1Char('\n'));
 	for (const QString& line : lines)
 		width = std::max(width, metrics.horizontalAdvance(line));
-	setFixedSize(width + 2 * kPopupPad,
-	             static_cast<int>(lines.size()) * metrics.lineSpacing() + 2 * kPopupPad);
+	width += 2 * kPopupPad;
+	if (bound.isValid())
+		width = std::min(width, bound.width());
+	setFixedSize(width, static_cast<int>(lines.size()) * metrics.lineSpacing() + 2 * kPopupPad);
 	update();
 }
 
@@ -277,12 +292,16 @@ void Badge::pollHover() {
 	if (m_popup->isVisible() && now - m_refreshedMs < kPopupRefreshMs)
 		return;
 	m_refreshedMs = now;
-	m_popup->setText(m_popupSource ? m_popupSource() : QStringLiteral("no broker attached"));
 	const QScreen* screen = QGuiApplication::screenAt(geometry().center());
 	if (screen == nullptr)
 		screen = QGuiApplication::primaryScreen();
-	m_popup->setGeometry(popupGeometry(geometry(), m_popup->size(),
-	                                   screen ? screen->availableGeometry() : QRect()));
+	const QRect area = screen ? screen->availableGeometry() : QRect();
+	// The room beside the badge, above or below whichever is larger.
+	const QSize bound(area.width(),
+	                  std::max(geometry().top() - area.top(), area.bottom() - geometry().bottom()));
+	m_popup->setText(m_popupSource ? m_popupSource() : QStringLiteral("no broker attached"),
+	                 area.isValid() ? bound : QSize());
+	m_popup->setGeometry(popupGeometry(geometry(), m_popup->size(), area));
 	m_popup->show();
 }
 

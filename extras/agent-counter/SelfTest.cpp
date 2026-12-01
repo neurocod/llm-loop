@@ -892,6 +892,103 @@ void selfTestRunLabels(const QString& base) {
 	registry.pruneRuns();
 	check(registry.m_runs.isEmpty(), "and dropped once silent for kRunKeepMs");
 
+	{
+		// A run is slot + label + start: a restart is a new run.
+		QByteArray lines;
+		for (const char* line : {R"({"op":"progress","slot":"wt1","run":"m","done":5,"total":9,"run_started":1700000000})",
+		                         R"({"op":"progress","slot":"wt1","run":"m","done":1,"total":9,"run_started":1700000100})",
+		                         R"({"op":"progress","slot":"wt1","run":"m","done":2,"total":9})"}) {
+			auto reporter = connectClient(name);
+			say(reporter.get(), line);
+			readLine(reporter.get(), lines, "a progress report is answered");
+			lines.clear();
+		}
+		int restarted = 0, rest = 0;
+		for (const auto& record : std::as_const(registry.m_runs)) {
+			if (record.started == QDateTime::fromSecsSinceEpoch(1700000100) && record.done == 2)
+				++restarted;
+			if (record.started == QDateTime::fromSecsSinceEpoch(1700000000) && record.done == 5)
+				++rest;
+		}
+		check(registry.m_runs.size() == 2 && restarted == 1 && rest == 1,
+		      "the same label with a new run_started is a new run, and a report without a start "
+		      "goes to the newest");
+		registry.m_runs.clear();
+	}
+	{
+		// A waiter that leaves counts its wait in the run's total.
+		QByteArray blockLines, leftLines;
+		auto blocker = connectClient(name);
+		say(blocker.get(), R"({"op":"lease","want":4,"min":4,"label":"b"})");
+		readLine(blocker.get(), blockLines, "the blocker is answered");
+		auto leaver = connectClient(name);
+		say(leaver.get(), R"({"op":"lease","want":2,"min":2,"label":"l","run":"gone","wait_s":60})");
+		readLine(leaver.get(), leftLines, "the leaver is queued");
+		pumpFor(300);
+		leaver->abort();
+		check(waitFor([&] { return registry.m_broker.queue().isEmpty(); }), "the leaver leaves the queue");
+		double waited = -1.0;
+		for (const QJsonValue& value : registry.coreStatus().value(QStringLiteral("runs")).toArray())
+			if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("gone"))
+				waited = value.toObject().value(QStringLiteral("waited_s")).toDouble();
+		check(waited >= 0.25, "a request that left before its grant still adds its wait to the run's total");
+		blocker->abort();
+		check(waitFor([&] { return registry.cores().leased == 0; }), "the blocker returns");
+		registry.m_runs.clear();
+	}
+	{
+		const QString table = coreTable(QJsonObject{
+		    {QStringLiteral("leases"),
+		     QJsonArray{QJsonObject{{QStringLiteral("label"), QStringLiteral("evil\nCPU 99/99 leased")},
+		                            {QStringLiteral("cores"), 1}},
+		                QJsonObject{{QStringLiteral("label"),
+		                             QStringLiteral("clientcore_tests RelWithDebInfo --gtest_filter=CarSuite.Alpha*")},
+		                            {QStringLiteral("cores"), 1}}}}});
+		check(table.count(QLatin1Char('\n')) == 4 && table.contains(QLatin1String("evil\\nCPU")),
+		      "a newline inside a label is shown escaped, not obeyed");
+		check(table.contains(QLatin1String("Alpha*")),
+		      "a long run label keeps its tail, where two runs of one runner differ");
+	}
+#ifdef Q_OS_WIN
+	{
+		// The time half of `idle_held`, and `cpu_s`, on a real (empty) job.
+		Registry big;
+		big.useFakeMeter(16);
+		check(big.start(name + QStringLiteral(".idle")), "the idle-held test takes its own name");
+		big.m_broker.addIdleSample(1.0);
+		const QString jobName = QStringLiteral("Local\\agent-counter-selftest-idle-%1")
+		                            .arg(QCoreApplication::applicationPid());
+		const HANDLE job = CreateJobObjectW(nullptr, reinterpret_cast<const wchar_t*>(jobName.utf16()));
+		QByteArray lines;
+		auto holder8 = connectClient(name + QStringLiteral(".idle"));
+		say(holder8.get(), QJsonDocument(QJsonObject{{QStringLiteral("op"), QStringLiteral("lease")},
+		                                             {QStringLiteral("want"), 8},
+		                                             {QStringLiteral("job"), jobName}})
+		                       .toJson(QJsonDocument::Compact));
+		check(readLine(holder8.get(), lines, "an 8-core job lease is answered").value(QStringLiteral("measured")).toBool(),
+		      "the 8-core lease is measured");
+		auto idleOf = [&big] {
+			return big.coreStatus().value(QStringLiteral("leases")).toArray().first().toObject();
+		};
+		big.meterStep(0.5, 1.0);
+		const quint64 id = big.m_broker.leases().first().id;
+		check(big.m_leaseUse[id].low && !idleOf().value(QStringLiteral("idle_held")).toBool(true),
+		      "an empty job holding 8 cores starts the idle clock, but is not flagged at once");
+		big.m_leaseUse[id].lowSinceMs -= kIdleHeldMs;
+		check(idleOf().value(QStringLiteral("idle_held")).toBool(), "after kIdleHeldMs idle it is flagged");
+		// Pretend the job burned 8 CPU seconds since the last reading.
+		big.m_leaseUse[id].jobSeconds -= 8.0;
+		big.meterStep(0.5, 1.0);
+		const QJsonObject busy = idleOf();
+		check(!big.m_leaseUse[id].low && !busy.value(QStringLiteral("idle_held")).toBool(true)
+		          && busy.value(QStringLiteral("cpu_s")).toDouble() >= 8.0,
+		      "burning again clears the flag at once, and cpu_s adds up what it burned");
+		holder8->abort();
+		check(waitFor([&] { return big.cores().leased == 0; }), "the 8-core lease returns");
+		CloseHandle(job);
+	}
+#endif
+
 	check(idleHeld(8, 1.9) && !idleHeld(8, 2.0) && !idleHeld(7, 0.0) && idleHeld(16, 0.0),
 	      "holding idle cores: >= 8 held and under a quarter of them burned");
 	check(coreTable(QJsonObject{{QStringLiteral("leased"), 0}, {QStringLiteral("total"), 16}})

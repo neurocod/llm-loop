@@ -396,8 +396,15 @@ void Registry::releaseLease(quint64 leaseId) {
 		// After the last reading: this handle may be the job's last, and a
 		// kill-on-close job ends whatever the dead client left running.
 		closeJob(use->job);
-		if (const auto run = m_runs.find(use->runKey); run != m_runs.end())
-			run->lastSeen = QDateTime::currentDateTime();
+		if (const auto run = m_runs.find(use->runKey); run != m_runs.end()) {
+			const QDateTime now = QDateTime::currentDateTime();
+			run->lastSeen = now;
+			// A waiter that leaves before its grant waited too: its wait
+			// counts in the run's total as a granted one's does (creditGrant).
+			for (const CoreRequest& request : m_broker.queue())
+				if (request.id == leaseId)
+					run->waitedMs += request.asked.msecsTo(now);
+		}
 		m_leaseUse.erase(use);
 	}
 	m_broker.release(leaseId);
@@ -422,10 +429,10 @@ double Registry::accountLease(quint64 id, int cores, double stretchS) {
 	use.lastCores = stretchS > 0.0 ? used / stretchS : 0.0;
 	if (use.granted)
 		use.cpuSeconds += used;
-	if (!idleHeld(cores, use.lastCores))
-		use.lowSinceMs = -1;
-	else if (use.lowSinceMs < 0)
+	const bool low = idleHeld(cores, use.lastCores);
+	if (low && !use.low)
 		use.lowSinceMs = use.accountedMs;
+	use.low = low;
 	return std::min(used, cap);
 }
 
@@ -705,9 +712,27 @@ QJsonObject Registry::grantReply(const CoreGrant& grant, const LeaseUse& use) co
 QString Registry::touchRun(const QString& slot, const QString& run, const QDateTime& started) {
 	if (run.isEmpty())
 		return {};
+	// A run is its slot, its label AND its start: the same batch restarted
+	// is a new run and must not inherit the old one's age, progress and
+	// waits. A line without `run_started` joins the newest record of that
+	// slot and label (a client that names the start once is still one run);
+	// with none, it starts one keyed without a start.
 	// The ASCII unit separator: no slot or run label of a real client holds
 	// one, and a forged one only merges two rows of a display.
-	const QString key = slot + QChar(0x1f) + run;
+	const QString base = slot + QChar(0x1f) + run + QChar(0x1f);
+	QString key;
+	if (started.isValid()) {
+		key = base + QString::number(started.toMSecsSinceEpoch());
+	} else {
+		QDateTime newest;
+		for (auto it = m_runs.cbegin(); it != m_runs.cend(); ++it)
+			if (it.key().startsWith(base) && (key.isEmpty() || it->started > newest)) {
+				key = it.key();
+				newest = it->started;
+			}
+		if (key.isEmpty())
+			key = base;
+	}
 	const QDateTime now = QDateTime::currentDateTime();
 	RunRecord& record = m_runs[key];
 	if (record.run.isEmpty()) {
@@ -894,12 +919,11 @@ QJsonObject Registry::coreStatus() const {
 		bool unmeasured = false;  // a lease of it has no figure
 		bool idleHeld = false;
 		int waiting = 0;
-		qint64 waitingMs = 0;  // its longest current wait
+		qint64 waitingMs = 0;     // its longest current wait
+		qint64 waitingSumMs = 0;  // all its current waits, for the total
 	};
 	QHash<QString, RunNow> runNow;
-	auto keyOf = [](const QString& slot, const QString& run) {
-		return run.isEmpty() ? QString() : slot + QChar(0x1f) + run;  // touchRun's key
-	};
+	auto keyOf = [this](quint64 id) { return m_leaseUse.value(id).runKey; };
 	QJsonArray leases;
 	for (const CoreLease& lease : m_broker.leases()) {
 		const LeaseUse use = m_leaseUse.value(lease.id);
@@ -914,14 +938,14 @@ QJsonObject Registry::coreStatus() const {
 		insertLabels(entry, lease.slot, lease.run);
 		// Present only once measured: a lease without a job has no figure,
 		// and 0 would read as "idle".
-		const bool held = use.lowSinceMs >= 0 && m_clock.elapsed() - use.lowSinceMs >= kIdleHeldMs;
+		const bool held = use.low && m_clock.elapsed() - use.lowSinceMs >= kIdleHeldMs;
 		if (use.lastCores >= 0.0) {
 			entry.insert(QStringLiteral("used"), std::round(use.lastCores * 10) / 10);
 			entry.insert(QStringLiteral("cpu_s"), std::round(use.cpuSeconds * 10) / 10);
 			entry.insert(QStringLiteral("idle_held"), held);
 		}
 		leases.append(entry);
-		if (const QString key = keyOf(lease.slot, lease.run); !key.isEmpty()) {
+		if (const QString key = keyOf(lease.id); !key.isEmpty()) {
 			RunNow& run = runNow[key];
 			run.cores += lease.cores;
 			// A reserve burns nothing by definition; it is not "unmeasured".
@@ -940,22 +964,26 @@ QJsonObject Registry::coreStatus() const {
 		                  {QStringLiteral("age_s"), static_cast<double>(request.asked.secsTo(now))}};
 		insertLabels(entry, request.slot, request.run);
 		queued.append(entry);
-		if (const QString key = keyOf(request.slot, request.run); !key.isEmpty()) {
+		if (const QString key = keyOf(request.id); !key.isEmpty()) {
 			RunNow& run = runNow[key];
 			++run.waiting;
 			run.waitingMs = std::max(run.waitingMs, request.asked.msecsTo(now));
+			run.waitingSumMs += request.asked.msecsTo(now);
 		}
 	}
-	QVector<RunRecord> ordered(m_runs.cbegin(), m_runs.cend());
-	std::sort(ordered.begin(), ordered.end(),
-	          [](const RunRecord& a, const RunRecord& b) { return a.started < b.started; });
+	QStringList ordered = m_runs.keys();
+	std::sort(ordered.begin(), ordered.end(), [this](const QString& a, const QString& b) {
+		return m_runs.value(a).started < m_runs.value(b).started;
+	});
 	QJsonArray runs;
-	for (const RunRecord& record : ordered) {
-		const RunNow live = runNow.value(keyOf(record.slot, record.run));
+	for (const QString& key : ordered) {
+		const RunRecord record = m_runs.value(key);
+		const RunNow live = runNow.value(key);
 		QJsonObject entry{{QStringLiteral("age_s"), static_cast<double>(record.started.secsTo(now))},
 		                  {QStringLiteral("leases"), record.grants},
-		                  // Past grants' waits plus the wait going on now.
-		                  {QStringLiteral("waited_s"), (record.waitedMs + live.waitingMs) / 1000.0},
+		                  // Every request's wait, summed: the ended ones (granted
+		                  // or left, creditGrant / releaseLease) and those going on.
+		                  {QStringLiteral("waited_s"), (record.waitedMs + live.waitingSumMs) / 1000.0},
 		                  {QStringLiteral("waiting"), live.waiting},
 		                  {QStringLiteral("waiting_s"), live.waitingMs / 1000.0},
 		                  {QStringLiteral("cores"), live.cores},
@@ -992,7 +1020,30 @@ QString Registry::coreTableText() const {
 
 QString coreTable(const QJsonObject& cores) {
 	auto number = [&](const QJsonObject& o, const char* key) { return o.value(QLatin1String(key)).toDouble(); };
-	auto text = [&](const QJsonObject& o, const char* key) { return o.value(QLatin1String(key)).toString(); };
+	// Every label is the client's text: a newline in one would break the
+	// table into rows that are not rows, so control characters are shown
+	// escaped ("\n", "\t", else "?") rather than obeyed.
+	auto text = [&](const QJsonObject& o, const char* key) {
+		QString out;
+		for (const QChar ch : o.value(QLatin1String(key)).toString()) {
+			if (ch == QLatin1Char('\n'))
+				out += QStringLiteral("\\n");
+			else if (ch == QLatin1Char('\t'))
+				out += QStringLiteral("\\t");
+			else
+				out += ch.unicode() < 0x20 || ch.unicode() == 0x7f ? QChar('?') : ch;
+		}
+		return out;
+	};
+	// Cut to `width` in the MIDDLE: two runs of one runner differ at the end
+	// ("clientcore_tests RelWithDebInfo --gtest_filter=Car*" vs "=Ped*"), so
+	// a plain cut showed them as one.
+	auto fit = [](const QString& value, int width) {
+		if (value.size() <= width)
+			return value;
+		const int head = (width - 1) / 2;
+		return value.left(head) + QChar(0x2026) + value.right(width - 1 - head);
+	};
 	QStringList lines;
 	const QJsonValue budget = cores.value(QStringLiteral("budget"));
 	lines << QStringLiteral("CPU %1/%2 leased%3 · free %4 · foreign %5 · idle %6 of %7")
@@ -1007,13 +1058,12 @@ QString coreTable(const QJsonObject& cores) {
 	// in all, age, then a note. Burned is the measured cores of the last
 	// meter second ("?" = a lease of it runs without a job, so nothing to
 	// measure; "r" = a reservation, burning nothing of its own).
-	auto row = [](const QString& slot, const QString& run, const QString& progress,
-	              const QString& cores, const QString& waitNow, const QString& waited,
-	              const QString& age, const QString& note) {
+	auto row = [&fit](const QString& slot, const QString& run, const QString& progress,
+	                  const QString& cores, const QString& waitNow, const QString& waited,
+	                  const QString& age, const QString& note) {
 		// Padded and joined, not `.arg` chained: a label holding "%2" would
 		// be filled in by the next `.arg`.
-		return QStringList{slot.leftJustified(5, QLatin1Char(' '), true),
-		                   run.leftJustified(30, QLatin1Char(' '), true),
+		return QStringList{fit(slot, 5).leftJustified(5), fit(run, 40).leftJustified(40),
 		                   progress.leftJustified(9), cores.leftJustified(9),
 		                   waitNow.leftJustified(7), waited.leftJustified(7), age.leftJustified(7), note}
 		    .join(QLatin1Char(' '))
@@ -1085,8 +1135,8 @@ QString coreTable(const QJsonObject& cores) {
 			                              + QLatin1Char(')')
 			                        : text(request, "label");
 			lines << QStringLiteral("%1. ").arg(++place)
-			             + text(request, "slot").leftJustified(5, QLatin1Char(' '), true)
-			             + QLatin1Char(' ') + who.left(60)
+			             + fit(text(request, "slot"), 5).leftJustified(5)
+			             + QLatin1Char(' ') + fit(who, 70)
 			             + QStringLiteral("  want %1 min %2  waiting %3")
 			                   .arg(request.value(QStringLiteral("want")).toInt())
 			                   .arg(request.value(QStringLiteral("min")).toInt())

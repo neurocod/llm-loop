@@ -189,7 +189,8 @@ private:
 		double lastCores = -1.0;  // measured use over the last interval; < 0 = none yet
 		bool reserve = false;     // own use 0, never measured (CoreLease::reserve)
 		double cpuSeconds = 0.0;  // measured use since the grant (status `cpu_s`)
-		qint64 lowSinceMs = -1;   // m_clock when `idleHeld` began to hold; < 0 = not now
+		bool low = false;         // `idleHeld` holds at the last reading
+		qint64 lowSinceMs = 0;    // m_clock when it began to (meaningful while `low`)
 		QString runKey;           // m_runs key, empty when the lease named no run
 	};
 
@@ -204,7 +205,7 @@ private:
 		int done = -1;       // progress; < 0 = never reported
 		int total = 0;
 		int grants = 0;           // leases granted to it so far
-		qint64 waitedMs = 0;      // their queue waits, summed
+		qint64 waitedMs = 0;      // queue waits of its ended requests (granted or left), summed
 	};
 
 	// The exclusive half of `start`, and the only reason two counters cannot
