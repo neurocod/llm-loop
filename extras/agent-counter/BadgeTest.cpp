@@ -242,7 +242,7 @@ int runBadgeSelfTest(const QString& previewPath) {
 		check(above.bottom() == 999 && screen.contains(above), "with no room below it opens above, touching");
 	}
 	RunsPopup popup;
-	popup.setText(QStringLiteral("CPU 12/16 leased\n\nSLOT  RUN\nwt3   mutations car"));
+	popup.setText(QStringLiteral("CPU 12/16 leased\n\nSLOT  RUN\nwt3   mutations core"));
 	const QImage popupImage = popup.grab().toImage();
 	const QFontMetrics popupMetrics(QFontDatabase::systemFont(QFontDatabase::FixedFont));
 	check(popup.width() > 100 && popup.height() > 3 * popupMetrics.height(),
@@ -287,13 +287,13 @@ int runBadgeSelfTest(const QString& previewPath) {
 		// The popup beside the sheet, with a table as the live broker draws
 		// it (`coreTable`), so a preview shows its real layout.
 		const QJsonObject run{{QStringLiteral("slot"), QStringLiteral("wt3")},
-		                      {QStringLiteral("run"), QStringLiteral("mutations car")},
+		                      {QStringLiteral("run"), QStringLiteral("mutations core")},
 		                      {QStringLiteral("done"), 37}, {QStringLiteral("total"), 148},
 		                      {QStringLiteral("cores"), 8}, {QStringLiteral("used"), 6.1},
 		                      {QStringLiteral("leases"), 74}, {QStringLiteral("waited_s"), 130.0},
 		                      {QStringLiteral("waiting"), 0}, {QStringLiteral("age_s"), 842.0}};
 		const QJsonObject lease{{QStringLiteral("slot"), QStringLiteral("wt1")},
-		                        {QStringLiteral("label"), QStringLiteral("build GameServer Release")},
+		                        {QStringLiteral("label"), QStringLiteral("build server Release")},
 		                        {QStringLiteral("cores"), 8}, {QStringLiteral("used"), 0.4},
 		                        {QStringLiteral("idle_held"), true}, {QStringLiteral("waited_s"), 0.0},
 		                        {QStringLiteral("age_s"), 95.0}};

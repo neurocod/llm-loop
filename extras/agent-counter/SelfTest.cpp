@@ -765,19 +765,19 @@ void selfTestRunLabels(const QString& base) {
 	QByteArray holderLines, waiterLines, tryLines;
 	auto holder = connectClient(name);
 	say(holder.get(), R"({"op":"lease","want":4,"min":4,"label":"build X","slot":"wt3",)"
-	                  R"("run":"mutations car","run_started":1700000000})");
+	                  R"("run":"mutations core","run_started":1700000000})");
 	QJsonObject answer = readLine(holder.get(), holderLines, "a labelled lease is answered");
 	check(answer.value(QStringLiteral("op")).toString() == QLatin1String("grant")
 	          && answer.value(QStringLiteral("slot")).toString() == QLatin1String("wt3")
-	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations core"),
 	      "a grant echoes the slot and run it was asked with");
 
 	auto waiter = connectClient(name);
 	say(waiter.get(), R"({"op":"lease","want":2,"min":2,"label":"test X","slot":"wt3",)"
-	                  R"("run":"mutations car","wait_s":60})");
+	                  R"("run":"mutations core","wait_s":60})");
 	answer = readLine(waiter.get(), waiterLines, "a labelled waiter is answered");
 	check(answer.value(QStringLiteral("op")).toString() == QLatin1String("queued")
-	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations core"),
 	      "a queued answer echoes the labels too");
 
 	auto unlabelled = connectClient(name);
@@ -801,11 +801,11 @@ void selfTestRunLabels(const QString& base) {
 	{
 		QByteArray lines;
 		auto reporter = connectClient(name);
-		say(reporter.get(), R"({"op":"progress","slot":"wt3","run":"mutations car","done":37,"total":148})");
+		say(reporter.get(), R"({"op":"progress","slot":"wt3","run":"mutations core","done":37,"total":148})");
 		answer = readLine(reporter.get(), lines, "progress is answered");
 		check(answer.value(QStringLiteral("op")).toString() == QLatin1String("progress")
 		          && answer.value(QStringLiteral("done")).toInt() == 37
-		          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+		          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations core"),
 		      "progress is acknowledged with what was stored");
 		check(waitFor([&] { return reporter->state() != QLocalSocket::ConnectedState; }),
 		      "and a progress-only connection is closed after its answer");
@@ -830,7 +830,7 @@ void selfTestRunLabels(const QString& base) {
 		              .value(QStringLiteral("total")).toInt() == 9,
 		      "progress of a run with no lease yet is taken");
 	}
-	say(holder.get(), R"({"op":"progress","slot":"wt3","run":"mutations car","done":38,"total":148})");
+	say(holder.get(), R"({"op":"progress","slot":"wt3","run":"mutations core","done":38,"total":148})");
 	answer = readLine(holder.get(), holderLines, "progress on a leasing connection is answered");
 	pumpFor(200);
 	check(answer.value(QStringLiteral("done")).toInt() == 38
@@ -839,24 +839,24 @@ void selfTestRunLabels(const QString& base) {
 
 	QJsonObject cores = registry.coreStatus();
 	QJsonArray runs = cores.value(QStringLiteral("runs")).toArray();
-	QJsonObject car;
+	QJsonObject named;
 	for (const QJsonValue& value : runs)
-		if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("mutations car"))
-			car = value.toObject();
-	check(runs.size() == 2 && car.value(QStringLiteral("slot")).toString() == QLatin1String("wt3")
-	          && car.value(QStringLiteral("done")).toInt() == 38
-	          && car.value(QStringLiteral("total")).toInt() == 148
-	          && car.value(QStringLiteral("cores")).toInt() == 4
-	          && car.value(QStringLiteral("leases")).toInt() == 1
-	          && car.value(QStringLiteral("waiting")).toInt() == 1
+		if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("mutations core"))
+			named = value.toObject();
+	check(runs.size() == 2 && named.value(QStringLiteral("slot")).toString() == QLatin1String("wt3")
+	          && named.value(QStringLiteral("done")).toInt() == 38
+	          && named.value(QStringLiteral("total")).toInt() == 148
+	          && named.value(QStringLiteral("cores")).toInt() == 4
+	          && named.value(QStringLiteral("leases")).toInt() == 1
+	          && named.value(QStringLiteral("waiting")).toInt() == 1
 	          // run_started 1'700'000'000 is November 2023: years, not seconds.
-	          && car.value(QStringLiteral("age_s")).toDouble() > 3e7,
+	          && named.value(QStringLiteral("age_s")).toDouble() > 3e7,
 	      "status lists each run: slot, progress, cores held, grants, who of it waits, "
 	      "and its age from the run_started it gave");
-	check(!car.contains(QStringLiteral("used")),
+	check(!named.contains(QStringLiteral("used")),
 	      "a run with a lease that has no job has no burned figure, not a 0");
 	const QJsonObject lease = cores.value(QStringLiteral("leases")).toArray().first().toObject();
-	check(lease.value(QStringLiteral("run")).toString() == QLatin1String("mutations car")
+	check(lease.value(QStringLiteral("run")).toString() == QLatin1String("mutations core")
 	          && lease.value(QStringLiteral("waited_s")).isDouble()
 	          && !lease.contains(QStringLiteral("cpu_s")),
 	      "each lease lists its labels and its queue wait; cpu_s only when measured");
@@ -864,7 +864,7 @@ void selfTestRunLabels(const QString& base) {
 	              .value(QStringLiteral("slot")).toString() == QLatin1String("wt3"),
 	      "a queued request lists its labels");
 	const QString table = cores.value(QStringLiteral("table")).toString();
-	check(table.contains(QLatin1String("mutations car")) && table.contains(QLatin1String("38/148"))
+	check(table.contains(QLatin1String("mutations core")) && table.contains(QLatin1String("38/148"))
 	          && table.contains(QLatin1String("4/?")) && table.contains(QLatin1String("QUEUE"))
 	          && table.contains(QLatin1String("test X")) && table == registry.coreTableText()
 	          && table.startsWith(QLatin1String("CPU 4/4 leased")),
@@ -873,14 +873,14 @@ void selfTestRunLabels(const QString& base) {
 	holder->abort();
 	answer = readLine(waiter.get(), waiterLines, "the labelled waiter is served");
 	check(answer.value(QStringLiteral("op")).toString() == QLatin1String("grant")
-	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations core"),
 	      "a late grant echoes the labels");
 	cores = registry.coreStatus();
 	for (const QJsonValue& value : cores.value(QStringLiteral("runs")).toArray())
-		if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("mutations car"))
-			car = value.toObject();
-	check(car.value(QStringLiteral("leases")).toInt() == 2 && car.value(QStringLiteral("waiting")).toInt() == 0
-	          && car.value(QStringLiteral("waited_s")).toDouble() > 0.0,
+		if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("mutations core"))
+			named = value.toObject();
+	check(named.value(QStringLiteral("leases")).toInt() == 2 && named.value(QStringLiteral("waiting")).toInt() == 0
+	          && named.value(QStringLiteral("waited_s")).toDouble() > 0.0,
 	      "a run sums its grants and the queue waits they had");
 	waiter->abort();
 	check(waitFor([&] { return registry.cores().leased == 0; }), "the labelled leases return");
@@ -942,7 +942,7 @@ void selfTestRunLabels(const QString& base) {
 		     QJsonArray{QJsonObject{{QStringLiteral("label"), QStringLiteral("evil\nCPU 99/99 leased")},
 		                            {QStringLiteral("cores"), 1}},
 		                QJsonObject{{QStringLiteral("label"),
-		                             QStringLiteral("clientcore_tests RelWithDebInfo --gtest_filter=CarSuite.Alpha*")},
+		                             QStringLiteral("unit_tests Release --filter=SomeLongSuiteName.Alpha*")},
 		                            {QStringLiteral("cores"), 1}}}}});
 		check(table.count(QLatin1Char('\n')) == 4 && table.contains(QLatin1String("evil\\nCPU")),
 		      "a newline inside a label is shown escaped, not obeyed");

@@ -562,7 +562,7 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 //       (min does not fit). The connection then holds nothing.
 //
 // Three optional labels, for the status reader only (no rule reads them):
-//   "slot":"wt3"   the checkout; "run":"mutations car" the run the lease
+//   "slot":"wt3"   the checkout; "run":"mutations core" the run the lease
 //   serves; "run_started":1764590000.5 that run's start, Unix seconds.
 // `slot` and `run` are echoed in `queued` and every `grant` (a try's too),
 // like the flags, so a client can tell a counter that predates them — the
@@ -771,9 +771,9 @@ void Registry::pruneRuns() {
 
 // Progress, on the wire (a connection of its own, closed after the answer —
 // or kept, when it holds a lease):
-//   -> {"op":"progress","run":"mutations car","slot":"wt3","done":37,"total":148,
+//   -> {"op":"progress","run":"mutations core","slot":"wt3","done":37,"total":148,
 //       "run_started":1764590000.5}
-//   <- {"op":"progress","run":"mutations car","slot":"wt3","done":37,"total":148}
+//   <- {"op":"progress","run":"mutations core","slot":"wt3","done":37,"total":148}
 // `run` is required, `slot` and `run_started` optional; 0 <= done <= total,
 // total >= 1. It names the run by its labels, not by a lease, because the
 // runner that counts is seldom the one holding cores: a mutation batch's
@@ -1036,7 +1036,7 @@ QString coreTable(const QJsonObject& cores) {
 		return out;
 	};
 	// Cut to `width` in the MIDDLE: two runs of one runner differ at the end
-	// ("clientcore_tests RelWithDebInfo --gtest_filter=Car*" vs "=Ped*"), so
+	// ("unit_tests Release --filter=A*" vs "--filter=B*"), so
 	// a plain cut showed them as one.
 	auto fit = [](const QString& value, int width) {
 		if (value.size() <= width)

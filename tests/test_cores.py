@@ -730,7 +730,7 @@ def test_the_command_line_refuses_an_impossible_lease(argv, capsys):
 _STARTED = 1764590000.5
 
 
-def _labelled_env(monkeypatch, slot="wt4", run="mutations car", started=str(_STARTED)):
+def _labelled_env(monkeypatch, slot="wt4", run="mutations core", started=str(_STARTED)):
     monkeypatch.setenv(cores.SLOT_ENV, slot)
     monkeypatch.setenv(cores.RUN_ENV, run)
     monkeypatch.setenv(cores.RUN_STARTED_ENV, started)
@@ -739,11 +739,11 @@ def _labelled_env(monkeypatch, slot="wt4", run="mutations car", started=str(_STA
 @windows_only
 def test_a_lease_carries_the_environments_labels_and_an_echo_keeps_it_quiet(wire, monkeypatch):
     _labelled_env(monkeypatch)
-    counter = FakeCounter(_grant(2, slot="wt4", run="mutations car"))
+    counter = FakeCounter(_grant(2, slot="wt4", run="mutations core"))
     with cores.lease(2, 1, "build", 60, **wire["options"](counter)) as granted:
         assert granted == 2
     assert counter.sent == [{"op": "lease", "want": 2, "min": 1, "label": "build", "wait_s": 60,
-                             "slot": "wt4", "run": "mutations car", "run_started": _STARTED}]
+                             "slot": "wt4", "run": "mutations core", "run_started": _STARTED}]
     assert wire["lines"] == ["2 of 16 for build (asked 2, min 1; free 2, foreign 0.0)"]
 
 
@@ -820,13 +820,13 @@ def test_labels_are_clipped_or_left_out_never_sent_bad():
 
 def test_the_outer_labelled_run_wins_and_each_block_restores():
     env = {cores.RUN_STARTED_ENV: "5"}  # a stale start without a run is restored, not trusted
-    with cores.labelled_run("mutations car", env=env, clock=lambda: 100.0) as outer:
-        assert outer == "mutations car"
-        assert env == {cores.RUN_ENV: "mutations car", cores.RUN_STARTED_ENV: "100.000"}
-        with cores.labelled_run("clientcore_tests", env=env, clock=lambda: 200.0) as inner:
-            assert inner == "mutations car", "the outer run wins"
-            assert env == {cores.RUN_ENV: "mutations car", cores.RUN_STARTED_ENV: "100.000"}
-        assert env[cores.RUN_ENV] == "mutations car"
+    with cores.labelled_run("mutations core", env=env, clock=lambda: 100.0) as outer:
+        assert outer == "mutations core"
+        assert env == {cores.RUN_ENV: "mutations core", cores.RUN_STARTED_ENV: "100.000"}
+        with cores.labelled_run("unit_tests", env=env, clock=lambda: 200.0) as inner:
+            assert inner == "mutations core", "the outer run wins"
+            assert env == {cores.RUN_ENV: "mutations core", cores.RUN_STARTED_ENV: "100.000"}
+        assert env[cores.RUN_ENV] == "mutations core"
     assert env == {cores.RUN_STARTED_ENV: "5"}
     with pytest.raises(RuntimeError):
         with cores.labelled_run("boom", env=env):
@@ -858,12 +858,12 @@ def _progress(monkeypatch, counter, *args, handle=object(), **kwargs):
 
 
 def test_a_progress_report_is_sent_and_answered(monkeypatch):
-    counter = FakeCounter(None, {"op": "progress", "run": "mutations car", "slot": "wt4",
+    counter = FakeCounter(None, {"op": "progress", "run": "mutations core", "slot": "wt4",
                                  "done": 37, "total": 148})
-    code, lines = _progress(monkeypatch, counter, "mutations car", 37, 148, slot="wt4",
+    code, lines = _progress(monkeypatch, counter, "mutations core", 37, 148, slot="wt4",
                             run_started=_STARTED)
     assert (code, lines) == (0, [])
-    assert counter.sent == [{"op": "progress", "run": "mutations car", "slot": "wt4", "done": 37,
+    assert counter.sent == [{"op": "progress", "run": "mutations core", "slot": "wt4", "done": 37,
                              "total": 148, "run_started": _STARTED}]
     assert counter.closed
 
@@ -919,10 +919,10 @@ def test_the_command_line_hands_progress_and_run_their_labels(monkeypatch):
     seen = []
     monkeypatch.setattr(cores, "progress", lambda *a, **k: seen.append((a, k)) or 0)
     monkeypatch.setattr(cores, "run", lambda *a, **k: seen.append(k["run"]) or 0)
-    assert cores.main(["progress", "--run", "mutations car", "--done", "3", "--total", "9"]) == 0
+    assert cores.main(["progress", "--run", "mutations core", "--done", "3", "--total", "9"]) == 0
     assert cores.main(["progress", "--done", "0", "--total", "1", "--slot", "wt2"]) == 0
     assert cores.main(["run", "--want", "1", "--run", "suite", "--", "x"]) == 0
-    assert seen == [(("mutations car", 3, 9), {"slot": None}), ((None, 0, 1), {"slot": "wt2"}), "suite"]
+    assert seen == [(("mutations core", 3, 9), {"slot": None}), ((None, 0, 1), {"slot": "wt2"}), "suite"]
 
 
 # --- status --table: the badge popup's text, verbatim ---
@@ -935,7 +935,7 @@ def _status(counter, table, handle=object()):
 
 
 def test_status_table_prints_the_counters_table_verbatim():
-    table = "slot  run            done\nwt4   mutations car  37/148\n"
+    table = "slot  run             done\nwt4   mutations core  37/148\n"
     counter = FakeCounter({"op": "status", "cores": {"total": 16, "table": table}})
     assert _status(counter, True) == (0, table, [])
     assert counter.sent == [{"op": "status"}] and counter.closed
