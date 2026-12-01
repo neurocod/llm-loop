@@ -8,6 +8,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QPainter>
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <optional>
@@ -260,6 +261,32 @@ int runBadgeSelfTest(const QString& previewPath) {
 		          && bounded.text().contains(QLatin1String(" more (cores status --table)"))
 		          && bounded.text().startsWith(QLatin1String("row 0")),
 		      "a table taller than the room folds its tail into a \"+N more\" line and is clipped");
+		bounded.setTable(CoreTable{many, {1, 99}}, QSize(400, 200));
+		check(bounded.struck() == QSet<int>{1},
+		      "a struck row folded into \"+N more\" is gone, and the fold line is not struck");
+	}
+	{
+		// An ended run's row (CoreTable::struck) is drawn struck through: a
+		// line across the whole row, spaces included — and only that row.
+		const QStringList lines{QStringLiteral("SLOT  RUN       NOTE"),
+		                        QStringLiteral("wt3   ended run       ended 12s ago")};
+		RunsPopup plainPopup, struckPopup;
+		plainPopup.setTable(CoreTable{lines, {}});
+		struckPopup.setTable(CoreTable{lines, {1}});
+		const QImage plainRows = plainPopup.grab().toImage();
+		const QImage struckRows = struckPopup.grab().toImage();
+		int firstChanged = -1, widest = 0;
+		for (int y = 0; y < struckRows.height() && plainRows.size() == struckRows.size(); ++y) {
+			int changed = 0;
+			for (int x = 0; x < struckRows.width(); ++x)
+				changed += struckRows.pixel(x, y) != plainRows.pixel(x, y) ? 1 : 0;
+			if (changed > 0 && firstChanged < 0)
+				firstChanged = y;
+			widest = std::max(widest, changed);
+		}
+		check(plainRows.size() == struckRows.size() && firstChanged >= struckRows.height() / 2
+		          && widest >= struckRows.width() * 6 / 10,
+		      "a struck row gets a line across it, spaces included, and the row above is untouched");
 	}
 
 	if (!previewPath.isEmpty()) {
@@ -302,12 +329,26 @@ int runBadgeSelfTest(const QString& previewPath) {
 		                         {QStringLiteral("label"), QStringLiteral("selftest RelWithDebInfo")},
 		                         {QStringLiteral("want"), 4}, {QStringLiteral("min"), 2},
 		                         {QStringLiteral("age_s"), 42.0}};
-		popup.setText(coreTable({{QStringLiteral("leased"), 16}, {QStringLiteral("total"), 16},
-		                         {QStringLiteral("machine"), 16}, {QStringLiteral("free"), 0},
-		                         {QStringLiteral("foreign"), 1.5}, {QStringLiteral("idle"), 3.2},
-		                         {QStringLiteral("runs"), QJsonArray{run}},
-		                         {QStringLiteral("leases"), QJsonArray{lease}},
-		                         {QStringLiteral("queued"), QJsonArray{waiter}}}));
+		const QJsonObject between{{QStringLiteral("slot"), QStringLiteral("wt4")},
+		                          {QStringLiteral("run"), QStringLiteral("mutations car")},
+		                          {QStringLiteral("state"), QStringLiteral("between")},
+		                          {QStringLiteral("between_s"), 14.0},
+		                          {QStringLiteral("done"), 12}, {QStringLiteral("total"), 40},
+		                          {QStringLiteral("cores"), 0}, {QStringLiteral("leases"), 25},
+		                          {QStringLiteral("waited_s"), 3.0}, {QStringLiteral("age_s"), 610.0}};
+		const QJsonObject ended{{QStringLiteral("slot"), QStringLiteral("wt2")},
+		                        {QStringLiteral("run"), QStringLiteral("selftest RelWithDebInfo")},
+		                        {QStringLiteral("state"), QStringLiteral("ended")},
+		                        {QStringLiteral("ended_by"), QStringLiteral("exit")},
+		                        {QStringLiteral("ended_s"), 75.0},
+		                        {QStringLiteral("cores"), 0}, {QStringLiteral("leases"), 2},
+		                        {QStringLiteral("waited_s"), 0.0}, {QStringLiteral("age_s"), 300.0}};
+		popup.setTable(coreTableLines({{QStringLiteral("leased"), 16}, {QStringLiteral("total"), 16},
+		                               {QStringLiteral("machine"), 16}, {QStringLiteral("free"), 0},
+		                               {QStringLiteral("foreign"), 1.5}, {QStringLiteral("idle"), 3.2},
+		                               {QStringLiteral("runs"), QJsonArray{run, between, ended}},
+		                               {QStringLiteral("leases"), QJsonArray{lease}},
+		                               {QStringLiteral("queued"), QJsonArray{waiter}}}));
 		QString popupPath = previewPath;
 		popupPath.insert(popupPath.lastIndexOf(QLatin1Char('.')), QStringLiteral("-popup"));
 		check(popup.grab().save(popupPath), "popup preview image saved");

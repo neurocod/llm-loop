@@ -13,7 +13,9 @@
 #include <QJsonObject>
 #include <QLocalServer>
 #include <QObject>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 #include <QVector>
 
@@ -87,14 +89,36 @@ bool idleHeld(int cores, double usedCores);  // the share half; the time half is
 // How long a run (CoreLease::run) is still listed after its last lease ended
 // or its last progress report: a mutation batch is between two leases for a
 // mutant's whole edit and check, a minute or more, and dropping it there would
-// reset its "waited in all" figure. Five minutes of silence means it ended.
+// reset its "waited in all" figure. An ended run (below) stays this long after
+// its last sign too, struck through, so the operator sees it finish.
 constexpr qint64 kRunKeepMs = 300'000;
+
+// A run with nothing leased or queued is in one of two states (status `state`):
+// "between" leases — it still runs, doing unleased work — or "ended". With an
+// owner pid (`run_pid`, openProcess) the end is the owner's exit, seen within
+// a meter tick. Without one (a client that predates `run_pid`, a non-Python
+// runner) it is silence for this long since its last lease end or progress.
+// Measured 2026-12-01 on the counter's event log (16:31–22:22, 2138 silent
+// gaps inside one slot + run label): p95 17 s, 29 gaps (1.4 %) >= 120 s, and
+// most of those are a restart under the same label, which the log cannot
+// tell from one run. A gap past the bound only strikes a live run's row until
+// its next lease, which makes it "live" again; a bound too long leaves every
+// finished pid-less run looking alive for that long — so the knee, not the max.
+constexpr qint64 kRunSilentEndMs = 120'000;
 
 // The human table of the broker (`status`'s `cores` object, as
 // Registry::coreStatus builds it): a machine line, one row per run — a named
 // run with all its leases, or a lease that named no run — and the queue in
-// order. The badge's popup and `cores status --table` show exactly this text,
-// so it is built once, here.
+// order. Ended runs (`state` "ended") come last and are the `struck` lines:
+// the popup draws them struck through, the plain text says "ended … ago". The
+// badge's popup and `cores status --table` show exactly this text, so it is
+// built once, here.
+struct CoreTable {
+	QStringList lines;
+	QSet<int> struck;  // indices into `lines`
+	QString text() const { return lines.join(QLatin1Char('\n')); }
+};
+CoreTable coreTableLines(const QJsonObject& cores);
 QString coreTable(const QJsonObject& cores);
 
 // Explicit wire types only: labels remain opaque, including legacy labels.
@@ -138,6 +162,7 @@ public:
 	CoreSummary cores() const;
 	// `coreTable` of the live broker: the badge popup's text.
 	QString coreTableText() const;
+	CoreTable coreTableNow() const;
 	// Nothing to serve: no agent counted, no lease held, nobody queued, no
 	// budget set.
 	bool idle() const;
@@ -234,6 +259,9 @@ private:
 		int total = 0;
 		int grants = 0;           // leases granted to it so far
 		qint64 waitedMs = 0;      // queue waits of its ended requests (granted or left), summed
+		void* owner = nullptr;    // its `run_pid`'s process while it runs (openProcess)
+		bool ownerKnown = false;  // a pid opened once: its end is the exit, not silence
+		QDateTime exited;         // when the owner was seen gone; invalid while it runs
 	};
 
 	// The exclusive half of `start`, and the only reason two counters cannot
@@ -258,18 +286,22 @@ private:
 	// The `try` half of `handleLease`: one answer, a grant or a grant of no
 	// cores naming why (the wire comment above handleLease in the .cpp).
 	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName,
-	                    const QDateTime& runStarted);
+	                    const QDateTime& runStarted, qint64 runPid);
 	QJsonObject grantReply(const CoreGrant& grant, const LeaseUse& use) const;
 	void logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnly) const;
 	void handleBudget(QLocalSocket* socket, const QJsonObject& obj);
 	// The `progress` op (the wire comment above it in the .cpp).
 	void handleProgress(QLocalSocket* socket, const QJsonObject& obj);
 	// The run named `slot`/`run`, created on first mention; its key.
-	// `started` (the client's `run_started`) only sets a NEW record's start.
-	QString touchRun(const QString& slot, const QString& run, const QDateTime& started);
+	// `started` (the client's `run_started`) only sets a NEW record's start;
+	// `ownerPid` (its `run_pid`, 0 = none) is opened once, on first mention.
+	QString touchRun(const QString& slot, const QString& run, const QDateTime& started,
+	                 qint64 ownerPid);
 	// A granted lease's figures added to its run.
 	void creditGrant(const CoreGrant& grant);
-	// Runs silent for kRunKeepMs with nothing leased or queued go.
+	// Notes owners that exited (RunRecord::exited), then drops runs with
+	// nothing leased or queued whose last sign — lease end, progress or the
+	// owner's exit — is kRunKeepMs old.
 	void pruneRuns();
 	// The broker's budget as the wire spells it: a number, or null for none.
 	QJsonValue budgetValue() const;

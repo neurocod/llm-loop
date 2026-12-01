@@ -15,6 +15,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLocalSocket>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QTemporaryDir>
 #include <atomic>
@@ -797,13 +798,15 @@ void selfTestRunLabels(const QString& base) {
 	unlabelled->abort();
 
 	for (const char* bad : {R"({"op":"lease","want":1,"slot":7})", R"({"op":"lease","want":1,"run":"  "})",
-	                        R"({"op":"lease","want":1,"run":"r","run_started":"noon"})"}) {
+	                        R"({"op":"lease","want":1,"run":"r","run_started":"noon"})",
+	                        R"({"op":"lease","want":1,"run":"r","run_pid":0})",
+	                        R"({"op":"lease","want":1,"run":"r","run_pid":4294967296})"}) {
 		QByteArray lines;
 		auto refused = connectClient(name);
 		say(refused.get(), bad);
 		check(readLine(refused.get(), lines, "a bad label is answered")
 		              .value(QStringLiteral("error")).toString() == QLatin1String("bad-lease"),
-		      "a label of the wrong type, or blank, refuses the lease");
+		      "a label of the wrong type, blank, or a run_pid outside 1..2^32-1 refuses the lease");
 	}
 
 	{
@@ -822,13 +825,14 @@ void selfTestRunLabels(const QString& base) {
 	                        R"({"op":"progress","run":"r","done":3,"total":2})",
 	                        R"({"op":"progress","run":"r","done":-1,"total":2})",
 	                        R"({"op":"progress","run":"r","done":1.5,"total":2})",
-	                        R"({"op":"progress","run":"r","done":0,"total":0})"}) {
+	                        R"({"op":"progress","run":"r","done":0,"total":0})",
+	                        R"({"op":"progress","run":"r","done":0,"total":1,"run_pid":"7"})"}) {
 		QByteArray lines;
 		auto refused = connectClient(name);
 		say(refused.get(), bad);
 		check(readLine(refused.get(), lines, "a bad progress is answered")
 		              .value(QStringLiteral("error")).toString() == QLatin1String("bad-progress"),
-		      "progress without a run, or with done outside 0..total, is refused");
+		      "progress without a run, with done outside 0..total, or a run_pid not a number, is refused");
 	}
 	{
 		QByteArray lines;
@@ -942,6 +946,99 @@ void selfTestRunLabels(const QString& base) {
 		check(waited >= 0.25, "a request that left before its grant still adds its wait to the run's total");
 		blocker->abort();
 		check(waitFor([&] { return registry.cores().leased == 0; }), "the blocker returns");
+		registry.m_runs.clear();
+	}
+	{
+		// A run with nothing leased or queued (kRunSilentEndMs): between
+		// leases while it may still run, ended once its owner exits or —
+		// owner-less — once silent that long; ended rows last, struck through.
+		auto runOf = [&registry](const char* run) {
+			for (const QJsonValue& value : registry.coreStatus().value(QStringLiteral("runs")).toArray())
+				if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String(run))
+					return value.toObject();
+			return QJsonObject();
+		};
+		auto stateOf = [&runOf](const char* run) {
+			return runOf(run).value(QStringLiteral("state")).toString();
+		};
+		auto report = [&name](const char* line) {
+			QByteArray lines;
+			auto reporter = connectClient(name);
+			say(reporter.get(), line);
+			readLine(reporter.get(), lines, "a progress report is answered");
+		};
+		report(R"({"op":"progress","slot":"wt1","run":"old quiet","done":1,"total":9,"run_started":1700000000})");
+		report(R"({"op":"progress","slot":"wt2","run":"young quiet","done":2,"total":9,"run_started":1700000100})");
+		const QJsonObject between = runOf("old quiet");
+		check(between.value(QStringLiteral("state")).toString() == QLatin1String("between")
+		          && between.value(QStringLiteral("between_s")).isDouble()
+		          && between.value(QStringLiteral("cores")).toInt(-1) == 0
+		          && !between.contains(QStringLiteral("ended_s")),
+		      "a run with nothing leased, just heard of, is between leases, with no cores");
+		check(registry.coreTableText().contains(QLatin1String("between leases"))
+		          && registry.coreTableNow().struck.isEmpty(),
+		      "the table says a between run waits between leases, and strikes nothing");
+		for (auto& record : registry.m_runs)
+			if (record.run == QLatin1String("old quiet"))
+				record.lastSeen = record.lastSeen.addMSecs(-kRunSilentEndMs);
+		const QJsonObject silent = runOf("old quiet");
+		check(silent.value(QStringLiteral("state")).toString() == QLatin1String("ended")
+		          && silent.value(QStringLiteral("ended_by")).toString() == QLatin1String("silence")
+		          && silent.value(QStringLiteral("ended_s")).toDouble() >= kRunSilentEndMs / 1000.0
+		          && stateOf("young quiet") == QLatin1String("between"),
+		      "a run with no owner, silent for kRunSilentEndMs, is ended by silence");
+		QByteArray plainLines;
+		auto plain = connectClient(name);
+		say(plain.get(), R"({"op":"lease","want":1,"label":"plain lease"})");
+		readLine(plain.get(), plainLines, "an unlabelled lease is answered");
+		const QJsonArray runs = registry.coreStatus().value(QStringLiteral("runs")).toArray();
+		check(runs.size() == 2
+		          && runs.last().toObject().value(QStringLiteral("run")).toString() == QLatin1String("old quiet"),
+		      "an ended run is listed last in status, though it started first");
+		const CoreTable rows = registry.coreTableNow();
+		auto lineOf = [&rows](const char* part) {
+			for (qsizetype i = 0; i < rows.lines.size(); ++i)
+				if (rows.lines[i].contains(QLatin1String(part)))
+					return static_cast<int>(i);
+			return -1;
+		};
+		const int endedAt = lineOf("old quiet");
+		check(endedAt > lineOf("young quiet") && endedAt > lineOf("plain lease") && lineOf("young quiet") > 0
+		          && rows.struck == QSet<int>{endedAt}
+		          && rows.lines[endedAt].contains(QLatin1String("ended (silent 2m0"))
+		          && rows.text() == registry.coreTableText(),
+		      "in the table the ended run is the last row, below the unlabelled lease, and the "
+		      "only struck one; its note says how it was judged ended");
+		plain->abort();
+		check(waitFor([&] { return registry.cores().leased == 0; }), "the unlabelled lease returns");
+#ifdef Q_OS_WIN
+		// An owner that runs keeps its run between leases however long it is
+		// silent; its exit ends the run at the next prune.
+		QProcess owner;
+		owner.start(QStringLiteral("cmd.exe"), {QStringLiteral("/q"), QStringLiteral("/k")});
+		check(owner.waitForStarted(kWaitMs), "the selftest starts an owner process");
+		report(QStringLiteral(R"({"op":"progress","run":"owned","done":0,"total":3,"run_pid":%1})")
+		           .arg(owner.processId())
+		           .toUtf8()
+		           .constData());
+		for (auto& record : registry.m_runs)
+			if (record.run == QLatin1String("owned"))
+				record.lastSeen = record.lastSeen.addMSecs(-kRunSilentEndMs);
+		registry.pruneRuns();
+		check(stateOf("owned") == QLatin1String("between"),
+		      "a run whose owner process runs is between leases, however long silent");
+		owner.kill();
+		check(owner.waitForFinished(kWaitMs), "the owner process ends");
+		registry.pruneRuns();
+		const QJsonObject exited = runOf("owned");
+		check(exited.value(QStringLiteral("state")).toString() == QLatin1String("ended")
+		          && exited.value(QStringLiteral("ended_by")).toString() == QLatin1String("exit")
+		          && exited.value(QStringLiteral("ended_s")).toDouble(-1.0) >= 0.0
+		          && exited.value(QStringLiteral("ended_s")).toDouble() < 5.0,
+		      "its owner's exit ends the run, timed from when the exit was seen");
+		check(registry.coreTableText().contains(QRegularExpression(QStringLiteral("ended \\ds ago"))),
+		      "the table says how long ago an exited run ended");
+#endif
 		registry.m_runs.clear();
 	}
 	{

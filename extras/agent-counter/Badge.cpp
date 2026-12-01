@@ -202,8 +202,14 @@ RunsPopup::RunsPopup()
 }
 
 void RunsPopup::setText(const QString& text, const QSize& bound) {
+	setTable(CoreTable{text.split(QLatin1Char('\n')), {}}, bound);
+}
+
+void RunsPopup::setTable(const CoreTable& table, const QSize& bound) {
 	const QFontMetrics metrics(m_font);
-	QStringList lines = text.split(QLatin1Char('\n'));
+	QStringList lines = table.lines;
+	// Lines from here on are table lines; the "+N more" line, if any, is not.
+	qsizetype kept = lines.size();
 	// Twenty runs and a long queue must not grow a window past the screen:
 	// the rows that do not fit become one "+N more" line (`cores status
 	// --table` has them all). The width is clipped instead — the columns
@@ -211,12 +217,17 @@ void RunsPopup::setText(const QString& text, const QSize& bound) {
 	if (bound.isValid()) {
 		const int fits = std::max(2, (bound.height() - 2 * kPopupPad) / metrics.lineSpacing());
 		if (lines.size() > fits) {
-			const qsizetype hidden = lines.size() - (fits - 1);
-			lines = lines.mid(0, fits - 1);
+			kept = fits - 1;
+			const qsizetype hidden = lines.size() - kept;
+			lines = lines.mid(0, kept);
 			lines << QStringLiteral("+%1 more (cores status --table)").arg(hidden);
 		}
 	}
 	m_text = lines.join(QLatin1Char('\n'));
+	m_struck.clear();
+	for (const int index : table.struck)
+		if (index >= 0 && index < kept)
+			m_struck.insert(index);
 	int width = 0;
 	for (const QString& line : lines)
 		width = std::max(width, metrics.horizontalAdvance(line));
@@ -235,8 +246,12 @@ void RunsPopup::paintEvent(QPaintEvent*) {
 	painter.setFont(m_font);
 	painter.setPen(QColor(236, 239, 241));
 	const QFontMetrics metrics(m_font);
+	QFont struckFont = m_font;
+	struckFont.setStrikeOut(true);
 	int y = kPopupPad + metrics.ascent();
+	int index = 0;
 	for (const QString& line : m_text.split(QLatin1Char('\n'))) {
+		painter.setFont(m_struck.contains(index++) ? struckFont : m_font);
 		painter.drawText(kPopupPad, y, line);
 		y += metrics.lineSpacing();
 	}
@@ -310,8 +325,9 @@ void Badge::pollHover() {
 	// The room beside the badge, above or below whichever is larger.
 	const QSize bound(area.width(),
 	                  std::max(geometry().top() - area.top(), area.bottom() - geometry().bottom()));
-	m_popup->setText(m_popupSource ? m_popupSource() : QStringLiteral("no broker attached"),
-	                 area.isValid() ? bound : QSize());
+	m_popup->setTable(m_popupSource ? m_popupSource()
+	                                : CoreTable{{QStringLiteral("no broker attached")}, {}},
+	                  area.isValid() ? bound : QSize());
 	m_popup->setGeometry(popupGeometry(geometry(), m_popup->size(), area));
 	m_popup->show();
 }

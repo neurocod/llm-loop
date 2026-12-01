@@ -203,3 +203,13 @@ void* openJob(const QString& name);
 void closeJob(void* job);
 // Total user + kernel CPU seconds of the job, or a negative value.
 double jobCpuSeconds(void* job);
+
+// A run's owning process (the `run_pid` its leases and progress name), opened
+// for SYNCHRONIZE only: the handle pins the process object, so a reused pid
+// can never pass for the run's owner while the broker holds it. Null when the
+// pid opens nothing — already gone, another user's, or not Windows — and the
+// run's end is then judged by silence (kRunSilentEndMs, Registry.h).
+void* openProcess(qint64 pid);
+void closeProcess(void* process);
+// True once the process has exited; false while it runs, or for null.
+bool processExited(void* process);

@@ -93,6 +93,19 @@ std::optional<QDateTime> optionalEpoch(const QJsonValue& value) {
 	return QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(seconds * 1000.0));
 }
 
+// `run_pid`: the run's owning process. Absent is 0 (none named); a whole
+// number from 1 to the 32-bit DWORD range is that pid; anything else is
+// nullopt and refuses the line, as a bad `run_started` does.
+std::optional<qint64> optionalPid(const QJsonValue& value) {
+	if (value.isUndefined())
+		return 0;
+	const double pid = value.toDouble(-1.0);
+	if (!value.isDouble() || !std::isfinite(pid) || pid < 1.0 || pid > 4294967295.0
+	    || pid != std::floor(pid))
+		return std::nullopt;
+	return static_cast<qint64>(pid);
+}
+
 // The labels a request named, echoed or listed: only those named.
 void insertLabels(QJsonObject& message, const QString& slot, const QString& run) {
 	if (!slot.isEmpty())
@@ -285,6 +298,8 @@ Registry::~Registry() {
 	releaseClaim();
 	for (const LeaseUse& use : std::as_const(m_leaseUse))
 		closeJob(use.job);
+	for (const RunRecord& record : std::as_const(m_runs))
+		closeProcess(record.owner);
 	// The accepted sockets are children of `m_server`, which is destroyed after
 	// every later member — `m_clients` among them. A socket's destructor emits
 	// `disconnected`, and the connection to `onSocketClosed` lives until the
@@ -697,9 +712,12 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 //       why: "queue" (requests wait), "unmeasured" (no sample yet), "busy"
 //       (min does not fit). The connection then holds nothing.
 //
-// Three optional labels, for the status reader only (no rule reads them):
+// Four optional labels, for the status reader only (no rule reads them):
 //   "slot":"wt3"   the checkout; "run":"mutations core" the run the lease
-//   serves; "run_started":1764590000.5 that run's start, Unix seconds.
+//   serves; "run_started":1764590000.5 that run's start, Unix seconds;
+//   "run_pid":4242 the run's owning process, whose exit ends the run
+//   (kRunSilentEndMs). Not echoed: a counter that predates it ignores it
+//   and the run's end is judged by silence there, which costs no lease.
 // `slot` and `run` are echoed in `queued` and every `grant` (a try's too),
 // like the flags, so a client can tell a counter that predates them — the
 // client keeps its lease then: a label missing costs the reader, not the run.
@@ -723,8 +741,9 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	const std::optional<QString> slot = optionalText(obj.value(QStringLiteral("slot")), kMaxSlotChars);
 	const std::optional<QString> run = optionalText(obj.value(QStringLiteral("run")), kMaxLabelChars);
 	const std::optional<QDateTime> runStarted = optionalEpoch(obj.value(QStringLiteral("run_started")));
+	const std::optional<qint64> runPid = optionalPid(obj.value(QStringLiteral("run_pid")));
 	if (!want || !min || *min > *want || (!waitValue.isUndefined() && !waitValue.isDouble())
-	    || !slot || !run || !runStarted
+	    || !slot || !run || !runStarted || !runPid
 	    || !std::isfinite(waitS) || waitS < 0.0
 	    || (!jobValue.isUndefined()
 	        && (!jobValue.isString() || jobValue.toString().isEmpty()
@@ -736,7 +755,8 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 		         QStringLiteral("want and min are whole numbers >= 1 with min <= want; "
 		                        "wait_s is a number >= 0; job is a non-empty object name; "
 		                        "reserve and try are booleans; a reserve names no job; slot and "
-		                        "run are non-empty strings; run_started is Unix seconds")}});
+		                        "run are non-empty strings; run_started is Unix seconds; "
+		                        "run_pid a whole number >= 1")}});
 		return;
 	}
 	Client& client = m_clients[socket];
@@ -764,7 +784,7 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	             .arg(jobValue.isUndefined() ? QStringLiteral("no") : QStringLiteral("yes"))
 	         + logLabels(request.slot, request.run, request.label));
 	if (tryOnly) {
-		handleTryLease(socket, request, jobValue.toString(), *runStarted);
+		handleTryLease(socket, request, jobValue.toString(), *runStarted, *runPid);
 		return;
 	}
 	client.leaseId = request.id;
@@ -772,7 +792,7 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	LeaseUse use;
 	use.job = openJob(jobValue.toString());
 	use.reserve = reserve;
-	use.runKey = touchRun(request.slot, request.run, *runStarted);
+	use.runKey = touchRun(request.slot, request.run, *runStarted, *runPid);
 	m_leaseUse.insert(request.id, use);
 	m_broker.request(request);
 	const int free = m_broker.freeCores();
@@ -800,7 +820,7 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 }
 
 void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
-                              const QString& jobName, const QDateTime& runStarted) {
+                              const QString& jobName, const QDateTime& runStarted, qint64 runPid) {
 	// Whatever the queue's head can have now it gets first: a try must see
 	// the queue as the clock left it, not a head that would be granted next.
 	settleLeases();
@@ -841,7 +861,7 @@ void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
 	use.granted = true;
 	use.accountedMs = m_clock.elapsed();
 	use.jobSeconds = std::max(0.0, jobCpuSeconds(use.job));
-	use.runKey = touchRun(request.slot, request.run, runStarted);
+	use.runKey = touchRun(request.slot, request.run, runStarted, runPid);
 	m_leaseUse.insert(request.id, use);
 	creditGrant(*grant);
 	logGrant(*grant, use, true);
@@ -889,7 +909,8 @@ void Registry::logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnl
 	}
 }
 
-QString Registry::touchRun(const QString& slot, const QString& run, const QDateTime& started) {
+QString Registry::touchRun(const QString& slot, const QString& run, const QDateTime& started,
+                           qint64 ownerPid) {
 	if (run.isEmpty())
 		return {};
 	// A run is its slot, its label AND its start: the same batch restarted
@@ -920,6 +941,14 @@ QString Registry::touchRun(const QString& slot, const QString& run, const QDateT
 		record.run = run;
 		record.started = started.isValid() && started <= now ? started : now;
 	}
+	// The first pid that opens is the owner for good: every lease of a run
+	// names the same one (the process that began it, `labelled_run`), and a
+	// later line cannot hand the run to another process. One that does not
+	// open — gone already, not ours — leaves the run to silence.
+	if (!record.ownerKnown && ownerPid > 0) {
+		record.owner = openProcess(ownerPid);
+		record.ownerKnown = record.owner != nullptr;
+	}
 	record.lastSeen = now;
 	return key;
 }
@@ -942,19 +971,27 @@ void Registry::pruneRuns() {
 			live.insert(use.runKey);
 	const QDateTime now = QDateTime::currentDateTime();
 	for (auto it = m_runs.begin(); it != m_runs.end();) {
-		if (!live.contains(it.key()) && it->lastSeen.msecsTo(now) >= kRunKeepMs)
+		if (it->owner != nullptr && processExited(it->owner)) {
+			it->exited = now;
+			closeProcess(it->owner);
+			it->owner = nullptr;
+		}
+		const QDateTime lastSign = it->exited.isValid() ? std::max(it->lastSeen, it->exited) : it->lastSeen;
+		if (!live.contains(it.key()) && lastSign.msecsTo(now) >= kRunKeepMs) {
+			closeProcess(it->owner);
 			it = m_runs.erase(it);
-		else
+		} else {
 			++it;
+		}
 	}
 }
 
 // Progress, on the wire (a connection of its own, closed after the answer —
 // or kept, when it holds a lease):
 //   -> {"op":"progress","run":"mutations core","slot":"wt3","done":37,"total":148,
-//       "run_started":1764590000.5}
+//       "run_started":1764590000.5,"run_pid":4242}
 //   <- {"op":"progress","run":"mutations core","slot":"wt3","done":37,"total":148}
-// `run` is required, `slot` and `run_started` optional; 0 <= done <= total,
+// `run` is required, `slot`, `run_started` and `run_pid` optional (as on a lease); 0 <= done <= total,
 // total >= 1. It names the run by its labels, not by a lease, because the
 // runner that counts is seldom the one holding cores: a mutation batch's
 // builds and tests lease, the batch itself does not. A run not yet heard of
@@ -963,21 +1000,22 @@ void Registry::handleProgress(QLocalSocket* socket, const QJsonObject& obj) {
 	const std::optional<QString> slot = optionalText(obj.value(QStringLiteral("slot")), kMaxSlotChars);
 	const std::optional<QString> run = optionalText(obj.value(QStringLiteral("run")), kMaxLabelChars);
 	const std::optional<QDateTime> started = optionalEpoch(obj.value(QStringLiteral("run_started")));
+	const std::optional<qint64> ownerPid = optionalPid(obj.value(QStringLiteral("run_pid")));
 	const QJsonValue doneValue = obj.value(QStringLiteral("done"));
 	const std::optional<int> total = positiveInt(obj.value(QStringLiteral("total")));
 	// `done` may be 0, which positiveInt refuses: 0 + 1 through the same check.
 	const std::optional<int> donePlusOne =
 	    doneValue.isDouble() ? positiveInt(QJsonValue(doneValue.toDouble() + 1.0)) : std::nullopt;
-	if (!slot || !run || run->isEmpty() || !started || !total || !donePlusOne
+	if (!slot || !run || run->isEmpty() || !started || !ownerPid || !total || !donePlusOne
 	    || *donePlusOne - 1 > *total) {
 		refuse(socket, QStringLiteral("bad-progress"),
 		       {{QStringLiteral("detail"),
 		         QStringLiteral("run is a non-empty string; done and total are whole numbers with "
 		                        "0 <= done <= total, total >= 1; slot a non-empty string; "
-		                        "run_started Unix seconds")}});
+		                        "run_started Unix seconds; run_pid a whole number >= 1")}});
 		return;
 	}
-	RunRecord& record = m_runs[touchRun(*slot, *run, *started)];
+	RunRecord& record = m_runs[touchRun(*slot, *run, *started, *ownerPid)];
 	record.done = *donePlusOne - 1;
 	record.total = *total;
 	QString line = QStringLiteral("progress %1/%2").arg(record.done).arg(record.total);
@@ -1169,14 +1207,36 @@ QJsonObject Registry::coreStatus() const {
 			run.waitingSumMs += request.asked.msecsTo(now);
 		}
 	}
+	// A run's state (kRunSilentEndMs): what it holds or waits for decides
+	// "live" whatever else is known; then the owner's exit, then silence.
+	enum class RunState { Live, Between, Ended };
+	auto stateOf = [&](const QString& key, const RunRecord& record) {
+		const RunNow live = runNow.value(key);
+		if (live.cores > 0 || live.waiting > 0)
+			return RunState::Live;
+		if (record.exited.isValid())
+			return RunState::Ended;
+		if (!record.ownerKnown && record.lastSeen.msecsTo(now) >= kRunSilentEndMs)
+			return RunState::Ended;
+		return RunState::Between;
+	};
+	// Ended runs last (user's decision 2026-12-01), each part by start.
 	QStringList ordered = m_runs.keys();
-	std::sort(ordered.begin(), ordered.end(), [this](const QString& a, const QString& b) {
-		return m_runs.value(a).started < m_runs.value(b).started;
+	std::sort(ordered.begin(), ordered.end(), [&](const QString& a, const QString& b) {
+		const RunRecord& ra = *m_runs.constFind(a);
+		const RunRecord& rb = *m_runs.constFind(b);
+		const bool endedA = stateOf(a, ra) == RunState::Ended;
+		const bool endedB = stateOf(b, rb) == RunState::Ended;
+		if (endedA != endedB)
+			return endedB;
+		return ra.started < rb.started;
 	});
 	QJsonArray runs;
 	for (const QString& key : ordered) {
 		const RunRecord record = m_runs.value(key);
 		const RunNow live = runNow.value(key);
+		const RunState state = stateOf(key, record);
+		const double silentS = record.lastSeen.msecsTo(now) / 1000.0;
 		QJsonObject entry{{QStringLiteral("age_s"), static_cast<double>(record.started.secsTo(now))},
 		                  {QStringLiteral("leases"), record.grants},
 		                  // Every request's wait, summed: the ended ones (granted
@@ -1187,6 +1247,26 @@ QJsonObject Registry::coreStatus() const {
 		                  {QStringLiteral("cores"), live.cores},
 		                  {QStringLiteral("idle_held"), live.idleHeld}};
 		insertLabels(entry, record.slot, record.run);
+		// `between_s`: since its last lease ended or progress came; `ended_s`:
+		// since its owner was seen gone, or — `ended_by` "silence" — since
+		// that last sign, the latest it could have ended.
+		switch (state) {
+		case RunState::Live:
+			entry.insert(QStringLiteral("state"), QStringLiteral("live"));
+			break;
+		case RunState::Between:
+			entry.insert(QStringLiteral("state"), QStringLiteral("between"));
+			entry.insert(QStringLiteral("between_s"), silentS);
+			break;
+		case RunState::Ended:
+			entry.insert(QStringLiteral("state"), QStringLiteral("ended"));
+			entry.insert(QStringLiteral("ended_by"),
+			             record.exited.isValid() ? QStringLiteral("exit") : QStringLiteral("silence"));
+			entry.insert(QStringLiteral("ended_s"), record.exited.isValid()
+			                                            ? record.exited.msecsTo(now) / 1000.0
+			                                            : silentS);
+			break;
+		}
 		if (live.cores > 0 && !live.unmeasured)
 			entry.insert(QStringLiteral("used"), std::round(live.used * 10) / 10);
 		if (record.done >= 0) {
@@ -1216,7 +1296,15 @@ QString Registry::coreTableText() const {
 	return coreStatus().value(QStringLiteral("table")).toString();
 }
 
+CoreTable Registry::coreTableNow() const {
+	return coreTableLines(coreStatus());
+}
+
 QString coreTable(const QJsonObject& cores) {
+	return coreTableLines(cores).text();
+}
+
+CoreTable coreTableLines(const QJsonObject& cores) {
 	auto number = [&](const QJsonObject& o, const char* key) { return o.value(QLatin1String(key)).toDouble(); };
 	// Every label is the client's text: a newline in one would break the
 	// table into rows that are not rows, so control characters are shown
@@ -1271,8 +1359,11 @@ QString coreTable(const QJsonObject& cores) {
 	const QJsonArray leases = cores.value(QStringLiteral("leases")).toArray();
 	const QJsonArray queued = cores.value(QStringLiteral("queued")).toArray();
 	QStringList rows;
+	// Ended runs go below everything else, the unlabelled leases included.
+	QStringList endedRows;
 	for (const QJsonValue& value : runs) {
 		const QJsonObject run = value.toObject();
+		const QString state = run.value(QStringLiteral("state")).toString();
 		const int held = run.value(QStringLiteral("cores")).toInt();
 		const QJsonValue used = run.value(QStringLiteral("used"));
 		const QString given = held == 0 ? QStringLiteral("-")
@@ -1285,13 +1376,21 @@ QString coreTable(const QJsonObject& cores) {
 		                             : QStringLiteral("-");
 		const int waiting = run.value(QStringLiteral("waiting")).toInt();
 		QStringList notes;
+		// The state first: it is what tells a row without cores apart.
+		if (state == QLatin1String("between"))
+			notes << QStringLiteral("waiting %1 between leases").arg(shortAge(number(run, "between_s")));
+		else if (state == QLatin1String("ended"))
+			notes << (run.value(QStringLiteral("ended_by")).toString() == QLatin1String("silence")
+			              ? QStringLiteral("ended (silent %1)").arg(shortAge(number(run, "ended_s")))
+			              : QStringLiteral("ended %1 ago").arg(shortAge(number(run, "ended_s"))));
 		if (run.value(QStringLiteral("idle_held")).toBool())
 			notes << QStringLiteral("holds idle cores");
 		notes << QStringLiteral("%1 lease(s)").arg(run.value(QStringLiteral("leases")).toInt());
-		rows << row(text(run, "slot"), text(run, "run"), progress, given,
-		            waiting > 0 ? shortAge(number(run, "waiting_s")) : QStringLiteral("-"),
-		            shortAge(number(run, "waited_s")), shortAge(number(run, "age_s")),
-		            notes.join(QStringLiteral(", ")));
+		(state == QLatin1String("ended") ? endedRows : rows)
+		    << row(text(run, "slot"), text(run, "run"), progress, given,
+		           waiting > 0 ? shortAge(number(run, "waiting_s")) : QStringLiteral("-"),
+		           shortAge(number(run, "waited_s")), shortAge(number(run, "age_s")),
+		           notes.join(QStringLiteral(", ")));
 	}
 	// A lease that named no run is a run of its own, by its label.
 	for (const QJsonValue& value : leases) {
@@ -1316,12 +1415,17 @@ QString coreTable(const QJsonObject& cores) {
 		            QStringLiteral("-"), shortAge(number(lease, "waited_s")),
 		            shortAge(number(lease, "age_s")), notes.join(QStringLiteral(", ")));
 	}
-	if (!rows.isEmpty()) {
+	CoreTable table;
+	if (!rows.isEmpty() || !endedRows.isEmpty()) {
 		lines << QString();
 		lines << row(QStringLiteral("SLOT"), QStringLiteral("RUN"), QStringLiteral("PROGRESS"),
 		             QStringLiteral("HELD/BURN"), QStringLiteral("WAITING"), QStringLiteral("WAITED"),
 		             QStringLiteral("AGE"), QString());
 		lines << rows;
+		for (const QString& ended : std::as_const(endedRows)) {
+			table.struck.insert(static_cast<int>(lines.size()));
+			lines << ended;
+		}
 	}
 	if (!queued.isEmpty()) {
 		lines << QString() << QStringLiteral("QUEUE (served in this order)");
@@ -1341,9 +1445,10 @@ QString coreTable(const QJsonObject& cores) {
 			                   .arg(shortAge(number(request, "age_s")));
 		}
 	}
-	if (rows.isEmpty() && queued.isEmpty())
+	if (rows.isEmpty() && endedRows.isEmpty() && queued.isEmpty())
 		lines << QString() << QStringLiteral("nothing leased, nobody waiting");
-	return lines.join(QLatin1Char('\n'));
+	table.lines = lines;
+	return table;
 }
 
 void Registry::sendStatus(QLocalSocket* socket) {

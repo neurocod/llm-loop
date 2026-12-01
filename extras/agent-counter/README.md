@@ -41,7 +41,8 @@ it would have, with one line on stderr.
 --done D --total T`. Rest the cursor on the badge for half a second and a
 table opens under it: each run's slot, progress, cores held/burned, queue
 waits and age, then the queue in order; `python -m llm_agents.cores status
---table` prints the same text.
+--table` prints the same text. A row without cores is a run between leases;
+a struck-through row at the bottom is a run that has ended.
 
 **What happened.** The counter logs every lease asked, queued, granted,
 refused and released, every agent joining and leaving, and a summary line

@@ -54,7 +54,7 @@ class FakeCounter:
 def wire(monkeypatch):
     """`lease`/`run` options routing to one FakeCounter; lines said are kept."""
     monkeypatch.delenv(cores.LEASE_ENV, raising=False)
-    for name in (cores.SLOT_ENV, cores.RUN_ENV, cores.RUN_STARTED_ENV):
+    for name in (cores.SLOT_ENV, cores.RUN_ENV, cores.RUN_STARTED_ENV, cores.RUN_PID_ENV):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv(agent_counter.DISABLE_ENV, "1")
     state = {"lines": []}
@@ -777,6 +777,7 @@ def test_hold_and_run_hand_their_run_to_the_lease(wire):
 @windows_only
 def test_run_hands_its_explicit_run_and_start_to_the_child(wire, monkeypatch):
     _labelled_env(monkeypatch, run="stale outer")
+    monkeypatch.setenv(cores.RUN_PID_ENV, "4242")
     seen = []
 
     def popen(argv, env):
@@ -790,16 +791,18 @@ def test_run_hands_its_explicit_run_and_start_to_the_child(wire, monkeypatch):
     assert started > _STARTED, "a new run starts now, not at the outer run's start"
     assert seen[0][cores.RUN_ENV] == "suite"
     assert float(seen[0][cores.RUN_STARTED_ENV]) == pytest.approx(started, abs=1e-3)
-    # The environment's own run keeps its start; an explicit "" names none.
+    assert seen[0][cores.RUN_PID_ENV] == str(os.getpid()), "a new run's owner is the wrapper"
+    # The environment's own run keeps its start and owner; an explicit "" names none.
     same = FakeCounter(_grant(1, run="stale outer"))
     assert cores.run(["x"], want=1, run="stale outer", popen=popen, make_job=lambda say: None,
                      **wire["options"](same)) == 0
-    assert same.sent[0]["run_started"] == _STARTED
+    assert same.sent[0]["run_started"] == _STARTED and same.sent[0]["run_pid"] == 4242
     assert seen[1][cores.RUN_STARTED_ENV] == f"{_STARTED:.3f}"
+    assert seen[1][cores.RUN_PID_ENV] == "4242"
     none = FakeCounter(_grant(1))
     assert cores.run(["x"], want=1, run="", popen=popen, make_job=lambda say: None,
                      **wire["options"](none)) == 0
-    assert cores.RUN_ENV not in seen[2] and cores.RUN_STARTED_ENV not in seen[2]
+    assert not {cores.RUN_ENV, cores.RUN_STARTED_ENV, cores.RUN_PID_ENV} & set(seen[2])
 
 
 def test_labels_are_clipped_or_left_out_never_sent_bad():
@@ -817,16 +820,27 @@ def test_labels_are_clipped_or_left_out_never_sent_bad():
     assert cores.run_labels(run="x", run_started=cores.MAX_EPOCH_S, env={})["run_started"] == 1e11
     long_slot = cores.run_labels(slot="  " + "s" * 40 + "  ", env={})["slot"]
     assert long_slot == "s" * cores.MAX_SLOT_CHARS
+    # The owner's pid, like the start, is the environment's run's only, and
+    # one the broker would refuse (0, past 32 bits, not a number) is never sent.
+    env = {cores.RUN_ENV: "outer", cores.RUN_PID_ENV: " 4242 "}
+    assert cores.run_labels(env=env) == {"run": "outer", "run_pid": 4242}
+    assert cores.run_labels(run="other", env=env) == {"run": "other"}
+    for bad in ("0", "-3", str(cores.MAX_PID + 1), "x", "1.5"):
+        assert cores.run_labels(env={cores.RUN_ENV: "r", cores.RUN_PID_ENV: bad}) == {"run": "r"}
+    assert cores.run_labels(env={cores.RUN_ENV: "r", cores.RUN_PID_ENV: str(cores.MAX_PID)})[
+        "run_pid"] == cores.MAX_PID
 
 
 def test_the_outer_labelled_run_wins_and_each_block_restores():
     env = {cores.RUN_STARTED_ENV: "5"}  # a stale start without a run is restored, not trusted
+    named = {cores.RUN_ENV: "mutations core", cores.RUN_STARTED_ENV: "100.000",
+             cores.RUN_PID_ENV: str(os.getpid())}
     with cores.labelled_run("mutations core", env=env, clock=lambda: 100.0) as outer:
         assert outer == "mutations core"
-        assert env == {cores.RUN_ENV: "mutations core", cores.RUN_STARTED_ENV: "100.000"}
+        assert env == named, "the run, its start and its owner: this process"
         with cores.labelled_run("unit_tests", env=env, clock=lambda: 200.0) as inner:
             assert inner == "mutations core", "the outer run wins"
-            assert env == {cores.RUN_ENV: "mutations core", cores.RUN_STARTED_ENV: "100.000"}
+            assert env == named
         assert env[cores.RUN_ENV] == "mutations core"
     assert env == {cores.RUN_STARTED_ENV: "5"}
     with pytest.raises(RuntimeError):
@@ -849,7 +863,7 @@ def test_labelled_run_defaults_to_this_process_environment(monkeypatch):
 
 def _progress(monkeypatch, counter, *args, handle=object(), **kwargs):
     monkeypatch.setattr(cores, "_progress_said", set())
-    for name in (cores.SLOT_ENV, cores.RUN_ENV, cores.RUN_STARTED_ENV):
+    for name in (cores.SLOT_ENV, cores.RUN_ENV, cores.RUN_STARTED_ENV, cores.RUN_PID_ENV):
         monkeypatch.delenv(name, raising=False)
     lines, ticks = [], iter(range(1_000_000))
     code = cores.progress(*args, connect=lambda: handle, transport_of=lambda _: counter,

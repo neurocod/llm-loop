@@ -265,7 +265,7 @@ int main(int argc, char* argv[]) {
 	registry.startLog(EventLog::defaultPath());
 
 	Badge badge;
-	badge.setPopupSource([&registry] { return registry.coreTableText(); });
+	badge.setPopupSource([&registry] { return registry.coreTableNow(); });
 	badge.setEventLog([&registry](const QString& line) { registry.logEvent(line); });
 	registry.setVisibilitySource([&badge] { return badge.visibility().toJson(); });
 	QTimer idle;

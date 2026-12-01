@@ -222,3 +222,32 @@ double jobCpuSeconds(void* job) {
 	return -1.0;
 #endif
 }
+
+void* openProcess(qint64 pid) {
+#ifdef Q_OS_WIN
+	if (pid <= 0 || pid > 0xffffffffLL)
+		return nullptr;
+	return OpenProcess(SYNCHRONIZE, FALSE, static_cast<DWORD>(pid));
+#else
+	Q_UNUSED(pid);
+	return nullptr;
+#endif
+}
+
+void closeProcess(void* process) {
+#ifdef Q_OS_WIN
+	if (process != nullptr)
+		CloseHandle(static_cast<HANDLE>(process));
+#else
+	Q_UNUSED(process);
+#endif
+}
+
+bool processExited(void* process) {
+#ifdef Q_OS_WIN
+	return process != nullptr && WaitForSingleObject(static_cast<HANDLE>(process), 0) == WAIT_OBJECT_0;
+#else
+	Q_UNUSED(process);
+	return false;
+#endif
+}

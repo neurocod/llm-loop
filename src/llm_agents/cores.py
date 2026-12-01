@@ -104,6 +104,9 @@ WIN_ERROR_BROKEN_PIPE = 109
 SLOT_ENV = "LLM_SLOT"
 RUN_ENV = "LLM_RUN"
 RUN_STARTED_ENV = "LLM_RUN_STARTED"
+# The process that began the run (`labelled_run`): the counter watches it and
+# shows the run ended once it exits, rather than guessing from silence.
+RUN_PID_ENV = "LLM_RUN_PID"
 MAX_SLOT_CHARS = 32
 MAX_RUN_CHARS = 120
 
@@ -273,12 +276,27 @@ def _epoch(raw) -> Optional[float]:
     return value if math.isfinite(value) and 0 <= value <= MAX_EPOCH_S else None
 
 
+#: The counter takes a pid up to the 32-bit range and refuses the line past
+#: it; like a bad start, such a pid is left out, never sent.
+MAX_PID = 0xFFFFFFFF
+
+
+def _pid(raw) -> Optional[int]:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if 1 <= value <= MAX_PID else None
+
+
 def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
                run_started: Optional[float] = None, env=None) -> dict:
     """The label fields a request carries: `slot`/`run` as given, else from
     the environment (`SLOT_ENV`, `RUN_ENV`); an explicit "" means none.
     `run_started` as given, else `RUN_STARTED_ENV` — but only for the run the
-    environment names, since that time is ITS start. Without a run, no start."""
+    environment names, since that time is ITS start. Without a run, no start.
+    `run_pid` from `RUN_PID_ENV`, on the same terms: the owner of the run
+    the environment names, and of no other."""
     env = os.environ if env is None else env
     fields: dict = {}
     slot = _clip(env.get(SLOT_ENV) if slot is None else slot, MAX_SLOT_CHARS)
@@ -292,6 +310,9 @@ def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
             _epoch(env.get(RUN_STARTED_ENV)) if run == env_run else None)
         if started is not None:
             fields["run_started"] = started
+        owner = _pid(env.get(RUN_PID_ENV)) if run == env_run else None
+        if owner is not None:
+            fields["run_pid"] = owner
     return fields
 
 
@@ -299,7 +320,8 @@ def run_labels(slot: Optional[str] = None, run: Optional[str] = None,
 def labelled_run(run: str, *, env=None,
                  clock: Callable[[], float] = time.time) -> Iterator[Optional[str]]:
     """Name the block's run for every lease and progress report under it,
-    children included (`RUN_ENV`, `RUN_STARTED_ENV` = now), restored after.
+    children included (`RUN_ENV`, `RUN_STARTED_ENV` = now, `RUN_PID_ENV` =
+    this process, whose exit the counter reads as the run's end), restored after.
     The OUTER run wins: inside a block whose environment already names one,
     nothing changes and that run is yielded — a build inside a test inside a
     mutation batch belongs to the batch. Yields the run in effect (None for an
@@ -310,9 +332,10 @@ def labelled_run(run: str, *, env=None,
     if outer or not run:
         yield outer or None
         return
-    before = {name: env.get(name) for name in (RUN_ENV, RUN_STARTED_ENV)}
+    before = {name: env.get(name) for name in (RUN_ENV, RUN_STARTED_ENV, RUN_PID_ENV)}
     env[RUN_ENV] = run
     env[RUN_STARTED_ENV] = f"{clock():.3f}"
+    env[RUN_PID_ENV] = str(os.getpid())
     try:
         yield run
     finally:
@@ -569,7 +592,7 @@ def _wait(child, job: Optional[Job], say: Callable[[str], None]) -> tuple[int, b
 
 def _child_run_env(lease_options: dict, *,
                    clock: Callable[[], float] = time.time) -> dict:
-    """`RUN_ENV`/`RUN_STARTED_ENV` for `run`'s child (None = removed): an
+    """`RUN_ENV`/`RUN_STARTED_ENV`/`RUN_PID_ENV` for `run`'s child (None = removed): an
     explicit `run` that is not the environment's own replaces it, so the
     child's leases and progress report under the run this lease names rather
     than under a stale outer one. Its start is the `run_started` given, else
@@ -580,13 +603,19 @@ def _child_run_env(lease_options: dict, *,
         return {}
     run_name = _clip(explicit, MAX_RUN_CHARS)
     if not run_name:
-        return {RUN_ENV: None, RUN_STARTED_ENV: None}
+        return {RUN_ENV: None, RUN_STARTED_ENV: None, RUN_PID_ENV: None}
     labels = run_labels(slot="", run=run_name, run_started=lease_options.get("run_started"))
-    if "run_started" not in labels and run_name != _clip(os.environ.get(RUN_ENV), MAX_RUN_CHARS):
+    own_run = run_name == _clip(os.environ.get(RUN_ENV), MAX_RUN_CHARS)
+    if "run_started" not in labels and not own_run:
         labels["run_started"] = lease_options["run_started"] = clock()
     started = labels.get("run_started")
-    return {RUN_ENV: run_name,
-            RUN_STARTED_ENV: f"{started:.3f}" if started is not None else None}
+    child = {RUN_ENV: run_name,
+             RUN_STARTED_ENV: f"{started:.3f}" if started is not None else None}
+    if not own_run:
+        # A new run's owner is this wrapper, which outlives the child; the
+        # outer run's pid must not pass to it.
+        child[RUN_PID_ENV] = str(os.getpid())
+    return child
 
 
 def command_label(command: Sequence[str]) -> str:

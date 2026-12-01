@@ -65,13 +65,17 @@ public:
 	// Resizes to fit the text, but never past `bound` (when valid): rows
 	// beyond it fold into a "+N more" line, the width is clipped.
 	void setText(const QString& text, const QSize& bound = {});
+	// The same, with the table's `struck` lines (ended runs) drawn struck through.
+	void setTable(const CoreTable& table, const QSize& bound = {});
 	QString text() const { return m_text; }
+	QSet<int> struck() const { return m_struck; }
 
 protected:
 	void paintEvent(QPaintEvent* event) override;
 
 private:
 	QString m_text;
+	QSet<int> m_struck;  // line indices of m_text
 	QFont m_font;
 };
 
@@ -83,7 +87,7 @@ public:
 
 	// The hover popup's text, asked when it opens and once a second while it
 	// is open (`coreTable` of the live registry, main.cpp).
-	void setPopupSource(std::function<QString()> source) { m_popupSource = std::move(source); }
+	void setPopupSource(std::function<CoreTable()> source) { m_popupSource = std::move(source); }
 	RunsPopup* popup() const { return m_popup; }
 
 	// `oldestSeconds` is not decoration: the window is click-through, so there
@@ -129,7 +133,7 @@ private:
 	QPixmap m_claudeIcon;
 	QPixmap m_codexIcon;
 	RunsPopup* m_popup = nullptr;  // a top-level window of its own, owned here
-	std::function<QString()> m_popupSource;
+	std::function<CoreTable()> m_popupSource;
 	HoverTracker m_hover;
 	QTimer m_hoverPoll;
 	QElapsedTimer m_clock;
