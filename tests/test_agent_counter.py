@@ -145,6 +145,54 @@ def test_close_returns_while_the_counter_does_not_read(monkeypatch):
         _winapi.CloseHandle(server)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="a Windows named pipe")
+def test_close_in_the_gap_before_the_write_still_cancels_it(monkeypatch):
+    """`close` lands after the heartbeat flagged its write but before the
+    write reached the pipe: its first cancel finds nothing to cancel, and the
+    write that follows must still be failed, not left blocked for good."""
+    import _winapi
+
+    name = rf"\\.\pipe\llm-agents-test-{uuid.uuid4().hex}"
+    server = _winapi.CreateNamedPipe(
+        name, _winapi.PIPE_ACCESS_DUPLEX, _winapi.PIPE_WAIT, 1, 0, 0, 0, _winapi.NULL)
+    client = open(name, "r+b", buffering=0)
+    in_gap = threading.Event()
+    first_cancel = threading.Event()
+    cancel = agent_counter._cancel_pending_io
+
+    def counted_cancel(handle):
+        cancel(handle)
+        first_cancel.set()
+
+    class Gap:
+        """The pipe, with the write held in the gap until close's first cancel."""
+
+        def write(self, data):
+            in_gap.set()
+            first_cancel.wait(5.0)
+            return client.write(data)
+
+        def fileno(self):
+            return client.fileno()
+
+        def close(self):
+            client.close()
+
+    try:
+        monkeypatch.setattr(agent_counter, "HELLO_PERIOD_S", 3600)
+        monkeypatch.setattr(agent_counter, "_cancel_pending_io", counted_cancel)
+        # Far over the pipe's buffer: the write blocks on a counter that never reads.
+        beacon = agent_counter.Beacon(Gap(), {"op": "hello", "label": "x" * 200_000})
+        assert in_gap.wait(5.0)
+        beacon.close()
+        assert first_cancel.is_set()
+        beacon._heartbeat.join(5.0)
+        assert not beacon._heartbeat.is_alive(), "the write after the gap was not cancelled"
+        assert client.closed
+    finally:
+        _winapi.CloseHandle(server)
+
+
 def test_quiet_turn_sends_periodic_hellos(monkeypatch):
     ready = threading.Event()
     messages = []

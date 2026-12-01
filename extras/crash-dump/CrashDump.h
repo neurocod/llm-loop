@@ -5,7 +5,7 @@
 //
 //   int main(int argc, char** argv) {
 //       crashdump::install(L"my-tool");          // first line of main
-//       crashdump::selfTestIfAsked(argc, argv);  // `--crash-selftest [access|stack]`
+//       crashdump::selfTestIfAsked(argc, argv);  // `--crash-selftest [kind]`
 //       ...
 //
 // Dumps go to %CRASH_DUMP_DIR% when set, else %LOCALAPPDATA%\<tool>\dumps, as
@@ -80,6 +80,9 @@ inline HANDLE g_captureRequested = nullptr;
 // Manual-reset: "the capture is over" is a state every later fault must see.
 inline HANDLE g_captureDone = nullptr;
 inline HANDLE g_captureThread = nullptr;
+inline DWORD g_captureThreadId = 0;
+// `--crash-selftest in-capture`: the capture thread faults before capturing.
+inline volatile bool g_faultInCapture = false;
 // Written by the faulting thread before it signals, read by the capture
 // thread after; the faulting thread then waits, so nothing else is needed.
 inline EXCEPTION_POINTERS* g_pointers = nullptr;
@@ -133,8 +136,12 @@ inline void pruneOldDumps() {
 	}
 }
 
+inline void crashAccess();
+
 // Runs on the capture thread, whose stack is untouched by the fault.
 inline void capture() {
+	if (g_faultInCapture)
+		crashAccess();
 	const DWORD code = g_pointers && g_pointers->ExceptionRecord
 	                       ? g_pointers->ExceptionRecord->ExceptionCode
 	                       : 0;
@@ -159,12 +166,15 @@ inline void capture() {
 			saved = g_writeDump(GetCurrentProcess(), GetCurrentProcessId(), file, flags,
 			                    g_pointers ? &info : nullptr, nullptr, nullptr) != FALSE;
 			CloseHandle(file);
-			if (!saved)
+			if (saved)
+				pruneOldDumps();
+			else
 				DeleteFileW(g_dumpPath);
 		}
 	}
-	// The dump first: a stderr nobody reads (a full pipe, a dead parent) may
-	// block, and must not cost the one artefact that outlives the process.
+	// The files first: a stderr nobody reads (a full pipe, a dead parent) may
+	// block, and must cost neither the one artefact that outlives the process
+	// nor the bound on how many of them there are.
 	char line[96];
 	sprintf_s(line, "crashdump: caught exception 0x%08lX\r\n", static_cast<unsigned long>(code));
 	writeStderr(line);
@@ -172,7 +182,6 @@ inline void capture() {
 		writeStderr("crashdump: wrote ");
 		writeStderrWide(g_dumpPath);
 		writeStderr("\r\n");
-		pruneOldDumps();
 	} else {
 		writeStderr("crashdump: no dump written\r\n");
 	}
@@ -186,6 +195,10 @@ inline DWORD WINAPI captureThread(LPVOID) {
 }
 
 inline LONG WINAPI onUnhandled(EXCEPTION_POINTERS* pointers) {
+	// The capture itself faulted: nobody else can finish it, so waiting for
+	// it would only hold the process for kCaptureWaitMs. End it now.
+	if (g_captureThreadId != 0 && GetCurrentThreadId() == g_captureThreadId)
+		return EXCEPTION_EXECUTE_HANDLER;
 	if (InterlockedExchange(&g_claimed, 1) != 0) {
 		// A second fault (another thread, or the capture's own echo): the first
 		// one's dump is the interesting one. Wait for it to be complete rather
@@ -200,7 +213,16 @@ inline LONG WINAPI onUnhandled(EXCEPTION_POINTERS* pointers) {
 		SetEvent(g_captureRequested);
 		WaitForSingleObject(g_captureDone, kCaptureWaitMs);
 	} else {
-		capture();  // no thread was made at install: try in place
+		// No thread was made at install. Capturing here instead has no
+		// deadline (a hung dbghelp would keep the process alive) and, after a
+		// stack overflow, no stack: skip the dump and say so, last, since a
+		// stderr nobody reads may block.
+		char line[128];
+		sprintf_s(line, "crashdump: caught exception 0x%08lX; no dump: the capture thread did not start\r\n",
+		          static_cast<unsigned long>(pointers && pointers->ExceptionRecord
+		                                         ? pointers->ExceptionRecord->ExceptionCode
+		                                         : 0));
+		writeStderr(line);
 	}
 	// End here with the exception code as the exit code, instead of handing
 	// the fault on to WER and its dialog.
@@ -262,7 +284,7 @@ inline void install(const wchar_t* tool) {
 	g_captureRequested = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	g_captureDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	if (g_captureRequested && g_captureDone)
-		g_captureThread = CreateThread(nullptr, 0, captureThread, nullptr, 0, nullptr);
+		g_captureThread = CreateThread(nullptr, 0, captureThread, nullptr, 0, &g_captureThreadId);
 	SetUnhandledExceptionFilter(onUnhandled);
 }
 
@@ -300,8 +322,11 @@ inline int crashStackStep(int depth) {
 
 }  // namespace detail
 
-// `--crash-selftest [access|stack]`: fault on purpose (access by default) and
-// never return; without the flag return at once. An unknown kind exits 2.
+// `--crash-selftest [access|stack|in-capture|no-helper]`: fault on purpose
+// (access by default) and never return; without the flag return at once. An
+// unknown kind exits 2. `in-capture` faults on the capture thread too (the
+// process must end at once, not after kCaptureWaitMs); `no-helper` pretends
+// the capture thread never started (no dump, a line on stderr).
 inline void selfTestIfAsked(int argc, char** argv) {
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], kSelfTestFlag) != 0)
@@ -312,8 +337,17 @@ inline void selfTestIfAsked(int argc, char** argv) {
 			(void)sink;
 		} else if (std::strcmp(kind, "access") == 0 || std::strncmp(kind, "--", 2) == 0) {
 			detail::crashAccess();
+#ifdef _WIN32
+		} else if (std::strcmp(kind, "in-capture") == 0) {
+			detail::g_faultInCapture = true;
+			detail::crashAccess();
+		} else if (std::strcmp(kind, "no-helper") == 0) {
+			detail::g_captureThread = nullptr;  // parked for good, never signalled
+			detail::crashAccess();
+#endif
 		} else {
-			std::fprintf(stderr, "crashdump: unknown %s kind \"%s\" (access|stack)\n", kSelfTestFlag, kind);
+			std::fprintf(stderr, "crashdump: unknown %s kind \"%s\" (access|stack|in-capture|no-helper)\n",
+			             kSelfTestFlag, kind);
 			std::exit(2);
 		}
 		std::fprintf(stderr, "crashdump: %s %s did not fault\n", kSelfTestFlag, kind);

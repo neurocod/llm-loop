@@ -79,6 +79,11 @@ HELLO_PERIOD_S = 10
 # it. A counter that reads answers in well under a millisecond; one that does
 # not read must not hold the end of a turn for longer than this.
 CLOSE_FLUSH_S = 0.5
+# How long `close` then keeps cancelling a write that has not yet reached the
+# pipe (Beacon._cancel_write), and how often: a write enters WriteFile within
+# microseconds of being flagged unless its thread is descheduled.
+CLOSE_CANCEL_S = 0.5
+CLOSE_CANCEL_POLL_S = 0.005
 
 # `exe --pipe-name` answers in 0.04-0.05 s (Release and Debug, measured
 # 2026-11-07); the rest is headroom for a loaded machine. Asked once per exe
@@ -326,12 +331,34 @@ class Beacon:
         with self._lock:
             self._close_handle_locked()
 
+    def _cancel_write(self) -> None:
+        """Close the handle, or fail the heartbeat's write on it, which then
+        closes it.
+
+        The cancel is REPEATED: `_writing` is set under the lock before the
+        write reaches WriteFile, and a cancel landing in that gap cancels
+        nothing, after which the write would block on a counter that does not
+        read. Past CLOSE_CANCEL_S the handle is left to the heartbeat: closing
+        it under the write would not fail the write but wait for it, since the
+        CRT locks the descriptor across `_write` and `_close` alike."""
+        deadline = time.monotonic() + CLOSE_CANCEL_S
+        while True:
+            with self._lock:
+                if not self._writing:
+                    self._close_handle_locked()
+                    return
+                _cancel_pending_io(self._handle)
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(CLOSE_CANCEL_POLL_S)
+
     def close(self) -> None:
         """Release the registration; say once if no weekly figure ever came.
 
         Gives the heartbeat CLOSE_FLUSH_S to write a pending hello (the last
         weekly figure of the turn), then cancels whatever write is still
-        pending and returns: it never waits on the counter.
+        pending (`_cancel_write`, CLOSE_CANCEL_S at most) and returns: it
+        never waits on the counter.
 
         The weekly line only for the providers that do report a figure: an
         untyped sender has no source, and saying so every turn would be noise
@@ -343,12 +370,7 @@ class Beacon:
         heartbeat = self._heartbeat
         if heartbeat is not None and heartbeat is not threading.current_thread():
             heartbeat.join(CLOSE_FLUSH_S)
-            with self._lock:
-                if self._writing:
-                    # The heartbeat closes the handle once its write fails.
-                    _cancel_pending_io(self._handle)
-                else:
-                    self._close_handle_locked()
+            self._cancel_write()
         else:
             self._close_handle()
         if live and self._figures == 0 and self._agent_type in KNOWN_AGENT_TYPES:

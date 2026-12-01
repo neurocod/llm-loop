@@ -7,19 +7,7 @@
 // count is the number of live connections and needs neither pids nor polling.
 // Whole design, including what was rejected: the beacon's module docstring.
 // A core lease is the same kind of connection (`src/llm_agents/cores.py`).
-//
-// Modes:
-//   (none)      become the counter, or exit quietly if one already runs
-//   --status     print the count and the live agents (for a human or a script)
-//   --status-json  print the structured status, including each agent's type
-//   --quit       ask the running counter to exit (the badge cannot be clicked);
-//                running agents do not bring it back — they only reconnect to a
-//                counter something else started, and only a core lease request
-//                or a new turn starts one
-//   --pipe-name  print the name this build listens on, for the gate to compare
-//   --selftest   the gate; no window
-//   --badge-selftest [image.png]  offscreen UI checks and optional preview sheet
-//   --crash-selftest [access|stack]  fault on purpose: a dump, no dialog
+// Modes: kUsage below (`--help`).
 // ---------------------------------------------------------------------------
 #include <QApplication>
 #include <QJsonArray>
@@ -45,6 +33,21 @@ namespace {
 // Leave a restarted counter listening for two beacon periods even before the
 // first agent reconnects. This also avoids churn between consecutive turns.
 constexpr int kIdleQuitMs = kHelloGraceMs;
+
+constexpr const char* kUsage =
+    "AgentCounter [mode]\n"
+    "  (none)          become the counter, or exit quietly if one already runs\n"
+    "  --status        print the count and the live agents\n"
+    "  --status-json   print the structured status, including each agent's type\n"
+    "  --quit          ask the running counter to exit (the badge cannot be clicked)\n"
+    "  --pipe-name     print the name this build listens on\n"
+    "  --selftest      the gate; no window\n"
+    "  --badge-selftest [image.png]  offscreen UI checks and optional preview sheet\n"
+    "  --crash-selftest [access|stack|in-capture|no-helper]  fault on purpose: a dump, no dialog\n"
+    "  --help          this text\n"
+    "Running agents only reconnect to a counter, never start one: after --quit or\n"
+    "a crash the badge stays absent until a new turn, a core lease request or a\n"
+    "manual start.\n";
 
 void borrowParentConsole() {
 #ifdef Q_OS_WIN
@@ -150,6 +153,14 @@ int main(int argc, char* argv[]) {
 	QStringList args;
 	for (int i = 1; i < argc; ++i)
 		args += QString::fromLocal8Bit(argv[i]);
+
+	// Before anything that could start a counter: asking how to use it must
+	// not run it.
+	if (args.contains(QStringLiteral("--help")) || args.contains(QStringLiteral("-h"))) {
+		borrowParentConsole();
+		fputs(kUsage, stdout);
+		return 0;
+	}
 
 	const int badgeTest = args.indexOf(QStringLiteral("--badge-selftest"));
 	if (badgeTest >= 0) {
