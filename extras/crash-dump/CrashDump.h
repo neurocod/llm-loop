@@ -7,11 +7,22 @@
 //       crashdump::install(L"my-tool");          // first line of main
 //       crashdump::selfTestIfAsked(argc, argv);  // `--crash-selftest [kind]`
 //       ...
+//   void workerEntry() {
+//       crashdump::guardThreadStack();           // first line of a thread you start
 //
 // Dumps go to %CRASH_DUMP_DIR% when set, else %LOCALAPPDATA%\<tool>\dumps, as
 // `<exe>-<pid>-<yyyyMMdd-HHmmss>.dmp` (the crash's local time), so a runner
 // that knows the child's pid finds its dump without parsing anything; the line
 // on stderr is `crashdump: wrote <path>`, printed after the dump is complete.
+//
+// Who writes the dump: a WATCHER, this same executable started by install()
+// as a detached child (`crashdump::watcher`), which calls MiniDumpWriteDump on
+// the crashed process from outside. Inside the crashed process the dump would
+// need the process heap (CreateFileW, dbghelp) and the loader lock (the module
+// list): a fault while either is held — a corrupted heap's own HeapAlloc, a
+// DllMain — would make it wait out kCaptureWaitMs and leave nothing. Without a
+// watcher (it failed to start, died, or CRASH_DUMP_NO_WATCHER=1) the dump is
+// written in-process as before.
 //
 // What it does NOT catch: fail-fast exits (/GS cookie, heap corruption under
 // the release CRT, `__fastfail`, the tail of abort()) go through the kernel to
@@ -32,6 +43,7 @@
 
 #include <crtdbg.h>
 #include <dbghelp.h>
+#include <psapi.h>
 #include <stdlib.h>
 #include <wchar.h>
 #include <werapi.h>
@@ -56,9 +68,9 @@ inline constexpr const char* kSelfTestFlag = "--crash-selftest";
 
 namespace detail {
 
-// Stack the faulting thread keeps for the handler after an overflow. Without
-// it the filter runs on the one guard page Windows hands back (4-12 KB), too
-// little even to hand off; with it the handler only signals and waits.
+// Stack a thread keeps for the handler after an overflow. Without it the
+// filter runs on the one guard page Windows hands back (4-12 KB), too little
+// even to hand off; with it the handler only signals and waits.
 inline constexpr ULONG kStackGuaranteeBytes = 64 * 1024;
 
 // How long a faulting thread waits for the capture. Bounded so a hung
@@ -66,14 +78,552 @@ inline constexpr ULONG kStackGuaranteeBytes = 64 * 1024;
 // about a second.
 inline constexpr DWORD kCaptureWaitMs = 60000;
 
-// Decided at install: a handler running on a broken heap must not allocate.
-inline wchar_t g_dumpDir[MAX_PATH * 2] = {};
-inline wchar_t g_stem[MAX_PATH] = {};
-inline wchar_t g_dumpPath[MAX_PATH * 3] = {};
+// Stacks plus the memory they point at: `this` and the objects locals name
+// are readable, the heap at large is not.
+inline constexpr MINIDUMP_TYPE kDumpFlags = MINIDUMP_TYPE(
+    MiniDumpWithIndirectlyReferencedMemory | MiniDumpWithThreadInfo | MiniDumpWithDataSegs
+    | MiniDumpWithUnloadedModules);
+
 using WriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, MINIDUMP_TYPE,
                                   PMINIDUMP_EXCEPTION_INFORMATION,
                                   PMINIDUMP_USER_STREAM_INFORMATION,
                                   PMINIDUMP_CALLBACK_INFORMATION);
+
+// Every path the watcher is handed, in wide characters with the terminator:
+// as long as the longest a host stores (GameServer's dump and report paths
+// are 1024), so a host's path is never cut to a different, shorter one.
+inline constexpr size_t kPathChars = 1024;
+
+// A terminated copy that touches no CRT: the callers run on a broken process.
+// False, with `to` emptied, when `from` does not fit: a cut path names
+// another file (a report cut to its dump's name would overwrite the dump).
+template <size_t N>
+inline bool copyWide(wchar_t (&to)[N], const wchar_t* from) {
+	size_t i = 0;
+	for (; from && from[i]; ++i) {
+		if (i + 1 >= N) {
+			to[0] = 0;
+			return false;
+		}
+		to[i] = from[i];
+	}
+	to[i] = 0;
+	return true;
+}
+
+// `<dir>\<stem>-<pid>-<yyyyMMdd-HHmmss>.dmp`, the local time now: the one name
+// both writers give a dump named from a directory and a stem.
+inline void formatDumpPath(wchar_t (&to)[kPathChars], const wchar_t* dir, const wchar_t* stem,
+                           DWORD pid) {
+	SYSTEMTIME now;
+	GetLocalTime(&now);
+	swprintf(to, kPathChars, L"%ls\\%ls-%lu-%04u%02u%02u-%02u%02u%02u.dmp", dir, stem, pid,
+	         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+}
+
+// Keep the newest `keep` *.dmp of `dir`, never `current`. One pass per
+// deletion over the whole directory: no list to allocate, and a directory is
+// never longer than `keep` plus whatever another writer left between runs.
+inline void pruneOldDumps(const wchar_t* dir, const wchar_t* current, int keep) {
+	wchar_t pattern[kPathChars + 8];
+	swprintf(pattern, std::size(pattern), L"%ls\\*.dmp", dir);
+	for (;;) {
+		WIN32_FIND_DATAW data;
+		const HANDLE search = FindFirstFileW(pattern, &data);
+		if (search == INVALID_HANDLE_VALUE)
+			return;
+		int count = 0;
+		FILETIME oldestTime = {};
+		wchar_t oldest[MAX_PATH] = {};
+		do {
+			if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+				continue;
+			++count;
+			if (!oldest[0] || CompareFileTime(&data.ftLastWriteTime, &oldestTime) < 0) {
+				oldestTime = data.ftLastWriteTime;
+				wcsncpy_s(oldest, data.cFileName, _TRUNCATE);
+			}
+		} while (FindNextFileW(search, &data));
+		FindClose(search);
+		if (count <= keep || !oldest[0])
+			return;
+		wchar_t path[kPathChars + MAX_PATH];
+		swprintf(path, std::size(path), L"%ls\\%ls", dir, oldest);
+		if (_wcsicmp(path, current) == 0 || !DeleteFileW(path))
+			return;  // never this run's dump; a file that will not go stops the loop
+	}
+}
+
+}  // namespace detail
+
+/**
+ * Keep kStackGuaranteeBytes of the calling thread's stack for the fault
+ * handler. install() does it for its own thread; call it first thing in every
+ * thread you start. Margin, not a measured necessity: an overflow on a thread
+ * without it (`--crash-selftest worker-stack-bare`) still dumped, 0.12 s
+ * (2026-12-01), because the faulting thread's part — the filter's hand-off —
+ * is small; it is what keeps that true when the hand-off grows. Threads a
+ * library starts and you cannot enter stay without it.
+ */
+inline void guardThreadStack() {
+	ULONG guarantee = detail::kStackGuaranteeBytes;
+	SetThreadStackGuarantee(&guarantee);
+}
+
+/**
+ * The out-of-process dump writer. install() runs it for a tool; a host with
+ * its own fault handlers (and its own file names) drives it directly:
+ *
+ *   main():   crashdump::watcher::serveIfAsked();   // before anything else
+ *   install:  crashdump::watcher::start();
+ *   handler:  watcher::capture(request) == Outcome::Absent -> dump in-process
+ *
+ * The watcher is this executable again (`--crash-dump-watcher <5 handles>`),
+ * detached: no console, no inherited std handles, so a runner reading the
+ * parent's pipes to EOF is not held by it. What ends it is the parent's
+ * process handle, which it waits on: it exits when the parent does, crashed
+ * or not, and a capture that stalls is abandoned at a deadline (serve()).
+ */
+namespace watcher {
+
+inline constexpr const wchar_t* kFlag = L"--crash-dump-watcher";
+
+// How long a fault waits for a watcher that has not reported ready yet (a
+// fault in the first moments of the process). A self-test that faults right
+// after install, watcher start included, ends in 0.06 s (a test exe, Release)
+// to 0.11 s (a Qt server, Debug), measured 2026-12-01. The watcher's own
+// start to its first decision (its whole DLL set loaded, Qt included for
+// GameServer): median 20 ms, worst 126 ms of 15 (GameServer Debug, the
+// heaviest; `<exe> --crash-dump-watcher 0 0 0 0 0`, which loads everything
+// and then refuses). 5 s is the bound, not the expectation.
+// Starting it costs the parent ~2.5 ms of wall time (a short test run:
+// median 15.9 ms with it, 13.4 ms without).
+inline constexpr DWORD kReadyWaitMs = 5000;
+
+// How long the watcher gives one capture before it gives up and leaves: the
+// parent's own wait plus slack, so a parent that is still waiting is never
+// abandoned first, and a stalled dbghelp or disk cannot keep a watcher alive
+// past it.
+inline constexpr DWORD kServeDeadlineMs = detail::kCaptureWaitMs + 5000;
+
+/** One fault's job, all of it decided in the crashed process. */
+struct Request {
+	EXCEPTION_POINTERS* pointers = nullptr;  // in the crashed process
+	DWORD threadId = 0;
+	// The dump's file: `dumpPath` exactly, or, when it is null, named by the
+	// watcher `<dumpDir>\<stem>-<pid>-<yyyyMMdd-HHmmss>.dmp` (local time):
+	// formatting and the clock stay out of the crashed process.
+	const wchar_t* dumpPath = nullptr;
+	const wchar_t* dumpDir = nullptr;
+	const wchar_t* stem = nullptr;
+	MINIDUMP_TYPE flags = detail::kDumpFlags;
+	// After a saved dump keep the newest `keep` *.dmp of `dumpDir`; 0 = no pruning.
+	int keep = 0;
+	// A companion text file, written by the watcher too (it is a file open
+	// the crashed process cannot make on a locked heap). Optional. When
+	// `faultAddress` is set the watcher appends `module: <file>+0x<offset>`:
+	// naming a module takes the loader's structures, which are the crashed
+	// process's to lock.
+	const wchar_t* textPath = nullptr;
+	const char* text = nullptr;
+	size_t textBytes = 0;
+	const void* faultAddress = nullptr;
+};
+
+enum class Outcome {
+	Absent,  // no live watcher took it, or a path did not fit: the caller dumps in-process
+	Saved,
+	Failed,  // the watcher took it and failed or timed out: an in-process try would too
+};
+
+namespace state {
+
+struct Shared {
+	ULONG64 pointers;
+	ULONG64 faultAddress;
+	DWORD threadId;
+	DWORD flags;
+	LONG keep;
+	volatile LONG saved;  // set by the watcher once the dump is published
+	DWORD textBytes;
+	wchar_t dumpPath[detail::kPathChars];  // in: exact or empty; out: the file written
+	wchar_t dumpDir[detail::kPathChars];
+	wchar_t stem[MAX_PATH];
+	wchar_t textPath[detail::kPathChars];
+	char text[8192];
+};
+
+inline Shared* g_shared = nullptr;
+inline HANDLE g_process = nullptr;  // the watcher
+inline HANDLE g_request = nullptr;
+inline HANDLE g_done = nullptr;     // manual-reset
+inline HANDLE g_ready = nullptr;    // manual-reset
+
+}  // namespace state
+
+/**
+ * The watcher's only way out: TerminateProcess, not ExitProcess, so none of
+ * the host program's static destructors run in a process that never ran the
+ * program (a server's log flush, a counter's registry write).
+ */
+[[noreturn]] inline void quit(UINT code) {
+	TerminateProcess(GetCurrentProcess(), code);
+	ExitProcess(code);  // not reached
+}
+
+namespace serving {
+
+// The watcher's own state: it is a healthy process, so globals and the CRT are fine here.
+inline HANDLE g_parent = nullptr;
+inline state::Shared* g_shared = nullptr;
+inline detail::WriteDumpFn g_writeDump = nullptr;
+
+inline void writeAll(HANDLE file, const char* data, size_t bytes) {
+	DWORD written = 0;
+	WriteFile(file, data, DWORD(bytes), &written, nullptr);
+}
+
+/** `module: <file>+0x<offset>` for the parent's address, or nothing. */
+inline void writeModuleLine(HANDLE text, ULONG64 address) {
+	HMODULE modules[1024];
+	DWORD needed = 0;
+	if (!address || !K32EnumProcessModules(g_parent, modules, sizeof(modules), &needed))
+		return;
+	const DWORD count = needed / sizeof(HMODULE) < std::size(modules)
+	                        ? needed / sizeof(HMODULE)
+	                        : DWORD(std::size(modules));
+	for (DWORD i = 0; i < count; ++i) {
+		MODULEINFO info = {};
+		if (!K32GetModuleInformation(g_parent, modules[i], &info, sizeof(info)))
+			continue;
+		const ULONG64 base = reinterpret_cast<ULONG64>(info.lpBaseOfDll);
+		if (address < base || address >= base + info.SizeOfImage)
+			continue;
+		wchar_t name[MAX_PATH] = {};
+		K32GetModuleFileNameExW(g_parent, modules[i], name, MAX_PATH);
+		char line[MAX_PATH * 4 + 64];
+		const bool fresh = !g_shared->textBytes || g_shared->text[g_shared->textBytes - 1] == '\n';
+		const int head = sprintf_s(line, fresh ? "module: " : "\r\nmodule: ");
+		const int path = WideCharToMultiByte(CP_UTF8, 0, name, -1, line + head,
+		                                     int(sizeof(line)) - head - 24, nullptr, nullptr);
+		const int used = head + (path > 0 ? path - 1 : 0);
+		const int tail = sprintf_s(line + used, sizeof(line) - size_t(used), "+0x%llx\r\n",
+		                           address - base);
+		writeAll(text, line, size_t(used + (tail > 0 ? tail : 0)));
+		return;
+	}
+}
+
+/**
+ * Write the dump under a temporary name that is deleted unless published:
+ * the file is delete-pending from its creation, so whatever ends this process
+ * before the publish (serve()'s deadline, the parent's death) removes it with
+ * the handle — nobody has to touch a possibly stalled filesystem for that.
+ * Once MiniDumpWriteDump succeeds the deletion is cancelled and the file
+ * renamed to its real name in place; from then on it is a whole dump, and a
+ * stall in the report or the pruning cannot take it back.
+ */
+inline bool writePublished(state::Shared* shared) {
+	wchar_t temporary[detail::kPathChars + 16];
+	swprintf(temporary, std::size(temporary), L"%ls.partial", shared->dumpPath);
+	const HANDLE file = CreateFileW(temporary, GENERIC_WRITE | DELETE, 0, nullptr, CREATE_ALWAYS,
+	                                FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (file == INVALID_HANDLE_VALUE)
+		return false;
+	FILE_DISPOSITION_INFO dispose = {TRUE};
+	SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose));
+	MINIDUMP_EXCEPTION_INFORMATION info = {};
+	info.ThreadId = shared->threadId;
+	info.ExceptionPointers = reinterpret_cast<EXCEPTION_POINTERS*>(shared->pointers);
+	// The pointers are the crashed process's: dbghelp reads them from there.
+	info.ClientPointers = TRUE;
+	bool published = g_writeDump(g_parent, GetProcessId(g_parent), file, MINIDUMP_TYPE(shared->flags),
+	                             shared->pointers ? &info : nullptr, nullptr, nullptr) != FALSE;
+	if (published) {
+		dispose.DeleteFile = FALSE;
+		alignas(FILE_RENAME_INFO) unsigned char renameBuffer[sizeof(FILE_RENAME_INFO)
+		                                                      + detail::kPathChars * sizeof(wchar_t)];
+		auto* rename = reinterpret_cast<FILE_RENAME_INFO*>(renameBuffer);
+		*rename = {};
+		rename->ReplaceIfExists = TRUE;
+		rename->FileNameLength = DWORD(wcslen(shared->dumpPath) * sizeof(wchar_t));
+		memcpy(rename->FileName, shared->dumpPath, rename->FileNameLength + sizeof(wchar_t));
+		published = SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose))
+		            && SetFileInformationByHandle(file, FileRenameInfo, rename, sizeof(renameBuffer));
+		if (!published) {
+			dispose.DeleteFile = TRUE;  // undo the cancel: a half-published file goes too
+			SetFileInformationByHandle(file, FileDispositionInfo, &dispose, sizeof(dispose));
+		}
+	}
+	CloseHandle(file);
+	return published;
+}
+
+inline DWORD WINAPI dumpThread(LPVOID) {
+	guardThreadStack();
+	state::Shared* shared = g_shared;
+	if (!shared->dumpPath[0])
+		detail::formatDumpPath(shared->dumpPath, shared->dumpDir, shared->stem, GetProcessId(g_parent));
+	if (writePublished(shared)) {
+		// Told at once: the parent reads it even if what follows stalls.
+		InterlockedExchange(&shared->saved, 1);
+		if (shared->keep > 0 && shared->dumpDir[0])
+			detail::pruneOldDumps(shared->dumpDir, shared->dumpPath, shared->keep);
+	}
+	if (shared->textPath[0]) {
+		const HANDLE text = CreateFileW(shared->textPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+		                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (text != INVALID_HANDLE_VALUE) {
+			writeAll(text, shared->text, shared->textBytes);
+			writeModuleLine(text, shared->faultAddress);
+			CloseHandle(text);
+		}
+	}
+	return 0;
+}
+
+}  // namespace serving
+
+/**
+ * In the watcher: wait for the parent's fault or its exit, and on a fault
+ * write the dump from outside. Called with the parsed handles; never returns.
+ * The capture runs on a thread of its own while this one keeps watching the
+ * parent and the deadline: a stalled MiniDumpWriteDump or file write must not
+ * leave a watcher behind its parent. This thread then only exits — no file
+ * system call that could stall too: an unpublished dump goes with its
+ * delete-pending handle, a published one stays (writePublished).
+ */
+[[noreturn]] inline void serve(HANDLE parent, HANDLE mapping, HANDLE request, HANDLE done,
+                               HANDLE ready) {
+	SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+	WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+#ifdef _DEBUG
+	for (const int kind : {_CRT_WARN, _CRT_ERROR, _CRT_ASSERT}) {
+		_CrtSetReportMode(kind, _CRTDBG_MODE_DEBUG);
+		_CrtSetReportFile(kind, _CRTDBG_INVALID_HFILE);
+	}
+#endif
+	guardThreadStack();
+	auto* shared = static_cast<state::Shared*>(
+	    MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(state::Shared)));
+	if (const HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll"))
+		serving::g_writeDump = reinterpret_cast<detail::WriteDumpFn>(
+		    reinterpret_cast<void*>(GetProcAddress(dbghelp, "MiniDumpWriteDump")));
+	if (!shared || !serving::g_writeDump)
+		quit(1);  // the parent sees the watcher gone and dumps in-process
+	serving::g_parent = parent;
+	serving::g_shared = shared;
+	SetEvent(ready);
+	const HANDLE waits[] = {request, parent};
+	if (WaitForMultipleObjects(2, waits, FALSE, INFINITE) != WAIT_OBJECT_0)
+		quit(0);  // the parent ended without a fault
+
+	const HANDLE worker = CreateThread(nullptr, 0, serving::dumpThread, nullptr, 0, nullptr);
+	if (!worker)
+		quit(3);
+	const HANDLE finish[] = {worker, parent};
+	if (WaitForMultipleObjects(2, finish, FALSE, kServeDeadlineMs) != WAIT_OBJECT_0)
+		quit(4);
+	SetEvent(done);
+	quit(0);
+}
+
+/**
+ * Become the watcher when this process was started as one; otherwise return
+ * at once. Call first thing in main: a watcher must not run the program.
+ * Only the whole first argument counts, followed by exactly five handles —
+ * anything else is the program's own command line (or a broken watcher
+ * line, which ends the process rather than run the program by mistake).
+ */
+inline void serveIfAsked() {
+	const wchar_t* line = GetCommandLineW();
+	if (!line)
+		return;
+	if (*line == L'"') {
+		line = wcschr(line + 1, L'"');
+		if (!line)
+			return;
+		++line;
+	} else {
+		while (*line && *line != L' ' && *line != L'\t')
+			++line;
+	}
+	while (*line == L' ' || *line == L'\t')
+		++line;
+	const size_t flagLength = wcslen(kFlag);
+	if (wcsncmp(line, kFlag, flagLength) != 0
+	    || (line[flagLength] != 0 && line[flagLength] != L' ' && line[flagLength] != L'\t'))
+		return;
+	line += flagLength;
+	unsigned long long handles[5] = {};
+	for (unsigned long long& handle : handles) {
+		while (*line == L' ' || *line == L'\t')
+			++line;
+		wchar_t* end = nullptr;
+		handle = wcstoull(line, &end, 16);
+		if (end == line || (*end != 0 && *end != L' ' && *end != L'\t'))
+			quit(2);
+		line = end;
+	}
+	while (*line == L' ' || *line == L'\t')
+		++line;
+	if (*line)
+		quit(2);  // a sixth argument: not a line start() wrote
+	serve(HANDLE(handles[0]), HANDLE(handles[1]), HANDLE(handles[2]), HANDLE(handles[3]),
+	      HANDLE(handles[4]));
+}
+
+/**
+ * Start the watcher; false (and dumps stay in-process) when it cannot.
+ *
+ * Call it before the program starts threads of its own (install() is the
+ * first line of main): the five handles are inheritable from their creation
+ * until SetHandleInformation below, and a child another thread spawned with
+ * inheritance on in that window would get them too. This child gets exactly
+ * these five (PROC_THREAD_ATTRIBUTE_HANDLE_LIST). The parent handle carries
+ * only what dumping needs: reading memory and module lists, duplicating
+ * handles (MiniDumpWithHandleData), and waiting for the parent's end.
+ */
+inline bool start() {
+	using namespace state;
+	if (g_process)
+		return true;
+	SECURITY_ATTRIBUTES inheritable = {sizeof(inheritable), nullptr, TRUE};
+	const HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, &inheritable, PAGE_READWRITE,
+	                                          0, sizeof(Shared), nullptr);
+	if (!mapping)
+		return false;
+	auto* shared = static_cast<Shared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
+	const HANDLE request = CreateEventW(&inheritable, FALSE, FALSE, nullptr);
+	const HANDLE done = CreateEventW(&inheritable, TRUE, FALSE, nullptr);
+	const HANDLE ready = CreateEventW(&inheritable, TRUE, FALSE, nullptr);
+	HANDLE self = nullptr;
+	DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), &self,
+	                PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE | SYNCHRONIZE,
+	                TRUE, 0);
+	const HANDLE inherit[] = {self, mapping, request, done, ready};
+
+	bool started = false;
+	PROCESS_INFORMATION child = {};
+	SIZE_T listBytes = 0;
+	InitializeProcThreadAttributeList(nullptr, 1, 0, &listBytes);
+	alignas(16) unsigned char listStorage[256];
+	wchar_t exe[MAX_PATH] = {};
+	const DWORD exeLength = GetModuleFileNameW(nullptr, exe, MAX_PATH);
+	// Not the parent's current directory: the watcher must not hold a
+	// directory the program (or its runner) may want to delete or rename.
+	wchar_t directory[MAX_PATH] = {};
+	const UINT directoryLength = GetSystemDirectoryW(directory, MAX_PATH);
+	if (shared && request && done && ready && self && listBytes <= sizeof(listStorage)
+	    && exeLength > 0 && exeLength < MAX_PATH && directoryLength > 0 && directoryLength < MAX_PATH) {
+		auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(listStorage);
+		if (InitializeProcThreadAttributeList(list, 1, 0, &listBytes)) {
+			// Exactly these handles, not every inheritable one the process
+			// holds: a pipe end inherited by the watcher would keep a runner
+			// that reads the parent's output to EOF waiting.
+			if (UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, (void*)inherit,
+			                              sizeof(inherit), nullptr, nullptr)) {
+				wchar_t command[MAX_PATH + 256];
+				swprintf(command, std::size(command), L"\"%ls\" %ls %llx %llx %llx %llx %llx", exe,
+				         kFlag, (unsigned long long)self, (unsigned long long)mapping,
+				         (unsigned long long)request, (unsigned long long)done,
+				         (unsigned long long)ready);
+				STARTUPINFOEXW startup = {};
+				startup.StartupInfo.cb = sizeof(startup);
+				startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;  // all three null
+				startup.lpAttributeList = list;
+				started = CreateProcessW(exe, command, nullptr, nullptr, TRUE,
+				                         EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS, nullptr,
+				                         directory, &startup.StartupInfo, &child)
+				          != FALSE;
+			}
+			DeleteProcThreadAttributeList(list);
+		}
+	}
+	if (self)
+		CloseHandle(self);
+	if (!started) {
+		for (const HANDLE handle : {mapping, request, done, ready})
+			if (handle)
+				CloseHandle(handle);
+		if (shared)
+			UnmapViewOfFile(shared);
+		return false;
+	}
+	CloseHandle(child.hThread);
+	// Ours from here on: a child this process starts later with inheritance
+	// on (QProcess does) must not get them.
+	for (const HANDLE handle : {mapping, request, done, ready})
+		SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+	g_shared = shared;
+	g_request = request;
+	g_done = done;
+	g_ready = ready;
+	g_process = child.hProcess;
+	return true;
+}
+
+/**
+ * Hand one fault to the watcher and wait for it. Runs on a crashed process:
+ * no allocation, no CRT, no loader, no clock — events, waits and plain
+ * copies only. On Saved, `written` (when given) receives the dump's path.
+ */
+template <size_t N = 1>
+inline Outcome capture(const Request& job, wchar_t (*written)[N] = nullptr) {
+	using namespace state;
+	if (!g_process || !g_shared || !((job.dumpPath && job.dumpPath[0]) || (job.dumpDir && job.stem)))
+		return Outcome::Absent;
+	const HANDLE startup[] = {g_ready, g_process};
+	if (WaitForMultipleObjects(2, startup, FALSE, kReadyWaitMs) != WAIT_OBJECT_0)
+		return Outcome::Absent;  // died, or never came up
+	g_shared->pointers = reinterpret_cast<ULONG64>(job.pointers);
+	g_shared->faultAddress = reinterpret_cast<ULONG64>(job.faultAddress);
+	g_shared->threadId = job.threadId;
+	g_shared->flags = DWORD(job.flags);
+	g_shared->keep = job.keep;
+	g_shared->saved = 0;
+	// A path that does not fit is refused before any file is opened.
+	if (!detail::copyWide(g_shared->dumpPath, job.dumpPath)
+	    || !detail::copyWide(g_shared->dumpDir, job.dumpDir)
+	    || !detail::copyWide(g_shared->stem, job.stem)
+	    || !detail::copyWide(g_shared->textPath, job.textPath))
+		return Outcome::Absent;
+	size_t bytes = 0;
+	for (; job.text && bytes < job.textBytes && bytes < sizeof(g_shared->text); ++bytes)
+		g_shared->text[bytes] = job.text[bytes];
+	g_shared->textBytes = DWORD(bytes);
+	SetEvent(g_request);
+	const HANDLE finish[] = {g_done, g_process};
+	const DWORD waited = WaitForMultipleObjects(2, finish, FALSE, detail::kCaptureWaitMs);
+	// `saved` is set the moment the dump is published under its name, before
+	// the report and the pruning: a watcher that stalls or dies after that
+	// point still leaves a whole dump, and it is reported as one.
+	if (InterlockedCompareExchange(&g_shared->saved, 0, 0) != 0) {
+		if (written && !detail::copyWide(*written, g_shared->dumpPath))
+			(*written)[0] = 0;
+		return Outcome::Saved;
+	}
+	// Died before publishing: nothing was written, and the time is still ours.
+	if (waited == WAIT_OBJECT_0 + 1 && WaitForSingleObject(g_done, 0) != WAIT_OBJECT_0)
+		return Outcome::Absent;
+	return Outcome::Failed;
+}
+
+/** Whether the environment asks for in-process dumps only (CRASH_DUMP_NO_WATCHER=1). */
+inline bool disabledByEnvironment() {
+	wchar_t value[8] = {};
+	const DWORD got = GetEnvironmentVariableW(L"CRASH_DUMP_NO_WATCHER", value, DWORD(std::size(value)));
+	return got > 0 && got < std::size(value) && !(value[0] == L'0' && value[1] == 0);
+}
+
+}  // namespace watcher
+
+namespace detail {
+
+// Decided at install: a handler running on a broken heap must not allocate.
+inline wchar_t g_dumpDir[MAX_PATH * 2] = {};
+inline wchar_t g_stem[MAX_PATH] = {};
+inline wchar_t g_dumpPath[kPathChars] = {};
 inline WriteDumpFn g_writeDump = nullptr;
 inline volatile LONG g_claimed = 0;
 inline HANDLE g_captureRequested = nullptr;
@@ -81,6 +631,8 @@ inline HANDLE g_captureRequested = nullptr;
 inline HANDLE g_captureDone = nullptr;
 inline HANDLE g_captureThread = nullptr;
 inline DWORD g_captureThreadId = 0;
+// Set by the capture thread once the loader and the CRT are done with it.
+inline HANDLE g_captureReady = nullptr;
 // `--crash-selftest in-capture`: the capture thread faults before capturing.
 inline volatile bool g_faultInCapture = false;
 // Written by the faulting thread before it signals, read by the capture
@@ -102,40 +654,6 @@ inline void writeStderrWide(const wchar_t* text) {
 		writeStderr(buffer);
 }
 
-// Keep the newest kKeepDumps; run after a capture, so this run's dump counts
-// and a broken capture deletes nothing. One pass per deletion over the whole
-// directory: no list to allocate on a broken heap, and a directory is never
-// longer than kKeepDumps plus whatever another writer left between runs.
-inline void pruneOldDumps() {
-	wchar_t pattern[MAX_PATH * 3];
-	swprintf(pattern, std::size(pattern), L"%ls\\*.dmp", g_dumpDir);
-	for (;;) {
-		WIN32_FIND_DATAW data;
-		const HANDLE search = FindFirstFileW(pattern, &data);
-		if (search == INVALID_HANDLE_VALUE)
-			return;
-		int count = 0;
-		FILETIME oldestTime = {};
-		wchar_t oldest[MAX_PATH] = {};
-		do {
-			if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
-				continue;
-			++count;
-			if (!oldest[0] || CompareFileTime(&data.ftLastWriteTime, &oldestTime) < 0) {
-				oldestTime = data.ftLastWriteTime;
-				wcsncpy_s(oldest, data.cFileName, _TRUNCATE);
-			}
-		} while (FindNextFileW(search, &data));
-		FindClose(search);
-		if (count <= kKeepDumps || !oldest[0])
-			return;
-		wchar_t path[MAX_PATH * 3];
-		swprintf(path, std::size(path), L"%ls\\%ls", g_dumpDir, oldest);
-		if (_wcsicmp(path, g_dumpPath) == 0 || !DeleteFileW(path))
-			return;  // never this run's dump; a file that will not go stops the loop
-	}
-}
-
 inline void crashAccess();
 
 // Runs on the capture thread, whose stack is untouched by the fault.
@@ -146,28 +664,34 @@ inline void capture() {
 	                       ? g_pointers->ExceptionRecord->ExceptionCode
 	                       : 0;
 	bool saved = false;
-	if (g_writeDump && g_dumpDir[0]) {
-		SYSTEMTIME now;
-		GetLocalTime(&now);
-		swprintf(g_dumpPath, std::size(g_dumpPath), L"%ls\\%ls-%lu-%04u%02u%02u-%02u%02u%02u.dmp",
-		         g_dumpDir, g_stem, GetCurrentProcessId(), now.wYear, now.wMonth, now.wDay,
-		         now.wHour, now.wMinute, now.wSecond);
+	bool inProcess = false;
+	if (g_dumpDir[0]) {
+		// Named by the watcher: the clock and the formatting stay out of here.
+		watcher::Request job;
+		job.pointers = g_pointers;
+		job.threadId = g_faultThread;
+		job.dumpDir = g_dumpDir;
+		job.stem = g_stem;
+		job.keep = kKeepDumps;
+		const watcher::Outcome outcome = watcher::capture(job, &g_dumpPath);
+		saved = outcome == watcher::Outcome::Saved;
+		inProcess = outcome == watcher::Outcome::Absent;
+	}
+	if (inProcess && g_writeDump) {
+		formatDumpPath(g_dumpPath, g_dumpDir, g_stem, GetCurrentProcessId());
+		// CreateFileW and dbghelp allocate from the process heap and take the
+		// loader lock: a fault that holds either waits here kCaptureWaitMs.
 		const HANDLE file = CreateFileW(g_dumpPath, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
 		                                FILE_ATTRIBUTE_NORMAL, nullptr);
 		if (file != INVALID_HANDLE_VALUE) {
 			MINIDUMP_EXCEPTION_INFORMATION info = {};
 			info.ThreadId = g_faultThread;
 			info.ExceptionPointers = g_pointers;
-			// Stacks plus the memory they point at: `this` and the objects
-			// locals name are readable, the heap at large is not.
-			const auto flags = MINIDUMP_TYPE(MiniDumpWithIndirectlyReferencedMemory
-			                                 | MiniDumpWithThreadInfo | MiniDumpWithDataSegs
-			                                 | MiniDumpWithUnloadedModules);
-			saved = g_writeDump(GetCurrentProcess(), GetCurrentProcessId(), file, flags,
+			saved = g_writeDump(GetCurrentProcess(), GetCurrentProcessId(), file, kDumpFlags,
 			                    g_pointers ? &info : nullptr, nullptr, nullptr) != FALSE;
 			CloseHandle(file);
 			if (saved)
-				pruneOldDumps();
+				pruneOldDumps(g_dumpDir, g_dumpPath, kKeepDumps);
 			else
 				DeleteFileW(g_dumpPath);
 		}
@@ -178,6 +702,8 @@ inline void capture() {
 	char line[96];
 	sprintf_s(line, "crashdump: caught exception 0x%08lX\r\n", static_cast<unsigned long>(code));
 	writeStderr(line);
+	if (inProcess)
+		writeStderr("crashdump: no watcher; captured in-process\r\n");
 	if (saved) {
 		writeStderr("crashdump: wrote ");
 		writeStderrWide(g_dumpPath);
@@ -188,6 +714,15 @@ inline void capture() {
 }
 
 inline DWORD WINAPI captureThread(LPVOID) {
+	guardThreadStack();
+	// The CRT's per-thread data is made on a thread's first formatting call,
+	// from the process heap: made now, so capture()'s own formatting does not
+	// wait on a heap the fault holds (`--crash-selftest heap-lock`).
+	char warm[16];
+	sprintf_s(warm, "%08lX", 0ul);
+	wchar_t warmWide[16];
+	swprintf(warmWide, std::size(warmWide), L"%ls%lu", L"", 0ul);
+	SetEvent(g_captureReady);
 	WaitForSingleObject(g_captureRequested, INFINITE);
 	capture();
 	SetEvent(g_captureDone);
@@ -231,12 +766,13 @@ inline LONG WINAPI onUnhandled(EXCEPTION_POINTERS* pointers) {
 
 }  // namespace detail
 
-// Install the filter and turn every error UI off. Call once, first thing in
-// main and on the main thread: whatever runs before it is unprotected, and a
-// thread other than this one overflowing its stack may be too short of stack
-// to reach the filter (it lacks the guarantee set here).
+// Install the filter, start the watcher and turn every error UI off. Call
+// once, first thing in main and on the main thread: whatever runs before it
+// is unprotected, and in a watcher process this call IS the program (it does
+// not return). Threads you start need guardThreadStack() themselves.
 inline void install(const wchar_t* tool) {
 	using namespace detail;
+	watcher::serveIfAsked();
 	// The error mode is inherited by children, which is what a runner wants
 	// too; WER keeps its fail-fast reports (and LocalDumps), without UI.
 	SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
@@ -249,8 +785,7 @@ inline void install(const wchar_t* tool) {
 		_CrtSetReportFile(kind, _CRTDBG_FILE_STDERR);
 	}
 #endif
-	ULONG guarantee = kStackGuaranteeBytes;
-	SetThreadStackGuarantee(&guarantee);
+	guardThreadStack();
 
 	// Loaded now, not in the handler: LoadLibrary takes the loader lock.
 	if (const HMODULE dbghelp = LoadLibraryW(L"dbghelp.dll"))
@@ -268,6 +803,17 @@ inline void install(const wchar_t* tool) {
 			wcscat_s(g_dumpDir, L"\\dumps");
 		}
 	}
+	if (g_dumpDir[0]) {
+		// Absolute now, against THIS process's current directory: the watcher
+		// runs in the system directory, where a relative override would name
+		// another place (or nothing it may write).
+		wchar_t absolute[std::size(g_dumpDir)];
+		const DWORD full = GetFullPathNameW(g_dumpDir, DWORD(std::size(absolute)), absolute, nullptr);
+		if (full == 0 || full >= std::size(absolute))
+			g_dumpDir[0] = 0;  // no dumps rather than dumps somewhere else
+		else
+			wcscpy_s(g_dumpDir, absolute);
+	}
 	if (g_dumpDir[0])
 		CreateDirectoryW(g_dumpDir, nullptr);
 
@@ -279,18 +825,29 @@ inline void install(const wchar_t* tool) {
 	if (wchar_t* dot = wcsrchr(g_stem, L'.'))
 		*dot = 0;
 
+	if (g_dumpDir[0] && !watcher::disabledByEnvironment())
+		watcher::start();
 	// Parked until a fault: the faulting thread may have no stack left to run
-	// MiniDumpWriteDump on, this one has all of its own.
+	// even the hand-off to the watcher on, this one has all of its own.
 	g_captureRequested = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 	g_captureDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-	if (g_captureRequested && g_captureDone)
+	g_captureReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+	if (g_captureRequested && g_captureDone && g_captureReady)
 		g_captureThread = CreateThread(nullptr, 0, captureThread, nullptr, 0, &g_captureThreadId);
+	// Wait until it is parked: a new thread's start runs the loader and the
+	// CRT's thread attach, which allocate from the process heap, so a fault
+	// holding the heap lock right after install would otherwise leave it
+	// stuck before it ever waits (`heap-lock` measured exactly that: 60 s, no
+	// dump). Sub-millisecond in practice; bounded like the watcher's start.
+	if (g_captureThread)
+		WaitForSingleObject(g_captureReady, watcher::kReadyWaitMs);
 	SetUnhandledExceptionFilter(onUnhandled);
 }
 
 #else
 
 inline void install(const wchar_t*) {}
+inline void guardThreadStack() {}
 
 #endif
 
@@ -320,13 +877,58 @@ inline int crashStackStep(int depth) {
 #pragma warning(pop)
 #endif
 
+#ifdef _WIN32
+// The two worker kinds: an overflow on a thread this process started, with
+// and without guardThreadStack() at its entry.
+inline DWORD WINAPI crashWorkerStack(LPVOID guard) {
+	if (guard)
+		guardThreadStack();
+	volatile int sink = crashStackStep(0);
+	return DWORD(sink);
+}
+
+// The fault happens while the faulting thread holds `lock`: the heap's or
+// the loader's, which an in-process dump would need.
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+inline void crashUnderLoaderLock() {
+	using LockFn = LONG(NTAPI*)(ULONG, ULONG*, ULONG_PTR*);
+	const auto lockLoader = reinterpret_cast<LockFn>(reinterpret_cast<void*>(
+	    GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "LdrLockLoaderLock")));
+	if (!lockLoader) {
+		std::fprintf(stderr, "crashdump: no LdrLockLoaderLock in ntdll\n");
+		std::exit(2);
+	}
+	ULONG disposition = 0;
+	ULONG_PTR cookie = 0;
+	lockLoader(0, &disposition, &cookie);
+	crashAccess();
+}
+
+#ifdef _MSC_VER
+__declspec(noinline)
+#endif
+inline void crashUnderHeapLock() {
+	HeapLock(GetProcessHeap());
+	crashAccess();
+}
+#endif
+
 }  // namespace detail
 
-// `--crash-selftest [access|stack|in-capture|no-helper]`: fault on purpose
-// (access by default) and never return; without the flag return at once. An
-// unknown kind exits 2. `in-capture` faults on the capture thread too (the
-// process must end at once, not after kCaptureWaitMs); `no-helper` pretends
-// the capture thread never started (no dump, a line on stderr).
+// `--crash-selftest [kind]`: fault on purpose (access by default) and never
+// return; without the flag return at once. An unknown kind exits 2.
+//   access, stack        a fault / an overflow on the main thread
+//   worker-stack         an overflow on a started thread with guardThreadStack()
+//   worker-stack-bare    the same without it (what a library's thread gets)
+//   heap-lock            a fault holding the process heap's lock
+//   loader-lock          a fault holding the loader lock
+//   in-capture           the capture thread faults too: the process must end
+//                        at once, not after kCaptureWaitMs
+//   no-helper            the capture thread never started: no dump, a line
+//   clean-exit           no fault: exit 0 at stdin EOF (the watcher must follow)
+// CRASH_DUMP_NO_WATCHER=1 runs any of them with the in-process capture.
 inline void selfTestIfAsked(int argc, char** argv) {
 	for (int i = 1; i < argc; ++i) {
 		if (std::strcmp(argv[i], kSelfTestFlag) != 0)
@@ -338,6 +940,26 @@ inline void selfTestIfAsked(int argc, char** argv) {
 		} else if (std::strcmp(kind, "access") == 0 || std::strncmp(kind, "--", 2) == 0) {
 			detail::crashAccess();
 #ifdef _WIN32
+		} else if (std::strcmp(kind, "worker-stack") == 0
+		           || std::strcmp(kind, "worker-stack-bare") == 0) {
+			void* guard = std::strcmp(kind, "worker-stack") == 0 ? reinterpret_cast<void*>(1) : nullptr;
+			const HANDLE worker = CreateThread(nullptr, 0, detail::crashWorkerStack, guard, 0, nullptr);
+			if (worker)
+				WaitForSingleObject(worker, INFINITE);
+		} else if (std::strcmp(kind, "heap-lock") == 0) {
+			detail::crashUnderHeapLock();
+		} else if (std::strcmp(kind, "loader-lock") == 0) {
+			detail::crashUnderLoaderLock();
+		} else if (std::strcmp(kind, "clean-exit") == 0) {
+			// No fault: read stdin to its end, then exit 0. A test sees the
+			// watcher alive meanwhile, and then that it leaves with us.
+			char buffer[256];
+			DWORD got = 0;
+			const HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+			while (in && in != INVALID_HANDLE_VALUE && ReadFile(in, buffer, sizeof(buffer), &got, nullptr)
+			       && got > 0) {
+			}
+			std::exit(0);
 		} else if (std::strcmp(kind, "in-capture") == 0) {
 			detail::g_faultInCapture = true;
 			detail::crashAccess();
@@ -346,7 +968,9 @@ inline void selfTestIfAsked(int argc, char** argv) {
 			detail::crashAccess();
 #endif
 		} else {
-			std::fprintf(stderr, "crashdump: unknown %s kind \"%s\" (access|stack|in-capture|no-helper)\n",
+			std::fprintf(stderr,
+			             "crashdump: unknown %s kind \"%s\" (access|stack|worker-stack|"
+			             "worker-stack-bare|heap-lock|loader-lock|in-capture|no-helper|clean-exit)\n",
 			             kSelfTestFlag, kind);
 			std::exit(2);
 		}
