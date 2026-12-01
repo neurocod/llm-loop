@@ -57,6 +57,9 @@ target_link_libraries(AgentCounter PRIVATE
 
 target_compile_features(AgentCounter PRIVATE cxx_std_23)
 
+# Minidump on a fault, no error dialogs (`--crash-selftest` proves both).
+target_include_directories(AgentCounter PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../crash-dump")
+
 # Provider icons are a BUILD INPUT, not part of this project: the providers'
 # logos are their owners' marks and do not ship under this repository's
 # licence. A directory holding `claude.png` and `codex.png` is embedded as

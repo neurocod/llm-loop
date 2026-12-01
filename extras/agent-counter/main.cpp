@@ -28,6 +28,7 @@
 
 #include "Badge.h"
 #include "BadgeTest.h"
+#include "CrashDump.h"
 #include "Registry.h"
 #include "SelfTest.h"
 
@@ -140,6 +141,9 @@ int runClient(bool wantStatus, bool jsonStatus = false) {
 }  // namespace
 
 int main(int argc, char* argv[]) {
+	crashdump::install(L"agent-counter");
+	if (crashdump::wantsSelfTest(argc, argv))
+		crashdump::crashSelfTest();
 	QStringList args;
 	for (int i = 1; i < argc; ++i)
 		args += QString::fromLocal8Bit(argv[i]);
