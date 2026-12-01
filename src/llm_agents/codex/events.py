@@ -69,13 +69,8 @@ SUB_AGENTS_END = "end"
 OPENER_META = "opener"
 OPENER_THREAD_OPEN = "thread_open"
 OPENER_DONE = "done"
-# A queued `steer` note, one line per fate (`steer` module docstring): the
-# server took it into the running turn (`STEER_ACCEPTED`), its item showed it
-# read (`STEER_CONSUMED`), the server refused it (`STEER_REFUSED`, `reason`),
-# its reply never came (`STEER_UNKNOWN`, `reason`), or a later turn took it
-# as input (`STEER_CARRIED`, `repeat` when it had been sent before), or it
-# was addressed to another thread of the name and set aside (`STEER_STALE`,
-# `reason`); each carries the note's `id`, `file`, `turn` and `text`.
+# A queued `steer` note, one line per fate: the phases and fields are the
+# `steer` module docstring's.
 STEER_META = "steer"
 STEER_ACCEPTED = "accepted"
 STEER_CONSUMED = "consumed"

@@ -11,7 +11,7 @@ to its running turn), `result`, `logs` (one line per agent action), `status`,
 The package: `protocol` — the wire, `registry` — the state, `gates` — gates
 read from the prompt, `events` — the log and event shapes, `turn` — one turn,
 `subagents` — its sub-agents and their outcome, `subagent_wait` — waiting for
-them, `steer` — notes for a running turn, `sandbox` — permissions, `commands` — command parsing and the worker's
+them, `steer` — notes for a running turn (queued by the caller, sent by the turn), `sandbox` — permissions, `commands` — command parsing and the worker's
 command shapes, `service` — the service on the far end, `cli` — commands and
 output, `paths` — the leaf the others stand on.
 
@@ -72,8 +72,8 @@ mid-task, `steer <name> <text>`: the process running the turn sends it as
 `turn/steer`, and the model reads it before its next request, inside the same
 turn. Delivery is AT LEAST ONCE: a note not seen read goes into the next
 turn's input, marked as a possible repeat when it had been sent
-(`steer` module). `steer` prints the note's fate; exit 1 means it is still
-queued.
+(`steer` module). `steer` prints the note's fate (`steer.queue_and_wait`);
+exit 1 means the server has not taken it.
 
 **What the agent knows without the prompt.** A repository's
 `.codex/config.toml` can load its agent instructions as a project doc

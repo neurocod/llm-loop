@@ -23,16 +23,15 @@ from ..answer_contract import followed_up_note, incomplete_note
 
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
-    STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
-    STEER_STALE, STEER_UNKNOWN, SUB_AGENTS_CUT, iter_log, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META, SUB_AGENTS_WAITING,
-    TURN_META, NETWORK_WAIT_META,
+    STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
+    SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
     TurnTrace, completed_item, edit_decision, follow_up_kind, item_work, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
 from .paths import agent_name, entered, invocation_root, scratch_dir
 from .registry import AgentRecord, Registry, RegistryError
-from .steer import STEER_POLL_S, STEER_REPLY_TIMEOUT_S, SteerInbox
+from . import steer
 from .store import AgentStore, free_archive_stamp
 from .roles import ROLES, expected_answer
 from .sandbox import (
@@ -359,12 +358,18 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
     return print_outcome(args.name, outcome, quiet=args.quiet)
 
 
-def _sendable(registry: Registry, name: str) -> AgentRecord:
-    """The agent's record, refused when there is none to resume."""
+def _recorded(registry: Registry, name: str) -> AgentRecord:
+    """The agent's record, refused when there is none."""
     record = registry.get(name)
     if record is None:
         raise SystemExit(f"no agent named {name!r}; `spawn` one first "
                          f"(see `status` for the list)")
+    return record
+
+
+def _sendable(registry: Registry, name: str) -> AgentRecord:
+    """The agent's record, refused when there is none to resume."""
+    record = _recorded(registry, name)
     if not record.thread_id:
         # Without this, `send` quietly fell through to `thread/start`: a brand
         # new thread with none of the agent's history, answering as if it had
@@ -421,29 +426,18 @@ def _owning(name: str):
                      f"for it to end")
 
 
-# How long `steer` waits to see its note taken: one inbox look of the running
-# turn plus the server's reply bound, with a look to spare.
-STEER_CONFIRM_S = 2 * STEER_POLL_S + STEER_REPLY_TIMEOUT_S
-
-
 def cmd_steer(args: argparse.Namespace) -> int:
-    """Queue a message for the agent's RUNNING turn and report its fate.
+    """Queue a message for the agent's RUNNING turn and report its fate
+    (`steer.queue_and_wait`): 0 when the server took it, 1 otherwise.
 
     The process running the turn sends it (`steer.SteeringServer`); this one
     only writes the inbox, so no second app-server opens. Running means the
     turn lock is held — not `_turn_liveness`'s fallback for unlocked logs,
-    since only a bridge that takes the lock delivers notes. The fate is read
-    from the note's own `STEER_META` line, by id: 0 when the server took it
-    (accepted, read, or carried as a new turn's input), 1 otherwise — the
-    note then stays queued unless the line says where it went."""
+    since only a bridge that takes the lock delivers notes."""
     # The prompt first: everything below is about the agent as it is when
     # the note is written, and reading stdin may take any time.
     text = _read_prompt(args)
-    registry = Registry()
-    record = registry.get(args.name)
-    if record is None:
-        raise SystemExit(f"no agent named {args.name!r}; `spawn` one first "
-                         f"(see `status` for the list)")
+    record = _recorded(Registry(), args.name)
     store = AgentStore(args.name)
     if not store.turn_running():
         raise SystemExit(f"agent {args.name!r} has no turn running (nothing "
@@ -452,83 +446,29 @@ def cmd_steer(args: argparse.Namespace) -> int:
     if not record.thread_id:
         raise SystemExit(f"agent {args.name!r}: its first turn has no thread "
                          f"yet; steer again in a moment")
-    try:
-        offset = store.events_path.stat().st_size
-    except FileNotFoundError:
-        offset = 0
-    # Addressed to the thread seen running: a replacement agent of the same
-    # name (another thread) never takes it (`steer.SteeringServer`).
-    note = SteerInbox(args.name).put(text, record.thread_id)
-    # Published: from here the note is the worker side's alone — it may
-    # already be delivered, or being set aside — so this side never deletes
-    # it, and reports what became of it instead.
-    current = registry.get(args.name)
-    if not store.turn_running() or current is None \
-            or current.thread_id != record.thread_id:
-        fate = _steer_fate(store, note.id, offset)
-        if fate is not None:
-            return _report_steer_fate(args.name, note, fate)
-        sys.stdout.write(
-            f"[codex:{args.name}] note {note.path.name}: the turn ended or the "
-            f"agent was replaced while it was written; it stays queued for "
-            f"thread {record.thread_id} — the next turn of that thread takes "
-            f"it, a turn of another thread sets it aside unread\n")
-        return 1
-    end = time.monotonic() + args.wait
-    while True:
-        fate = _steer_fate(store, note.id, offset)
-        if fate is not None or not note.path.exists() \
-                or time.monotonic() >= end:
-            break
-        time.sleep(0.1)
+    queued = steer.queue_and_wait(args.name, text, record.thread_id, args.wait)
+    note = queued.note
     head = f"[codex:{args.name}] note {note.path.name}"
-    if fate is None:
-        if not note.path.exists():
-            sys.stdout.write(f"{head} removed unread with no delivery line: "
-                             f"the agent was replaced (`spawn` archives its "
-                             f"queue beside its log)\n")
-            return 1
+    if queued.fate is not None:
+        sys.stdout.write(f"{head} {queued.fate.said(note.path)}\n")
+        return 0 if queued.fate.taken else 1
+    if queued.left == steer.LEFT_CHANGED:
+        sys.stdout.write(
+            f"{head}: the turn ended or the agent was replaced while it was "
+            f"written; it stays queued for thread {record.thread_id} — the "
+            f"next turn of that thread takes it, a turn of another thread "
+            f"sets it aside unread\n")
+    elif queued.left == steer.LEFT_REMOVED:
+        sys.stdout.write(f"{head} removed unread with no delivery line: "
+                         f"the agent was replaced (`spawn` archives its "
+                         f"queue beside its log)\n")
+    else:
         sys.stdout.write(
             f"{head} queued, not taken after {args.wait:g}s: the main thread "
             f"has no turn active (waiting for sub-agents, or ending); it "
             f"stays queued for the next main turn or the agent's next "
             f"`send` — {note.path}\n")
-        return 1
-    return _report_steer_fate(args.name, note, fate)
-
-
-def _report_steer_fate(name: str, note, fate: tuple[str, str, str]) -> int:
-    """Print a note's recorded fate; 0 when the server took it."""
-    head = f"[codex:{name}] note {note.path.name}"
-    phase, turn_id, reason = fate
-    said = {
-        STEER_ACCEPTED: f"accepted into turn {turn_id}: read before the "
-                        f"model's next request",
-        STEER_CONSUMED: f"read by turn {turn_id}",
-        STEER_CARRIED: f"carried as input of turn {turn_id}",
-        STEER_REFUSED: f"refused by turn {turn_id} ({reason}); kept queued "
-                       f"for the next turn — {note.path}",
-        STEER_UNKNOWN: f"sent to turn {turn_id}, no reply ({reason}); kept, "
-                       f"the next turn carries it marked as a possible "
-                       f"repeat — {note.path}",
-        STEER_STALE: f"set aside, not delivered ({reason})",
-    }[phase]
-    sys.stdout.write(f"{head} {said}\n")
-    return 0 if phase in (STEER_ACCEPTED, STEER_CONSUMED, STEER_CARRIED) else 1
-
-
-def _steer_fate(store: AgentStore, note_id: str,
-                offset: int) -> Optional[tuple[str, str, str]]:
-    """(phase, turn, reason) of the first `STEER_META` line about `note_id`
-    from byte `offset` of the log on, None while there is none."""
-    if not store.events_path.exists():
-        return None
-    for message in iter_log(store.events_path, start=offset):
-        if message.get("_meta") == STEER_META and message.get("id") == note_id:
-            return (str(message.get("phase") or ""),
-                    str(message.get("turn") or "?"),
-                    str(message.get("reason") or ""))
-    return None
+    return 1
 
 
 def cmd_result(args: argparse.Namespace) -> int:
@@ -598,21 +538,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
             lines += _sub_agents_lines(message)
             continue
         if meta == STEER_META:
-            first = (str(message.get("text") or "").strip().splitlines()
-                     or [""])[0][:160]
-            what = {STEER_ACCEPTED: "accepted by",
-                    STEER_CONSUMED: "read by",
-                    STEER_CARRIED: ("carried, marked as a possible repeat, "
-                                    "as input of" if message.get("repeat")
-                                    else "carried as input of"),
-                    STEER_REFUSED: "refused, kept queued, by",
-                    STEER_UNKNOWN: "unanswered, kept, by",
-                    STEER_STALE: "set aside, addressed elsewhere, at",
-                    }.get(str(message.get("phase")), "?")
-            reason = (f" ({message['reason']})" if message.get("reason")
-                      else "")
-            lines.append(f"--- steer {what} turn {message.get('turn') or '?'}"
-                         f"{reason}: {first}")
+            lines.append(steer.log_text(message))
             continue
         if meta == APPROVAL_META:
             if message.get("kind") == "fileChange":
@@ -838,8 +764,8 @@ TURN_KILLED = "killed"
 
 
 def _turn_liveness(store: AgentStore, trace: Optional[TurnTrace]) -> str:
-    """Whether the agent's turn is running — the ONE answer `status`, `send`,
-    `spawn` and `steer` share.
+    """Whether the agent's turn is running — the ONE answer `status`, `send`
+    and `spawn` share (`steer` asks the lock alone, `cmd_steer`).
 
     The turn lock decides (`AgentStore.turn_lock`): held, the turn runs,
     whatever the log shows at that moment (between a main answer and the
@@ -1182,17 +1108,19 @@ def build_parser() -> argparse.ArgumentParser:
     add_turn_flags(send)
     send.set_defaults(func=cmd_send)
 
-    steer = subs.add_parser(
+    steer_cmd = subs.add_parser(
         "steer", help="add a message to the agent's RUNNING turn (`send` "
                       "refuses while one runs)")
-    steer.add_argument("name", type=agent_name)
-    steer.collect_prompt("the words after the name, and every word after "
-                         "`--`; `-` alone reads it from stdin")
-    steer.add_argument("--prompt-file", help="read the message from this file")
-    steer.add_argument("--wait", type=_finite_seconds, default=STEER_CONFIRM_S,
-                       help="seconds to wait for the turn to take the message "
-                            "(default: %(default)g)")
-    steer.set_defaults(func=cmd_steer)
+    steer_cmd.add_argument("name", type=agent_name)
+    steer_cmd.collect_prompt("the words after the name, and every word after "
+                             "`--`; `-` alone reads it from stdin")
+    steer_cmd.add_argument("--prompt-file",
+                           help="read the message from this file")
+    steer_cmd.add_argument("--wait", type=_finite_seconds,
+                           default=steer.STEER_CONFIRM_S,
+                           help="seconds to wait for the turn to take the "
+                                "message (default: %(default)g)")
+    steer_cmd.set_defaults(func=cmd_steer)
 
     result = subs.add_parser("result", help="print an agent's last answer")
     result.add_argument("name", type=agent_name)

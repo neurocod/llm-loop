@@ -22,10 +22,18 @@ compact turn.
 Hence delivery is AT LEAST ONCE, never exactly once. A note leaves the inbox
 only when its item shows it read (`STEER_CONSUMED`) or a new turn took it as
 input (`STEER_CARRIED`). One that was sent and then not seen read — accepted
-and the turn ended, or the reply never came (`STEER_UNKNOWN`) — goes into the
-next turn's input under `REPEAT_PREFIX`, so the model knows it may have heard
-it already. An explicit refusal (`STEER_REFUSED`) means the server does not
-hold it: carried plainly.
+(`STEER_ACCEPTED`) and the turn ended, or the reply never came
+(`STEER_UNKNOWN`) — goes into the next turn's input under `REPEAT_PREFIX`, so
+the model knows it may have heard it already. An explicit refusal
+(`STEER_REFUSED`) means the server does not hold it: carried plainly. A note
+addressed to another thread of the name is set aside unread (`STEER_STALE`).
+
+Each fate is one `STEER_META` line in the agent's event log (`steer_line`):
+`phase`, the note's `id`, `file`, `turn` and `text`, a `reason` for refused,
+unanswered and set-aside notes, and `repeat` on a carried note that had been
+sent before. The caller side — `queue_and_wait` and `fate_of` — reads its
+note's fate back from that line; `WORDING` is how `steer` and `logs` say each
+phase.
 """
 
 from __future__ import annotations
@@ -42,9 +50,10 @@ from llm_loop import appserver
 
 from .events import (
     STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
-    STEER_STALE, STEER_UNKNOWN, completed_item,
+    STEER_STALE, STEER_UNKNOWN, completed_item, iter_log,
 )
 from .protocol import M_TURN_START, M_TURN_STEER, N_ITEM_STARTED
+from .registry import Registry
 from .store import AgentStore
 
 # How often a running turn looks into its inbox, in seconds: also the longest
@@ -62,11 +71,15 @@ STEER_POLL_S = 1.0
 # own deadline (`SteeringServer.deliver`).
 STEER_REPLY_TIMEOUT_S = 15.0
 
-# Put before a note carried into a new turn after it was SENT to an earlier
-# one: the server may have read it there already (module docstring).
+# How long `steer` waits to see its note taken (`queue_and_wait`): one inbox
+# look of the running turn plus the server's reply bound, with a look to spare.
+STEER_CONFIRM_S = 2 * STEER_POLL_S + STEER_REPLY_TIMEOUT_S
+
 # Where notes addressed to another thread of the name go (`for_thread`).
 STALE_DIR = "stale"
 
+# Put before a note carried into a new turn after it was SENT to an earlier
+# one: the server may have read it there already (module docstring).
 REPEAT_PREFIX = ("[Sent while your previous turn ran; you may have received "
                  "this already. If so, ignore the repeat.]\n")
 
@@ -201,10 +214,9 @@ class SteeringServer:
     for the turn when none runs). A `turn/start` it carries tells
     `started(turn_id)` the id its reply names.
 
-    A note's fates are its `STEER_META` lines (module docstring): accepted
-    and kept until read, refused and kept unsent (nothing more is sent until
-    another turn is active), unanswered and kept as sent — which does not
-    hold up the next note.
+    Each note's fate is logged as the module docstring says; a refusal
+    stops sending until another turn is active, an unanswered note does not
+    hold up the next.
     """
 
     def __init__(self, server, inbox: SteerInbox,
@@ -334,3 +346,133 @@ class SteeringServer:
             # reply; the note file stays until that line.
             self._log(steer_line(STEER_ACCEPTED, note,
                                  str(result.get("turnId") or turn)))
+
+
+# --- the caller side: queue a note, read its fate back ----------------------
+
+
+@dataclass(frozen=True)
+class Wording:
+    """How one phase reads: `log` in `logs` (`--- steer <log> turn <id>`),
+    `report` in `steer`'s answer, formatted with `turn`, `reason` and
+    `path` (the note's file)."""
+    log: str
+    report: str
+
+
+WORDING = {
+    STEER_ACCEPTED: Wording(
+        "accepted by",
+        "accepted into turn {turn}: read before the model's next request"),
+    STEER_CONSUMED: Wording("read by", "read by turn {turn}"),
+    STEER_CARRIED: Wording("carried as input of",
+                           "carried as input of turn {turn}"),
+    STEER_REFUSED: Wording(
+        "refused, kept queued, by",
+        "refused by turn {turn} ({reason}); kept queued for the next turn "
+        "— {path}"),
+    STEER_UNKNOWN: Wording(
+        "unanswered, kept, by",
+        "sent to turn {turn}, no reply ({reason}); kept, the next turn "
+        "carries it marked as a possible repeat — {path}"),
+    STEER_STALE: Wording("set aside, addressed elsewhere, at",
+                         "set aside, not delivered ({reason})"),
+}
+# `logs` for a `STEER_CARRIED` line with `repeat`.
+CARRIED_REPEAT_LOG = "carried, marked as a possible repeat, as input of"
+
+# The phases in which the server took the note: `steer` exits 0 on them.
+TAKEN = frozenset({STEER_ACCEPTED, STEER_CONSUMED, STEER_CARRIED})
+
+
+def log_text(message: dict) -> str:
+    """The `logs` line for one `STEER_META` line."""
+    first = (str(message.get("text") or "").strip().splitlines()
+             or [""])[0][:160]
+    phase = str(message.get("phase"))
+    if phase == STEER_CARRIED and message.get("repeat"):
+        what = CARRIED_REPEAT_LOG
+    else:
+        what = WORDING[phase].log if phase in WORDING else "?"
+    reason = f" ({message['reason']})" if message.get("reason") else ""
+    return (f"--- steer {what} turn {message.get('turn') or '?'}"
+            f"{reason}: {first}")
+
+
+@dataclass(frozen=True)
+class NoteFate:
+    """A note's recorded fate: the first `STEER_META` line about it."""
+    phase: str
+    turn: str
+    reason: str
+
+    @property
+    def taken(self) -> bool:
+        return self.phase in TAKEN
+
+    def said(self, path: Path) -> str:
+        """`steer`'s wording of this fate for the note file `path`."""
+        return WORDING[self.phase].report.format(
+            turn=self.turn, reason=self.reason, path=path)
+
+
+def fate_of(store: AgentStore, note_id: str, offset: int) -> Optional[NoteFate]:
+    """The fate of `note_id` from byte `offset` of the log on, None while no
+    line names it."""
+    if not store.events_path.exists():
+        return None
+    for message in iter_log(store.events_path, start=offset):
+        if message.get("_meta") == STEER_META and message.get("id") == note_id:
+            return NoteFate(str(message.get("phase") or ""),
+                            str(message.get("turn") or "?"),
+                            str(message.get("reason") or ""))
+    return None
+
+
+# `Queued.left` when no line names the note's fate yet:
+LEFT_CHANGED = "changed"   # the turn ended or the agent was replaced meanwhile
+LEFT_REMOVED = "removed"   # gone unread: `spawn` archived the queue
+LEFT_QUEUED = "queued"     # still queued at the end of the wait
+
+
+@dataclass(frozen=True)
+class Queued:
+    """What `queue_and_wait` learned of its note: the recorded `fate`, or,
+    without one, why not (`left`, a `LEFT_*`)."""
+    note: SteerNote
+    fate: Optional[NoteFate]
+    left: str = ""
+
+
+def queue_and_wait(name: str, text: str, thread: str, wait: float) -> Queued:
+    """Queue `text` for `name`'s running turn on `thread`, then wait up to
+    `wait` seconds for the line that says its fate.
+
+    Addressed to the thread the caller saw running: a replacement agent of
+    the same name (another thread) never takes it (`SteerInbox.for_thread`).
+    Once written the note is the worker side's alone — it may already be
+    delivered, or being set aside — so this side never deletes it and
+    reports what became of it instead. Re-checked after the write: a turn
+    that ended or an agent replaced meanwhile ends the wait at once."""
+    store = AgentStore(name)
+    try:
+        offset = store.events_path.stat().st_size
+    except FileNotFoundError:
+        offset = 0
+    note = SteerInbox(name).put(text, thread)
+    current = Registry().get(name)
+    if not store.turn_running() or current is None \
+            or current.thread_id != thread:
+        fate = fate_of(store, note.id, offset)
+        return Queued(note, fate, "" if fate is not None else LEFT_CHANGED)
+    end = time.monotonic() + wait
+    while True:
+        fate = fate_of(store, note.id, offset)
+        if fate is not None or not note.path.exists() \
+                or time.monotonic() >= end:
+            break
+        time.sleep(0.1)
+    if fate is not None:
+        return Queued(note, fate)
+    return Queued(note, None,
+                  LEFT_REMOVED if not note.path.exists() else LEFT_QUEUED)

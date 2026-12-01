@@ -1808,16 +1808,24 @@ def test_the_thread_id_is_handed_over_before_the_turn_ends(tmp_path, monkeypatch
 # --- a running turn: `send` refuses, `steer` joins it ------------------------
 
 
+def _agent_w(tmp_path, monkeypatch, thread_id="th-fake"):
+    """Record agent "w" — read-only, in `tmp_path`, on `thread_id` — in
+    the state directory `tmp_path`; returns the record. Called again, it is
+    the agent replaced by another of the name."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    record = AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
+                         thread_id=thread_id)
+    Registry().put(record)
+    return record
+
+
 def _start_steered_turn(tmp_path, monkeypatch, scenario):
     """Agent "w"'s resumed turn against `scenario`, run in a thread the way
     a background `send` runs; returns (thread, box with "outcome") once the
     stand-in has the turn under way."""
-    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(steer, "STEER_POLL_S", 0.1)
+    record = _agent_w(tmp_path, monkeypatch)
     wire.install_fake_server(monkeypatch, tmp_path, scenario)
-    record = AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
-                         thread_id="th-fake")
-    Registry().put(record)
     box = {}
 
     def run():
@@ -1865,7 +1873,7 @@ def test_send_is_refused_while_a_turn_runs_and_steer_joins_that_turn(
     sent = wire.received(tmp_path)
     assert [m["method"] for m in sent if m.get("method") in (
         "initialize", "turn/start")] == ["initialize", "turn/start"]
-    steers = [m["params"] for m in sent if m.get("method") == "turn/steer"]
+    steers = wire.turn_steers(tmp_path)
     assert len(steers) == 1
     assert (steers[0]["threadId"], steers[0]["expectedTurnId"]) == (
         "th-fake", "t-steer")
@@ -2037,9 +2045,7 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
     """The turn lock is the OS's: a holder killed hard frees it, so the
     agent is not blocked until its log ages out (32-47 min by the silence
     rule), and `status` calls the open turn killed the same moment."""
-    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
-    Registry().put(AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
-                               thread_id="th-fake"))
+    _agent_w(tmp_path, monkeypatch)
     AgentStore("w").append_events([{"_meta": events.TURN_META, "name": "w",
                                      "at": "2026-12-01 10:00:00",
                                      "timeout": 1800.0, "owned": True}])
@@ -2104,15 +2110,12 @@ def test_send_refuses_an_agent_replaced_while_its_prompt_was_read(
     """The prompt may wait on stdin for minutes; a `spawn` replacing the
     agent meanwhile used to be undone by the waiting `send` (the old record
     written back, the old thread resumed)."""
-    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    _agent_w(tmp_path, monkeypatch, "th-old")
     wire.install_fake_server(monkeypatch, tmp_path, "ok")
-    Registry().put(AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
-                               thread_id="th-old"))
     original = cli._read_prompt
 
     def replaced_meanwhile(args):
-        Registry().put(AgentRecord(name="w", cwd=str(tmp_path),
-                                   sandbox="read-only", thread_id="th-new"))
+        _agent_w(tmp_path, monkeypatch, "th-new")
         return original(args)
 
     monkeypatch.setattr(cli, "_read_prompt", replaced_meanwhile)
@@ -2144,9 +2147,8 @@ def test_a_note_for_a_replaced_agent_is_set_aside_not_delivered(
     assert _steer(capsys, "for this one")[0] == 0
     worker.join(30.0)
     assert box["outcome"].text == "heard: for this one"
-    steers = [m["params"] for m in wire.received(tmp_path)
-              if m.get("method") == "turn/steer"]
-    assert [s["input"][0]["text"] for s in steers] == ["for this one"]
+    assert [s["input"][0]["text"] for s in wire.turn_steers(tmp_path)] == [
+        "for this one"]
     assert (tmp_path / "w" / "steer" / "stale" / stale.path.name).exists()
     assert "--- steer set aside, addressed elsewhere" in _cli(capsys, "logs", "w")
 
@@ -2165,16 +2167,22 @@ def test_a_published_note_is_reported_not_withdrawn_when_the_agent_changes(
             deadline = time.monotonic() + 20.0
             while note.path.exists() and time.monotonic() < deadline:
                 time.sleep(0.02)
-            Registry().put(AgentRecord(name="w", cwd=str(tmp_path),
-                                       sandbox="read-only", thread_id="th-new"))
+            _agent_w(tmp_path, monkeypatch, "th-new")
             return note
 
-    monkeypatch.setattr(cli, "SteerInbox", DeliveredThenReplaced)
+    monkeypatch.setattr(steer, "SteerInbox", DeliveredThenReplaced)
     code, printed = _steer(capsys, "already read")
     assert code == 0, printed
     assert "turn t-steer" in printed
     worker.join(30.0)
     assert box["outcome"].text == "heard: already read"
+
+
+def test_every_steer_phase_has_its_wording():
+    """A phase `steer.WORDING` lacks reads as "?" in `logs`."""
+    phases = {value for name, value in vars(events).items()
+              if name.startswith("STEER_") and name != "STEER_META"}
+    assert phases == set(steer.WORDING)
 
 
 def test_setting_aside_a_note_that_vanished_meanwhile_is_not_an_error(

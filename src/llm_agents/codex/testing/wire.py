@@ -128,6 +128,12 @@ def turn_starts(tmp_path: Path) -> list:
             if message.get("method") == "turn/start"]
 
 
+def turn_steers(tmp_path: Path) -> list:
+    """The params of every `turn/steer` the client sent, in order."""
+    return [message["params"] for message in received(tmp_path)
+            if message.get("method") == "turn/steer"]
+
+
 def run_fake_turn(tmp_path: Path, monkeypatch: Any, scenario: str, *, name: str = "w",
                   escalate: str = "", sandbox: str = "read-only", role: str = "",
                   cwd: Optional[Path] = None, **kwargs):

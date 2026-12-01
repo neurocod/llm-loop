@@ -355,7 +355,7 @@ class TurnRunner:
             # turn is not over.
             self.subs.main_started()
             self.done = False
-            self.active_turn = str((params.get("turn") or {}).get("id") or "")
+            self.active_turn = turn_id_of(params)
         elif item is not None:
             self._on_item(item)
         elif method == N_TOKEN_USAGE:
