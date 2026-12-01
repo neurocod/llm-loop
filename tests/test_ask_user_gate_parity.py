@@ -15,6 +15,7 @@ and it is the half that every plugin install actually runs.
 
 import argparse
 import importlib.util
+import json
 import os
 import re
 import subprocess
@@ -53,6 +54,43 @@ def test_reference_self_test():
     """The scanner, the wiring and both branches of the path resolver."""
     result = _run([SCRIPT, "--self-test"])
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows PowerShell defaults to ANSI")
+@pytest.mark.parametrize("gate", [
+    [sys.executable, SCRIPT],
+    pytest.param([BINARY], marks=pytest.mark.skipif(
+        not os.path.isfile(BINARY), reason="native hook has not been built")),
+], ids=["python", "native"])
+@pytest.mark.parametrize("tool, command, data, denied", [
+    ("PowerShell", "Get-Content note.md", "текст".encode(), True),
+    ("PowerShell", "GC -Raw -LiteralPath 'note.md'", b"\xc3\xa9", True),
+    ("PowerShell", 'CAT "note.md"', b"\x80", True),
+    ("PowerShell", "type note.md", b"\xff", True),
+    ("PowerShell", "gc note.md -Encoding utf8", b"\xc3\xa9", False),
+    ("PowerShell", "gc note.md", b"plain", False),
+    ("PowerShell", "gc note.md", b"\xef\xbb\xbf\xc3\xa9", False),
+    ("PowerShell", "gc note.md", b"\xff\xfe\xe9\x00", False),
+    ("PowerShell", "gc note.md", b"\xfe\xff\x00\xe9", False),
+    ("PowerShell", "gc note.md # comment", b"\xc3\xa9", False),
+    ("PowerShell", "gc missing.md", None, False),
+    ("Bash", "cat note.md", b"\xc3\xa9", False),
+], ids=["cyrillic", "literal", "cat", "type", "encoding", "ascii", "utf8-bom",
+        "utf16-le", "utf16-be", "unparsed", "missing", "bash"])
+def test_content_encoding(gate, tool, command, data, denied, tmp_path):
+    if data is not None:
+        (tmp_path / "note.md").write_bytes(data)
+    payload = {"tool_name": tool, "cwd": str(tmp_path), "tool_input": {"command": command}}
+    result = subprocess.run(gate, input=json.dumps(payload), capture_output=True,
+                            text=True, encoding="utf-8", timeout=SHORT_TIMEOUT)
+    assert result.returncode == 0, result.stderr
+    if denied:
+        decision = json.loads(result.stdout)["hookSpecificOutput"]
+        assert decision["hookEventName"] == "PreToolUse"
+        assert decision["permissionDecision"] == "deny"
+        assert "use the Read tool, or pass -Encoding utf8" in decision["permissionDecisionReason"]
+    else:
+        assert result.stdout == ""
 
 
 def test_reference_check_file_it_cannot_read_says_so(tmp_path):

@@ -640,6 +640,39 @@ def scan_task_follow(command: str) -> list[Finding]:
     return []
 
 
+# Match the whole literal invocation. shlex would remove Windows backslashes
+# and the shell syntax scanner deliberately discards the contents of quotes.
+CONTENT_READ = re.compile(
+    r"""[ \t]*(?:get-content|gc|cat|type)[ \t]+(?:-raw[ \t]+)?(?:(?:-literalpath|-path)[ \t]+)?"""
+    r"""("[^"$`\x00-\x1f]+"|'[^'\x00-\x1f]+'|[a-z0-9_.:/\\-]+)(?:[ \t]+-raw)?[ \t]*""",
+    re.ASCII | re.IGNORECASE)
+ENCODING_FIX = "use the Read tool, or pass -Encoding utf8"
+# First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
+CONTENT_SAMPLE = 4096
+
+
+def needs_encoding(command: str) -> bool:
+    match = CONTENT_READ.fullmatch(command)
+    if not match:
+        return False
+    word = match[1]
+    name = word[1:-1] if word[0] in "'\"" else word
+    if (name.startswith(("-", "~", "/", "\\")) or
+            any(ch in name for ch in "*?[]`") or re.search(r"[\u2018-\u201e]", name)):
+        return False
+    if ":" in name and not re.fullmatch(r"[a-zA-Z]:[/\\][^:]*", name):
+        return False
+    try:
+        path = os.path.join(caller_dir(), name)
+        if not os.path.isabs(path) or not os.path.isfile(path):
+            return False
+        with open(path, "rb") as stream:
+            sample = stream.read(CONTENT_SAMPLE)
+        return not sample.startswith((b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")) and not sample.isascii()
+    except (OSError, ValueError):
+        return False
+
+
 def scan(command: str, shell: str, windows: "bool | None" = None,
          tool: str = "Bash", *, allow_marker: bool = True) -> list[Finding]:
     """All reasons this command would stop for a human, or an empty list."""
@@ -670,6 +703,9 @@ def scan(command: str, shell: str, windows: "bool | None" = None,
     # the rest of the scan above this limit -- and it changes the refusal text on
     # BOTH halves, so it is a parity-corpus change, not a one-line edit.
     findings.extend(scan_shell_syntax(command, shell, windows, sleep_fix))
+    if not findings and windows and shell == "powershell" and needs_encoding(command):
+        findings.append(Finding("Windows PowerShell would decode this BOM-less file "
+                                "using the system code page", ENCODING_FIX))
     if shell == "bash":
         findings.extend(scan_sed_in_place(command))
         findings.extend(scan_task_follow(command))
@@ -689,6 +725,8 @@ def render(findings: list[Finding], *, include_escape_hatch: bool = True) -> str
     # A refusal made only of `hang` findings is not about a prompt, and saying
     # it is sends the reader after the wrong cause.
     hang_only = all(finding.hang for finding in findings)
+    if len(findings) == 1 and findings[0].fix == ENCODING_FIX:
+        return f"Blocked by {SELF}: {findings[0].reason}. {ENCODING_FIX}"
     if hang_only:
         lines = [f"Blocked by {SELF}: this command would outlive "
                  f"the job it watches, so it was not run.", ""]

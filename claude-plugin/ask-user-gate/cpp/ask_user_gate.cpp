@@ -59,6 +59,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <optional>
 #include <string>
@@ -808,6 +809,47 @@ std::vector<Finding> scanTaskFollow(const std::string& command) {
 	return {};
 }
 
+constexpr std::string_view kEncodingFix = "use the Read tool, or pass -Encoding utf8";
+
+// shlexSplit consumes Windows backslashes and scanShellSyntax masks quoted
+// paths. Only inspect a file after matching the entire literal invocation.
+bool needsEncoding(std::string_view command) {
+	const auto prefix = ctre::starts_with<
+		R"READ([ \t]*(?:get-content|gc|cat|type)[ \t]+(?:-raw[ \t]+)?(?:(?:-literalpath|-path)[ \t]+)?)READ", ctre::case_insensitive>(command);
+	if (!prefix)
+		return false;
+	const auto match = ctre::match<
+		R"READ(("[^"$`\x00-\x1f]+"|'[^'\x00-\x1f]+'|[a-z0-9_.:/\\\-]+)(?:[ \t]+-raw)?[ \t]*)READ",
+		ctre::case_insensitive>(command.substr(prefix.size()));
+	if (!match)
+		return false;
+	std::string_view name = match.get<1>().to_view();
+	if (name.front() == '\'' || name.front() == '"')
+		name = name.substr(1, name.size() - 2);
+	if (std::string_view("-~/\\").find(name.front()) != name.npos ||
+			name.find_first_of("*?[]`") != name.npos)
+		return false;
+	for (std::string_view quote : {"‘", "’", "‚", "‛", "“", "”", "„"})
+		if (name.find(quote) != name.npos)
+			return false;
+	if (name.find(':') != name.npos && !ctre::match<R"([a-zA-Z]:[/\\][^:]*)">(name))
+		return false;
+	const fs::path path = pathFromUtf8(callerDir()) / pathFromUtf8(name);
+	std::error_code error;
+	if (!path.is_absolute() || !fs::is_regular_file(path, error))
+		return false;
+	// First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
+	char buffer[4096];
+	std::ifstream file(path, std::ios::binary);
+	file.read(buffer, sizeof buffer);
+	if (file.bad())
+		return false;
+	const std::string_view sample(buffer, static_cast<size_t>(file.gcount()));
+	if (sample.starts_with("\xef\xbb\xbf") || sample.starts_with("\xff\xfe") || sample.starts_with("\xfe\xff"))
+		return false;
+	return std::any_of(sample.begin(), sample.end(), [](unsigned char c) { return c >= 128; });
+}
+
 // All reasons this command would stop for a human, or an empty list.
 std::vector<Finding> scan(const std::string& command, std::string_view shell,
 		std::optional<bool> windows = std::nullopt, std::string_view tool = "Bash",
@@ -826,6 +868,9 @@ std::vector<Finding> scan(const std::string& command, std::string_view shell,
 	}
 	const std::vector<Finding> syntax = scanShellSyntax(command, shell, onWindows, sleepFix);
 	findings.insert(findings.end(), syntax.begin(), syntax.end());
+	if (findings.empty() && onWindows && shell == "powershell" && needsEncoding(command))
+		findings.push_back(Finding{"Windows PowerShell would decode this BOM-less file "
+			"using the system code page", std::string(kEncodingFix), false});
 	if (shell == "bash") {
 		const std::vector<Finding> sed = scanSedInPlace(command);
 		findings.insert(findings.end(), sed.begin(), sed.end());
@@ -843,6 +888,8 @@ std::string render(const std::vector<Finding>& findings, bool includeEscapeHatch
 	// A refusal made only of `hang` findings is not about a prompt.
 	const bool hangOnly = std::all_of(findings.begin(), findings.end(),
 		[](const Finding& finding) { return finding.hang; });
+	if (findings.size() == 1 && findings.front().fix == kEncodingFix)
+		return "Blocked by " + kSelf + ": " + findings.front().reason + ". " + findings.front().fix;
 	std::string out = hangOnly
 		? "Blocked by " + kSelf + ": this command would outlive the job it watches, so it was "
 			"not run.\n\n"
