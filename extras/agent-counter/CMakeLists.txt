@@ -113,8 +113,9 @@ if(WIN32)
     # std::max/std::clamp in groupAgents fail to compile without it.
     target_compile_definitions(AgentCounter PRIVATE
         UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-    # DwmGetWindowAttribute: cloaking and painted frames (WindowCheck.cpp).
-    target_link_libraries(AgentCounter PRIVATE dwmapi)
+    # DwmGetWindowAttribute: cloaking and painted frames; SHQueryUserNotificationState:
+    # quiet shell states (WindowCheck.cpp).
+    target_link_libraries(AgentCounter PRIVATE dwmapi shell32)
 endif()
 
 if(MSVC)

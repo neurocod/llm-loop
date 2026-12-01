@@ -9,6 +9,7 @@
 #include <QElapsedTimer>
 #include <QFont>
 #include <QPixmap>
+#include <QSet>
 #include <QTimer>
 #include <QWidget>
 
@@ -106,8 +107,11 @@ public:
 	// One watchdog step, run every kWatchMs while the badge shows (public for
 	// the window probe, WindowProbe.cpp): a badge that opaque windows cover
 	// COMPLETELY is put back on top of the topmost band without activation and
-	// checked again; a partial or translucent cover is left alone. Every change
-	// of state is one log line.
+	// checked again, and so is a badge that left the topmost band; a partial,
+	// translucent or unclear cover is left alone, and so is everything while
+	// a cover fills its monitor or the shell is in a quiet state. Once per
+	// cover: one that comes back is yielded to. Every change of state is one
+	// log line.
 	void watchVisibility();
 	static constexpr int kWatchMs = 2000;
 
@@ -135,4 +139,8 @@ private:
 	// The watchdog's last logged state; "visible" before the first check, so
 	// an ordinary show logs nothing.
 	QString m_watchedState = QStringLiteral("visible");
+	QString m_loggedUnclear;    // the unclear covers last named in the log
+	// The covers already raised over once while this showing lasts (0 = the
+	// badge only left the band); cleared by the idle hide.
+	QSet<quintptr> m_repaired;
 };

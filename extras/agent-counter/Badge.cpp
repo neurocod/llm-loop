@@ -286,15 +286,16 @@ Badge::~Badge() {
 }
 
 void Badge::pollHover() {
-	const QPoint cursor = QCursor::pos();
-	const bool overPopup = m_popup->isVisible() && m_popup->geometry().contains(cursor);
+	// No cursor (a secure desktop has the input) is over nothing.
+	const std::optional<QPoint> cursor = physicalCursor();
+	const bool overPopup = cursor && m_popup->isVisible() && shownAt(m_popup, *cursor);
 	// Not the rectangle alone: a badge behind a window still has one, and
 	// opening a popup over that window for a badge nobody can see is the
 	// defect this replaced (user, 2026-12-01). Nor WindowFromPoint: the badge
 	// is click-through (WS_EX_TRANSPARENT), so hit-testing never returns it,
 	// and it asks the window under the cursor (WM_NCHITTEST), which a hung
 	// application answers only after seconds.
-	if (!m_hover.step(shownAt(this, physicalCursor()), overPopup, m_clock.elapsed())) {
+	if (!m_hover.step(cursor && shownAt(this, *cursor), overPopup, m_clock.elapsed())) {
 		hidePopup();
 		return;
 	}
@@ -331,6 +332,8 @@ void Badge::setState(const QVector<AgentGroup>& groups, const CoreSummary& cores
 		m_hoverPoll.stop();
 		m_watch.stop();
 		m_watchedState = QStringLiteral("visible");
+		m_loggedUnclear.clear();
+		m_repaired.clear();
 		m_hover = {};
 		hidePopup();
 		hide();
@@ -361,16 +364,50 @@ void Badge::watchVisibility() {
 		if (m_log)
 			m_log(line);
 	};
-	if (seen.state != QLatin1String("covered")) {
-		if (seen.state != m_watchedState)
+	// One line per change of `state`, however many kWatchMs it lasts.
+	auto logChange = [&](const QString& state) {
+		if (state != m_watchedState)
 			logLine(QStringLiteral("badge-visibility state=%1 topmost=%2 covered=%3% ")
-			            .arg(seen.state)
+			            .arg(state)
 			            .arg(seen.topmost ? 1 : 0)
 			            .arg(seen.coveredPercent)
 			        + logField("reason", seen.reason));
-		m_watchedState = seen.state;
+		m_watchedState = state;
+	};
+	// The windows whose opacity cannot be read are named whenever the set
+	// changes: if one of them is what hides the badge, the next report says so.
+	const QString unclear = seen.unclearCovers.join(QStringLiteral(", "));
+	if (unclear != m_loggedUnclear && !unclear.isEmpty())
+		logLine(QStringLiteral("badge-unclear-cover ") + logField("by", unclear));
+	m_loggedUnclear = unclear;
+
+	const bool covered = seen.state == QLatin1String("covered");
+	const bool onScreen = covered || seen.state == QLatin1String("visible")
+	                      || seen.state == QLatin1String("partly-covered");
+	// Out of the band is repaired even when nothing covers it yet: the next
+	// ordinary window over its place would.
+	const bool leftBand = onScreen && !seen.topmost;
+	if (!covered && !leftBand) {
+		logChange(seen.state);
 		return;
 	}
+	// Never over a fullscreen window or while the shell says pop-ups are
+	// unwelcome (a game, a video, a slide show, Win+Tab, a capture overlay):
+	// raising there would put a badge over the user's whole picture and push
+	// an exclusive-fullscreen D3D app out of exclusive mode.
+	const QString held = seen.raiseHeldBy();
+	if (!held.isEmpty()) {
+		logChange(seen.state + QStringLiteral(" held=") + held);
+		return;
+	}
+	// One repair per cover: another always-on-top window that takes its place
+	// back is left there, not fought every kWatchMs.
+	const quintptr cover = covered ? seen.coverId : 0;
+	if (m_repaired.contains(cover)) {
+		logChange(seen.state + QStringLiteral(" yielded"));
+		return;
+	}
+	m_repaired.insert(cover);
 	// Why a topmost badge ends up under another window, though nothing here
 	// lowers it: Qt sets HWND_TOPMOST ONCE, when the native window is created
 	// (QWindowsWindow::initialize); showing is ShowWindow(SW_SHOWNOACTIVATE)
@@ -392,14 +429,13 @@ void Badge::watchVisibility() {
 	// the user left it.
 	const bool called = raiseTopmost(this);
 	const BadgeVisibility after = visibility();
-	// A raise that keeps failing is one line, not one every kWatchMs.
-	if (m_watchedState != QLatin1String("covered") || after.state != QLatin1String("covered"))
-		logLine(QStringLiteral("badge-covered topmost=%1 raised=%2 after=%3 after_topmost=%4 ")
-		            .arg(seen.topmost ? 1 : 0)
-		            .arg(called ? 1 : 0)
-		            .arg(after.state)
-		            .arg(after.topmost ? 1 : 0)
-		        + logField("by", seen.coveredBy));
+	logLine(QStringLiteral("%1 topmost=%2 raised=%3 after=%4 after_topmost=%5 ")
+	            .arg(covered ? QStringLiteral("badge-covered") : QStringLiteral("badge-left-band"))
+	            .arg(seen.topmost ? 1 : 0)
+	            .arg(called ? 1 : 0)
+	            .arg(after.state)
+	            .arg(after.topmost ? 1 : 0)
+	        + logField("by", seen.coveredBy));
 	m_watchedState = after.state;
 }
 

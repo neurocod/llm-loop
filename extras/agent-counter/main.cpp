@@ -46,7 +46,8 @@ constexpr const char* kUsageHead =
     "  --status-json   print the structured status, including each agent's type\n"
     "  --quit          ask the running counter to exit (the badge cannot be clicked)\n"
     "  --check-visible can the running counter's badge be seen? exit 0 yes or idle,\n"
-    "                  3 partly covered, 1 not seen, 2 no counter or no answer\n"
+    "                  3 partly covered, 4 session locked, 1 not seen,\n"
+    "                  2 no counter or no answer\n"
     "  --pipe-name     print the name this build listens on\n"
     "  --log-path      print where the counter logs its events (EventLog.h)\n"
     "  --selftest      the gate; no window\n"
@@ -182,7 +183,11 @@ int runCheckVisible() {
 	}
 	const BadgeVisibility seen = BadgeVisibility::fromJson(answer);
 	printf("%s: %s\n", seen.state.toUtf8().constData(), seen.reason.toUtf8().constData());
-	printf("needed=%d topmost=%d covered=%d%%\n", seen.needed ? 1 : 0, seen.topmost ? 1 : 0, seen.coveredPercent);
+	printf("needed=%d topmost=%d covered=%d%% fullscreen_cover=%d quiet=%s\n", seen.needed ? 1 : 0,
+	       seen.topmost ? 1 : 0, seen.coveredPercent, seen.fullscreenCover ? 1 : 0,
+	       seen.quiet.isEmpty() ? "no" : seen.quiet.toUtf8().constData());
+	for (const QString& unclear : seen.unclearCovers)
+		printf("unclear cover: %s\n", unclear.toUtf8().constData());
 	return seen.exitCode();
 }
 
