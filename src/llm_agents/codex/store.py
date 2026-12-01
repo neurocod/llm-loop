@@ -32,11 +32,24 @@ ANSWER_FILE = "last.md"
 STEER_DIR = "steer"
 LOCK_FILE = "turn.lock"
 
-# Lock files this process holds -> the holding thread (`turn_lock`): byte
+# Lock files this process holds -> (pid, holding thread) (`turn_lock`): byte
 # locks belong to a handle, so without this a second `send` from another
 # thread of the same process would be told apart only by luck of the OS.
-_HELD: dict[str, int] = {}
+# The pid, and the reset below, because a POSIX fork copies this map with
+# the forking thread's ident: the child would take the re-entrant branch
+# and run a turn under a lock it never took.
+_HELD: dict[str, tuple[int, int]] = {}
 _HELD_GUARD = threading.Lock()
+
+
+def _forget_held_after_fork() -> None:
+    global _HELD, _HELD_GUARD
+    _HELD = {}
+    _HELD_GUARD = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_forget_held_after_fork)
 
 
 def _try_lock(stream: BinaryIO) -> bool:
@@ -124,10 +137,10 @@ class AgentStore:
         by the thread that holds it, so `cli` can take it before
         `run_turn` takes it again."""
         key = os.path.abspath(self.lock_path)
-        me = threading.get_ident()
+        me = (os.getpid(), threading.get_ident())
         with _HELD_GUARD:
             owner = _HELD.get(key)
-        if owner is not None:
+        if owner is not None and owner[0] == me[0]:
             yield owner == me
             return
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -140,16 +153,21 @@ class AgentStore:
             try:
                 yield True
             finally:
-                with _HELD_GUARD:
-                    _HELD.pop(key, None)
-                _unlock(stream)
+                # A forked child leaving this block shares the parent's
+                # lock (POSIX: one open file description); unlocking it
+                # would free the parent's turn.
+                if os.getpid() == me[0]:
+                    with _HELD_GUARD:
+                        _HELD.pop(key, None)
+                    _unlock(stream)
 
     def turn_running(self) -> bool:
         """Whether some process holds `turn_lock` now (this one included)."""
         key = os.path.abspath(self.lock_path)
         with _HELD_GUARD:
-            if key in _HELD:
-                return True
+            owner = _HELD.get(key)
+        if owner is not None and owner[0] == os.getpid():
+            return True
         try:
             stream = self.lock_path.open("r+b")
         except FileNotFoundError:

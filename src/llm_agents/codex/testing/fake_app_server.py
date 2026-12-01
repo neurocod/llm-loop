@@ -908,6 +908,12 @@ def main():
             if SCENARIO.startswith("steer") and attempt_number() == 1:
                 start_steered_turn(request_id)
                 continue
+            if SCENARIO == "start-reply-withheld":
+                # The turn runs and completes; its reply never comes.
+                root_turn("t1")
+                root_says("done before the reply")
+                root_done("t1")
+                continue
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"turn": {"id": "t1", "status": "inProgress"}}})
             run_turn()

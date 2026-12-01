@@ -1140,7 +1140,7 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         # Notes `steer` queued too late for the turn they were sent to go out
         # as this one's input, after the prompt (`steer.SteeringServer`).
         inbox = SteerInbox(record.name)
-        carried = inbox.pending()
+        carried = inbox.for_thread(thread_id, log)
         turn_params: dict[str, Any] = {
             "threadId": thread_id,
             "input": [{"type": "text", "text": prompt}, *carried_input(carried)],
@@ -1156,7 +1156,8 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         # wrapper, the one about sub-agents included: it learns the turn id
         # from the reply (`TurnRunner.turn_start_answered`).
         steering = SteeringServer(server, inbox, runner.steer_target,
-                                  runner.turn_start_answered, log)
+                                  runner.turn_start_answered,
+                                  lambda: runner.done, log)
         started = steering.request(M_TURN_START, turn_params,
                                    on_event=runner.on_event)
         mark_carried(carried, turn_id_of(started), log)

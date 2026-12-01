@@ -1919,7 +1919,8 @@ def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
     runner = TurnRunner()
     steering = steer.SteeringServer(Stub(), steer.SteerInbox("unused"),
                                     runner.steer_target,
-                                    runner.turn_start_answered, lambda _m: None)
+                                    runner.turn_start_answered,
+                                    lambda: runner.done, lambda _m: None)
     steering.request(protocol.M_TURN_START, {})
     assert runner.active_turn == "t-wrap"
 
@@ -2096,6 +2097,99 @@ def test_the_lock_decides_when_two_sends_pass_the_check_together(
     finally:
         release.set()
         holder.join(30.0)
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
+def test_a_forked_child_does_not_inherit_the_turn(tmp_path, monkeypatch):
+    """A fork copies the holder map with the forking thread's ident; the
+    child must take the lock for itself — and is refused, since its parent
+    holds it."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    with AgentStore("w").turn_lock() as owned:
+        assert owned
+        pid = os.fork()
+        if pid == 0:
+            with AgentStore("w").turn_lock() as child_owned:
+                os._exit(0 if not child_owned else 1)
+        _, status = os.waitpid(pid, 0)
+        assert os.WEXITSTATUS(status) == 0, "the child re-entered its parent's lock"
+        assert AgentStore("w").turn_running()
+
+
+def test_send_refuses_an_agent_replaced_while_its_prompt_was_read(
+        tmp_path, monkeypatch, capsys):
+    """The prompt may wait on stdin for minutes; a `spawn` replacing the
+    agent meanwhile used to be undone by the waiting `send` (the old record
+    written back, the old thread resumed)."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    wire.install_fake_server(monkeypatch, tmp_path, "ok")
+    Registry().put(AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
+                               thread_id="th-old"))
+    original = cli._read_prompt
+
+    def replaced_meanwhile(args):
+        Registry().put(AgentRecord(name="w", cwd=str(tmp_path),
+                                   sandbox="read-only", thread_id="th-new"))
+        return original(args)
+
+    monkeypatch.setattr(cli, "_read_prompt", replaced_meanwhile)
+    with pytest.raises(SystemExit, match="replaced while the prompt was read"):
+        _cli(capsys, "send", "w", "more")
+    assert Registry().get("w").thread_id == "th-new"
+    assert wire.turn_starts(tmp_path) == []
+
+
+def test_a_turn_completed_before_its_start_reply_is_not_a_timeout(
+        tmp_path, monkeypatch):
+    """The server ran the turn to completion and its `turn/start` reply never
+    came: the completion was seen inside the request, so the outcome is the
+    answer, not the request's timeout."""
+    # turn/start's reply bound, 60 s in production, cut to 1 s here.
+    monkeypatch.setattr(protocol.AppServer.request, "__defaults__", (1.0, None))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "start-reply-withheld")
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.text == "done before the reply"
+
+
+def test_a_note_for_a_replaced_agent_is_set_aside_not_delivered(
+        tmp_path, monkeypatch, capsys):
+    """A note names the thread `steer` saw running. One left for an agent
+    this name no longer is — another thread — is moved to `stale/`, never
+    sent into the new agent's turn."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer")
+    stale = steer.SteerInbox("w").put("for the old agent", "th-old")
+    assert _steer(capsys, "for this one")[0] == 0
+    worker.join(30.0)
+    assert box["outcome"].text == "heard: for this one"
+    steers = [m["params"] for m in wire.received(tmp_path)
+              if m.get("method") == "turn/steer"]
+    assert [s["input"][0]["text"] for s in steers] == ["for this one"]
+    assert (tmp_path / "w" / "steer" / "stale" / stale.path.name).exists()
+    assert "--- steer set aside, addressed elsewhere" in _cli(capsys, "logs", "w")
+
+
+def test_steer_does_not_queue_for_an_agent_replaced_while_it_wrote(
+        tmp_path, monkeypatch, capsys):
+    """Between the check and the write the turn may end and a `spawn`
+    replace the agent: the note is withdrawn and the call refused, rather
+    than left in the new agent's inbox."""
+    worker, _box = _start_steered_turn(tmp_path, monkeypatch, "steer")
+
+    class Replacing(steer.SteerInbox):
+        def put(self, text, thread=""):
+            note = super().put(text, thread)
+            Registry().put(AgentRecord(name="w", cwd=str(tmp_path),
+                                       sandbox="read-only", thread_id="th-new"))
+            return note
+
+    monkeypatch.setattr(cli, "SteerInbox", Replacing)
+    with pytest.raises(SystemExit, match="was replaced while the note was written"):
+        _cli(capsys, "steer", "w", "too late", "--wait", STEER_TEST_WAIT)
+    assert steer.SteerInbox("w").pending() == []
+    # End the stand-in's turn with a note for the thread it runs.
+    monkeypatch.setattr(cli, "SteerInbox", steer.SteerInbox)
+    steer.SteerInbox("w").put("finish", "th-fake")
+    worker.join(30.0)
 
 
 @pytest.mark.parametrize("value", ["inf", "nan", "-1"])

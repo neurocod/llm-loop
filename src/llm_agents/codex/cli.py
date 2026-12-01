@@ -24,7 +24,7 @@ from ..answer_contract import followed_up_note, incomplete_note
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
-    STEER_UNKNOWN, SUB_AGENTS_CUT, iter_log, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META, SUB_AGENTS_WAITING,
+    STEER_STALE, STEER_UNKNOWN, SUB_AGENTS_CUT, iter_log, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META, SUB_AGENTS_WAITING,
     TURN_META, NETWORK_WAIT_META,
     TurnTrace, completed_item, edit_decision, follow_up_kind, item_work, text_of,
 )
@@ -359,11 +359,11 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
     return print_outcome(args.name, outcome, quiet=args.quiet)
 
 
-def cmd_send(args: argparse.Namespace) -> int:
-    registry = Registry()
-    record = registry.get(args.name)
+def _sendable(registry: Registry, name: str) -> AgentRecord:
+    """The agent's record, refused when there is none to resume."""
+    record = registry.get(name)
     if record is None:
-        raise SystemExit(f"no agent named {args.name!r}; `spawn` one first "
+        raise SystemExit(f"no agent named {name!r}; `spawn` one first "
                          f"(see `status` for the list)")
     if not record.thread_id:
         # Without this, `send` quietly fell through to `thread/start`: a brand
@@ -371,13 +371,30 @@ def cmd_send(args: argparse.Namespace) -> int:
         # context, while the empty id stayed empty and the next message did it
         # again.
         raise SystemExit(
-            f"agent {args.name!r} has no thread recorded — its first turn never "
-            f"reached the server. Use `spawn {args.name} ...` to start it over.")
+            f"agent {name!r} has no thread recorded — its first turn never "
+            f"reached the server. Use `spawn {name} ...` to start it over.")
+    return record
+
+
+def cmd_send(args: argparse.Namespace) -> int:
+    registry = Registry()
+    # Checked before the prompt only to fail fast; the record the turn uses
+    # is read again under the lock below.
+    seen = _sendable(registry, args.name).thread_id
     prompt = _read_prompt(args)
-    expect = _expect(record.role, args.expect, prompt)
     # After the prompt, which may wait on stdin: the lock is what decides,
     # and it is held from here to the turn's last retry or follow-up.
     with _owning(args.name):
+        # A `spawn` that replaced the agent while the prompt was being read
+        # would otherwise be undone: the old record written back by `_touch`,
+        # the old thread resumed.
+        record = _sendable(registry, args.name)
+        if record.thread_id != seen:
+            raise SystemExit(
+                f"agent {args.name!r} was replaced while the prompt was read "
+                f"(thread {seen} -> {record.thread_id}); send again to "
+                f"address the new one")
+        expect = _expect(record.role, args.expect, prompt)
         _touch(registry, record)
         report = report_path(record)
         if report is not None and not args.quiet:
@@ -419,7 +436,12 @@ def cmd_steer(args: argparse.Namespace) -> int:
     from the note's own `STEER_META` line, by id: 0 when the server took it
     (accepted, read, or carried as a new turn's input), 1 otherwise — the
     note then stays queued unless the line says where it went."""
-    if Registry().get(args.name) is None:
+    # The prompt first: everything below is about the agent as it is when
+    # the note is written, and reading stdin may take any time.
+    text = _read_prompt(args)
+    registry = Registry()
+    record = registry.get(args.name)
+    if record is None:
         raise SystemExit(f"no agent named {args.name!r}; `spawn` one first "
                          f"(see `status` for the list)")
     store = AgentStore(args.name)
@@ -427,11 +449,25 @@ def cmd_steer(args: argparse.Namespace) -> int:
         raise SystemExit(f"agent {args.name!r} has no turn running (nothing "
                          f"holds {store.lock_path}); use `send {args.name} "
                          f"...` for a new turn")
+    if not record.thread_id:
+        raise SystemExit(f"agent {args.name!r}: its first turn has no thread "
+                         f"yet; steer again in a moment")
     try:
         offset = store.events_path.stat().st_size
     except FileNotFoundError:
         offset = 0
-    note = SteerInbox(args.name).put(_read_prompt(args))
+    # Addressed to the thread seen running: a replacement agent of the same
+    # name (another thread) never takes it (`steer.SteeringServer`).
+    note = SteerInbox(args.name).put(text, record.thread_id)
+    current = registry.get(args.name)
+    if not store.turn_running() or current is None \
+            or current.thread_id != record.thread_id:
+        # The turn ended, or the agent was replaced, between the check and
+        # the write: nothing will deliver this note to the thread it names.
+        note.path.unlink(missing_ok=True)
+        raise SystemExit(f"agent {args.name!r}: its turn ended or the agent "
+                         f"was replaced while the note was written; not "
+                         f"queued — use `send {args.name} ...`")
     end = time.monotonic() + args.wait
     while True:
         fate = _steer_fate(store, note.id, offset)
@@ -463,6 +499,7 @@ def cmd_steer(args: argparse.Namespace) -> int:
         STEER_UNKNOWN: f"sent to turn {turn_id}, no reply ({reason}); kept, "
                        f"the next turn carries it marked as a possible "
                        f"repeat — {note.path}",
+        STEER_STALE: f"set aside, not delivered ({reason})",
     }[phase]
     sys.stdout.write(f"{head} {said}\n")
     return 0 if phase in (STEER_ACCEPTED, STEER_CONSUMED, STEER_CARRIED) else 1
@@ -558,6 +595,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
                                     else "carried as input of"),
                     STEER_REFUSED: "refused, kept queued, by",
                     STEER_UNKNOWN: "unanswered, kept, by",
+                    STEER_STALE: "set aside, addressed elsewhere, at",
                     }.get(str(message.get("phase")), "?")
             reason = (f" ({message['reason']})" if message.get("reason")
                       else "")

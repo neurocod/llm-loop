@@ -42,7 +42,7 @@ from llm_loop import appserver
 
 from .events import (
     STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
-    STEER_UNKNOWN, completed_item,
+    STEER_STALE, STEER_UNKNOWN, completed_item,
 )
 from .protocol import M_TURN_START, M_TURN_STEER, N_ITEM_STARTED
 from .store import AgentStore
@@ -64,6 +64,9 @@ STEER_REPLY_TIMEOUT_S = 15.0
 
 # Put before a note carried into a new turn after it was SENT to an earlier
 # one: the server may have read it there already (module docstring).
+# Where notes addressed to another thread of the name go (`for_thread`).
+STALE_DIR = "stale"
+
 REPEAT_PREFIX = ("[Sent while your previous turn ran; you may have received "
                  "this already. If so, ignore the repeat.]\n")
 
@@ -71,17 +74,25 @@ REPEAT_PREFIX = ("[Sent while your previous turn ran; you may have received "
 @dataclass(frozen=True)
 class SteerNote:
     """One queued message: its file, its id (`clientUserMessageId` on the
-    wire), its text, and the turn it was last sent to ("" if never)."""
+    wire), its text, the turn it was last sent to ("" if never), and the
+    thread it is addressed to — the agent as `steer` saw it running ("" for
+    any)."""
     path: Path
     id: str
     text: str
     sent: str = ""
+    thread: str = ""
 
     def write(self, sent: str) -> "SteerNote":
         """Rewrite the note, atomically, as sent to `sent` ("" = not sent)."""
-        _write_json(self.path, {"id": self.id, "text": self.text,
-                                **({"sent": sent} if sent else {})})
-        return SteerNote(self.path, self.id, self.text, sent)
+        note = SteerNote(self.path, self.id, self.text, sent, self.thread)
+        _write_json(self.path, note._json())
+        return note
+
+    def _json(self) -> dict:
+        return {"id": self.id, "text": self.text,
+                **({"sent": self.sent} if self.sent else {}),
+                **({"thread": self.thread} if self.thread else {})}
 
 
 def _write_json(path: Path, data: dict) -> None:
@@ -98,12 +109,31 @@ class SteerInbox:
     def __init__(self, name: str) -> None:
         self.dir = AgentStore(name).steer_dir
 
-    def put(self, text: str) -> SteerNote:
+    def put(self, text: str, thread: str = "") -> SteerNote:
         self.dir.mkdir(parents=True, exist_ok=True)
         note_id = uuid.uuid4().hex
-        path = self.dir / f"{time.time_ns():020d}-{note_id}.json"
-        _write_json(path, {"id": note_id, "text": text})
-        return SteerNote(path, note_id, text)
+        note = SteerNote(self.dir / f"{time.time_ns():020d}-{note_id}.json",
+                         note_id, text, thread=thread)
+        _write_json(note.path, note._json())
+        return note
+
+    def for_thread(self, thread: str, log: Callable[[dict], None],
+                   turn: str = "") -> list[SteerNote]:
+        """The queued notes `thread` may take, oldest first. One addressed to
+        another thread — written for an agent this name no longer is — is
+        moved to `stale/` with a `STEER_STALE` line, never delivered."""
+        notes = []
+        for note in self.pending():
+            if note.thread and note.thread != thread:
+                aside = self.dir / STALE_DIR
+                aside.mkdir(exist_ok=True)
+                os.replace(note.path, aside / note.path.name)
+                log(steer_line(STEER_STALE, note, turn,
+                               reason=f"addressed to thread {note.thread}, "
+                                      f"this agent runs {thread}"))
+                continue
+            notes.append(note)
+        return notes
 
     def pending(self) -> list[SteerNote]:
         """Every queued note, oldest first. A file that is not a note (hand
@@ -120,7 +150,8 @@ class SteerInbox:
             try:
                 data = json.loads(path.read_text(encoding="utf-8"))
                 notes.append(SteerNote(path, str(data["id"]), str(data["text"]),
-                                       str(data.get("sent") or "")))
+                                       str(data.get("sent") or ""),
+                                       str(data.get("thread") or "")))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
         return notes
@@ -176,11 +207,13 @@ class SteeringServer:
     def __init__(self, server, inbox: SteerInbox,
                  active: Callable[[], tuple[str, str]],
                  started: Callable[[str], None],
+                 done: Callable[[], bool],
                  log: Callable[[dict], None]) -> None:
         self._server = server
         self._inbox = inbox
         self._active = active
         self._started = started
+        self._done = done
         self._log = log
         self._next_look = 0.0
         self._refused_turn = ""
@@ -193,8 +226,17 @@ class SteeringServer:
 
     def request(self, method: str, params: dict, *,
                 on_event: Optional[Callable[[dict], None]] = None) -> dict:
-        result = self._server.request(method, params,
-                                      on_event=self._watch(on_event))
+        try:
+            result = self._server.request(method, params,
+                                          on_event=self._watch(on_event))
+        except TimeoutError:
+            # The turn this start asked for completed while its reply was
+            # awaited (the caller clears `done` before every main start), and
+            # the reply never came: the turn ran, and its completion — not a
+            # timeout — is the outcome.
+            if method == M_TURN_START and self._done():
+                return {}
+            raise
         if method == M_TURN_START:
             self._started(turn_id_of(result))
         return result
@@ -257,7 +299,7 @@ class SteeringServer:
         thread, turn = self._active()
         if not thread or not turn or turn == self._refused_turn:
             return
-        for note in self._inbox.pending():
+        for note in self._inbox.for_thread(thread, self._log, turn):
             if note.sent:
                 continue  # sent before: carried, marked, by the next turn
             remaining = deadline - time.monotonic()

@@ -73,14 +73,16 @@ OPENER_DONE = "done"
 # server took it into the running turn (`STEER_ACCEPTED`), its item showed it
 # read (`STEER_CONSUMED`), the server refused it (`STEER_REFUSED`, `reason`),
 # its reply never came (`STEER_UNKNOWN`, `reason`), or a later turn took it
-# as input (`STEER_CARRIED`, `repeat` when it had been sent before); each
-# carries the note's `id`, `file`, `turn` and `text`.
+# as input (`STEER_CARRIED`, `repeat` when it had been sent before), or it
+# was addressed to another thread of the name and set aside (`STEER_STALE`,
+# `reason`); each carries the note's `id`, `file`, `turn` and `text`.
 STEER_META = "steer"
 STEER_ACCEPTED = "accepted"
 STEER_CONSUMED = "consumed"
 STEER_REFUSED = "refused"
 STEER_UNKNOWN = "unknown"
 STEER_CARRIED = "carried"
+STEER_STALE = "stale"
 
 
 def follow_up_kind(message: dict) -> str:
