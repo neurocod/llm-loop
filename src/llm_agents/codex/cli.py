@@ -21,7 +21,7 @@ from ..answer_contract import followed_up_note, incomplete_note
 
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
-    SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META, SUB_AGENTS_WAITING,
+    STEER_CARRIED, STEER_DELIVERED, STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META, SUB_AGENTS_WAITING,
     TURN_META, NETWORK_WAIT_META,
     TurnTrace, completed_item, edit_decision, follow_up_kind, item_work, text_of,
 )
@@ -29,6 +29,7 @@ from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
 from .paths import agent_name, entered, invocation_root, scratch_dir
 from .registry import AgentRecord, Registry, RegistryError
+from .steer import STEER_POLL_S, STEER_REPLY_TIMEOUT_S, SteerInbox
 from .store import AgentStore, free_archive_stamp
 from .roles import ROLES, expected_answer
 from .sandbox import (
@@ -179,6 +180,12 @@ def print_outcome(name: str, outcome: TurnOutcome, *, quiet: bool) -> int:
                      "their work\n" if redone else
                      " — check the tree for edits the answer does not "
                      "describe\n"))
+    if outcome.steer_left:
+        # Even with --quiet, exit code alone: nothing is lost, but the caller
+        # who steered believes this answer heard it.
+        out.write(f"\n[codex:{name}] {outcome.steer_left} `steer` message(s) "
+                  f"came after the turn's last main turn and were not "
+                  f"delivered; the agent's next `send` carries them as input\n")
     if outcome.error:
         out.write(f"\n[codex:{name}] error: {outcome.error}\n")
     out.flush()
@@ -348,6 +355,11 @@ def cmd_send(args: argparse.Namespace) -> int:
         raise SystemExit(
             f"agent {args.name!r} has no thread recorded — its first turn never "
             f"reached the server. Use `spawn {args.name} ...` to start it over.")
+    running = _running_since(args.name)
+    if running:
+        raise SystemExit(
+            f"agent {args.name!r}: turn running since {running}; use `steer "
+            f"{args.name} ...` to add to it, or wait for it to end")
     prompt = _read_prompt(args)
     expect = _expect(record.role, args.expect, prompt)
     _touch(registry, record)
@@ -358,6 +370,40 @@ def cmd_send(args: argparse.Namespace) -> int:
                        timeout=args.timeout, effort=args.effort, expect=expect)
     _remember_turn(registry, record, outcome)
     return print_outcome(args.name, outcome, quiet=args.quiet)
+
+
+# How long `steer` waits to see its note taken: one inbox look of the running
+# turn plus the server's reply bound, with a look to spare.
+STEER_CONFIRM_S = 2 * STEER_POLL_S + STEER_REPLY_TIMEOUT_S
+
+
+def cmd_steer(args: argparse.Namespace) -> int:
+    """Queue a message for the agent's RUNNING turn and wait to see it taken.
+
+    The process running the turn sends it (`steer.SteeringServer`); this one
+    only writes the inbox, so no second app-server opens. 0 when the turn
+    took it, 1 when it is still queued — kept, for the turn's next main turn
+    or the agent's next `send`."""
+    if Registry().get(args.name) is None:
+        raise SystemExit(f"no agent named {args.name!r}; `spawn` one first "
+                         f"(see `status` for the list)")
+    if not _running_since(args.name):
+        raise SystemExit(f"agent {args.name!r} has no turn running; use "
+                         f"`send {args.name} ...` for a new turn")
+    note = SteerInbox(args.name).put(_read_prompt(args))
+    end = time.monotonic() + args.wait
+    while note.path.exists() and time.monotonic() < end:
+        time.sleep(0.1)
+    if not note.path.exists():
+        sys.stdout.write(f"[codex:{args.name}] steered into the running turn "
+                         f"(`logs {args.name}` shows it)\n")
+        return 0
+    sys.stdout.write(
+        f"[codex:{args.name}] queued, not yet taken after {args.wait:g}s: the "
+        f"main thread has no turn active (it may be waiting for sub-agents, "
+        f"or ending); the note stays queued for its next main turn or the "
+        f"agent's next `send` — {note.path}\n")
+    return 1
 
 
 def cmd_result(args: argparse.Namespace) -> int:
@@ -425,6 +471,17 @@ def cmd_logs(args: argparse.Namespace) -> int:
             continue
         if meta == SUB_AGENTS_META:
             lines += _sub_agents_lines(message)
+            continue
+        if meta == STEER_META:
+            first = (str(message.get("text") or "").strip().splitlines()
+                     or [""])[0][:160]
+            phase = message.get("phase")
+            what = {STEER_DELIVERED: "steered into turn",
+                    STEER_CARRIED: "carried as input of turn"}.get(phase)
+            lines.append(f"--- {what} {message.get('turn') or '?'}: {first}"
+                         if what else
+                         f"--- steer refused by turn {message.get('turn') or '?'}"
+                         f" ({message.get('reason', '?')}), kept queued: {first}")
             continue
         if meta == APPROVAL_META:
             if message.get("kind") == "fileChange":
@@ -630,14 +687,34 @@ def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace]) -> str:
         work += f", {trace.follow_ups} follow-up"
     if trace.gate_follow_ups:
         work += f", {trace.gate_follow_ups} gate follow-up"
-    silent_s = store.events_silent_s()
-    network_grace = NETWORK_WAIT_GAP_S if trace.reconnecting_since else 0.0
-    if silent_s > ((trace.timeout_s or DEFAULT_TURN_TIMEOUT_S)
-                   + TURN_STARTUP_GRACE_S + trace.opener_grace_s
-                   + trace.sub_agent_grace_s + network_grace):
+    if _looks_killed(store, trace):
         return (f" · turn started {trace.started} never ended ({work}; the "
                 f"process was killed?)")
     return f" · RUNNING since {trace.started} ({work})"
+
+
+def _looks_killed(store: AgentStore, trace: TurnTrace) -> bool:
+    """The unended turn's log has been silent past every bound a live
+    process would have kept (`_turn_in_progress` lists them)."""
+    network_grace = NETWORK_WAIT_GAP_S if trace.reconnecting_since else 0.0
+    return store.events_silent_s() > (
+        (trace.timeout_s or DEFAULT_TURN_TIMEOUT_S) + TURN_STARTUP_GRACE_S
+        + trace.opener_grace_s + trace.sub_agent_grace_s + network_grace)
+
+
+def _running_since(name: str) -> str:
+    """When the agent's turn in progress started ("" when none runs): the
+    turn `status --running` lists, a killed process's excluded.
+
+    What `send` refuses on and `steer` requires. A second `send` used to
+    open a second turn on the same thread, from a second app-server, in the
+    same tree, while the first still ran: two writers whose race nothing
+    decides."""
+    store = AgentStore(name)
+    trace = store.last_turn()
+    if trace is None or trace.ended or _looks_killed(store, trace):
+        return ""
+    return trace.started or "?"
 
 
 def _touch(registry: Registry, record: AgentRecord) -> None:
@@ -932,6 +1009,18 @@ def build_parser() -> argparse.ArgumentParser:
     send.add_argument("name", type=agent_name)
     add_turn_flags(send)
     send.set_defaults(func=cmd_send)
+
+    steer = subs.add_parser(
+        "steer", help="add a message to the agent's RUNNING turn (`send` "
+                      "refuses while one runs)")
+    steer.add_argument("name", type=agent_name)
+    steer.collect_prompt("the words after the name, and every word after "
+                         "`--`; `-` alone reads it from stdin")
+    steer.add_argument("--prompt-file", help="read the message from this file")
+    steer.add_argument("--wait", type=float, default=STEER_CONFIRM_S,
+                       help="seconds to wait for the turn to take the message "
+                            "(default: %(default)g)")
+    steer.set_defaults(func=cmd_steer)
 
     result = subs.add_parser("result", help="print an agent's last answer")
     result.add_argument("name", type=agent_name)

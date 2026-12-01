@@ -27,6 +27,7 @@ from .paths import state_dir
 
 EVENTS_FILE = "events.jsonl"
 ANSWER_FILE = "last.md"
+STEER_DIR = "steer"
 
 
 class AgentStore:
@@ -53,6 +54,11 @@ class AgentStore:
     def answer_path(self) -> Path:
         """The agent's most recent stored answer — what `result` prints."""
         return self.dir / ANSWER_FILE
+
+    @property
+    def steer_dir(self) -> Path:
+        """Messages queued for the agent's running turn (`steer.SteerInbox`)."""
+        return self.dir / STEER_DIR
 
     # --- the event log ----------------------------------------------------
 
@@ -116,9 +122,11 @@ class AgentStore:
         Not deletion: the previous run's findings are often the reason a new one
         is being started. Not appending either — `logs` and `result` would then
         mix two unrelated threads under one name and read as if a single agent
-        had done all of it.
+        had done all of it. Messages still queued for the displaced agent's
+        turn go with them: the new agent's first turn would carry them as
+        its own input (`steer.carried_input`).
         """
-        currents = (self.events_path, self.answer_path)
+        currents = (self.events_path, self.answer_path, self.steer_dir)
         stamp = free_archive_stamp(
             lambda s: [_archived_name(c, s) for c in currents])
         for current in currents:

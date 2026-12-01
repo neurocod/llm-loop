@@ -32,6 +32,7 @@ from .subagent_wait import (
     SubAgentWait, await_main_and_sub_agents, settle_sub_agents,
 )
 from .subagents import SubAgentAccount, SubAgentTracker
+from .steer import SteerInbox, SteeringServer, carried_input, mark_carried
 from .beacon import announce
 from .events import (
     END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
@@ -224,6 +225,9 @@ class TurnOutcome:
     # (`protocol.AppServer.file_decisions`), every attempt's: the agent heard
     # them as "rejected", so the caller is told whose refusal it was.
     declined_edits: list[dict] = field(default_factory=list)
+    # `steer` notes still queued when the turn ended: they came too late for
+    # it, and the agent's next turn carries them as input.
+    steer_left: int = 0
 
 
 class TurnRunner:
@@ -264,6 +268,9 @@ class TurnRunner:
         self.network.child_s = earlier.network.child_s if earlier else 0.0
         self.network_log: Callable[[dict], None] = lambda _message: None
         self.done = False
+        # The main thread's turn in progress, "" between turns: the one a
+        # `steer` note is sent into (`steer.SteeringServer`).
+        self.active_turn = ""
         self._week_used = week_used or (earlier._week_used if earlier else None)
         # Each thread's own cumulative `tokenUsage.total` (in, cached, out):
         # the main thread and every sub-agent report theirs separately
@@ -345,6 +352,7 @@ class TurnRunner:
             # turn is not over.
             self.subs.main_started()
             self.done = False
+            self.active_turn = str((params.get("turn") or {}).get("id") or "")
         elif item is not None:
             self._on_item(item)
         elif method == N_TOKEN_USAGE:
@@ -378,7 +386,12 @@ class TurnRunner:
                 # the turn ended.
                 self.outcome.error_kind = error_kind(error) or self.outcome.error_kind
             self.done = True
+            self.active_turn = ""
             self.subs.main_completed()
+
+    def steer_target(self) -> tuple[str, str]:
+        """(main thread, its active turn) for `steer.SteeringServer`."""
+        return self.outcome.thread_id, self.active_turn
 
     def log_network_wait(self) -> None:
         self.outcome.network_wait_s = self.network.seconds(time.monotonic())
@@ -635,6 +648,7 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
     outcome = attempts[-1].outcome
     outcome.duration_s = time.monotonic() - started
     outcome.log_path = str(store.events_path)
+    outcome.steer_left = len(SteerInbox(record.name).pending())
     outcome.sub_agents = SubAgentAccount.fold(
         [runner.outcome.sub_agents for runner in attempts])
     outcome.text = outcome.sub_agents.under_answer(outcome.text, record.name)
@@ -1088,9 +1102,13 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
                 if server.finished:
                     raise
 
+        # Notes `steer` queued too late for the turn they were sent to go out
+        # as this one's input, after the prompt (`steer.SteeringServer`).
+        inbox = SteerInbox(record.name)
+        carried = inbox.pending()
         turn_params: dict[str, Any] = {
             "threadId": thread_id,
-            "input": [{"type": "text", "text": prompt}],
+            "input": [{"type": "text", "text": prompt}, *carried_input(carried)],
         }
         # `effort`, not `reasoningEffort` (schema bundle of codex-cli 0.149.0):
         # a misspelt field is ignored in silence. Why `sandboxPolicy` is an
@@ -1099,9 +1117,16 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             turn_params["effort"] = effort
         if sandbox_policy is not None:
             turn_params["sandboxPolicy"] = sandbox_policy
-        server.request(M_TURN_START, turn_params, on_event=runner.on_event)
-        await_main_and_sub_agents(server, runner, turn_params, timeout,
-                                  sandbox.report_path(record), wait)
+        started = server.request(M_TURN_START, turn_params,
+                                 on_event=runner.on_event)
+        started_id = str(((started or {}).get("turn") or {}).get("id") or "")
+        if not runner.done and not runner.active_turn:
+            # Its `turn/started` may come later, or (an old server) not at all.
+            runner.active_turn = started_id
+        mark_carried(carried, started_id, log)
+        await_main_and_sub_agents(
+            SteeringServer(server, inbox, runner.steer_target, log), runner,
+            turn_params, timeout, sandbox.report_path(record), wait)
     except TimeoutError as exc:
         runner.outcome.status = "timeout"
         runner.outcome.error = str(exc)

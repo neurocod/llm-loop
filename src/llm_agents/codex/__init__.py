@@ -15,10 +15,9 @@ NO DAEMON, deliberately. A named agent is a Codex thread id in the registry
 below, and Codex itself persists threads on disk; `thread/resume` reopens one in
 a fresh app-server process. So every command here is short-lived, nothing has to
 be reaped later, and a crash loses at most one turn. The cost is a ~1-2 s
-app-server start per message, and that `turn/steer` (inject text into a RUNNING
-turn) is out of reach — steering needs the process that owns the turn. If that
-is ever wanted, the shared daemon (`codex app-server daemon start` plus
-`codex app-server proxy`) is the seam to build it on, not a daemon of our own.
+app-server start per message, and that steering a RUNNING turn needs the
+process that owns it: `steer` therefore queues a file which that process
+sends as `turn/steer` (`steer.py`).
 
 Background work is the caller's job, not this package's: run `spawn`/`send` as a
 background shell command and the harness reports its completion, which is the
@@ -31,6 +30,7 @@ The package seams, one module each:
   * `registry.py` — the state: names, thread ids, the lock they share;
   * `store.py`    — the other half of it: each agent's event log and answer;
   * `turn.py`     — turn execution, events, retries, follow-ups and logging;
+  * `steer.py`    — notes for a running turn: the inbox and its delivery;
   * `sandbox.py`  — permissions, workspaces, briefings and escalation;
   * `cli.py`      — the commands and everything they print;
   * `service.py`  — the service on the far end: whose fault a dropped turn was,

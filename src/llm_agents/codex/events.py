@@ -69,6 +69,14 @@ SUB_AGENTS_END = "end"
 OPENER_META = "opener"
 OPENER_THREAD_OPEN = "thread_open"
 OPENER_DONE = "done"
+# A queued `steer` note (`steer.SteeringServer`), one line per fate: sent into
+# the running turn (`STEER_DELIVERED`), refused by it and kept
+# (`STEER_REFUSED`, with `reason`), or sent as a later turn's input
+# (`STEER_CARRIED`); each carries the note's `id`, `turn` and `text`.
+STEER_META = "steer"
+STEER_DELIVERED = "delivered"
+STEER_REFUSED = "refused"
+STEER_CARRIED = "carried"
 
 
 def follow_up_kind(message: dict) -> str:

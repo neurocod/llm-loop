@@ -442,6 +442,58 @@ def on_interrupt(request_id, params):
         "id": params.get("turnId"), "status": "interrupted"}})
 
 
+# The main turn the "steer" scenarios keep open for `turn/steer`, "" once it
+# has completed (the server's "no active turn").
+STEER_TURN = ""
+
+
+def start_steered_turn(request_id):
+    """The first turn of a "steer" scenario: accepted and started, then left
+    running — the stand-in goes back to reading, as the real server keeps
+    reading while a turn runs — until a `turn/steer` ends it (`on_steer`).
+    `turn_active` in WORK tells the test the turn is under way."""
+    global STEER_TURN
+    STEER_TURN = "t-steer"
+    out({"jsonrpc": "2.0", "id": request_id,
+         "result": {"turn": {"id": STEER_TURN, "status": "inProgress"}}})
+    note("turn/started", {"threadId": "th-fake", "turn": {
+        "id": STEER_TURN, "status": "inProgress"}})
+    with open(os.path.join(WORK, "turn_active"), "w", encoding="utf-8") as handle:
+        handle.write(STEER_TURN)
+
+
+def on_steer(request_id, params):
+    """`turn/steer` with the server's refusals (turn_processor.rs, rust-v0.172.0:
+    an invalid request naming the reason). "steer-refuse" refuses as a turn
+    that ended just before the note does, then completes; otherwise the note
+    joins the turn, whose answer quotes it, and the turn completes."""
+    global STEER_TURN
+
+    def refuse(message):
+        out({"jsonrpc": "2.0", "id": request_id,
+             "error": {"code": -32600, "message": message}})
+
+    if SCENARIO == "steer-refuse" or not STEER_TURN:
+        refuse("no active turn to steer")
+        if STEER_TURN:
+            root_says("## Findings\nended before the note")
+            root_done(STEER_TURN)
+            STEER_TURN = ""
+        return
+    expected = params.get("expectedTurnId")
+    if expected != STEER_TURN:
+        refuse(f"expected active turn id `{expected}` but found `{STEER_TURN}`")
+        return
+    out({"jsonrpc": "2.0", "id": request_id, "result": {"turnId": STEER_TURN}})
+    text = " ".join(str(part.get("text") or "")
+                    for part in params.get("input") or [])
+    note("item/completed", {"threadId": "th-fake", "turnId": STEER_TURN, "item": {
+        "type": "userMessage", "content": [{"type": "text", "text": text}]}})
+    root_says("heard: " + text)
+    root_done(STEER_TURN)
+    STEER_TURN = ""
+
+
 def run_turn():
     if SCENARIO in ("loop-turn", "id-clash"):
         # The loop's provider stream reads only notifications that name its
@@ -819,13 +871,18 @@ def main():
             with open(os.path.join(WORK, "roots_at_turn_start.json"), "w",
                       encoding="utf-8") as handle:
                 json.dump({root: os.path.isdir(root) for root in roots}, handle)
-            out({"jsonrpc": "2.0", "id": request_id,
-                 "result": {"turn": {"id": "t1", "status": "inProgress"}}})
             TURN_TEXT = " ".join(str(part.get("text") or "") for part in
                                  (msg.get("params") or {}).get("input") or [])
+            if SCENARIO.startswith("steer") and attempt_number() == 1:
+                start_steered_turn(request_id)
+                continue
+            out({"jsonrpc": "2.0", "id": request_id,
+                 "result": {"turn": {"id": "t1", "status": "inProgress"}}})
             run_turn()
         elif method == "turn/interrupt":
             on_interrupt(request_id, msg.get("params") or {})
+        elif method == "turn/steer":
+            on_steer(request_id, msg.get("params") or {})
         elif request_id is not None:
             out({"jsonrpc": "2.0", "id": request_id, "result": {}})
 

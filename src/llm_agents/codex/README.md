@@ -4,13 +4,14 @@
 prints only the answer you picked: the turn itself (one measured review: 540 s,
 12 commands, 1.08M input tokens) stays in `.codex-agents/<name>/events.jsonl`,
 and only the findings reach the caller's context. Commands: `spawn` (create an
-agent and give it its first task), `send` (continue its thread), `result`,
-`logs` (one line per agent action), `status`, `drop`; each has `--help`.
+agent and give it its first task), `send` (continue its thread), `steer` (add
+to its running turn), `result`, `logs` (one line per agent action), `status`,
+`drop`; each has `--help`.
 
 The package: `protocol` — the wire, `registry` — the state, `gates` — gates
 read from the prompt, `events` — the log and event shapes, `turn` — one turn,
 `subagents` — its sub-agents and their outcome, `subagent_wait` — waiting for
-them, `sandbox` — permissions, `commands` — command parsing and the worker's
+them, `steer` — notes for a running turn, `sandbox` — permissions, `commands` — command parsing and the worker's
 command shapes, `service` — the service on the far end, `cli` — commands and
 output, `paths` — the leaf the others stand on.
 
@@ -62,6 +63,13 @@ them (their results, or a request to restart the interrupted ones); the worst
 case of one attempt is spelled out at `turn.DEFAULT_TURN_TIMEOUT_S`. The
 summary, `status` and `logs` name the interrupted ones — for a worker, those
 are edits in the tree its report does not cover.
+
+**`send` starts a turn, `steer` adds to the running one.** `send` is refused
+while the agent's turn runs (two turns of one thread in one tree race). To
+correct a worker mid-task, `steer <name> <text>`: the process running the turn
+sends it as `turn/steer`, and the model reads it before its next request,
+inside the same turn (`steer.SteeringServer`). Exit 1 means the note is still
+queued (no main turn active); the agent's next `send` carries it.
 
 **What the agent knows without the prompt.** A repository's
 `.codex/config.toml` can load its agent instructions as a project doc

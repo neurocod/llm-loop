@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import uuid
@@ -41,8 +42,8 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 from llm_agents.codex import (
     cli, events, gates as gates_module, paths, protocol,
-    registry as registry_module, sandbox, service, subagent_wait, subagents,
-    turn,
+    registry as registry_module, sandbox, service, steer, subagent_wait,
+    subagents, turn,
 )
 from llm_loop import appserver
 from llm_agents import agent_counter as beacon
@@ -99,7 +100,7 @@ def network_clock(monkeypatch, network_clock_base):
     """
     now = [network_clock_base]
     clock = SimpleNamespace(monotonic=lambda: now[0], strftime=time.strftime)
-    for module in (turn, appserver, subagent_wait):
+    for module in (turn, appserver, subagent_wait, steer):
         monkeypatch.setattr(module, "time", clock)
     original_take = appserver.Connection.take
 
@@ -1801,6 +1802,101 @@ def test_the_thread_id_is_handed_over_before_the_turn_ends(tmp_path, monkeypatch
         on_thread=lambda thread_id: seen.write_text(thread_id, encoding="utf-8"))
     assert outcome.text == "callback:yes"
     assert seen.read_text(encoding="utf-8") == "th-fake"
+
+
+# --- a running turn: `send` refuses, `steer` joins it ------------------------
+
+
+def _start_steered_turn(tmp_path, monkeypatch, scenario):
+    """Agent "w"'s resumed turn against `scenario`, run in a thread the way
+    a background `send` runs; returns (thread, box with "outcome") once the
+    stand-in has the turn under way."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(steer, "STEER_POLL_S", 0.1)
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    record = AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only",
+                         thread_id="th-fake")
+    Registry().put(record)
+    box = {}
+
+    def run():
+        box["outcome"] = turn.run_turn(record=record, prompt="do the thing",
+                                       resume=True, timeout=20.0)
+
+    worker = threading.Thread(target=run, daemon=True)
+    worker.start()
+    deadline = time.monotonic() + 20.0
+    while not (tmp_path / "turn_active").exists():
+        assert worker.is_alive() and time.monotonic() < deadline, \
+            "the stand-in never started the turn"
+        time.sleep(0.02)
+    return worker, box
+
+
+def _cli_code(*argv):
+    args = cli.build_parser().parse_args(list(argv))
+    return args.func(args)
+
+
+def test_send_is_refused_while_a_turn_runs_and_steer_joins_that_turn(
+        tmp_path, monkeypatch, capsys):
+    """A second `send` used to open a second turn on the same thread from a
+    second app-server while the first ran. Now it is refused, and `steer`
+    reaches the running turn through the process that owns it: one
+    app-server, one `turn/steer` naming the active turn, its text in that
+    turn's answer (the stand-in quotes what it was steered with)."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer")
+    with pytest.raises(SystemExit, match=r"turn running since .*use `steer w"):
+        _cli(capsys, "send", "w", "a second task")
+    assert _cli_code("steer", "w", "also check the README", "--wait", "15") == 0
+    worker.join(30.0)
+    outcome = box["outcome"]
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.text == "heard: also check the README"
+    assert outcome.steer_left == 0
+    sent = wire.received(tmp_path)
+    assert [m["method"] for m in sent if m.get("method") in (
+        "initialize", "turn/start")] == ["initialize", "turn/start"]
+    steers = [m["params"] for m in sent if m.get("method") == "turn/steer"]
+    assert len(steers) == 1
+    assert (steers[0]["threadId"], steers[0]["expectedTurnId"]) == (
+        "th-fake", "t-steer")
+    assert steers[0]["input"] == [{"type": "text",
+                                   "text": "also check the README"}]
+    assert steers[0]["clientUserMessageId"]
+    assert steer.SteerInbox("w").pending() == []
+    assert ("--- steered into turn t-steer: also check the README"
+            in _cli(capsys, "logs", "w"))
+    # Once the turn is over, `send` runs again.
+    assert _cli(capsys, "send", "w", "next", "--quiet").strip() == "fake answer"
+
+
+def test_a_steer_the_turn_refuses_is_kept_and_carried_into_the_next_turn(
+        tmp_path, monkeypatch, capsys):
+    """The server refuses a note when the turn ended just before it ("no
+    active turn to steer"). Dropping it would lose the caller's words: it
+    stays queued, the summary says so, and the next `send` carries it as
+    input after the prompt."""
+    worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer-refuse")
+    assert _cli_code("steer", "w", "late note", "--wait", "1") == 1
+    worker.join(30.0)
+    outcome = box["outcome"]
+    assert outcome.text == "## Findings\nended before the note"
+    assert outcome.steer_left == 1
+    assert [note.text for note in steer.SteerInbox("w").pending()] == ["late note"]
+    capsys.readouterr()
+    cli.print_outcome("w", outcome, quiet=True)
+    assert "1 `steer` message(s) came after" in capsys.readouterr().out
+    logs = _cli(capsys, "logs", "w")
+    assert "--- steer refused by turn t-steer" in logs
+    assert "no active turn to steer" in logs
+    with pytest.raises(SystemExit, match="has no turn running"):
+        _cli(capsys, "steer", "w", "too late")
+    _cli(capsys, "send", "w", "next", "--quiet")
+    assert wire.turn_starts(tmp_path)[-1]["params"]["input"] == [
+        {"type": "text", "text": "next"}, {"type": "text", "text": "late note"}]
+    assert steer.SteerInbox("w").pending() == []
+    assert "--- carried as input of turn t1: late note" in _cli(capsys, "logs", "w")
 
 
 def test_a_textless_turn_does_not_erase_the_previous_answer(tmp_path, monkeypatch):

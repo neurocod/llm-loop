@@ -40,6 +40,10 @@ M_TURN_START = "turn/start"
 # thread still starting up. Interrupting the main thread leaves its sub-agents
 # running — each child thread is interrupted by its own id.
 M_TURN_INTERRUPT = "turn/interrupt"
+# `{threadId, expectedTurnId, clientUserMessageId?, input}` -> `{turnId}`
+# (rust-v0.172.0 `TurnSteerParams`); refused as an invalid request with no
+# active turn, another turn active, or a review/compact turn (`steer`).
+M_TURN_STEER = "turn/steer"
 
 N_THREAD_STARTED = "thread/started"
 N_TURN_STARTED = "turn/started"
