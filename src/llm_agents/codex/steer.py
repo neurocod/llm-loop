@@ -355,9 +355,11 @@ class SteeringServer:
 class Wording:
     """How one phase reads: `log` in `logs` (`--- steer <log> turn <id>`),
     `report` in `steer`'s answer, formatted with `turn`, `reason` and
-    `path` (the note's file)."""
+    `path` (the note's file); `repeat_log`, when set, is `log` for a line
+    with `repeat`."""
     log: str
     report: str
+    repeat_log: str = ""
 
 
 WORDING = {
@@ -365,8 +367,9 @@ WORDING = {
         "accepted by",
         "accepted into turn {turn}: read before the model's next request"),
     STEER_CONSUMED: Wording("read by", "read by turn {turn}"),
-    STEER_CARRIED: Wording("carried as input of",
-                           "carried as input of turn {turn}"),
+    STEER_CARRIED: Wording(
+        "carried as input of", "carried as input of turn {turn}",
+        repeat_log="carried, marked as a possible repeat, as input of"),
     STEER_REFUSED: Wording(
         "refused, kept queued, by",
         "refused by turn {turn} ({reason}); kept queued for the next turn "
@@ -378,8 +381,6 @@ WORDING = {
     STEER_STALE: Wording("set aside, addressed elsewhere, at",
                          "set aside, not delivered ({reason})"),
 }
-# `logs` for a `STEER_CARRIED` line with `repeat`.
-CARRIED_REPEAT_LOG = "carried, marked as a possible repeat, as input of"
 
 # The phases in which the server took the note: `steer` exits 0 on them.
 TAKEN = frozenset({STEER_ACCEPTED, STEER_CONSUMED, STEER_CARRIED})
@@ -390,10 +391,13 @@ def log_text(message: dict) -> str:
     first = (str(message.get("text") or "").strip().splitlines()
              or [""])[0][:160]
     phase = str(message.get("phase"))
-    if phase == STEER_CARRIED and message.get("repeat"):
-        what = CARRIED_REPEAT_LOG
+    wording = WORDING.get(phase)
+    if wording is None:
+        what = "?"
+    elif message.get("repeat") and wording.repeat_log:
+        what = wording.repeat_log
     else:
-        what = WORDING[phase].log if phase in WORDING else "?"
+        what = wording.log
     reason = f" ({message['reason']})" if message.get("reason") else ""
     return (f"--- steer {what} turn {message.get('turn') or '?'}"
             f"{reason}: {first}")
