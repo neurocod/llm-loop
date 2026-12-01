@@ -1257,9 +1257,10 @@ QJsonObject Registry::coreStatus(const QDateTime& now) const {
 		const RunNow live = runNow.value(key);
 		const RunState state = stateOf(key, record);
 		const double silentS = record.lastSeen.msecsTo(now) / 1000.0;
-		const QDateTime ageUntil = state != RunState::Ended ? now
-		    : endedByExit(record) ? record.exited : record.lastSeen;
-		QJsonObject entry{{QStringLiteral("age_s"), static_cast<double>(record.started.secsTo(ageUntil))},
+		const QDateTime endedAt = endedByExit(record) ? record.exited : record.lastSeen;
+		const double ageS = state == RunState::Ended ? record.started.msecsTo(endedAt) / 1000.0
+		                                             : record.started.secsTo(now);
+		QJsonObject entry{{QStringLiteral("age_s"), ageS},
 		                  {QStringLiteral("leases"), record.grants},
 		                  // Every request's wait, summed: the ended ones (granted
 		                  // or left, creditGrant / releaseLease) and those going on.
@@ -1269,9 +1270,9 @@ QJsonObject Registry::coreStatus(const QDateTime& now) const {
 		                  {QStringLiteral("cores"), live.cores},
 		                  {QStringLiteral("idle_held"), live.idleHeld}};
 		insertLabels(entry, record.slot, record.run);
-		// `between_s`: since its last lease ended or progress came; `ended_s`:
-		// since its owner was seen gone, or — `ended_by` "silence" — since
-		// that last sign, the latest it could have ended.
+		// between_s counts from the last lease end or progress report. AGE stops
+		// at the observed owner exit or, for silence, at that last sign.
+		// Only ended_s counts time since that endpoint.
 		switch (state) {
 		case RunState::Live:
 			entry.insert(QStringLiteral("state"), QStringLiteral("live"));
@@ -1284,7 +1285,7 @@ QJsonObject Registry::coreStatus(const QDateTime& now) const {
 			entry.insert(QStringLiteral("state"), QStringLiteral("ended"));
 			entry.insert(QStringLiteral("ended_by"),
 			             endedByExit(record) ? QStringLiteral("exit") : QStringLiteral("silence"));
-			entry.insert(QStringLiteral("ended_s"), ageUntil.msecsTo(now) / 1000.0);
+			entry.insert(QStringLiteral("ended_s"), endedAt.msecsTo(now) / 1000.0);
 			break;
 		}
 		if (live.cores > 0 && !live.unmeasured)

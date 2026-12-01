@@ -961,16 +961,29 @@ void selfTestRunLabels(const QString& base) {
 		auto stateOf = [&runOf](const char* run) {
 			return runOf(run).value(QStringLiteral("state")).toString();
 		};
-		auto checkEndedAge = [&runOf](const char* run) {
-			const QDateTime now = QDateTime::currentDateTime();
+		const QDateTime started = QDateTime::fromSecsSinceEpoch(1700000000);
+		auto checkEndedAge = [&](const char* run, QDateTime exited, int ageMs, int sinceEndMs) {
+			const QString key = QString::fromLatin1(run);
+			auto& record = registry.m_runs[key];
+			record.run = key;
+			record.started = started;
+			record.lastSeen = started.addMSecs(1250);
+			record.exited = exited;
+			record.ownerKnown = exited.isValid();
+			const QDateTime now = started.addMSecs(ageMs + sinceEndMs);
 			const auto first = runOf(run, now);
 			const auto later = runOf(run, now.addSecs(10));
-			check(first.value(QStringLiteral("age_s")).isDouble()
-			          && later.value(QStringLiteral("age_s")) == first.value(QStringLiteral("age_s"))
-			          && qAbs(later.value(QStringLiteral("ended_s")).toDouble()
-			                  - first.value(QStringLiteral("ended_s")).toDouble() - 10.0) < 0.001,
-			      "an ended run keeps its age while time since its end advances");
+			const double age = first.value(QStringLiteral("age_s")).toDouble(-1);
+			const double ended = first.value(QStringLiteral("ended_s")).toDouble(-1);
+			check(qAbs(age - ageMs / 1000.0) < 1e-6
+			          && qAbs(age + ended - started.msecsTo(now) / 1000.0) < 1e-6
+			          && later.value(QStringLiteral("age_s")).toDouble(-1) == age
+			          && qAbs(later.value(QStringLiteral("ended_s")).toDouble(-1) - ended - 10) < 1e-6,
+			      run);
+			registry.m_runs.remove(key);
 		};
+		checkEndedAge("AGE stops at owner exit", started.addMSecs(1750), 1750, 500);
+		checkEndedAge("AGE stops at the silent run's last sign", {}, 1250, kRunSilentEndMs + 500);
 		auto report = [&name](const char* line) {
 			QByteArray lines;
 			auto reporter = connectClient(name);
@@ -997,7 +1010,6 @@ void selfTestRunLabels(const QString& base) {
 		          && silent.value(QStringLiteral("ended_s")).toDouble() >= kRunSilentEndMs / 1000.0
 		          && stateOf("young quiet") == QLatin1String("between"),
 		      "a run with no owner, silent for kRunSilentEndMs, is ended by silence");
-		checkEndedAge("old quiet");
 		QByteArray plainLines;
 		auto plain = connectClient(name);
 		say(plain.get(), R"({"op":"lease","want":1,"label":"plain lease"})");
@@ -1079,7 +1091,6 @@ void selfTestRunLabels(const QString& base) {
 		          && exited.value(QStringLiteral("ended_s")).toDouble(-1.0) >= 0.0
 		          && exited.value(QStringLiteral("ended_s")).toDouble() < 5.0,
 		      "its owner's exit ends the run, timed from when the exit was seen");
-		checkEndedAge("owned");
 		check(registry.coreTableText().contains(QRegularExpression(QStringLiteral("ended \\ds ago"))),
 		      "the table says how long ago an exited run ended");
 		check(registry.idle(), "with the owner gone the counter may retire");
