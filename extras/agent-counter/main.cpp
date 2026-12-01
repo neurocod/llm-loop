@@ -183,6 +183,7 @@ int main(int argc, char* argv[]) {
 		return 0;  // another instance owns the name: it is the counter, we are not
 
 	Badge badge;
+	badge.setPopupSource([&registry] { return registry.coreTableText(); });
 	QTimer idle;
 	idle.setSingleShot(true);
 	idle.setInterval(kIdleQuitMs);

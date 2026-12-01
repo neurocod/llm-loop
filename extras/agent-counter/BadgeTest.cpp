@@ -2,8 +2,11 @@
 
 #include "Badge.h"
 
-#include <QImage>
+#include <QFontDatabase>
 #include <QFontMetrics>
+#include <QImage>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QPainter>
 #include <cstdio>
 #include <cstdlib>
@@ -210,6 +213,43 @@ int runBadgeSelfTest(const QString& previewPath) {
 	check(badge.width() == singleWidth, "a hello holds no cores: agents alone keep their old badge");
 	badge.setState({});
 
+	// --- the hover popup: its timing and place, without a real cursor
+	{
+		HoverTracker hover;
+		check(!hover.step(true, false, 1000) && !hover.step(true, false, 1499),
+		      "the popup does not open before the cursor has rested 0.5 s on the badge");
+		check(hover.step(true, false, 1500), "it opens at 0.5 s");
+		check(hover.step(false, true, 1600), "it stays open while the cursor is over the popup");
+		check(!hover.step(false, false, 1700), "and closes the moment the cursor is over neither");
+		check(!hover.step(false, true, 1800), "the popup never opens from its own rectangle");
+		hover.step(true, false, 2000);
+		hover.step(false, false, 2300);
+		check(!hover.step(true, false, 2600), "a pass across the badge restarts the 0.5 s");
+		check(hover.step(true, false, 3100), "and a fresh rest opens it again");
+
+		const QRect screen(0, 0, 1920, 1040);
+		const QRect badgeRect(926, 0, 68, 30);
+		const QRect below = popupGeometry(badgeRect, QSize(600, 200), screen);
+		check(below.top() > badgeRect.bottom()
+		          && std::abs(below.center().x() - badgeRect.center().x()) <= 1
+		          && !below.intersects(badgeRect),
+		      "the popup sits centred under the badge, not over it");
+		const QRect clamped = popupGeometry(QRect(1880, 0, 40, 30), QSize(600, 200), screen);
+		check(clamped.right() == screen.right() && screen.contains(clamped),
+		      "near the screen's edge it is shifted inside the screen");
+		const QRect above = popupGeometry(QRect(926, 1000, 68, 30), QSize(600, 200), screen);
+		check(above.bottom() < 1000 && screen.contains(above), "with no room below it opens above");
+	}
+	RunsPopup popup;
+	popup.setText(QStringLiteral("CPU 12/16 leased\n\nSLOT  RUN\nwt3   mutations car"));
+	const QImage popupImage = popup.grab().toImage();
+	const QFontMetrics popupMetrics(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+	check(popup.width() > 100 && popup.height() > 3 * popupMetrics.height(),
+	      "the popup is sized to its lines of text");
+	check(popupImage.pixelColor(2, popupImage.height() / 2).alpha() == 255
+	          && popupImage.pixelColor(popupImage.width() / 2, 2).alpha() == 255,
+	      "the popup is opaque, unlike the badge");
+
 	if (!previewPath.isEmpty()) {
 		// Render the real widget at 3x on both desktop backgrounds; do not
 		// duplicate its paint logic in a mock-up that could hide layout defects.
@@ -232,6 +272,33 @@ int runBadgeSelfTest(const QString& previewPath) {
 		}
 		painter.end();
 		check(sheet.save(previewPath), "badge preview image saved");
+		// The popup beside the sheet, with a table as the live broker draws
+		// it (`coreTable`), so a preview shows its real layout.
+		const QJsonObject run{{QStringLiteral("slot"), QStringLiteral("wt3")},
+		                      {QStringLiteral("run"), QStringLiteral("mutations car")},
+		                      {QStringLiteral("done"), 37}, {QStringLiteral("total"), 148},
+		                      {QStringLiteral("cores"), 8}, {QStringLiteral("used"), 6.1},
+		                      {QStringLiteral("leases"), 74}, {QStringLiteral("waited_s"), 130.0},
+		                      {QStringLiteral("waiting"), 0}, {QStringLiteral("age_s"), 842.0}};
+		const QJsonObject lease{{QStringLiteral("slot"), QStringLiteral("wt1")},
+		                        {QStringLiteral("label"), QStringLiteral("build GameServer Release")},
+		                        {QStringLiteral("cores"), 8}, {QStringLiteral("used"), 0.4},
+		                        {QStringLiteral("idle_held"), true}, {QStringLiteral("waited_s"), 0.0},
+		                        {QStringLiteral("age_s"), 95.0}};
+		const QJsonObject waiter{{QStringLiteral("slot"), QStringLiteral("wt2")},
+		                         {QStringLiteral("run"), QStringLiteral("selftest")},
+		                         {QStringLiteral("label"), QStringLiteral("selftest RelWithDebInfo")},
+		                         {QStringLiteral("want"), 4}, {QStringLiteral("min"), 2},
+		                         {QStringLiteral("age_s"), 42.0}};
+		popup.setText(coreTable({{QStringLiteral("leased"), 16}, {QStringLiteral("total"), 16},
+		                         {QStringLiteral("machine"), 16}, {QStringLiteral("free"), 0},
+		                         {QStringLiteral("foreign"), 1.5}, {QStringLiteral("idle"), 3.2},
+		                         {QStringLiteral("runs"), QJsonArray{run}},
+		                         {QStringLiteral("leases"), QJsonArray{lease}},
+		                         {QStringLiteral("queued"), QJsonArray{waiter}}}));
+		QString popupPath = previewPath;
+		popupPath.insert(popupPath.lastIndexOf(QLatin1Char('.')), QStringLiteral("-popup"));
+		check(popup.grab().save(popupPath), "popup preview image saved");
 	}
 	return failures == 0 ? 0 : 1;
 }

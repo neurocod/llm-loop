@@ -62,6 +62,32 @@ struct CoreSummary {
 // a "CPU 0/16" badge was left on screen with nothing running.
 constexpr int kCoresHoldMs = 1000;
 
+// A lease that holds many cores and burns few of them is marked in the status
+// ("holds idle cores", user 2026-12-01): at least kIdleHeldMinCores held, the
+// measured use under kIdleHeldShare of them for kIdleHeldMs on end. Below 8
+// cores an idle stretch is one test's single-threaded phase and costs a
+// neighbour little; 30 s is past a link step or a configure, so what is
+// flagged is a lease waiting on something else (the tree lock, a server
+// start) while its cores are kept from the queue. A mark, not a rule: the
+// broker takes nothing back for it (CoreBroker::settle).
+constexpr int kIdleHeldMinCores = 8;
+constexpr double kIdleHeldShare = 0.25;
+constexpr qint64 kIdleHeldMs = 30'000;
+bool idleHeld(int cores, double usedCores);  // the share half; the time half is the caller's
+
+// How long a run (CoreLease::run) is still listed after its last lease ended
+// or its last progress report: a mutation batch is between two leases for a
+// mutant's whole edit and check, a minute or more, and dropping it there would
+// reset its "waited in all" figure. Five minutes of silence means it ended.
+constexpr qint64 kRunKeepMs = 300'000;
+
+// The human table of the broker (`status`'s `cores` object, as
+// Registry::coreStatus builds it): a machine line, one row per run — a named
+// run with all its leases, or a lease that named no run — and the queue in
+// order. The badge's popup and `cores status --table` show exactly this text,
+// so it is built once, here.
+QString coreTable(const QJsonObject& cores);
+
 // Explicit wire types only: labels remain opaque, including legacy labels.
 // Empty groups are omitted; display order is Claude, Codex, then unknown.
 QVector<AgentGroup> groupAgents(const QVector<AgentEntry>& entries, const QDateTime& now);
@@ -101,6 +127,8 @@ public:
 	QVector<AgentEntry> entries() const;
 	QVector<AgentGroup> groups() const;
 	CoreSummary cores() const;
+	// `coreTable` of the live broker: the badge popup's text.
+	QString coreTableText() const;
 	// Nothing to serve: no agent counted, no lease held, nobody queued, no
 	// budget set.
 	bool idle() const;
@@ -132,6 +160,7 @@ private:
 	// The lease half of the gate (SelfTest.cpp): it fakes the machine
 	// (`useFakeMeter`) and feeds the broker's samples itself.
 	friend void selfTestLeases(const QString& base);
+	friend void selfTestRunLabels(const QString& base);
 
 	struct Client {
 		QByteArray buffer;
@@ -159,6 +188,23 @@ private:
 		qint64 accountedMs = 0;   // m_clock at the last reading
 		double lastCores = -1.0;  // measured use over the last interval; < 0 = none yet
 		bool reserve = false;     // own use 0, never measured (CoreLease::reserve)
+		double cpuSeconds = 0.0;  // measured use since the grant (status `cpu_s`)
+		qint64 lowSinceMs = -1;   // m_clock when `idleHeld` began to hold; < 0 = not now
+		QString runKey;           // m_runs key, empty when the lease named no run
+	};
+
+	// A named run (CoreLease::run) across its leases, for the status reader:
+	// a mutation batch leases afresh for every build and test, so what it
+	// waited in all lives here, not on any one lease.
+	struct RunRecord {
+		QString slot;
+		QString run;
+		QDateTime started;   // the client's `run_started`, else first heard of
+		QDateTime lastSeen;  // its last lease's end or progress report
+		int done = -1;       // progress; < 0 = never reported
+		int total = 0;
+		int grants = 0;           // leases granted to it so far
+		qint64 waitedMs = 0;      // their queue waits, summed
 	};
 
 	// The exclusive half of `start`, and the only reason two counters cannot
@@ -182,9 +228,19 @@ private:
 	void handleLease(QLocalSocket* socket, const QJsonObject& obj);
 	// The `try` half of `handleLease`: one answer, a grant or a grant of no
 	// cores naming why (the wire comment above handleLease in the .cpp).
-	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName);
+	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName,
+	                    const QDateTime& runStarted);
 	QJsonObject grantReply(const CoreGrant& grant, const LeaseUse& use) const;
 	void handleBudget(QLocalSocket* socket, const QJsonObject& obj);
+	// The `progress` op (the wire comment above it in the .cpp).
+	void handleProgress(QLocalSocket* socket, const QJsonObject& obj);
+	// The run named `slot`/`run`, created on first mention; its key.
+	// `started` (the client's `run_started`) only sets a NEW record's start.
+	QString touchRun(const QString& slot, const QString& run, const QDateTime& started);
+	// A granted lease's figures added to its run.
+	void creditGrant(const CoreGrant& grant);
+	// Runs silent for kRunKeepMs with nothing leased or queued go.
+	void pruneRuns();
 	// The broker's budget as the wire spells it: a number, or null for none.
 	QJsonValue budgetValue() const;
 	// Answer `{"op":"error","error":<error>,...}` and close once it is
@@ -245,6 +301,7 @@ private:
 	quint64 m_nextLeaseId = 1;
 	QHash<quint64, QLocalSocket*> m_leaseSockets;
 	QHash<quint64, LeaseUse> m_leaseUse;
+	QHash<QString, RunRecord> m_runs;
 	// Running for kCoresHoldMs after the last lease and waiter left; its
 	// timeout repaints the badge without the cores block.
 	QTimer m_coresHold;

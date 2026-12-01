@@ -1,9 +1,13 @@
 #include "Badge.h"
 
+#include <QCursor>
+#include <QFontDatabase>
 #include <QFontMetrics>
 #include <QGuiApplication>
 #include <QPainter>
 #include <QScreen>
+
+#include <algorithm>
 
 namespace {
 
@@ -148,6 +152,79 @@ QString coresText(const CoreSummary& cores) {
 	return QStringLiteral("%1/%2").arg(cores.leased).arg(cores.total);
 }
 
+bool HoverTracker::step(bool overBadge, bool overPopup, qint64 nowMs) {
+	if (overBadge) {
+		if (enteredMs < 0)
+			enteredMs = nowMs;
+		if (nowMs - enteredMs >= kOpenMs)
+			open = true;
+	} else {
+		enteredMs = -1;
+		// Over the popup it stays open (one may read its lower rows there);
+		// it never OPENS from the popup, which is not shown then.
+		open = open && overPopup;
+	}
+	return open;
+}
+
+QRect popupGeometry(const QRect& badge, const QSize& popup, const QRect& screen) {
+	constexpr int kGapPx = 4;
+	int x = badge.center().x() - popup.width() / 2;
+	x = std::max(screen.left(), std::min(x, screen.right() + 1 - popup.width()));
+	int y = badge.bottom() + 1 + kGapPx;
+	if (y + popup.height() > screen.bottom() + 1)
+		y = badge.top() - kGapPx - popup.height();
+	return QRect(QPoint(x, std::max(screen.top(), y)), popup);
+}
+
+namespace {
+
+// Popup padding around the text, logical px.
+constexpr int kPopupPad = 8;
+// How often the cursor is read: 10 Hz makes the 500 ms open delay land
+// within a tenth of a second of its mark and costs one cheap call per tick.
+constexpr int kHoverPollMs = 100;
+// An open popup's text is rebuilt this often: its waits and ages count in
+// whole seconds.
+constexpr qint64 kPopupRefreshMs = 1000;
+
+}  // namespace
+
+RunsPopup::RunsPopup()
+    : QWidget(nullptr, Qt::ToolTip | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint
+                           | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput) {
+	setAttribute(Qt::WA_ShowWithoutActivating);
+	m_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+	m_font.setPointSize(9);
+}
+
+void RunsPopup::setText(const QString& text) {
+	m_text = text;
+	const QFontMetrics metrics(m_font);
+	int width = 0;
+	const QStringList lines = text.split(QLatin1Char('\n'));
+	for (const QString& line : lines)
+		width = std::max(width, metrics.horizontalAdvance(line));
+	setFixedSize(width + 2 * kPopupPad,
+	             static_cast<int>(lines.size()) * metrics.lineSpacing() + 2 * kPopupPad);
+	update();
+}
+
+void RunsPopup::paintEvent(QPaintEvent*) {
+	QPainter painter(this);
+	painter.fillRect(rect(), QColor(33, 37, 41));
+	painter.setPen(QColor(96, 125, 139));
+	painter.drawRect(rect().adjusted(0, 0, -1, -1));
+	painter.setFont(m_font);
+	painter.setPen(QColor(236, 239, 241));
+	const QFontMetrics metrics(m_font);
+	int y = kPopupPad + metrics.ascent();
+	for (const QString& line : m_text.split(QLatin1Char('\n'))) {
+		painter.drawText(kPopupPad, y, line);
+		y += metrics.lineSpacing();
+	}
+}
+
 QString weekFigureText(const QString& agentType, int weekLeft) {
 	if (agentType == QLatin1String("claude"))
 		return QStringLiteral("↑%1%").arg(100 - weekLeft);
@@ -179,6 +256,39 @@ Badge::Badge()
 	setAttribute(Qt::WA_ShowWithoutActivating);
 	setFixedSize(kBlockWidth, kHeight);
 	reposition();
+	m_popup = new RunsPopup;
+	m_clock.start();
+	m_hoverPoll.setInterval(kHoverPollMs);
+	connect(&m_hoverPoll, &QTimer::timeout, this, &Badge::pollHover);
+}
+
+Badge::~Badge() {
+	delete m_popup;
+}
+
+void Badge::pollHover() {
+	const QPoint cursor = QCursor::pos();
+	const bool overPopup = m_popup->isVisible() && m_popup->geometry().contains(cursor);
+	if (!m_hover.step(geometry().contains(cursor), overPopup, m_clock.elapsed())) {
+		hidePopup();
+		return;
+	}
+	const qint64 now = m_clock.elapsed();
+	if (m_popup->isVisible() && now - m_refreshedMs < kPopupRefreshMs)
+		return;
+	m_refreshedMs = now;
+	m_popup->setText(m_popupSource ? m_popupSource() : QStringLiteral("no broker attached"));
+	const QScreen* screen = QGuiApplication::screenAt(geometry().center());
+	if (screen == nullptr)
+		screen = QGuiApplication::primaryScreen();
+	m_popup->setGeometry(popupGeometry(geometry(), m_popup->size(),
+	                                   screen ? screen->availableGeometry() : QRect()));
+	m_popup->show();
+}
+
+void Badge::hidePopup() {
+	if (m_popup->isVisible())
+		m_popup->hide();
 }
 
 void Badge::setState(const QVector<AgentGroup>& groups, const CoreSummary& cores) {
@@ -189,9 +299,15 @@ void Badge::setState(const QVector<AgentGroup>& groups, const CoreSummary& cores
 	m_cores = cores;
 	const int blocks = static_cast<int>(m_groups.size()) + (m_cores.shown ? 1 : 0);
 	if (blocks == 0) {
+		m_hoverPoll.stop();
+		m_hover = {};
+		hidePopup();
 		hide();
 		return;
 	}
+	// Polled only while the badge shows: a hidden badge has nothing to hover.
+	if (!m_hoverPoll.isActive())
+		m_hoverPoll.start();
 	setFixedSize(blocks * (kBlockWidth + kGap) - kGap, kHeight);
 	// Re-aimed on every change rather than wired to screen signals: the badge
 	// only matters while it is visible, and this covers a resolution change, a

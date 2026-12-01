@@ -1,12 +1,18 @@
 // ---------------------------------------------------------------------------
 // One icon + count block per running provider, at the top centre of the screen;
 // the provider's weekly-limit figure joins the count as a second line.
-// The window is translucent, click-through and hidden while no agents run.
+// The window is translucent, click-through and hidden while no agents run;
+// a cursor resting on it opens the broker's table beside it (RunsPopup).
 // ---------------------------------------------------------------------------
 #pragma once
 
-#include <QWidget>
+#include <QElapsedTimer>
+#include <QFont>
 #include <QPixmap>
+#include <QTimer>
+#include <QWidget>
+
+#include <functional>
 
 #include "Registry.h"
 
@@ -24,14 +30,61 @@ QString weekFigureText(const QString& agentType, int weekLeft);
 // The cores block's count column: "leased/total".
 QString coresText(const CoreSummary& cores);
 
+// When the hover popup is open, from the polled cursor alone: the badge is
+// click-through (WindowTransparentForInput), so it gets no enter/leave events
+// and the cursor's position is read on a timer instead. Opens once the
+// cursor has stayed over the badge kOpenMs — a pass across the top of the
+// screen to a tab or a title bar must not flash a window; stays open while
+// the cursor is over the badge or the popup; closes the moment it is over
+// neither.
+struct HoverTracker {
+	static constexpr qint64 kOpenMs = 500;
+	qint64 enteredMs = -1;  // when the cursor came over the badge; < 0 = not over it
+	bool open = false;
+	// One poll; returns `open`.
+	bool step(bool overBadge, bool overPopup, qint64 nowMs);
+};
+
+// Where the popup goes: centred under the badge with a small gap, inside
+// `screen` (shifted left/right to fit; above the badge when there is no room
+// below, which only a badge on a short screen's bottom edge would need).
+QRect popupGeometry(const QRect& badge, const QSize& popup, const QRect& screen);
+
+// The hover popup: the broker's table (`coreTable`) in a monospace font, on
+// an OPAQUE background — the badge's see-through fill would leave rows of
+// small text unreadable over a busy window. Click-through like the badge,
+// and never activated: it is read, not used.
+class RunsPopup : public QWidget {
+	Q_OBJECT
+public:
+	RunsPopup();
+	// Resizes to fit the text.
+	void setText(const QString& text);
+	QString text() const { return m_text; }
+
+protected:
+	void paintEvent(QPaintEvent* event) override;
+
+private:
+	QString m_text;
+	QFont m_font;
+};
+
 class Badge : public QWidget {
 	Q_OBJECT
 public:
 	Badge();
+	~Badge() override;
+
+	// The hover popup's text, asked when it opens and once a second while it
+	// is open (`coreTable` of the live registry, main.cpp).
+	void setPopupSource(std::function<QString()> source) { m_popupSource = std::move(source); }
+	RunsPopup* popup() const { return m_popup; }
 
 	// `oldestSeconds` is not decoration: the window is click-through, so there
-	// is no hover and no tooltip, and colour is the only channel left to tell
-	// "an agent is working" from "an agent has been stuck since this morning".
+	// is no click, and colour is the only at-a-glance channel to tell
+	// "an agent is working" from "an agent has been stuck since this morning"
+	// (the hover popup, `HoverTracker`, is for a closer look).
 	//
 	// `cores`, when shown, adds one block after the providers: the text "CPU"
 	// in the icon slot, on the baseline of "leased/total" in the count column
@@ -46,9 +99,18 @@ protected:
 
 private:
 	void reposition();
+	// One cursor poll: HoverTracker decides, this shows, refreshes or hides.
+	void pollHover();
+	void hidePopup();
 
 	QVector<AgentGroup> m_groups;
 	CoreSummary m_cores;
 	QPixmap m_claudeIcon;
 	QPixmap m_codexIcon;
+	RunsPopup* m_popup = nullptr;  // a top-level window of its own, owned here
+	std::function<QString()> m_popupSource;
+	HoverTracker m_hover;
+	QTimer m_hoverPoll;
+	QElapsedTimer m_clock;
+	qint64 m_refreshedMs = 0;  // m_clock at the popup's last text
 };

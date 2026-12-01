@@ -44,6 +44,13 @@ struct CoreLease {
 	// measurement window: a job-less ordinary lease is assumed to burn all it
 	// holds, and a process started inside the window then hides in it.
 	bool reserve = false;
+	// Who asked, for the status reader only — no rule reads these: the
+	// checkout (`slot`, e.g. a worktree name) and the run the lease serves
+	// (`run`, e.g. a mutation batch whose every build and test leases anew).
+	// Empty when the client named none.
+	QString slot;
+	QString run;
+	qint64 waitedMs = 0;  // in the queue before the grant
 };
 
 // One request waiting in the queue.
@@ -55,6 +62,8 @@ struct CoreRequest {
 	QDateTime asked;
 	qint64 waitMs = 0;  // after this the request is granted `min`, forced
 	bool reserve = false;  // CoreLease::reserve
+	QString slot;  // CoreLease::slot
+	QString run;   // CoreLease::run
 };
 
 // What `settle` decided for one request: Registry sends it to its client.

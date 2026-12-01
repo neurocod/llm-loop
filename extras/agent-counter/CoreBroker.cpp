@@ -84,7 +84,8 @@ void CoreBroker::release(quint64 id) {
 QVector<CoreGrant> CoreBroker::settle(const QDateTime& now) {
 	QVector<CoreGrant> grants;
 	auto grant = [&](const CoreRequest& request, int cores, bool forced, int freeBefore) {
-		m_leases.append({request.id, request.label, cores, now, forced, request.reserve});
+		m_leases.append({request.id, request.label, cores, now, forced, request.reserve,
+		                 request.slot, request.run, request.asked.msecsTo(now)});
 		grants.append({request.id, cores, forced, request.asked.msecsTo(now), freeBefore,
 		               request.reserve});
 	};
@@ -144,7 +145,8 @@ std::optional<CoreGrant> CoreBroker::tryGrant(const CoreRequest& request, const 
 	if (free < std::min(request.min, total()))
 		return std::nullopt;
 	const int cores = std::min({request.want, total(), free});
-	m_leases.append({request.id, request.label, cores, now, false, request.reserve});
+	m_leases.append({request.id, request.label, cores, now, false, request.reserve, request.slot,
+	                 request.run, 0});
 	return CoreGrant{request.id, cores, false, 0, free, request.reserve};
 }
 

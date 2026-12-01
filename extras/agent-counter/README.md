@@ -35,6 +35,13 @@ that is not Python; `python -m llm_agents.cores budget 2` caps all leases
 together at 2 cores until `budget off`. Without the counter the command runs as
 it would have, with one line on stderr.
 
+**Seeing the runs.** A lease may name its checkout and run (`LLM_SLOT`,
+`LLM_RUN`), and a runner reports `python -m llm_agents.cores progress --run R
+--done D --total T`. Rest the cursor on the badge for half a second and a
+table opens under it: each run's slot, progress, cores held/burned, queue
+waits and age, then the queue in order; `python -m llm_agents.cores status
+--table` prints the same text.
+
 **Icons.** No provider logo ships here: by default the badge paints neutral
 marks of its own (a disc with a letter). To show real icons, configure with
 `-DAGENT_COUNTER_ICON_DIR=<dir>` naming a directory with `claude.png` and

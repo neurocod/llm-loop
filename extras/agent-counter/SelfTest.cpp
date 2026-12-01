@@ -753,6 +753,157 @@ void selfTestLeases(const QString& base) {
 	check(registry.idle(), "and a lifted one lets it go");
 }
 
+// Run labels and progress (status-only: no rule of the broker reads them), on
+// a made-up 4-core machine. Outside the anonymous namespace: befriended.
+void selfTestRunLabels(const QString& base) {
+	const QString name = base + QStringLiteral(".runs");
+	Registry registry;
+	registry.useFakeMeter(4);
+	check(registry.start(name), "the run-label test takes its own isolated name");
+	registry.m_broker.addIdleSample(1.0);
+
+	QByteArray holderLines, waiterLines, tryLines;
+	auto holder = connectClient(name);
+	say(holder.get(), R"({"op":"lease","want":4,"min":4,"label":"build X","slot":"wt3",)"
+	                  R"("run":"mutations car","run_started":1700000000})");
+	QJsonObject answer = readLine(holder.get(), holderLines, "a labelled lease is answered");
+	check(answer.value(QStringLiteral("op")).toString() == QLatin1String("grant")
+	          && answer.value(QStringLiteral("slot")).toString() == QLatin1String("wt3")
+	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+	      "a grant echoes the slot and run it was asked with");
+
+	auto waiter = connectClient(name);
+	say(waiter.get(), R"({"op":"lease","want":2,"min":2,"label":"test X","slot":"wt3",)"
+	                  R"("run":"mutations car","wait_s":60})");
+	answer = readLine(waiter.get(), waiterLines, "a labelled waiter is answered");
+	check(answer.value(QStringLiteral("op")).toString() == QLatin1String("queued")
+	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+	      "a queued answer echoes the labels too");
+
+	auto unlabelled = connectClient(name);
+	say(unlabelled.get(), R"({"op":"lease","want":1,"try":true,"label":"plain"})");
+	answer = readLine(unlabelled.get(), tryLines, "an unlabelled try is answered");
+	check(answer.value(QStringLiteral("cores")).toInt() == 0 && !answer.contains(QStringLiteral("slot"))
+	          && !answer.contains(QStringLiteral("run")),
+	      "a request that named no labels gets none echoed");
+	unlabelled->abort();
+
+	for (const char* bad : {R"({"op":"lease","want":1,"slot":7})", R"({"op":"lease","want":1,"run":"  "})",
+	                        R"({"op":"lease","want":1,"run":"r","run_started":"noon"})"}) {
+		QByteArray lines;
+		auto refused = connectClient(name);
+		say(refused.get(), bad);
+		check(readLine(refused.get(), lines, "a bad label is answered")
+		              .value(QStringLiteral("error")).toString() == QLatin1String("bad-lease"),
+		      "a label of the wrong type, or blank, refuses the lease");
+	}
+
+	{
+		QByteArray lines;
+		auto reporter = connectClient(name);
+		say(reporter.get(), R"({"op":"progress","slot":"wt3","run":"mutations car","done":37,"total":148})");
+		answer = readLine(reporter.get(), lines, "progress is answered");
+		check(answer.value(QStringLiteral("op")).toString() == QLatin1String("progress")
+		          && answer.value(QStringLiteral("done")).toInt() == 37
+		          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+		      "progress is acknowledged with what was stored");
+		check(waitFor([&] { return reporter->state() != QLocalSocket::ConnectedState; }),
+		      "and a progress-only connection is closed after its answer");
+	}
+	for (const char* bad : {R"({"op":"progress","done":1,"total":2})",
+	                        R"({"op":"progress","run":"r","done":3,"total":2})",
+	                        R"({"op":"progress","run":"r","done":-1,"total":2})",
+	                        R"({"op":"progress","run":"r","done":1.5,"total":2})",
+	                        R"({"op":"progress","run":"r","done":0,"total":0})"}) {
+		QByteArray lines;
+		auto refused = connectClient(name);
+		say(refused.get(), bad);
+		check(readLine(refused.get(), lines, "a bad progress is answered")
+		              .value(QStringLiteral("error")).toString() == QLatin1String("bad-progress"),
+		      "progress without a run, or with done outside 0..total, is refused");
+	}
+	{
+		QByteArray lines;
+		auto early = connectClient(name);
+		say(early.get(), R"({"op":"progress","run":"selftest","done":0,"total":9})");
+		check(readLine(early.get(), lines, "progress of a new run is answered")
+		              .value(QStringLiteral("total")).toInt() == 9,
+		      "progress of a run with no lease yet is taken");
+	}
+	say(holder.get(), R"({"op":"progress","slot":"wt3","run":"mutations car","done":38,"total":148})");
+	answer = readLine(holder.get(), holderLines, "progress on a leasing connection is answered");
+	pumpFor(200);
+	check(answer.value(QStringLiteral("done")).toInt() == 38
+	          && holder->state() == QLocalSocket::ConnectedState && registry.cores().leased == 4,
+	      "progress on a leasing connection keeps the connection and its lease");
+
+	QJsonObject cores = registry.coreStatus();
+	QJsonArray runs = cores.value(QStringLiteral("runs")).toArray();
+	QJsonObject car;
+	for (const QJsonValue& value : runs)
+		if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("mutations car"))
+			car = value.toObject();
+	check(runs.size() == 2 && car.value(QStringLiteral("slot")).toString() == QLatin1String("wt3")
+	          && car.value(QStringLiteral("done")).toInt() == 38
+	          && car.value(QStringLiteral("total")).toInt() == 148
+	          && car.value(QStringLiteral("cores")).toInt() == 4
+	          && car.value(QStringLiteral("leases")).toInt() == 1
+	          && car.value(QStringLiteral("waiting")).toInt() == 1
+	          // run_started 1'700'000'000 is November 2023: years, not seconds.
+	          && car.value(QStringLiteral("age_s")).toDouble() > 3e7,
+	      "status lists each run: slot, progress, cores held, grants, who of it waits, "
+	      "and its age from the run_started it gave");
+	check(!car.contains(QStringLiteral("used")),
+	      "a run with a lease that has no job has no burned figure, not a 0");
+	const QJsonObject lease = cores.value(QStringLiteral("leases")).toArray().first().toObject();
+	check(lease.value(QStringLiteral("run")).toString() == QLatin1String("mutations car")
+	          && lease.value(QStringLiteral("waited_s")).isDouble()
+	          && !lease.contains(QStringLiteral("cpu_s")),
+	      "each lease lists its labels and its queue wait; cpu_s only when measured");
+	check(cores.value(QStringLiteral("queued")).toArray().first().toObject()
+	              .value(QStringLiteral("slot")).toString() == QLatin1String("wt3"),
+	      "a queued request lists its labels");
+	const QString table = cores.value(QStringLiteral("table")).toString();
+	check(table.contains(QLatin1String("mutations car")) && table.contains(QLatin1String("38/148"))
+	          && table.contains(QLatin1String("4/?")) && table.contains(QLatin1String("QUEUE"))
+	          && table.contains(QLatin1String("test X")) && table == registry.coreTableText()
+	          && table.startsWith(QLatin1String("CPU 4/4 leased")),
+	      "the table shows the run's progress, its cores held/unmeasured, and the queue");
+
+	holder->abort();
+	answer = readLine(waiter.get(), waiterLines, "the labelled waiter is served");
+	check(answer.value(QStringLiteral("op")).toString() == QLatin1String("grant")
+	          && answer.value(QStringLiteral("run")).toString() == QLatin1String("mutations car"),
+	      "a late grant echoes the labels");
+	cores = registry.coreStatus();
+	for (const QJsonValue& value : cores.value(QStringLiteral("runs")).toArray())
+		if (value.toObject().value(QStringLiteral("run")).toString() == QLatin1String("mutations car"))
+			car = value.toObject();
+	check(car.value(QStringLiteral("leases")).toInt() == 2 && car.value(QStringLiteral("waiting")).toInt() == 0
+	          && car.value(QStringLiteral("waited_s")).toDouble() > 0.0,
+	      "a run sums its grants and the queue waits they had");
+	waiter->abort();
+	check(waitFor([&] { return registry.cores().leased == 0; }), "the labelled leases return");
+	registry.pruneRuns();
+	check(registry.coreStatus().value(QStringLiteral("runs")).toArray().size() == 2,
+	      "a run that just ended is still listed (kRunKeepMs)");
+	for (auto& record : registry.m_runs)
+		record.lastSeen = record.lastSeen.addMSecs(-kRunKeepMs);
+	registry.pruneRuns();
+	check(registry.m_runs.isEmpty(), "and dropped once silent for kRunKeepMs");
+
+	check(idleHeld(8, 1.9) && !idleHeld(8, 2.0) && !idleHeld(7, 0.0) && idleHeld(16, 0.0),
+	      "holding idle cores: >= 8 held and under a quarter of them burned");
+	check(coreTable(QJsonObject{{QStringLiteral("leased"), 0}, {QStringLiteral("total"), 16}})
+	          .contains(QLatin1String("nothing leased")),
+	      "an idle broker's table says so instead of an empty header");
+	check(!coreTable(QJsonObject{{QStringLiteral("leases"),
+	                              QJsonArray{QJsonObject{{QStringLiteral("label"), QStringLiteral("odd %2 label")},
+	                                                     {QStringLiteral("cores"), 2}}}}})
+	           .contains(QLatin1String("odd 2")),
+	      "a label holding %2 is shown as written");
+}
+
 int runSelfTest() {
 	const QString name = agentPipeName() + QStringLiteral(".selftest");
 
@@ -1005,6 +1156,7 @@ int runSelfTest() {
 
 	brokerRules();
 	selfTestLeases(name);
+	selfTestRunLabels(name);
 
 	check(registry.retireIfIdle(), "an idle registry agrees to retire");
 	{
