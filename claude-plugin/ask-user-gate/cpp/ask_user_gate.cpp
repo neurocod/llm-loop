@@ -837,10 +837,6 @@ std::vector<Finding> scanTaskFollow(const std::string& command) {
 	return {};
 }
 
-constexpr std::string_view kReadFix = "Use the Read tool.";
-constexpr std::string_view kEncodingFix = "Use the Read tool, or pass -Encoding utf8 for UTF-8 files "
-	"or -Encoding Default for files in the system ANSI code page.";
-
 bool localProbePath(const fs::path& path) {
 #ifdef _WIN32
 	// Reject network shares and device namespaces lexically, including when
@@ -896,61 +892,54 @@ bool usesLegacyPowerShell(std::string_view executable) {
 	return legacy;
 }
 
-std::string_view contentEncodingAdvice(const fs::path& path, const std::string& executable) {
+bool fileNeedsEncoding(const fs::path& path, const std::string& executable) {
 	if (!localProbePath(path) || !usesLegacyPowerShell(executable))
-		return {};
+		return false;
 	std::error_code error;
 	if (!fs::is_regular_file(path, error))
-		return {};
+		return false;
 	// First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
 	char buffer[4096];
 	std::ifstream file(path, std::ios::binary);
 	file.read(buffer, sizeof buffer);
 	if (file.bad())
-		return {};
+		return false;
 	const std::string_view sample(buffer, static_cast<size_t>(file.gcount()));
 	using namespace std::string_view_literals;
 	// Keep embedded NULs in UTF-32 BOMs and check the longer marks first.
 	if (sample.starts_with("\x00\x00\xfe\xff"sv) || sample.starts_with("\xff\xfe\x00\x00"sv) ||
 			sample.starts_with("\xef\xbb\xbf") || sample.starts_with("\xff\xfe") ||
 			sample.starts_with("\xfe\xff"))
-		return {};
-	if (std::none_of(sample.begin(), sample.end(), [](unsigned char c) { return c >= 128; }))
-		return {};
-	// BOM-less encodings can share identical bytes. Non-whitespace C0
-	// controls (including NUL) may be halves of UTF-16 code units.
-	const bool hasControl = std::any_of(sample.begin(), sample.end(), [](unsigned char byte) {
-		return byte < 32 && !(byte >= 9 && byte <= 13);
-	});
-	return hasControl ? kReadFix : kEncodingFix;
+		return false;
+	return std::any_of(sample.begin(), sample.end(), [](unsigned char c) { return c >= 128; });
 }
 
-std::string_view probeWithDeadline(fs::path path, std::string executable) {
+bool probeWithDeadline(fs::path path, std::string executable) {
 	// The slower Python twin took 70 and 78 ms for a cold local drive/PATH/4 KiB probe
 	// (2026-12-01). Even a fixed drive can redirect an open through a network junction.
 	constexpr auto deadline = std::chrono::milliseconds(500);
-	std::packaged_task<std::string_view()> task([path = std::move(path), executable = std::move(executable)] {
-		return contentEncodingAdvice(path, executable);
+	std::packaged_task<bool()> task([path = std::move(path), executable = std::move(executable)] {
+		return fileNeedsEncoding(path, executable);
 	});
 	auto result = task.get_future();
 	// A packaged_task future, unlike the last std::async future, never joins on destruction.
 	std::thread(std::move(task)).detach();
-	return result.wait_for(deadline) == std::future_status::ready ? result.get() : std::string_view{};
+	return result.wait_for(deadline) == std::future_status::ready && result.get();
 }
 
 // shlexSplit consumes Windows backslashes and scanShellSyntax masks quoted
 // paths. Only inspect a file after matching the entire literal invocation.
-std::string_view needsEncoding(std::string_view command, std::string_view executable) {
+bool needsEncoding(std::string_view command, std::string_view executable) {
 	const auto prefix = ctre::starts_with<
 		R"READ([ \t]*(?:get-content|gc|cat|type)[ \t]+(?:-raw[ \t]+)?(?:(?:-literalpath|-path)[ \t]+)?)READ", ctre::case_insensitive>(command);
 	if (!prefix)
-		return {};
+		return false;
 	command.remove_prefix(prefix.size());
 	const auto pathWord = ctre::starts_with<
 		R"READ("[^"$`\x00-\x1f]+"|'[^'\x00-\x1f]+'|[a-z0-9_.:/\\\-\x80-\xff]+)READ",
 		ctre::case_insensitive>(command);
 	if (!pathWord)
-		return {};
+		return false;
 	command.remove_prefix(pathWord.size());
 	const auto options = ctre::starts_with<
 		R"((?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+[0-9]+))?[ \t]*)",
@@ -958,7 +947,7 @@ std::string_view needsEncoding(std::string_view command, std::string_view execut
 	command.remove_prefix(options.size());
 	if (!ctre::match<R"((?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+[0-9]+[ \t]*)?(?:\r?\n)?)",
 			ctre::case_insensitive>(command))
-		return {};
+		return false;
 	std::string_view name = pathWord.to_view();
 	if (name.front() == '\'' || name.front() == '"') {
 		name = name.substr(1, name.size() - 2);
@@ -970,24 +959,24 @@ std::string_view needsEncoding(std::string_view command, std::string_view execut
 			if ((ch >= 0x2000 && ch <= 0x200a) ||
 					std::u32string_view(U"\u0085\u00a0\u1680\u2028\u2029\u202f\u205f\u3000").find(ch)
 						!= std::u32string_view::npos)
-				return {};
+				return false;
 		if (startsWith(name, "–") || startsWith(name, "—") || startsWith(name, "―"))
-			return {};
+			return false;
 	}
 	if (std::string_view("-~/\\").find(name.front()) != name.npos ||
 			name.find_first_of("*?[]`") != name.npos)
-		return {};
+		return false;
 	for (std::string_view quote : {"‘", "’", "‚", "‛", "“", "”", "„"})
 		if (name.find(quote) != name.npos)
-			return {};
+			return false;
 	const fs::path cwd = pathFromUtf8(callerDir());
 	if (name.find(':') != name.npos) {
 		if (!ctre::match<R"([a-zA-Z]:[^:]+)">(name))
-			return {};
+			return false;
 		if (name[2] != '/' && name[2] != '\\') {
 			// The payload gives us only the current drive's working directory.
 			if (toLowerAscii(pathToUtf8(cwd.root_name())) != toLowerAscii(name.substr(0, 2)))
-				return {};
+				return false;
 			name.remove_prefix(2);
 		}
 	}
@@ -1012,10 +1001,9 @@ std::vector<Finding> scan(const std::string& command, std::string_view shell,
 	}
 	const std::vector<Finding> syntax = scanShellSyntax(command, shell, onWindows, sleepFix);
 	findings.insert(findings.end(), syntax.begin(), syntax.end());
-	if (findings.empty() && onWindows && shell == "powershell") {
-		const auto advice = needsEncoding(command, executable);
-		if (!advice.empty())
-			findings.push_back(Finding{"This BOM-less file contains non-ASCII bytes", std::string(advice), false});
+	if (findings.empty() && onWindows && shell == "powershell" && needsEncoding(command, executable)) {
+		findings.push_back(Finding{"Non-ASCII file read without -Encoding "
+			"(Windows PowerShell decodes it as ANSI): use the Read tool.", "", false});
 	}
 	if (shell == "bash") {
 		const std::vector<Finding> sed = scanSedInPlace(command);
@@ -1034,11 +1022,11 @@ std::string render(const std::vector<Finding>& findings, bool includeEscapeHatch
 	// A refusal made only of `hang` findings is not about a prompt.
 	const bool hangOnly = std::all_of(findings.begin(), findings.end(),
 		[](const Finding& finding) { return finding.hang; });
-	const bool encodingOnly = findings.size() == 1 &&
-		(findings.front().fix == kEncodingFix || findings.front().fix == kReadFix);
-	std::string out = encodingOnly
-		? "Blocked by " + kSelf + ": reading this file requires an explicit encoding.\n\n"
-		: hangOnly
+	const std::string escapeHatch = "If you want this exact command anyway, add the marker "
+		"`allowAskUser` to it (e.g. append ` # allowAskUser`) and it will be passed through unchanged.";
+	if (findings.size() == 1 && findings.front().fix.empty())
+		return findings.front().reason + (includeEscapeHatch ? "\n\n" + escapeHatch : "");
+	std::string out = hangOnly
 		? "Blocked by " + kSelf + ": this command would outlive the job it watches, so it was "
 			"not run.\n\n"
 		: "Blocked by " + kSelf + ": this command would stop the session on a permission prompt, "
@@ -1052,9 +1040,8 @@ std::string render(const std::vector<Finding>& findings, bool includeEscapeHatch
 		}
 	}
 	if (includeEscapeHatch) {
-		out += hangOnly || encodingOnly
-			? "\nIf you want this exact command anyway, add the marker `allowAskUser` to it (e.g. "
-				"append ` # allowAskUser`) and it will be passed through unchanged."
+		out += hangOnly
+			? "\n" + escapeHatch
 			: "\nIf you want this exact command anyway and accept that the user will be asked, add "
 				"the marker `allowAskUser` to it (e.g. append ` # allowAskUser`) and it will be passed "
 				"through unchanged.";

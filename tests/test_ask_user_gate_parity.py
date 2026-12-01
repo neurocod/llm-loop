@@ -144,8 +144,6 @@ def test_content_commands(content_hook, command, filename, denied, tmp_path):
     other_drive = "Y:" if path.drive.upper() == "Z:" else "Z:"
     reason = content_hook(command.format(path=path, drive=path.drive, other_drive=other_drive))
     assert bool(reason) == denied, reason
-    if denied:
-        assert "Read tool" in reason
 
 
 def test_content_shell_selection(content_hook, tmp_path):
@@ -177,22 +175,12 @@ def test_content_malformed_input(content_hook, tmp_path, monkeypatch):
     assert content_hook("gc note.md", malformed=True) is None
 
 
-@pytest.mark.parametrize("data, encoding_options", [
-    ("текст".encode(), True),
-    ("текст".encode("cp1251"), True),
-    ("résumé".encode("utf-16-le"), False),
-    ("ґанок".encode("utf-16-le"), False),
-], ids=["utf8", "ansi", "utf16", "utf16-cyrillic"])
-def test_content_advice(content_hook, data, encoding_options, tmp_path):
-    (tmp_path / "note.md").write_bytes(data)
-    reason = content_hook("gc note.md")
-    assert "Use the Read tool" in reason
-    if encoding_options:
-        assert reason.index("Read tool") < reason.index("-Encoding utf8")
-        assert "-Encoding Default" in reason
-    else:
-        assert "-Encoding" not in reason
-    assert "allowAskUser" in reason
+def test_content_deny_reason(content_hook, tmp_path):
+    (tmp_path / "note.md").write_bytes("résumé".encode("utf-16-le"))
+    assert content_hook("gc note.md") == (
+        "Non-ASCII file read without -Encoding (Windows PowerShell decodes it as ANSI): use the Read tool.\n\n"
+        "If you want this exact command anyway, add the marker `allowAskUser` to it "
+        "(e.g. append ` # allowAskUser`) and it will be passed through unchanged.")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Win32 drive classification")
@@ -218,7 +206,7 @@ def test_content_remote_skips_file_status(cwd, drive_queries, monkeypatch):
     monkeypatch.setattr(gate, "drive_type", remote)
     monkeypatch.setattr(os.path, "isfile", missing)
     # Synchronous here so a failure in the probe reaches the test.
-    monkeypatch.setattr(gate, "probe_with_deadline", gate.content_encoding_advice)
+    monkeypatch.setattr(gate, "probe_with_deadline", gate.file_needs_encoding)
     # Even looking up an unrelated remedy under the hook cwd would access the share.
     monkeypatch.setattr(gate, "tool_path", lambda *args: pytest.fail("unexpected tool path lookup"))
     assert gate.scan("gc note.md", "powershell", executable="powershell.exe") == []
@@ -232,11 +220,11 @@ def test_content_probe_deadline(monkeypatch):
 
     def slow_reader(path, executable):
         release.wait(2 * gate.CONTENT_PROBE_TIMEOUT)
-        return gate.ENCODING_FIX
+        return True
 
-    monkeypatch.setattr(gate, "content_encoding_advice", slow_reader)
+    monkeypatch.setattr(gate, "file_needs_encoding", slow_reader)
     try:
-        assert gate.probe_with_deadline("note.md", "powershell.exe") is None
+        assert gate.probe_with_deadline("note.md", "powershell.exe") is False
     finally:
         release.set()
 

@@ -649,9 +649,6 @@ CONTENT_READ = re.compile(
     r"(?:[ \t]+(?:-raw|-(?:totalcount|tail|head)[ \t]+[0-9]+))?[ \t]*"
     r"(?:\|[ \t]*select-object[ \t]+-(?:first|last)[ \t]+[0-9]+[ \t]*)?(?:\r?\n)?",
     re.ASCII | re.IGNORECASE)
-READ_FIX = "Use the Read tool."
-ENCODING_FIX = ("Use the Read tool, or pass -Encoding utf8 for UTF-8 files "
-                "or -Encoding Default for files in the system ANSI code page.")
 # First high byte at offset <= 684 in all 84 non-ASCII docs/*.md (recursive, 2026-12-01).
 CONTENT_SAMPLE = 4096
 # Cold local drive/PATH/4 KiB probe took 70 and 78 ms (2026-12-01).
@@ -699,63 +696,57 @@ def uses_legacy_powershell(executable: str) -> bool:
     return legacy_powershell_on_path()
 
 
-def content_encoding_advice(path: str, executable: str) -> "str | None":
+def file_needs_encoding(path: str, executable: str) -> bool:
     try:
         if not local_probe_path(path) or not uses_legacy_powershell(executable):
-            return None
+            return False
         if not os.path.isfile(path):
-            return None
+            return False
         with open(path, "rb") as stream:
             sample = stream.read(CONTENT_SAMPLE)
-        if sample.isascii() or sample.startswith((
-                b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")):
-            return None
-        # BOM-less encodings can share identical bytes. Non-whitespace C0
-        # controls (including NUL) may be halves of UTF-16 code units.
-        if any(byte < 32 and not 9 <= byte <= 13 for byte in sample):
-            return READ_FIX
-        return ENCODING_FIX
+        return not sample.isascii() and not sample.startswith((
+                b"\x00\x00\xfe\xff", b"\xff\xfe\x00\x00", b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff"))
     except (OSError, ValueError):
-        return None
+        return False
 
 
-def probe_with_deadline(path: str, executable: str) -> "str | None":
+def probe_with_deadline(path: str, executable: str) -> bool:
     import threading
     result = []
 
     def probe():
-        result.append(content_encoding_advice(path, executable))
+        result.append(file_needs_encoding(path, executable))
 
     # Even a fixed drive can redirect an open through a network junction.
     # A timed-out daemon cannot hold the one-shot hook process open.
     worker = threading.Thread(target=probe, daemon=True)
     worker.start()
     worker.join(CONTENT_PROBE_TIMEOUT)
-    return result[0] if result else None
+    return result[0] if result else False
 
 
-def needs_encoding(command: str, executable: str) -> "str | None":
+def needs_encoding(command: str, executable: str) -> bool:
     match = CONTENT_READ.fullmatch(command)
     if not match:
-        return None
+        return False
     word = match[1]
     quoted = word[0] in "'\""
     name = word[1:-1] if quoted else word
     # Unicode space can split an unquoted argument. PowerShell also recognizes
     # typographic dashes at the start of a parameter.
     if not quoted and (any(ch.isspace() for ch in name) or name[0] in "–—―"):
-        return None
+        return False
     if (name.startswith(("-", "~", "/", "\\")) or
             any(ch in name for ch in "*?[]`") or re.search(r"[\u2018-\u201e]", name)):
-        return None
+        return False
     cwd = caller_dir()
     if ":" in name:
         if not re.fullmatch(r"[a-zA-Z]:[^:]+", name):
-            return None
+            return False
         if name[2] not in "/\\":
             # The payload gives us only the current drive's working directory.
             if os.path.splitdrive(cwd)[0].lower() != name[:2].lower():
-                return None
+                return False
             name = name[2:]
     return probe_with_deadline(os.path.join(cwd, name), executable)
 
@@ -790,10 +781,9 @@ def scan(command: str, shell: str, windows: "bool | None" = None,
     # the rest of the scan above this limit -- and it changes the refusal text on
     # BOTH halves, so it is a parity-corpus change, not a one-line edit.
     findings.extend(scan_shell_syntax(command, shell, windows, sleep_fix))
-    if not findings and windows and shell == "powershell":
-        advice = needs_encoding(command, executable)
-        if advice:
-            findings.append(Finding("This BOM-less file contains non-ASCII bytes", advice))
+    if not findings and windows and shell == "powershell" and needs_encoding(command, executable):
+        findings.append(Finding("Non-ASCII file read without -Encoding "
+                                "(Windows PowerShell decodes it as ANSI): use the Read tool.", ""))
     if shell == "bash":
         findings.extend(scan_sed_in_place(command))
         findings.extend(scan_task_follow(command))
@@ -813,10 +803,12 @@ def render(findings: list[Finding], *, include_escape_hatch: bool = True) -> str
     # A refusal made only of `hang` findings is not about a prompt, and saying
     # it is sends the reader after the wrong cause.
     hang_only = all(finding.hang for finding in findings)
-    encoding_only = len(findings) == 1 and findings[0].fix in (ENCODING_FIX, READ_FIX)
-    if encoding_only:
-        lines = [f"Blocked by {SELF}: reading this file requires an explicit encoding.", ""]
-    elif hang_only:
+    escape_hatch = ("If you want this exact command anyway, add the marker "
+                    "`allowAskUser` to it (e.g. append ` # allowAskUser`) and "
+                    "it will be passed through unchanged.")
+    if len(findings) == 1 and not findings[0].fix:
+        return findings[0].reason + ("\n\n" + escape_hatch if include_escape_hatch else "")
+    if hang_only:
         lines = [f"Blocked by {SELF}: this command would outlive "
                  f"the job it watches, so it was not run.", ""]
     else:
@@ -830,10 +822,8 @@ def render(findings: list[Finding], *, include_escape_hatch: bool = True) -> str
             lines.append(f"    -> {finding.fix}")
     if include_escape_hatch:
         lines.append("")
-        if hang_only or encoding_only:
-            lines.append("If you want this exact command anyway, add the marker "
-                         "`allowAskUser` to it (e.g. append ` # allowAskUser`) and "
-                         "it will be passed through unchanged.")
+        if hang_only:
+            lines.append(escape_hatch)
         else:
             lines.append("If you want this exact command anyway and accept that "
                          "the user will be asked, add the marker `allowAskUser` to "
