@@ -17,13 +17,12 @@ same reason: a test that writes `last.md` by hand stops guarding the name.
 from __future__ import annotations
 
 import json
-import os
-import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Callable, Iterable, Iterator, Optional
+from typing import Callable, Iterable, Iterator, Optional
 
+from .. import ownership_lock
 from .events import TurnTrace, iter_log, last_turn_trace
 from .paths import state_dir
 
@@ -31,72 +30,6 @@ EVENTS_FILE = "events.jsonl"
 ANSWER_FILE = "last.md"
 STEER_DIR = "steer"
 LOCK_FILE = "turn.lock"
-
-# Lock files this process holds -> (pid, holding thread) (`turn_lock`): byte
-# locks belong to a handle, so without this a second `send` from another
-# thread of the same process would be told apart only by luck of the OS.
-# The pid, and the reset below, because a POSIX fork copies this map with
-# the forking thread's ident: the child would take the re-entrant branch
-# and run a turn under a lock it never took.
-_HELD: dict[str, tuple[int, int]] = {}
-_HELD_GUARD = threading.Lock()
-# Lock file -> the fd holding its lock, for the fork hook below.
-_HELD_FDS: dict[str, int] = {}
-
-
-def _forget_held_after_fork() -> None:
-    """In a forked child: forget the parent's locks, and drop the child's
-    reference to each locked file. A POSIX flock belongs to the open file
-    description the child shares, so a long-lived child would otherwise keep
-    the agent locked after its parent died. The fd is pointed at the null
-    device rather than closed — the parent's `with` block may still close
-    it in the child — and never `LOCK_UN`ed, which would free the parent's
-    lock while it still runs."""
-    global _HELD, _HELD_GUARD, _HELD_FDS
-    for fd in _HELD_FDS.values():
-        try:
-            null = os.open(os.devnull, os.O_RDWR)
-            try:
-                os.dup2(null, fd)
-            finally:
-                os.close(null)
-        except OSError:
-            pass
-    _HELD, _HELD_FDS = {}, {}
-    _HELD_GUARD = threading.Lock()
-
-
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_forget_held_after_fork)
-
-
-def _try_lock(stream: BinaryIO) -> bool:
-    """Lock byte 0 of `stream` without waiting; False when another handle
-    holds it. Released by the OS when the process dies."""
-    stream.seek(0)
-    try:
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        return False
-    return True
-
-
-def _unlock(stream: BinaryIO) -> None:
-    stream.seek(0)
-    try:
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream, fcntl.LOCK_UN)
-    except OSError:
-        pass
 
 
 class AgentStore:
@@ -150,53 +83,15 @@ class AgentStore:
 
         The single-writer rule for a thread: one turn of it at a time, from
         `spawn`/`send` through every retry and follow-up of `turn.run_turn`.
-        The lock is the OS's on an open file, so a killed holder releases it
-        at once — no stale pid, no lease, no silence to age out. Re-entered
-        by the thread that holds it, so `cli` can take it before
+        An `ownership_lock`, so a killed holder releases it at once.
+        Re-entered by the thread that holds it, so `cli` can take it before
         `run_turn` takes it again."""
-        key = os.path.abspath(self.lock_path)
-        me = (os.getpid(), threading.get_ident())
-        with _HELD_GUARD:
-            owner = _HELD.get(key)
-        if owner is not None and owner[0] == me[0]:
-            yield owner == me
-            return
-        self.dir.mkdir(parents=True, exist_ok=True)
-        with self.lock_path.open("a+b") as stream:
-            if not _try_lock(stream):
-                yield False
-                return
-            with _HELD_GUARD:
-                _HELD[key] = me
-                _HELD_FDS[key] = stream.fileno()
-            try:
-                yield True
-            finally:
-                # A forked child leaving this block shares the parent's
-                # lock (POSIX: one open file description); unlocking it
-                # would free the parent's turn.
-                if os.getpid() == me[0]:
-                    with _HELD_GUARD:
-                        _HELD.pop(key, None)
-                        _HELD_FDS.pop(key, None)
-                    _unlock(stream)
+        with ownership_lock.owned(self.lock_path, reentrant=True) as owned:
+            yield owned
 
     def turn_running(self) -> bool:
         """Whether some process holds `turn_lock` now (this one included)."""
-        key = os.path.abspath(self.lock_path)
-        with _HELD_GUARD:
-            owner = _HELD.get(key)
-        if owner is not None and owner[0] == os.getpid():
-            return True
-        try:
-            stream = self.lock_path.open("r+b")
-        except FileNotFoundError:
-            return False
-        with stream:
-            if not _try_lock(stream):
-                return True
-            _unlock(stream)
-            return False
+        return ownership_lock.is_held(self.lock_path)
 
     # --- the event log ----------------------------------------------------
 

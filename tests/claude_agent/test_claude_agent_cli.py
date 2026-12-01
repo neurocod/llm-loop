@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from llm_agents import agent_counter, host_policy
+from llm_agents import agent_counter, host_policy, ownership_lock
 from llm_agents.answer_contract import EXPECT_FOLLOWUP_PROMPT, coverage_expect
 
 from llm_agents.claude import cli, follow_up, protocol, worker
@@ -325,7 +325,7 @@ class CliWorkerTests(unittest.TestCase):
                 worker.work(store, name)
 
         with ExitStack() as locks:
-            self.assertTrue(locks.enter_context(worker.worker_lock(self.root / "review" / "worker.lock")))
+            self.assertTrue(locks.enter_context(ownership_lock.owned(worker.worker_lock_path(self.store, "review"))))
 
             def advance(delay):
                 self.assertEqual(delay, 1)
@@ -366,7 +366,7 @@ class CliWorkerTests(unittest.TestCase):
                                   {"status": "completed", "answer": "Original provider finished"})
 
         self.launch.side_effect = recover
-        with worker.worker_lock(self.root / "review" / "worker.lock") as held:
+        with ownership_lock.owned(worker.worker_lock_path(self.store, "review")) as held:
             self.assertTrue(held)
             with patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(cli.time, "sleep", side_effect=advance):
@@ -448,7 +448,7 @@ class CliWorkerTests(unittest.TestCase):
         self.spawn()
         self.store.claim("review", "live-owner")
         self.store.next_turn("review", "live-owner")
-        with worker.worker_lock(self.root / "review" / "worker.lock") as held:
+        with ownership_lock.owned(worker.worker_lock_path(self.store, "review")) as held:
             self.assertTrue(held)
             worker.work(self.store, "review")
             self.assertEqual(self.store.get("review")["owner"], "live-owner")

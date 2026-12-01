@@ -1,4 +1,4 @@
-"""Detached queue consumer with an OS-released exclusive ownership lock."""
+"""Detached queue consumer under an OS-released exclusive `ownership_lock`."""
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -9,7 +9,7 @@ import sys
 from typing import Optional
 import uuid
 
-from .. import agent_counter
+from .. import agent_counter, ownership_lock
 
 from .follow_up import answer_turn
 from .protocol import child_environment
@@ -38,34 +38,11 @@ def entered(path: Optional[Path]):
         _entry["path"] = before
 
 
-@contextmanager
-def worker_lock(path: Path):
-    """The lock's lifetime is the process, not a stale PID or a wall clock lease."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
-        stream.seek(0, 2)
-        if stream.tell() == 0:
-            stream.write(b"0")
-            stream.flush()
-        stream.seek(0)
-        try:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            yield False
-            return
-        try:
-            yield True
-        finally:
-            stream.seek(0)
-            if os.name == "nt":
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream, fcntl.LOCK_UN)
+def worker_lock_path(store: Store, name: str) -> Path:
+    """The file whose `ownership_lock` says a worker drains `name`'s queue.
+    Not re-entrant: a nested `work` in the holding thread is a second
+    worker and is refused like one in another process."""
+    return store.root / name / "worker.lock"
 
 
 def launch(store: Store, name: str) -> None:
@@ -86,7 +63,7 @@ def work(store: Store, name: str) -> None:
     agent = store.get(name)
     name = agent["name"]
     owner = str(uuid.uuid4())
-    with worker_lock(store.root / name / "worker.lock") as acquired:
+    with ownership_lock.owned(worker_lock_path(store, name)) as acquired:
         if not acquired:
             return
         store.recover(name)

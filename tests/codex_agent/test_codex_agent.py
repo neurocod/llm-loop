@@ -2099,23 +2099,6 @@ def test_the_lock_decides_when_two_sends_pass_the_check_together(
         holder.join(30.0)
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
-def test_a_forked_child_does_not_inherit_the_turn(tmp_path, monkeypatch):
-    """A fork copies the holder map with the forking thread's ident; the
-    child must take the lock for itself — and is refused, since its parent
-    holds it."""
-    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
-    with AgentStore("w").turn_lock() as owned:
-        assert owned
-        pid = os.fork()
-        if pid == 0:
-            with AgentStore("w").turn_lock() as child_owned:
-                os._exit(0 if not child_owned else 1)
-        _, status = os.waitpid(pid, 0)
-        assert os.WEXITSTATUS(status) == 0, "the child re-entered its parent's lock"
-        assert AgentStore("w").turn_running()
-
-
 def test_send_refuses_an_agent_replaced_while_its_prompt_was_read(
         tmp_path, monkeypatch, capsys):
     """The prompt may wait on stdin for minutes; a `spawn` replacing the
@@ -2213,35 +2196,6 @@ def test_setting_aside_a_note_that_vanished_meanwhile_is_not_an_error(
     lines = []
     assert inbox.for_thread("th-fake", lines.append) == []
     assert lines == []
-
-
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
-def test_a_forked_child_does_not_keep_a_dead_parents_turn_locked(
-        tmp_path, monkeypatch):
-    """A child shares its parent's locked file description; outliving a
-    parent that died without unlocking, it used to keep the agent locked."""
-    holder = subprocess.Popen(
-        [sys.executable, "-c",
-         "import os, sys, time\n"
-         f"sys.path.insert(0, {str(SRC)!r})\n"
-         "from llm_agents.codex.store import AgentStore\n"
-         "with AgentStore('w').turn_lock() as held:\n"
-         "    assert held\n"
-         "    child = os.fork()\n"
-         "    if child == 0:\n"
-         "        time.sleep(60)\n"
-         "        os._exit(0)\n"
-         "    print(child, flush=True)\n"
-         "    os._exit(0)\n"],
-        stdout=subprocess.PIPE, text=True,
-        env={**os.environ, paths.STATE_DIR_ENV: str(tmp_path)})
-    child = int(holder.stdout.readline())
-    holder.wait(30)
-    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
-    try:
-        assert not AgentStore("w").turn_running()
-    finally:
-        os.kill(child, 9)
 
 
 @pytest.mark.parametrize("value", ["inf", "nan", "-1"])
