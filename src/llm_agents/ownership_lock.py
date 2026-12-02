@@ -86,8 +86,15 @@ def _pad(stream: BinaryIO) -> None:
     range) before its own contention check, instead of reading "held"."""
     stream.seek(0, 2)
     if stream.tell() == 0:
-        stream.write(b"0")
-        stream.flush()
+        try:
+            stream.write(b"0")
+        except PermissionError:
+            # Another process can pad and lock byte 0 between our seek and
+            # write. If the byte now exists, the normal lock attempt can
+            # report contention. The stream is unbuffered so close cannot
+            # retry the rejected write.
+            if os.fstat(stream.fileno()).st_size == 0:
+                raise
 
 
 def _try_lock(stream: BinaryIO) -> bool:
@@ -135,7 +142,7 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
         yield reentrant and owner == me
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
+    with path.open("a+b", buffering=0) as stream:
         _pad(stream)
         with _GUARD:
             locked = _try_lock(stream)

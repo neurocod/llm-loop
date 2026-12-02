@@ -108,6 +108,18 @@ def test_an_older_bridge_meeting_a_held_lock_reads_it_as_held(tmp_path):
         assert not _old_style_contender(path)
 
 
+def test_a_contender_can_lose_the_race_to_pad_a_new_lock(tmp_path, monkeypatch):
+    path = tmp_path / "x.lock"
+    with path.open("a+b", buffering=0) as contender:
+        def denied_write(data):
+            path.write_bytes(data)  # the winning process padded the file
+            raise PermissionError("the winning process locked byte zero")
+
+        monkeypatch.setattr(contender, "write", denied_write)
+        ownership_lock._pad(contender)
+    assert path.read_bytes() == b"0"
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
 def test_a_fork_waits_for_a_lock_being_taken_to_be_recorded(
         tmp_path, monkeypatch):
