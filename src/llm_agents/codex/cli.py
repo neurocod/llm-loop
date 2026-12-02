@@ -428,7 +428,8 @@ def _owning(name: str):
 
 def cmd_steer(args: argparse.Namespace) -> int:
     """Queue a message for the agent's RUNNING turn and report its fate
-    (`steer.queue_and_wait`): 0 when the server took it, 1 otherwise.
+    (`steer.queue_and_wait`): 0 when the server took it, 1 for a published
+    note without confirmation, 2 when the inbox is busy and publication fails.
 
     The process running the turn sends it (`steer.SteeringServer`); this one
     only writes the inbox, so no second app-server opens. Running means the
