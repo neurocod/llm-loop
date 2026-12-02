@@ -151,17 +151,11 @@ public:
 	void release(quint64 id);
 	// Grant what can be granted now, in order (see the .cpp for the rules).
 	QVector<CoreGrant> settle(const QDateTime& now);
-	// A try request (validated as for `request`), decided now and never
-	// queued: granted min(want, total, free) when the queue is empty, the
-	// meter has a sample and its `min` (clamped to `total`) fits; otherwise
-	// nothing, and the caller answers "no". Never forced: forcing is what a
-	// waiter's expired patience earns, and a try asked for no wait at all.
-	// Empty queue, not "would be served next": a try must not take cores the
-	// waiting head is owed — settle has already decided it cannot be served,
-	// so it is waiting for MORE free cores than there are, and a try that
-	// took some would push its fit further out (the no-backfill rule).
-	// An immediate hold instead accounts for work that runs regardless. It
-	// always gets at least its clamped min, forced when that exceeds free.
+	// An immediate hold (--now) may overtake a FIFO waiter: the work starts
+	// regardless. Grant at least its budget-clamped min, forced if it exceeds free.
+	// A plain try can take min(want, total, free) only after a meter sample,
+	// when its clamped min fits and the queue is empty. Backfilling a try
+	// would delay the head's fit, so otherwise the caller gets no lease.
 	std::optional<CoreGrant> tryGrant(const CoreRequest& request, const QDateTime& now);
 
 	const QVector<CoreLease>& leases() const { return m_leases; }

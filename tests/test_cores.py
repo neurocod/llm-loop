@@ -618,7 +618,7 @@ def test_the_command_line_hands_hold_its_ask(monkeypatch):
     (_grant(6, **{"try": True}), 6),
     (_grant(0, why="queue", ahead=1, **{"try": True}), None),
     ({"op": "queued", "ahead": 1}, None),
-    (_grant(6, forced=True), None),
+    (_grant(6, forced=True), 6),
 ], ids=["forced", "older-try-granted", "older-try-denied", "pre-try-queued", "pre-try-granted"])
 def test_immediate_hold_accounts_for_its_full_minimum_or_reports_old_counter_fallback(wire, answer, expected):
     counter = FakeCounter(answer)

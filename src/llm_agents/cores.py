@@ -374,8 +374,9 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
 
     `now`: account immediately for work that starts even if the machine is
     busy. Send `try` too so an older counter serves a plain try on the same
-    connection. A denied try, or an answer missing even the try echo, leaves
-    the run unleased and reports how its CPU will appear on the counter.
+    connection. Keep an immediate grant even from a counter predating try.
+    A denied or queued request leaves the run unleased and reports how its
+    CPU will appear on the counter.
 
     `slot`/`run`/`run_started`/`run_pid`: the lease's labels (`run_labels`,
     which fills them from the environment). Echoed the same way (`run_pid`
@@ -409,15 +410,12 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
             continue
         op = message.get("op")
         if op in ("queued", "grant"):
-            if now:
+            if now and (op != "grant" or message.get("cores") == 0):
                 if message.get("now") is not True:
-                    if message.get("try") is not True or op != "grant" or message.get("cores") == 0:
-                        return 0, (f"the running counter predates --now; {label} runs unleased "
-                                   "and its load shows as foreign: rebuild AgentCounter and "
-                                   "`AgentCounter --quit` the old one")
-                    # The old broker granted the compatibility try immediately.
-                elif op != "grant" or message.get("cores") == 0:
-                    return None, f"unexpected answer to an immediate hold: {message!r}"
+                    return 0, (f"the running counter predates --now; {label} runs unleased "
+                               "and its load shows as foreign: rebuild AgentCounter and "
+                               "`AgentCounter --quit` the old one")
+                return None, f"unexpected answer to an immediate hold: {message!r}"
             missing = [flag for flag, asked in (("reserve", reserve), ("try", try_only))
                        if asked and message.get(flag) is not True]
             if missing:
