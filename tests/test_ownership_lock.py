@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -186,10 +187,15 @@ def test_a_forked_child_does_not_keep_a_dead_parents_lock(tmp_path):
     """A child shares its parent's locked file description; outliving a
     parent that died without unlocking, it used to keep the lock."""
     path = tmp_path / "x.lock"
+    # Reaping the holder does not wait for its child's after-fork hook to
+    # drop the shared flock. Start before fork and allow half the child's
+    # sleep, so even a delayed probe cannot pass on release at child exit.
+    child_sleep = 60
+    deadline = time.monotonic() + child_sleep / 2
     holder = _holder(path,
                      "    child = os.fork()\n"
                      "    if child == 0:\n"
-                     "        time.sleep(60)\n"
+                     f"        time.sleep({child_sleep})\n"
                      "        os._exit(0)\n"
                      "    print(child, flush=True)\n"
                      "    os._exit(0)\n")
@@ -197,6 +203,9 @@ def test_a_forked_child_does_not_keep_a_dead_parents_lock(tmp_path):
     child = int(holder.stdout.readline())
     holder.wait(30)
     try:
-        assert not ownership_lock.is_held(path)
+        while ownership_lock.is_held(path):
+            assert time.monotonic() < deadline, "the child retained its parent's flock"
+            time.sleep(0.01)
+        assert time.monotonic() < deadline, "lock release was observed too late"
     finally:
         os.kill(child, 9)
