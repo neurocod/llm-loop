@@ -123,8 +123,11 @@ class PoolHost:
     # (`gate_landing`): (slot tree, main branch commit it lands onto, slot
     # commit that would land) -> None when the tree may land, else the
     # refusal text -- which checks went red and the command that repeats them.
+    # Or a `(refusal, not_run)` pair: `not_run` names the checks that exited
+    # green having judged nothing, and a green land says them on its last line
+    # and in the landing log instead of a bare "green" (`gate_verdict`).
     # None: no gate, `land` fast-forwards whatever the slot holds.
-    landing_gate: Optional[Callable[[Path, str, str], Optional[str]]] = None
+    landing_gate: Optional[Callable[[Path, str, str], object]] = None
 
 
 EMPTY = PoolHost()
@@ -2013,6 +2016,15 @@ def refuse_main_overlap(main: str, base: str, head: str) -> None:
                    f"there first, then land again. The landing gate did not run.")
 
 
+def gate_verdict(result: object) -> tuple[Optional[str], list[str]]:
+    """(refusal, checks that judged nothing) from what `PoolHost.landing_gate`
+    returned: None, a refusal text, or a `(refusal, not_run)` pair."""
+    if result is None or isinstance(result, str):
+        return result, []
+    refusal, not_run = result
+    return refusal, [str(name) for name in not_run]
+
+
 def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
     """The slot commit `land` may fast-forward to: the host's landing gate
     (`PoolHost.landing_gate`) run on the slot's tree, green, or skipped on
@@ -2055,7 +2067,7 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
                    f"(or `land {slot.name} --skip-landing-gate \"<reason>\"`).")
     print(f"landing gate: {slot.name} {head[:10]} onto {main} {base[:10]}", flush=True)
     started = time.monotonic()
-    refusal = HOST.landing_gate(slot.path, base, head)
+    refusal, not_run = gate_verdict(HOST.landing_gate(slot.path, base, head))
     seconds = f"{time.monotonic() - started:.0f} s"
     now = git(["rev-parse", slot.branch], cwd=main_dir()).stdout.strip()
     if refusal is None and now != head:
@@ -2066,8 +2078,11 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
                    f"{refusal.rstrip()}\n"
                    f"Fix it in the slot and land again, or land anyway: "
                    f"`land {slot.name} --skip-landing-gate \"<reason>\"`.")
-    log_landing(slot, head, base, "green", seconds)
-    print(f"landing gate: green in {seconds}", flush=True)
+    # A check that judged nothing exited 0: a bare "green" on the line a
+    # background land is read by would claim a judgement nobody made.
+    verdict = f"green, NOT_RUN: {', '.join(not_run)}" if not_run else "green"
+    log_landing(slot, head, base, verdict, seconds)
+    print(f"landing gate: {verdict} in {seconds}", flush=True)
     return head
 
 

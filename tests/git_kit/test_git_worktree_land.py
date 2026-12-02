@@ -750,6 +750,26 @@ def test_a_green_gate_judges_the_slot_tree_and_lands(repos, monkeypatch, capsys)
     assert f"wt2 {head[:10]} onto {base[:10]} green" in landing_log(main)
 
 
+def test_a_green_gate_with_checks_that_judged_nothing_says_so_last_and_lands(repos, monkeypatch, capsys):
+    """A background land is read by its last line: checks that exited green
+    having judged nothing are named there and in the log, not a bare green."""
+    main, slot, _ = repos
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: (None, ["navverdicts", "ext"])))
+    base = run(main, "rev-parse", "main")
+    head = commit_file(slot, "one.txt", "first")
+    land()
+    assert run(main, "rev-parse", "main") == head
+    said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("landing gate:")]
+    assert re.fullmatch(r"landing gate: green, NOT_RUN: navverdicts, ext in \d+ s", said[-1])
+    assert f"wt2 {head[:10]} onto {base[:10]} green, NOT_RUN: navverdicts, ext " in landing_log(main)
+    # A pair with a refusal refuses like the bare text.
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: ("ext: RED", ["navverdicts"])))
+    commit_file(slot, "two.txt", "second")
+    with pytest.raises(worktree.Fail, match="landing gate refused wt2"):
+        command("land", "wt2", "--no-push")
+    assert run(main, "rev-parse", "main") == head
+
+
 def test_a_red_gate_leaves_main_and_the_claim_alone(repos, monkeypatch):
     main, slot, _ = repos
     monkeypatch.setattr(worktree, "HOST", gated_host(
