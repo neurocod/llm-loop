@@ -76,6 +76,10 @@ STEER_REPLY_TIMEOUT_S = 15.0
 # look of the running turn plus the server's reply bound, with a look to spare.
 STEER_CONFIRM_S = 2 * STEER_POLL_S + STEER_REPLY_TIMEOUT_S
 
+# Publishers hold the lock across a directory read and one atomic JSON write.
+# Allow a busy filesystem a full registry lock interval before refusing input.
+STEER_QUEUE_LOCK_S = 10.0
+
 # Where notes addressed to another thread of the name go (`for_thread`).
 STALE_DIR = "stale"
 
@@ -116,22 +120,27 @@ def _write_json(path: Path, data: dict) -> None:
     os.replace(partial, path)
 
 
+class SteerQueueBusy(TimeoutError):
+    """A publisher failed to acquire the inbox lock before writing a note."""
+
+
 class SteerInbox:
     """The agent's queued messages, one JSON file each, delivered in name
     order (`<timestamp>-<id>.json`: the order they were published in)."""
 
     def __init__(self, name: str) -> None:
         self.dir = AgentStore(name).steer_dir
+        self.lock_path = self.dir.with_name(f".{self.dir.name}.lock")
 
     def put(self, text: str, thread: str = "") -> SteerNote:
         note_id = uuid.uuid4().hex
         # Serialize publishers only. A timestamp tie (common on older Windows
         # Pythons) or wall-clock rollback would otherwise let a UUID put the
-        # new note ahead of a pending one. Keep the lock beside the inbox so
-        # replacing an agent can still archive the inbox directory.
-        deadline = time.monotonic() + STEER_CONFIRM_S
+        # new note ahead of a pending one. The lock's name stays outside the
+        # inbox directory and its timestamped archive names.
+        deadline = time.monotonic() + STEER_QUEUE_LOCK_S
         while True:
-            with owned(self.dir.with_suffix(".lock")) as acquired:
+            with owned(self.lock_path) as acquired:
                 if acquired:
                     try:
                         names = os.listdir(self.dir)
@@ -149,7 +158,7 @@ class SteerInbox:
                     _write_json(note.path, note._json())
                     return note
             if time.monotonic() >= deadline:
-                raise TimeoutError(f"cannot queue a steer note: {self.dir} is busy")
+                raise SteerQueueBusy(f"steer note was not queued: {self.dir} is busy")
             time.sleep(0.05)
 
     def for_thread(self, thread: str, log: Callable[[dict], None],

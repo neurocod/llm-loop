@@ -1997,6 +1997,19 @@ def test_an_unanswered_steer_does_not_block_the_next_and_returns_as_a_repeat(
     assert "carried, marked as a possible repeat" in _cli(capsys, "logs", "w")
 
 
+def test_steer_reports_when_the_note_could_not_be_queued(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(steer, "STEER_QUEUE_LOCK_S", 0)
+    monkeypatch.setattr(AgentStore, "turn_running", lambda self: True)
+    Registry().put(AgentRecord(name="w", thread_id="th-fake"))
+    inbox = steer.SteerInbox("w")
+    with steer.owned(inbox.lock_path) as acquired:
+        assert acquired
+        assert _cli_code("steer", "w", "keep me") == 2
+    assert "steer note was not queued" in capsys.readouterr().err
+    assert inbox.pending() == []
+
+
 def test_a_steer_the_turn_refuses_is_kept_and_carried_into_the_next_turn(
         tmp_path, monkeypatch, capsys):
     """The server refuses a note when the turn ended just before it ("no
