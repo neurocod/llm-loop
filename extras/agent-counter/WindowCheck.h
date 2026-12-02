@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // Whether the badge can actually be SEEN: shown, not minimized or cloaked, on
 // the monitors, and not covered by an opaque window above it in the z-order —
-// and the one repair the counter is allowed, re-asserting its topmost place
+// and the repair the counter can attempt, re-asserting its topmost place
 // without activating it (`raiseTopmost`).
 //
 // Read by `--check-visible` (through the running counter, op `visibility`),
@@ -40,7 +40,7 @@ struct BadgeVisibility {
 	bool needed = false;     // at least one agent or CPU block should show
 	bool topmost = false;    // WS_EX_TOPMOST at the time of the check
 	QString coveredBy;       // the first opaque window above it: "exe [class] topmost=0|1"
-	quintptr coverId = 0;    // that window's handle, for the watchdog's one-repair rule
+	quintptr coverId = 0;    // that window's handle, for the watchdog's retry budget
 	int coveredPercent = 0;  // of the badge's area, by opaque windows above it
 	// An opaque cover that fills its whole monitor: a fullscreen game or
 	// video, a slide show, Win+Tab, a capture overlay. Never raised over.
