@@ -47,6 +47,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from llm_loop import appserver
+from llm_agents.ownership_lock import owned
 
 from .events import (
     STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
@@ -117,18 +118,35 @@ def _write_json(path: Path, data: dict) -> None:
 
 class SteerInbox:
     """The agent's queued messages, one JSON file each, delivered in name
-    order (`<time_ns>-<id>.json`: the order they were queued in)."""
+    order (`<timestamp>-<id>.json`: the order they were published in)."""
 
     def __init__(self, name: str) -> None:
         self.dir = AgentStore(name).steer_dir
 
     def put(self, text: str, thread: str = "") -> SteerNote:
-        self.dir.mkdir(parents=True, exist_ok=True)
         note_id = uuid.uuid4().hex
-        note = SteerNote(self.dir / f"{time.time_ns():020d}-{note_id}.json",
-                         note_id, text, thread=thread)
-        _write_json(note.path, note._json())
-        return note
+        # Serialize publishers only. A timestamp tie (common on older Windows
+        # Pythons) or wall-clock rollback would otherwise let a UUID put the
+        # new note ahead of a pending one. Keep the lock beside the inbox so
+        # replacing an agent can still archive the inbox directory.
+        deadline = time.monotonic() + STEER_CONFIRM_S
+        while True:
+            with owned(self.dir.with_suffix(".lock")) as acquired:
+                if acquired:
+                    self.dir.mkdir(parents=True, exist_ok=True)
+                    timestamp = time.time_ns()
+                    for name in os.listdir(self.dir):
+                        prefix, sep, _ = name.partition("-")
+                        if (name.endswith(".json") and sep
+                                and len(prefix) == 20 and prefix.isdecimal()):
+                            timestamp = max(timestamp, int(prefix) + 1)
+                    note = SteerNote(self.dir / f"{timestamp:020d}-{note_id}.json",
+                                     note_id, text, thread=thread)
+                    _write_json(note.path, note._json())
+                    return note
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"cannot queue a steer note: {self.dir} is busy")
+            time.sleep(0.05)
 
     def for_thread(self, thread: str, log: Callable[[dict], None],
                    turn: str = "") -> list[SteerNote]:

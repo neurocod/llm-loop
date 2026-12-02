@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional, TypeVar
 
 from .paths import state_dir
 
@@ -115,13 +115,11 @@ LOCK_WAIT_S = 10.0
 # otherwise never return.
 LOCK_BREAK_ATTEMPTS = 3
 
-# How long a rename retries while another process holds the target open. On
-# Windows `os.replace` is not merely non-atomic under a concurrent reader — it
-# FAILS, with `PermissionError: WinError 5`, and an unhandled one here costs the
-# caller the answer a finished turn already paid for (the record is never saved
-# and the text is never printed). Readers hold the file for microseconds, so a
-# short retry covers it.
-REPLACE_RETRY_S = 5.0
+# Windows can deny a rename during a concurrent read and can also deny a read
+# just after a rename (CI run 46686761068). Retry both operations briefly so a
+# transient sharing conflict cannot abort an otherwise successful turn.
+FILE_RETRY_S = 5.0
+_T = TypeVar("_T")
 
 
 class RegistryError(Exception):
@@ -134,12 +132,11 @@ class RegistryError(Exception):
     """
 
 
-def _replace_with_retry(tmp: Path, target: Path) -> None:
-    deadline = time.monotonic() + REPLACE_RETRY_S
+def _retry_on_permission_error(operation: Callable[[], _T]) -> _T:
+    deadline = time.monotonic() + FILE_RETRY_S
     while True:
         try:
-            tmp.replace(target)
-            return
+            return operation()
         except PermissionError:
             if time.monotonic() >= deadline:
                 raise
@@ -221,7 +218,8 @@ class Registry:
         containing only itself — every other named agent gone, with no message.
         """
         try:
-            text = self.path.read_text(encoding="utf-8")
+            text = _retry_on_permission_error(
+                lambda: self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         except OSError as exc:
@@ -257,7 +255,7 @@ class Registry:
         # keeps a stale lock from turning into a torn write.
         tmp = self.path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-        _replace_with_retry(tmp, self.path)
+        _retry_on_permission_error(lambda: tmp.replace(self.path))
 
     def put(self, record: AgentRecord) -> None:
         with self._locked():

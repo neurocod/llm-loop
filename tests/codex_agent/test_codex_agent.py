@@ -1974,8 +1974,14 @@ def test_an_unanswered_steer_does_not_block_the_next_and_returns_as_a_repeat(
     exactly once."""
     monkeypatch.setattr(steer, "STEER_REPLY_TIMEOUT_S", 0.3)
     worker, box = _start_steered_turn(tmp_path, monkeypatch, "steer-slow-reply")
-    first = steer.SteerInbox("w").put("first")
-    steer.SteerInbox("w").put("second")
+    # A coarse Windows clock can give both notes the same timestamp. Force
+    # that tie and UUIDs that would sort the second note before the first.
+    note_ids = iter((uuid.UUID(int=2), uuid.UUID(int=1)))
+    with monkeypatch.context() as clock:
+        clock.setattr(steer, "uuid", SimpleNamespace(uuid4=lambda: next(note_ids)))
+        clock.setattr(steer.time, "time_ns", lambda: 1_000_000_000)
+        first = steer.SteerInbox("w").put("first")
+        steer.SteerInbox("w").put("second")
     worker.join(30.0)
     outcome = box["outcome"]
     assert outcome.text == "heard: second"
@@ -2603,6 +2609,7 @@ def test_parallel_writers_all_survive_in_the_registry(tmp_path, monkeypatch):
             if worker.is_alive():
                 worker.terminate()
 
+    assert [worker.exitcode for worker in workers] == [0] * WRITERS
     stored = Registry().load()
     assert sorted(stored) == sorted(f"racer{i}" for i in range(WRITERS))
     assert all(stored[f"racer{i}"].thread_id == f"t{i}" for i in range(WRITERS))
@@ -2655,6 +2662,23 @@ def test_an_unreadable_registry_is_an_error_not_an_empty_one(tmp_path, monkeypat
     registry.path.write_text('["not", "an", "object"]', encoding="utf-8")
     with pytest.raises(RegistryError):
         registry.load()
+
+
+def test_registry_put_retries_a_transient_read_permission_error(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    registry = Registry()
+    registry.put(AgentRecord(name="keeper", thread_id="keep"))
+    read_text = Path.read_text
+
+    def denied_read(path, *args, **kwargs):
+        if path == registry.path:
+            monkeypatch.setattr(Path, "read_text", read_text)
+            raise PermissionError("transient sharing conflict")
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", denied_read)
+    registry.put(AgentRecord(name="newcomer", thread_id="n1"))
+    assert sorted(registry.load()) == ["keeper", "newcomer"]
 
 
 def test_a_stale_lock_is_broken_rather_than_waited_on_forever(tmp_path, monkeypatch):
