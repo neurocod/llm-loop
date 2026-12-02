@@ -319,6 +319,10 @@ int runWindowProbe() {
 	          && logged.size() == 1 && logged.first().contains(QLatin1String("held=")),
 	      "a fullscreen cover is diagnosed and not raised over", &seen);
 	{
+		BadgeVisibility fullscreenOnly = seen;
+		fullscreenOnly.quiet.clear();
+		check(fullscreenOnly.raiseHeldBy() == QLatin1String("fullscreen"),
+		      "a fullscreen cover holds the raise even when the shell accepts notifications");
 		BadgeVisibility quietCovered;
 		quietCovered.state = QStringLiteral("covered");
 		quietCovered.quiet = QStringLiteral("presentation");

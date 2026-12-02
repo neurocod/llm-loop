@@ -8,8 +8,9 @@
 
 #include <QElapsedTimer>
 #include <QFont>
-#include <QPixmap>
 #include <QHash>
+#include <QPixmap>
+#include <QSet>
 #include <QTimer>
 #include <QWidget>
 
