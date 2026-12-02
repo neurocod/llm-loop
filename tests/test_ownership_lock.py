@@ -6,7 +6,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,7 @@ from llm_agents import ownership_lock
 SRC = Path(__file__).resolve().parents[1] / "src"
 
 
-def _holder(path: Path, body: str = "    time.sleep(600)\n") -> subprocess.Popen:
+def _holder(path: Path, body: str = "    time.sleep(600)\n", *, stdin=None) -> subprocess.Popen:
     """A process that takes the lock on `path`, prints whether it got it,
     then runs `body` inside the block."""
     return subprocess.Popen(
@@ -26,7 +25,7 @@ def _holder(path: Path, body: str = "    time.sleep(600)\n") -> subprocess.Popen
          "from llm_agents.ownership_lock import owned\n"
          f"with owned({str(path)!r}) as held:\n"
          "    print(held, flush=True)\n" + body],
-        stdout=subprocess.PIPE, text=True)
+        stdin=stdin, stdout=subprocess.PIPE, text=True)
 
 
 def test_another_process_is_refused_until_the_holder_dies(tmp_path):
@@ -121,6 +120,21 @@ def test_a_contender_can_lose_the_race_to_pad_a_new_lock(tmp_path, monkeypatch):
     assert path.read_bytes() == b"0"
 
 
+def test_the_fork_guard_covers_opening_the_lock_file(tmp_path, monkeypatch):
+    path = tmp_path / "x.lock"
+    real_open = Path.open
+
+    def guarded_open(self, *args, **kwargs):
+        if self == path:
+            assert ownership_lock._GUARD.locked(), "fork could inherit the future lock"
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", guarded_open)
+    with ownership_lock.owned(path) as owned:
+        assert owned
+    assert not ownership_lock.is_held(path)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
 def test_a_fork_waits_for_a_lock_being_taken_to_be_recorded(
         tmp_path, monkeypatch):
@@ -187,25 +201,31 @@ def test_a_forked_child_does_not_keep_a_dead_parents_lock(tmp_path):
     """A child shares its parent's locked file description; outliving a
     parent that died without unlocking, it used to keep the lock."""
     path = tmp_path / "x.lock"
-    # Reaping the holder does not wait for its child's after-fork hook to
-    # drop the shared flock. Start before fork and allow half the child's
-    # sleep, so even a delayed probe cannot pass on release at child exit.
-    child_sleep = 60
-    deadline = time.monotonic() + child_sleep / 2
     holder = _holder(path,
+                     "    import resource\n"
+                     "    ready, ack = os.pipe()\n"
+                     # pipe took the lowest free fds. Cap this holder and
+                     # its child there so opening a new fd would hit EMFILE.
+                     "    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+                     "    resource.setrlimit(resource.RLIMIT_NOFILE, (max(ready, ack) + 1, hard))\n"
                      "    child = os.fork()\n"
                      "    if child == 0:\n"
-                     f"        time.sleep({child_sleep})\n"
+                     "        os.close(ready)\n"
+                     "        os.write(ack, b'1')\n"
+                     "        os.close(ack)\n"
+                     "        sys.stdin.buffer.read(1)\n"
                      "        os._exit(0)\n"
-                     "    print(child, flush=True)\n"
-                     "    os._exit(0)\n")
-    assert holder.stdout.readline().strip() == "True"
-    child = int(holder.stdout.readline())
-    holder.wait(30)
-    try:
-        while ownership_lock.is_held(path):
-            assert time.monotonic() < deadline, "the child retained its parent's flock"
-            time.sleep(0.01)
-        assert time.monotonic() < deadline, "lock release was observed too late"
-    finally:
-        os.kill(child, 9)
+                     "    os.close(ack)\n"
+                     "    os._exit(0 if os.read(ready, 1) == b'1' else 1)\n",
+                     stdin=subprocess.PIPE)
+    with holder:
+        try:
+            # Bound a missing acknowledgment. Success means the child has
+            # returned from fork and cannot leave until we close its stdin.
+            assert holder.wait(60) == 0
+            assert holder.stdout.readline().strip() == "True"
+            assert not ownership_lock.is_held(path)
+        finally:
+            holder.stdin.close()
+            if holder.poll() is None:
+                holder.kill()

@@ -26,14 +26,14 @@ from __future__ import annotations
 
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import BinaryIO, Iterator, Union
 
 # Lock files this process holds -> (pid, holding thread).
 _HELD: dict[str, tuple[int, int]] = {}
-# Lock file -> the fd holding its lock, for the fork hook below.
-_HELD_FDS: dict[str, int] = {}
+# Lock file -> (locked fd, reserved replacement for the fork hook).
+_HELD_FDS: dict[str, tuple[int, BinaryIO]] = {}
 # Guards both maps, and is held across every OS lock taken, recorded or
 # released — including `is_held`'s probe — AND across `fork` (the hooks
 # below). Without the fork half, a fork from another thread between an OS
@@ -60,15 +60,9 @@ def _forget_held_after_fork() -> None:
     child — and never `LOCK_UN`ed, which would free the parent's lock while
     it still runs. The guard, copied held by `_before_fork`, is replaced."""
     global _HELD, _GUARD, _HELD_FDS
-    for fd in _HELD_FDS.values():
-        try:
-            null = os.open(os.devnull, os.O_RDWR)
-            try:
-                os.dup2(null, fd)
-            finally:
-                os.close(null)
-        except OSError:
-            pass
+    for fd, replacement in _HELD_FDS.values():
+        os.dup2(replacement.fileno(), fd, inheritable=False)
+        replacement.close()
     _HELD, _HELD_FDS = {}, {}
     _GUARD = threading.Lock()
 
@@ -142,14 +136,23 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
         yield reentrant and owner == me
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b", buffering=0) as stream:
-        _pad(stream)
+    with ExitStack() as files:
         with _GUARD:
+            # A fork before flock would share the same open description as
+            # the future lock, before the child hook could know about it.
+            stream = files.enter_context(path.open("a+b", buffering=0))
+            _pad(stream)
+            replacement = None
+            if hasattr(os, "register_at_fork"):
+                # The child may already be at its fd limit when it forks.
+                replacement = files.enter_context(open(os.devnull, "r+b", buffering=0))
             locked = _try_lock(stream)
             if locked:
                 _HELD[key] = me
-                _HELD_FDS[key] = stream.fileno()
+                if replacement is not None:
+                    _HELD_FDS[key] = stream.fileno(), replacement
         if not locked:
+            files.close()
             yield False
             return
         try:
@@ -170,16 +173,13 @@ def is_held(path: Union[str, Path]) -> bool:
     path = Path(path)
     with _GUARD:
         owner = _HELD.get(os.path.abspath(path))
-    if owner is not None and owner[0] == os.getpid():
-        return True
-    try:
-        stream = path.open("r+b")
-    except FileNotFoundError:
-        return False
-    with stream:
-        # The probe holds the lock for a moment: under the guard, so no fork
-        # copies it out.
-        with _GUARD:
+        if owner is not None and owner[0] == os.getpid():
+            return True
+        try:
+            stream = path.open("r+b")
+        except FileNotFoundError:
+            return False
+        with stream:
             if not _try_lock(stream):
                 return True
             _unlock(stream)
