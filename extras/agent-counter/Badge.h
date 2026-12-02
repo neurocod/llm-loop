@@ -118,8 +118,8 @@ public:
 	// of state is one log line.
 	void watchVisibility();
 	static constexpr int kWatchMs = 2000;
-	// Two retries after the first raise allow for a transient reorder. One
-	// attempt per poll, then yield if the same window keeps taking the top.
+	// Three raises per cover per showing, one attempt per poll. A cover that
+	// keeps taking the top can win once the budget is exhausted.
 	static constexpr int kRaiseAttempts = 3;
 
 protected:

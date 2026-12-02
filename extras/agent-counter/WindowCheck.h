@@ -42,8 +42,8 @@ struct BadgeVisibility {
 	QString coveredBy;       // the first opaque window above it: "exe [class] topmost=0|1"
 	quintptr coverId = 0;    // that window's handle, for the watchdog's retry budget
 	int coveredPercent = 0;  // of the badge's area, by opaque windows above it
-	// An opaque cover that fills its whole monitor: a fullscreen game or
-	// video, a slide show, Win+Tab, a capture overlay. Never raised over.
+	// An opaque fullscreen cover such as a game, video, slide show, Win+Tab,
+	// or capture overlay. See fillsMonitor for the desktop-window exception.
 	bool fullscreenCover = false;
 	// SHQueryUserNotificationState when it is not "accepts notifications"
 	// ("busy", "d3d-fullscreen", "presentation", "quiet-time", "app"); empty

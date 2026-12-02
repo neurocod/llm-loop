@@ -288,8 +288,12 @@ int runWindowProbe() {
 	monitor.cbSize = sizeof(monitor);
 	GetMonitorInfoW(MonitorFromWindow(own, MONITOR_DEFAULTTONEAREST), &monitor);
 	// Reproduce a maximized desktop window with an auto-hidden taskbar, even
-	// on a desktop that reserves work area for its taskbar.
-	const RECT maximizedBounds = inflated(monitor.rcMonitor, kMargin);
+	// on a desktop that reserves work area for its taskbar. The outer frame
+	// must extend beyond the monitor by the DPI-scaled invisible border.
+	const UINT dpi = GetDpiForWindow(own);
+	const int frameMargin = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+	                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) + 1;
+	const RECT maximizedBounds = inflated(monitor.rcMonitor, frameMargin);
 	const HWND maximized = create(maximizedBounds, WS_EX_TOPMOST, L"probe maximized", WS_OVERLAPPEDWINDOW);
 	showOnTop(maximized, WS_EX_TOPMOST);
 	SetWindowLongPtrW(maximized, GWL_STYLE, GetWindowLongPtrW(maximized, GWL_STYLE) | WS_MAXIMIZE);
