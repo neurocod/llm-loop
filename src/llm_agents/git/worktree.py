@@ -2129,6 +2129,9 @@ def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
     merge = git(["merge", "--ff-only", head], cwd=main_dir(), check=False)
     if merge.returncode != 0:
         detail = f"{merge.stdout}{merge.stderr}".rstrip()
+        if verdict is not None:
+            # The log already holds this commit's green: say it did not land.
+            log_landing(slot, head, old_main, "not landed", f"{main} cannot fast-forward: {detail}")
         if not is_clean(main_dir()):
             raise Fail(f"{main} cannot fast-forward to {slot.branch}:\n{detail}\n"
                        f"The main checkout has uncommitted changes that this land would overwrite; "

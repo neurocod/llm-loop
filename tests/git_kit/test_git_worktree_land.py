@@ -778,6 +778,18 @@ def test_a_green_gate_with_checks_that_judged_nothing_says_so_last_and_lands(rep
     assert run(main, "rev-parse", "main") == head
 
 
+def test_a_green_gate_whose_fast_forward_fails_logs_that_nothing_landed(repos, monkeypatch):
+    main, slot, _ = repos
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: commit_file(main, "x.txt", "moved") and None))
+    base = run(main, "rev-parse", "main")
+    head = commit_file(slot, "one.txt", "first")
+    with pytest.raises(worktree.Fail, match="cannot fast-forward"):
+        command("land", "wt2", "--no-push")
+    log = landing_log(main).splitlines()
+    assert f"wt2 {head[:10]} onto {base[:10]} green" in log[-2]
+    assert f"wt2 {head[:10]} onto {base[:10]} not landed main cannot fast-forward" in log[-1]
+
+
 def test_a_red_gate_leaves_main_and_the_claim_alone(repos, monkeypatch):
     main, slot, _ = repos
     monkeypatch.setattr(worktree, "HOST", gated_host(
