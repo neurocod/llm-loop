@@ -1981,7 +1981,8 @@ def test_an_unanswered_steer_does_not_block_the_next_and_returns_as_a_repeat(
         clock.setattr(steer, "uuid", SimpleNamespace(uuid4=lambda: next(note_ids)))
         clock.setattr(steer.time, "time_ns", lambda: 1_000_000_000)
         first = steer.SteerInbox("w").put("first")
-        steer.SteerInbox("w").put("second")
+        second = steer.SteerInbox("w").put("second")
+    assert first.path.name < second.path.name
     worker.join(30.0)
     outcome = box["outcome"]
     assert outcome.text == "heard: second"

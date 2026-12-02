@@ -133,15 +133,19 @@ class SteerInbox:
         while True:
             with owned(self.dir.with_suffix(".lock")) as acquired:
                 if acquired:
-                    self.dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        names = os.listdir(self.dir)
+                    except FileNotFoundError:
+                        names = []
                     timestamp = time.time_ns()
-                    for name in os.listdir(self.dir):
+                    for name in names:
                         prefix, sep, _ = name.partition("-")
                         if (name.endswith(".json") and sep
                                 and len(prefix) == 20 and prefix.isdecimal()):
                             timestamp = max(timestamp, int(prefix) + 1)
                     note = SteerNote(self.dir / f"{timestamp:020d}-{note_id}.json",
                                      note_id, text, thread=thread)
+                    self.dir.mkdir(parents=True, exist_ok=True)
                     _write_json(note.path, note._json())
                     return note
             if time.monotonic() >= deadline:
