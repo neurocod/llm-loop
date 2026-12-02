@@ -135,6 +135,20 @@ def test_the_fork_guard_covers_opening_the_lock_file(tmp_path, monkeypatch):
     assert not ownership_lock.is_held(path)
 
 
+def test_child_cleanup_closes_the_stream_owned_by_the_inherited_context(tmp_path, monkeypatch):
+    path = tmp_path / "x.lock"
+    guard = threading.Lock()
+    guard.acquire()
+    with path.open("wb", buffering=0) as stream:
+        monkeypatch.setattr(ownership_lock, "_GUARD", guard)
+        monkeypatch.setattr(ownership_lock, "_HELD", {str(path): (os.getpid(), 0)})
+        monkeypatch.setattr(ownership_lock, "_HELD_STREAMS", {str(path): stream})
+        ownership_lock._forget_held_after_fork()
+        assert stream.closed  # Context exit cannot close a reused fd number.
+        assert not ownership_lock._GUARD.locked()
+        assert not ownership_lock.is_held(path)
+
+
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="POSIX fork only")
 def test_a_fork_waits_for_a_lock_being_taken_to_be_recorded(
         tmp_path, monkeypatch):
@@ -203,14 +217,25 @@ def test_a_forked_child_does_not_keep_a_dead_parents_lock(tmp_path):
     path = tmp_path / "x.lock"
     holder = _holder(path,
                      "    import resource\n"
+                     "    import signal\n"
+                     "    from llm_agents.ownership_lock import is_held\n"
+                     f"    path = {str(path)!r}\n"
                      "    ready, ack = os.pipe()\n"
-                     # pipe took the lowest free fds. Cap this holder and
-                     # its child there so opening a new fd would hit EMFILE.
+                     # pipe took the lowest free fds after the lock opened.
+                     # At this limit the lock fd exists but is outside dup2's range.
+                     "    lock_fd = next(fd for fd in range(ready) if os.path.samefile(fd, path))\n"
                      "    _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
-                     "    resource.setrlimit(resource.RLIMIT_NOFILE, (max(ready, ack) + 1, hard))\n"
+                     "    resource.setrlimit(resource.RLIMIT_NOFILE, (lock_fd, hard))\n"
                      "    child = os.fork()\n"
                      "    if child == 0:\n"
                      "        os.close(ready)\n"
+                     # Give the probe room to open the file. Bound a deadlock
+                     # on the inherited guard so a broken child also exits.
+                     "        resource.setrlimit(resource.RLIMIT_NOFILE, (max(ready, ack) + 1, hard))\n"
+                     "        signal.alarm(60)\n"
+                     "        if not is_held(path):\n"
+                     "            os._exit(1)\n"
+                     "        signal.alarm(0)\n"
                      "        os.write(ack, b'1')\n"
                      "        os.close(ack)\n"
                      "        sys.stdin.buffer.read(1)\n"

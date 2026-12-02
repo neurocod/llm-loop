@@ -32,12 +32,12 @@ from typing import BinaryIO, Iterator, Union
 
 # Lock files this process holds -> (pid, holding thread).
 _HELD: dict[str, tuple[int, int]] = {}
-# Lock file -> (locked fd, reserved replacement for the fork hook).
-_HELD_FDS: dict[str, tuple[int, BinaryIO]] = {}
+# Lock file -> unbuffered stream that owns its descriptor.
+_HELD_STREAMS: dict[str, BinaryIO] = {}
 # Guards both maps, and is held across every OS lock taken, recorded or
 # released — including `is_held`'s probe — AND across `fork` (the hooks
 # below). Without the fork half, a fork from another thread between an OS
-# lock succeeding and its fd reaching `_HELD_FDS` gave a child the locked
+# lock succeeding and its stream reaching `_HELD_STREAMS` gave a child the locked
 # file description that the child hook never saw: outliving its parent, that
 # child kept the lock.
 _GUARD = threading.Lock()
@@ -55,16 +55,19 @@ def _forget_held_after_fork() -> None:
     """In a forked child: forget the parent's locks, and drop the child's
     reference to each locked file. A POSIX flock belongs to the open file
     description the child shares, so a long-lived child would otherwise keep
-    the lock after its parent died. The fd is pointed at the null device
-    rather than closed — the parent's `with` block may still close it in the
-    child — and never `LOCK_UN`ed, which would free the parent's lock while
-    it still runs. The guard, copied held by `_before_fork`, is replaced."""
-    global _HELD, _GUARD, _HELD_FDS
-    for fd, replacement in _HELD_FDS.values():
-        os.dup2(replacement.fileno(), fd, inheritable=False)
-        replacement.close()
-    _HELD, _HELD_FDS = {}, {}
+    the lock after its parent died. Closing the stream works even if its fd
+    exceeds the current soft limit. The inherited ExitStack can close that
+    same object again safely after another file has reused the fd number."""
+    global _HELD, _GUARD, _HELD_STREAMS
     _GUARD = threading.Lock()
+    streams = _HELD_STREAMS.values()
+    _HELD, _HELD_STREAMS = {}, {}
+    for stream in streams:
+        try:
+            stream.close()
+        except OSError:
+            # A close error on one file must not strand the other locks.
+            continue
 
 
 if hasattr(os, "register_at_fork"):
@@ -142,15 +145,10 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
             # the future lock, before the child hook could know about it.
             stream = files.enter_context(path.open("a+b", buffering=0))
             _pad(stream)
-            replacement = None
-            if hasattr(os, "register_at_fork"):
-                # The child may already be at its fd limit when it forks.
-                replacement = files.enter_context(open(os.devnull, "r+b", buffering=0))
             locked = _try_lock(stream)
             if locked:
                 _HELD[key] = me
-                if replacement is not None:
-                    _HELD_FDS[key] = stream.fileno(), replacement
+                _HELD_STREAMS[key] = stream
         if not locked:
             files.close()
             yield False
@@ -164,7 +162,7 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
             if os.getpid() == me[0]:
                 with _GUARD:
                     _HELD.pop(key, None)
-                    _HELD_FDS.pop(key, None)
+                    _HELD_STREAMS.pop(key, None)
                     _unlock(stream)
 
 
