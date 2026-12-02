@@ -349,7 +349,7 @@ void Badge::setState(const QVector<AgentGroup>& groups, const CoreSummary& cores
 		m_watch.stop();
 		m_watchedState = QStringLiteral("visible");
 		m_loggedUnclear.clear();
-		m_repaired.clear();
+		m_raiseAttempts.clear();
 		m_hover = {};
 		hidePopup();
 		hide();
@@ -416,14 +416,13 @@ void Badge::watchVisibility() {
 		logChange(seen.state + QStringLiteral(" held=") + held);
 		return;
 	}
-	// One repair per cover: another always-on-top window that takes its place
-	// back is left there, not fought every kWatchMs.
 	const quintptr cover = covered ? seen.coverId : 0;
-	if (m_repaired.contains(cover)) {
+	int& attempts = m_raiseAttempts[cover];
+	if (attempts >= kRaiseAttempts) {
 		logChange(seen.state + QStringLiteral(" yielded"));
 		return;
 	}
-	m_repaired.insert(cover);
+	++attempts;
 	// Why a topmost badge ends up under another window, though nothing here
 	// lowers it: Qt sets HWND_TOPMOST ONCE, when the native window is created
 	// (QWindowsWindow::initialize); showing is ShowWindow(SW_SHOWNOACTIVATE)
@@ -445,12 +444,14 @@ void Badge::watchVisibility() {
 	// the user left it.
 	const bool called = raiseTopmost(this);
 	const BadgeVisibility after = visibility();
-	logLine(QStringLiteral("%1 topmost=%2 raised=%3 after=%4 after_topmost=%5 ")
+	logLine(QStringLiteral("%1 topmost=%2 raised=%3 after=%4 after_topmost=%5 attempt=%6/%7 ")
 	            .arg(covered ? QStringLiteral("badge-covered") : QStringLiteral("badge-left-band"))
 	            .arg(seen.topmost ? 1 : 0)
 	            .arg(called ? 1 : 0)
 	            .arg(after.state)
 	            .arg(after.topmost ? 1 : 0)
+	            .arg(attempts)
+	            .arg(kRaiseAttempts)
 	        + logField("by", seen.coveredBy));
 	m_watchedState = after.state;
 }

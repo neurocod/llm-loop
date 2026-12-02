@@ -22,6 +22,7 @@
 #ifdef Q_OS_WIN
 
 #include <windows.h>
+#include <dwmapi.h>
 
 namespace {
 
@@ -56,8 +57,8 @@ void showOnTop(HWND window, DWORD exStyle) {
 	             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
 }
 
-HWND create(const RECT& rect, DWORD exStyle, const wchar_t* title) {
-	return CreateWindowExW(exStyle | kTestStyle, kProbeClass, title, WS_POPUP, rect.left, rect.top,
+HWND create(const RECT& rect, DWORD exStyle, const wchar_t* title, DWORD style = WS_POPUP) {
+	return CreateWindowExW(exStyle | kTestStyle, kProbeClass, title, style, rect.left, rect.top,
 	                       rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr,
 	                       GetModuleHandleW(nullptr), nullptr);
 }
@@ -144,8 +145,9 @@ int runWindowProbe() {
 	auto check = [&](bool ok, const char* description, const BadgeVisibility* seen = nullptr) {
 		printf("%s  %s", ok ? "PASS" : "FAIL", description);
 		if (seen)
-			printf("  [state=%s topmost=%d covered=%d%% by=%s unclear=%s]", seen->state.toUtf8().constData(),
-			       seen->topmost ? 1 : 0, seen->coveredPercent, seen->coveredBy.toUtf8().constData(),
+			printf("  [state=%s topmost=%d covered=%d%% fullscreen=%d quiet=%s by=%s unclear=%s]",
+			       seen->state.toUtf8().constData(), seen->topmost ? 1 : 0, seen->coveredPercent,
+			       seen->fullscreenCover ? 1 : 0, seen->quiet.toUtf8().constData(), seen->coveredBy.toUtf8().constData(),
 			       seen->unclearCovers.join(QStringLiteral(", ")).toUtf8().constData());
 		printf("\n");
 		fflush(stdout);
@@ -259,7 +261,15 @@ int runWindowProbe() {
 	check(seen.state == QLatin1String("visible") && above(own, topmost) && logged.size() == 1,
 	      "the watchdog raises it above that window too, with one log line", &seen);
 
-	// --- the same window takes the top back: yielded to, logged once
+	// --- the same window takes the top back: retry up to the cap, then yield
+	for (int attempt = 2; attempt <= Badge::kRaiseAttempts; ++attempt) {
+		SetWindowPos(topmost, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
+		logged.clear();
+		badge.watchVisibility();
+		check(above(own, topmost) && logged.size() == 1
+		          && logged.first().contains(QStringLiteral("attempt=%1/%2").arg(attempt).arg(Badge::kRaiseAttempts)),
+		      "a returning cover gets another logged raise within its budget");
+	}
 	SetWindowPos(topmost, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
 	logged.clear();
 	badge.watchVisibility();
@@ -267,7 +277,7 @@ int runWindowProbe() {
 	badge.watchVisibility();
 	check(above(topmost, own) && logged.size() == 1
 	          && logged.first().startsWith(QLatin1String("badge-visibility state=covered yielded")),
-	      "a cover that comes back is not fought: no second raise, one log line over three checks");
+	      "after the retry budget, a returning cover stays above the badge and is logged once");
 	check(GetForegroundWindow() == foreground, "the foreground window still did not change");
 	DestroyWindow(topmost);
 	badge.watchVisibility();
@@ -277,6 +287,32 @@ int runWindowProbe() {
 	MONITORINFO monitor{};
 	monitor.cbSize = sizeof(monitor);
 	GetMonitorInfoW(MonitorFromWindow(own, MONITOR_DEFAULTTONEAREST), &monitor);
+	// Reproduce a maximized desktop window with an auto-hidden taskbar, even
+	// on a desktop that reserves work area for its taskbar. The outer frame
+	// must extend beyond the monitor by the DPI-scaled invisible border.
+	const UINT dpi = GetDpiForWindow(own);
+	const int frameMargin = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+	                        + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi) + 1;
+	const RECT maximizedBounds = inflated(monitor.rcMonitor, frameMargin);
+	const HWND maximized = create(maximizedBounds, WS_EX_TOPMOST, L"probe maximized", WS_OVERLAPPEDWINDOW);
+	showOnTop(maximized, WS_EX_TOPMOST);
+	SetWindowLongPtrW(maximized, GWL_STYLE, GetWindowLongPtrW(maximized, GWL_STYLE) | WS_MAXIMIZE);
+	SetWindowPos(maximized, HWND_TOPMOST, maximizedBounds.left, maximizedBounds.top,
+	             maximizedBounds.right - maximizedBounds.left, maximizedBounds.bottom - maximizedBounds.top,
+	             SWP_NOACTIVATE);
+	RECT frame{}, onMonitor{};
+	check(IsZoomed(maximized) && SUCCEEDED(DwmGetWindowAttribute(maximized, DWMWA_EXTENDED_FRAME_BOUNDS,
+	                                                            &frame, sizeof(frame)))
+	          && IntersectRect(&onMonitor, &frame, &monitor.rcMonitor) && EqualRect(&onMonitor, &monitor.rcMonitor),
+	      "the captioned probe window is maximized and paints the entire monitor");
+	seen = badge.visibility();
+	logged.clear();
+	badge.watchVisibility();
+	check(seen.state == QLatin1String("covered") && !seen.fullscreenCover
+	          && above(own, maximized) && logged.size() == 1,
+	      "a maximized captioned cover allows the badge to rise above it", &seen);
+	DestroyWindow(maximized);
+
 	const HWND fullscreen = testWindow(monitor.rcMonitor, WS_EX_TOPMOST, L"probe fullscreen");
 	seen = badge.visibility();
 	logged.clear();
@@ -284,9 +320,13 @@ int runWindowProbe() {
 	const bool fullscreenAbove = above(fullscreen, own);
 	DestroyWindow(fullscreen);
 	check(seen.state == QLatin1String("covered") && seen.fullscreenCover && fullscreenAbove
-	          && logged.size() == 1 && logged.first().contains(QLatin1String("held=fullscreen")),
+	          && logged.size() == 1 && logged.first().contains(QLatin1String("held=")),
 	      "a fullscreen cover is diagnosed and not raised over", &seen);
 	{
+		BadgeVisibility fullscreenOnly = seen;
+		fullscreenOnly.quiet.clear();
+		check(fullscreenOnly.raiseHeldBy() == QLatin1String("fullscreen"),
+		      "a fullscreen cover holds the raise even when the shell accepts notifications");
 		BadgeVisibility quietCovered;
 		quietCovered.state = QStringLiteral("covered");
 		quietCovered.quiet = QStringLiteral("presentation");

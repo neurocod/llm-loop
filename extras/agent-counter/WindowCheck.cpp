@@ -138,6 +138,11 @@ bool topmost(HWND window) {
 }
 
 bool fillsMonitor(HWND window) {
+	// With an auto-hidden taskbar, a maximized Explorer window can paint the
+	// entire monitor. Its standard caption still distinguishes it from a
+	// fullscreen window, which can also carry WS_MAXIMIZE without a caption.
+	if (IsZoomed(window) && (GetWindowLongPtrW(window, GWL_STYLE) & WS_CAPTION) == WS_CAPTION)
+		return false;
 	MONITORINFO monitor{};
 	monitor.cbSize = sizeof(monitor);
 	if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor))
