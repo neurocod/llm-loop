@@ -604,10 +604,37 @@ def test_the_command_line_hands_hold_its_ask(monkeypatch):
     assert cores.main(["hold", "--want", "3", "--min", "2", "--wait", "50", "--label", "probe x"]) == 0
     assert cores.main(["hold", "--want", "4", "--reserve", "--try"]) == 0
     assert cores.main(["hold", "--want", "2", "--run", "probe y"]) == 0
-    plain = {"reserve": False, "try_only": False, "run": None}
+    assert cores.main(["hold", "--want", "6", "--min", "6", "--label", "suite", "--now"]) == 0
+    plain = {"reserve": False, "try_only": False, "now": False, "run": None}
     assert seen == [((3, 1, "hold", cores.DEFAULT_WAIT_S), plain), ((3, 2, "probe x", 50.0), plain),
-                    ((4, 1, "hold", cores.DEFAULT_WAIT_S), {"reserve": True, "try_only": True, "run": None}),
-                    ((2, 1, "hold", cores.DEFAULT_WAIT_S), dict(plain, run="probe y"))]
+                    ((4, 1, "hold", cores.DEFAULT_WAIT_S), dict(plain, reserve=True, try_only=True)),
+                    ((2, 1, "hold", cores.DEFAULT_WAIT_S), dict(plain, run="probe y")),
+                    ((6, 6, "suite", cores.DEFAULT_WAIT_S), dict(plain, now=True))]
+
+
+@windows_only
+@pytest.mark.parametrize("answer, expected", [
+    (_grant(6, now=True, forced=True, free=0, **{"try": True}), 6),
+    (_grant(6, **{"try": True}), 6),
+    (_grant(0, why="queue", ahead=1, **{"try": True}), None),
+    ({"op": "queued", "ahead": 1}, None),
+    (_grant(6, forced=True), None),
+], ids=["forced", "older-try-granted", "older-try-denied", "pre-try-queued", "pre-try-granted"])
+def test_immediate_hold_accounts_for_its_full_minimum_or_reports_old_counter_fallback(wire, answer, expected):
+    counter = FakeCounter(answer)
+    stdin, stdout = _Stdin(counter), io.StringIO()
+    with host_policy.installed(_refusing([])):
+        assert cores.hold(6, 6, "suite", 300, now=True, stdin=stdin, stdout=stdout,
+                          **wire["options"](counter)) == 0
+    assert counter.sent == [{"op": "lease", "want": 6, "min": 6, "label": "suite", "wait_s": 0.0,
+                             "now": True, "try": True}]
+    assert stdout.getvalue() == f"{cores.LEASE_ENV}={expected or ''}\n"
+    assert stdin.seen == [{"open": expected is not None, "sigint_ignored": True}]
+    assert counter.closed
+    if expected is None:
+        assert wire["lines"] == ["the running counter predates --now; suite runs unleased "
+                                 "and its load shows as foreign: rebuild AgentCounter and "
+                                 "`AgentCounter --quit` the old one"]
 
 
 @windows_only
@@ -719,6 +746,8 @@ def test_the_command_line_hands_budget_its_figure(monkeypatch):
     ["hold", "--want", "0"],
     ["hold", "--want", "2", "--min", "3"],
     ["hold", "--want", "2", "--wait", "-1"],
+    ["hold", "--want", "2", "--now", "--try"],
+    ["hold", "--want", "2", "--now", "--reserve"],
 ])
 def test_the_command_line_refuses_an_impossible_lease(argv, capsys):
     with pytest.raises(SystemExit) as exit_:

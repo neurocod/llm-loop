@@ -2,7 +2,7 @@
 
     python -m llm_agents.cores run --want 8 --min 2 [--run R] -- npm test
     python -m llm_agents.cores status [--table]
-    python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L] [--run R] [--reserve] [--try]
+    python -m llm_agents.cores hold --want 3 [--min M] [--wait S] [--label L] [--run R] [--reserve] [--try | --now]
     python -m llm_agents.cores progress --run R --done D --total T [--slot S]
     python -m llm_agents.cores budget [N|off]
     python -m llm_agents.cores log [--tail N] [--path]
@@ -351,7 +351,7 @@ def labelled_run(run: str, *, env=None,
 
 
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
-              job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
+              job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
               slot: Optional[str] = None, run: Optional[str] = None,
               run_started: Optional[float] = None, run_pid: Optional[int] = None,
               say: Callable[[str], None] = _say,
@@ -372,12 +372,18 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
     — queued, or forced at once — so each is checked for the counter's echo
     in its first answer, and a missing echo is a (0, line) naming the fix.
 
+    `now`: account immediately for work that starts even if the machine is
+    busy. Send `try` too so an older counter serves a plain try on the same
+    connection. A denied try, or an answer missing even the try echo, leaves
+    the run unleased and reports how its CPU will appear on the counter.
+
     `slot`/`run`/`run_started`/`run_pid`: the lease's labels (`run_labels`,
     which fills them from the environment). Echoed the same way (`run_pid`
     is not echoed), but a missing echo only SAYS `PREDATES_LABELS` and the
     lease goes on: a label is cosmetic, the cores are not."""
-    request = {"op": "lease", "want": want, "min": minimum, "label": label,
-               "wait_s": 0.0 if try_only else wait_s}
+    if now or try_only:
+        wait_s = 0.0
+    request = {"op": "lease", "want": want, "min": minimum, "label": label, "wait_s": wait_s}
     labels = run_labels(slot, run, run_started, run_pid=run_pid)
     request.update(labels)
     echo_checked = False
@@ -385,9 +391,10 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
         request["job"] = job
     if reserve:
         request["reserve"] = True
-    if try_only:
+    if now or try_only:
         request["try"] = True
-        wait_s = 0.0
+    if now:
+        request["now"] = True
     transport.send(request)
     deadline = clock() + wait_s + ANSWER_SLACK_S
     while True:
@@ -402,6 +409,15 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
             continue
         op = message.get("op")
         if op in ("queued", "grant"):
+            if now:
+                if message.get("now") is not True:
+                    if message.get("try") is not True or op != "grant" or message.get("cores") == 0:
+                        return 0, (f"the running counter predates --now; {label} runs unleased "
+                                   "and its load shows as foreign: rebuild AgentCounter and "
+                                   "`AgentCounter --quit` the old one")
+                    # The old broker granted the compatibility try immediately.
+                elif op != "grant" or message.get("cores") == 0:
+                    return None, f"unexpected answer to an immediate hold: {message!r}"
             missing = [flag for flag, asked in (("reserve", reserve), ("try", try_only))
                        if asked and message.get(flag) is not True]
             if missing:
@@ -427,9 +443,8 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
         if op != "grant" or not isinstance(cores, int) or isinstance(cores, bool) or cores < 1:
             return None, f"unexpected answer from the counter: {message!r}"
         total = message.get("total")
-        # The broker forces only a head whose min does not fit (`settle`), so
-        # a forced grant is always over the FREE cores — not necessarily over
-        # the machine: the shortfall may be someone else's load.
+        # A forced minimum exceeds the reported free cores. Before the first
+        # meter sample the broker reports zero free.
         unmeasured = ("; its load is not measured (the counter could not open its job)"
                       if job is not None and message.get("measured") is False else "")
         if message.get("forced"):
@@ -449,7 +464,7 @@ def _inherited() -> Optional[int]:
 
 @contextmanager
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
-          job: Optional[str] = None, reserve: bool = False, try_only: bool = False,
+          job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
           slot: Optional[str] = None, run: Optional[str] = None,
           run_started: Optional[float] = None, run_pid: Optional[int] = None,
           say: Callable[[str], None] = _say,
@@ -470,7 +485,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     it holds. A Ctrl+C while waiting for the grant returns nothing and
     propagates: there is no lease, and nothing has started.
 
-    `reserve` / `try_only`: `negotiate`. A counter that answers "none" to
+    `reserve` / `try_only` / `now`: `negotiate`. A counter that answers "none" to
     them yields None after its one line, WITHOUT the host's `no_broker`
     rule: the broker is there and was asked, and a caller asking to try
     has said that going without is its plan, not a fault.
@@ -524,7 +539,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         else:
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
-                                    reserve=reserve, try_only=try_only, slot=slot, run=run,
+                                    reserve=reserve, try_only=try_only, now=now, slot=slot, run=run,
                                     run_started=run_started, run_pid=run_pid, say=say)
             if cores == 0:
                 say(line)
@@ -704,7 +719,7 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
 
 
 def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAULT_WAIT_S, *,
-         reserve: bool = False, try_only: bool = False,
+         reserve: bool = False, try_only: bool = False, now: bool = False,
          stdin=None, stdout=None, **lease_options) -> int:
     """Hold a lease until `stdin` reaches end of file, for a client that is not
     Python and cannot keep the broker's pipe itself (a node script): the lease
@@ -717,7 +732,8 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
     counted as burning none, for a parent that only keeps cores free (a
     measurement window: what runs inside it then shows as foreign load
     instead of hiding in the lease). `try_only` (`--try`): answered at once,
-    `LLM_CORES=` when the broker cannot serve it now (`negotiate`).
+    `LLM_CORES=` when the broker cannot serve it now (`negotiate`). `now`
+    (`--now`) grants at least the budget-clamped minimum immediately.
 
     From the answer on, SIGINT is ignored: the lease's end is the parent's
     (stdin's EOF), not the console's — a Ctrl+C reaches this process too, and
@@ -733,7 +749,7 @@ def hold(want: int, minimum: int = 1, label: str = "hold", wait_s: float = DEFAU
     stdout = sys.stdout if stdout is None else stdout
     previous = None
     try:
-        with lease(want, minimum, label, wait_s, reserve=reserve, try_only=try_only,
+        with lease(want, minimum, label, wait_s, reserve=reserve, try_only=try_only, now=now,
                    **lease_options) as granted:
             print(f"{LEASE_ENV}={granted or ''}", file=stdout, flush=True)
             previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -1091,6 +1107,8 @@ def _parser() -> argparse.ArgumentParser:
     keep.add_argument("--try", action="store_true", dest="try_only",
                       help="answer at once: the cores now, or none (LLM_CORES=) — never queued "
                            "behind others, never forced; --wait is ignored")
+    keep.add_argument("--now", action="store_true",
+                      help="account immediately for running work, forcing --min if necessary")
     cap = sub.add_parser("budget", help="cap all leases together at N cores, or lift the cap (off); "
                                         "without an argument print it")
     # Parsed in `main`, not by `type=`: Python before 3.11 runs the type on
@@ -1137,8 +1155,10 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
         if args.action == "hold":
             if args.want < 1 or not 1 <= args.minimum <= args.want or args.wait_s < 0:
                 parser.error("hold: need --want >= 1, 1 <= --min <= --want, --wait >= 0")
+            if args.now and (args.reserve or args.try_only):
+                parser.error("hold: --now cannot be combined with --reserve or --try")
             return hold(args.want, args.minimum, args.label, args.wait_s,
-                        reserve=args.reserve, try_only=args.try_only, run=args.run)
+                        reserve=args.reserve, try_only=args.try_only, now=args.now, run=args.run)
         command = list(args.command)
         if command and command[0] == "--":
             command = command[1:]

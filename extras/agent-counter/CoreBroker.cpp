@@ -139,15 +139,15 @@ QVector<CoreGrant> CoreBroker::settle(const QDateTime& now) {
 }
 
 std::optional<CoreGrant> CoreBroker::tryGrant(const CoreRequest& request, const QDateTime& now) {
-	if (!m_queue.isEmpty() || !measured())
-		return std::nullopt;
 	const int free = freeCores();
-	if (free < std::min(request.min, total()))
+	const int minimum = std::min(request.min, total());
+	if (!request.immediate && (!m_queue.isEmpty() || !measured() || free < minimum))
 		return std::nullopt;
-	const int cores = std::min({request.want, total(), free});
-	m_leases.append({request.id, request.label, cores, now, false, request.reserve, request.slot,
+	const int cores = std::clamp(free, minimum, std::min(request.want, total()));
+	const bool forced = cores > free;
+	m_leases.append({request.id, request.label, cores, now, forced, request.reserve, request.slot,
 	                 request.run, 0});
-	return CoreGrant{request.id, cores, false, 0, free, request.reserve};
+	return CoreGrant{request.id, cores, forced, 0, free, request.reserve};
 }
 
 int logicalCoreCount() {

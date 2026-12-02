@@ -709,7 +709,7 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 // The lease lasts as long as the connection: there is no "release" op, so
 // no client can forget one.
 //
-// Two optional flags (v2 additions; an older v2 build IGNORES unknown fields,
+// Optional flags (v2 additions; an older v2 build IGNORES unknown fields,
 // so each is echoed back and a client that asked for one and finds no echo
 // knows the counter predates it — `llm_agents.cores.negotiate`):
 //   "reserve":true   a reservation (CoreLease::reserve); echoed in `queued`
@@ -721,6 +721,9 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 //       "free":2,"total":16,"foreign":1.5,"reserve":true}
 //       why: "queue" (requests wait), "unmeasured" (no sample yet), "busy"
 //       (min does not fit). The connection then holds nothing.
+//   "now":true       account for an immediately starting run, even if forced;
+//                    the grant echoes "now". Clients also send "try" so a
+//                    counter predating "now" can answer without queueing.
 //
 // Four optional labels, for the status reader only (no rule reads them):
 //   "slot":"wt3"   the checkout; "run":"mutations core" the run the lease
@@ -747,8 +750,10 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	const QJsonValue jobValue = obj.value(QStringLiteral("job"));
 	const QJsonValue reserveValue = obj.value(QStringLiteral("reserve"));
 	const QJsonValue tryValue = obj.value(QStringLiteral("try"));
+	const QJsonValue nowValue = obj.value(QStringLiteral("now"));
 	const bool reserve = reserveValue.toBool(false);
 	const bool tryOnly = tryValue.toBool(false);
+	const bool immediate = nowValue.toBool(false);
 	const std::optional<QString> slot = optionalText(obj.value(QStringLiteral("slot")), kMaxSlotChars);
 	const std::optional<QString> run = optionalText(obj.value(QStringLiteral("run")), kMaxLabelChars);
 	const std::optional<QDateTime> runStarted = optionalEpoch(obj.value(QStringLiteral("run_started")));
@@ -760,12 +765,15 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	        && (!jobValue.isString() || jobValue.toString().isEmpty()
 	            || jobValue.toString().size() > kMaxJobNameChars))
 	    || (!reserveValue.isUndefined() && !reserveValue.isBool())
-	    || (!tryValue.isUndefined() && !tryValue.isBool()) || (reserve && !jobValue.isUndefined())) {
+	    || (!tryValue.isUndefined() && !tryValue.isBool())
+	    || (!nowValue.isUndefined() && !nowValue.isBool())
+	    || (reserve && !jobValue.isUndefined()) || (immediate && (reserve || !jobValue.isUndefined()))) {
 		refuse(socket, QStringLiteral("bad-lease"),
 		       {{QStringLiteral("detail"),
 		         QStringLiteral("want and min are whole numbers >= 1 with min <= want; "
 		                        "wait_s is a number >= 0; job is a non-empty object name; "
-		                        "reserve and try are booleans; a reserve names no job; slot and "
+		                        "reserve, try and now are booleans; a reserve names no job; "
+		                        "now names neither a reserve nor a job; slot and "
 		                        "run are non-empty strings; run_started is Unix seconds; "
 		                        "run_pid a whole number >= 1")}});
 		return;
@@ -785,16 +793,17 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	request.reserve = reserve;
 	request.slot = *slot;
 	request.run = *run;
+	request.immediate = immediate;
 	logEvent(QStringLiteral("ask id=%1 want=%2 min=%3 wait=%4%5%6 job=%7")
 	             .arg(request.id)
 	             .arg(request.want)
 	             .arg(request.min)
-	             .arg(tryOnly ? QStringLiteral("0") : logSeconds(request.waitMs / 1000.0))
-	             .arg(tryOnly ? QStringLiteral(" try") : QString())
+	             .arg(tryOnly || immediate ? QStringLiteral("0") : logSeconds(request.waitMs / 1000.0))
+	             .arg(immediate ? QStringLiteral(" now") : tryOnly ? QStringLiteral(" try") : QString())
 	             .arg(reserve ? QStringLiteral(" reserve") : QString())
 	             .arg(jobValue.isUndefined() ? QStringLiteral("no") : QStringLiteral("yes"))
 	         + logLabels(request.slot, request.run, request.label));
-	if (tryOnly) {
+	if (tryOnly || immediate) {
 		handleTryLease(socket, request, jobValue.toString(), *runStarted, *runPid);
 		return;
 	}
@@ -875,9 +884,11 @@ void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
 	use.runKey = touchRun(request.slot, request.run, runStarted, runPid);
 	m_leaseUse.insert(request.id, use);
 	creditGrant(*grant);
-	logGrant(*grant, use, true);
+	logGrant(*grant, use, request.immediate ? QStringLiteral(" now") : QStringLiteral(" try"));
 	QJsonObject answer = grantReply(*grant, use);
 	answer.insert(QStringLiteral("try"), true);
+	if (request.immediate)
+		answer.insert(QStringLiteral("now"), true);
 	reply(socket, answer);
 	emit changed();
 }
@@ -898,7 +909,7 @@ QJsonObject Registry::grantReply(const CoreGrant& grant, const LeaseUse& use) co
 	return answer;
 }
 
-void Registry::logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnly) const {
+void Registry::logGrant(const CoreGrant& grant, const LeaseUse& use, const QString& mode) const {
 	if (m_log == nullptr)
 		return;
 	for (const CoreLease& lease : m_broker.leases()) {
@@ -908,7 +919,7 @@ void Registry::logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnl
 		             .arg(grant.id)
 		             .arg(grant.cores)
 		             .arg(grant.forced ? QStringLiteral(" forced") : QString())
-		             .arg(tryOnly ? QStringLiteral(" try") : QString())
+		             .arg(mode)
 		             .arg(grant.reserve ? QStringLiteral(" reserve")
 		                  : use.job != nullptr ? QString()
 		                                       : QStringLiteral(" unmeasured"))
@@ -1149,7 +1160,7 @@ void Registry::settleLeases() {
 		use.accountedMs = nowMs;
 		use.jobSeconds = std::max(0.0, jobCpuSeconds(use.job));
 		creditGrant(grant);
-		logGrant(grant, use, false);
+		logGrant(grant, use);
 		QLocalSocket* socket = m_leaseSockets.value(grant.id);
 		if (socket == nullptr)
 			continue;

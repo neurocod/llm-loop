@@ -284,12 +284,12 @@ private:
 	void readFrom(QLocalSocket* socket);
 	void handleLine(QLocalSocket* socket, const QByteArray& line);
 	void handleLease(QLocalSocket* socket, const QJsonObject& obj);
-	// The `try` half of `handleLease`: one answer, a grant or a grant of no
+	// The non-queueing half of `handleLease`: one answer, a grant or a grant of no
 	// cores naming why (the wire comment above handleLease in the .cpp).
 	void handleTryLease(QLocalSocket* socket, const CoreRequest& request, const QString& jobName,
 	                    const QDateTime& runStarted, qint64 runPid);
 	QJsonObject grantReply(const CoreGrant& grant, const LeaseUse& use) const;
-	void logGrant(const CoreGrant& grant, const LeaseUse& use, bool tryOnly) const;
+	void logGrant(const CoreGrant& grant, const LeaseUse& use, const QString& mode = {}) const;
 	void handleBudget(QLocalSocket* socket, const QJsonObject& obj);
 	// The `progress` op (the wire comment above it in the .cpp).
 	void handleProgress(QLocalSocket* socket, const QJsonObject& obj);

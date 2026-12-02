@@ -340,6 +340,23 @@ void brokerRules() {
 		      "a try does not take a free core from behind a waiting head");
 	}
 	{
+		CoreBroker broker(8);
+		broker.setBudget(6);
+		CoreRequest immediate = coreRequest(1, 10, 7, t0);
+		immediate.immediate = true;
+		const auto cold = broker.tryGrant(immediate, t0);
+		check(cold && cold->cores == 6 && cold->forced && cold->freeBefore == 0
+		          && broker.burningLeased() == 6,
+		      "before the first meter sample an immediate hold forces its budget-clamped minimum");
+		broker.release(1);
+		broker.addIdleSample(0.5);
+		immediate.min = 2;
+		const auto fits = broker.tryGrant(immediate, t0);
+		check(fits && fits->cores == 4 && !fits->forced,
+		      "an immediate hold takes available cores up to its want");
+		broker.release(1);
+	}
+	{
 		// Reserve: capacity taken, no use assumed.
 		CoreBroker broker(16);
 		broker.addIdleSample(1.0);
@@ -556,6 +573,8 @@ void selfTestLeases(const QString& base) {
 	                              QByteArray(R"({"op":"lease","want":2,"job":""})"),
 	                              QByteArray(R"({"op":"lease","want":2,"reserve":"yes"})"),
 	                              QByteArray(R"({"op":"lease","want":2,"try":1})"),
+	                              QByteArray(R"({"op":"lease","want":2,"now":1})"),
+	                              QByteArray(R"({"op":"lease","want":2,"now":true,"reserve":true})"),
 	                              QByteArray(R"({"op":"lease","want":2,"reserve":true,"job":"Local\\j"})")}) {
 		QByteArray lines;
 		auto client = connectClient(name);
@@ -736,6 +755,22 @@ void selfTestLeases(const QString& base) {
 		          && answer.value(QStringLiteral("ahead")).toInt() == 1
 		          && registry.m_broker.queue().size() == 1 && registry.cores().leased == 6,
 		      "a try never overtakes a waiting head, though a core is free");
+		auto immediate = connectClient(name);
+		QByteArray immediateLines;
+		say(immediate.get(), R"({"op":"lease","want":6,"min":6,"try":true,"now":true,"label":"network"})");
+		answer = readLine(immediate.get(), immediateLines, "an immediate request behind a waiter is answered");
+		check(answer.value(QStringLiteral("op")).toString() == QLatin1String("grant")
+		          && answer.value(QStringLiteral("cores")).toInt() == 6
+		          && answer.value(QStringLiteral("try")).toBool()
+		          && answer.value(QStringLiteral("now")).toBool()
+		          && answer.value(QStringLiteral("forced")).toBool()
+		          && registry.m_broker.queue().size() == 1 && registry.m_broker.leased() == 12
+		          && registry.m_broker.burningLeased() == 10 && registry.m_broker.leases().last().forced
+		          && registry.m_broker.leases().last().label == QLatin1String("network"),
+		      "an immediate hold past a waiting head is named, forced and counted as own work");
+		immediate->abort();
+		check(waitFor([&] { return registry.m_broker.leased() == 6; }),
+		      "disconnecting the immediate holder returns its cores");
 		// A refused try holds nothing: like any connection that holds and
 		// says nothing, it is reaped (the 300 ms hello timeout here).
 		check(waitFor([&] { return busy->state() != QLocalSocket::ConnectedState; }),

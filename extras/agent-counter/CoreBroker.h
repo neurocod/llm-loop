@@ -9,8 +9,7 @@
 // The rules, each argued where it is applied:
 //   * free cores = floor(total - leased - foreign), a lease reserved whole
 //     and foreign load measured apart from it — `freeCores`, `addSample`;
-//   * first come, first served, a queue that is never overtaken, served from
-//     its head only — `settle`;
+//   * queued requests are served from the FIFO head only — `settle`;
 //   * a running lease is never shrunk — `settle`;
 //   * the head, when it cannot get its `min`, waits up to its own `wait` and
 //     then is granted `min` anyway, marked forced — `settle`;
@@ -37,7 +36,7 @@ struct CoreLease {
 	QString label;
 	int cores = 0;
 	QDateTime granted;
-	bool forced = false;  // granted past its wait, over the free cores
+	bool forced = false;  // granted over the free cores
 	// A reservation, not a run: its cores are kept from every other lease
 	// (`leased`, `freeCores`) but its own use is 0, so whatever burns inside
 	// it is FOREIGN load (`burningLeased`, Registry::accountLease). For a
@@ -64,6 +63,7 @@ struct CoreRequest {
 	bool reserve = false;  // CoreLease::reserve
 	QString slot;  // CoreLease::slot
 	QString run;   // CoreLease::run
+	bool immediate = false;  // account for work that starts even under contention
 };
 
 // What `settle` decided for one request: Registry sends it to its client.
@@ -122,9 +122,8 @@ public:
 	// hides foreign load in its unused cores), which is what a lease without
 	// a job (Registry, `job` on the wire) gets.
 	void addIdleSample(double idleFraction) { addSample(idleFraction, burningLeased()); }
-	// No sample yet = no grant yet: right after the counter starts there is
-	// nothing to subtract foreign load FROM, and granting all cores to the
-	// first comer on that ignorance is the very blindness this replaces.
+	// Before the first sample there are zero known free cores. A grant made
+	// then must be forced (an immediate hold or an expired FIFO head).
 	bool measured() const { return !m_idle.isEmpty(); }
 	// Mean of the window, in cores. 0 when unmeasured. For the status reader.
 	double idleCores() const;
@@ -161,6 +160,8 @@ public:
 	// waiting head is owed — settle has already decided it cannot be served,
 	// so it is waiting for MORE free cores than there are, and a try that
 	// took some would push its fit further out (the no-backfill rule).
+	// An immediate hold instead accounts for work that runs regardless. It
+	// always gets at least its clamped min, forced when that exceeds free.
 	std::optional<CoreGrant> tryGrant(const CoreRequest& request, const QDateTime& now);
 
 	const QVector<CoreLease>& leases() const { return m_leases; }
