@@ -2025,10 +2025,18 @@ def gate_verdict(result: object) -> tuple[Optional[str], list[str]]:
     return refusal, [str(name) for name in not_run]
 
 
-def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
-    """The slot commit `land` may fast-forward to: the host's landing gate
-    (`PoolHost.landing_gate`) run on the slot's tree, green, or skipped on
-    purpose with a reason.
+def landing_verdict(not_run: list[str]) -> str:
+    """A green gate's verdict word, for `land`'s last line and the landing
+    log: the checks that judged nothing named, never a bare "green" over them.
+    The one place this text is made; a host's own gate CLI reads it here."""
+    return f"green, NOT_RUN: {', '.join(not_run)}" if not_run else "green"
+
+
+def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> tuple[str, Optional[str]]:
+    """(the slot commit `land` may fast-forward to, the gate's verdict line or
+    None when no gate ran): the host's landing gate (`PoolHost.landing_gate`)
+    run on the slot's tree, green, or skipped on purpose with a reason. The
+    caller prints the verdict line last, after the land completed.
 
     WHY. A slot's gates ran before the orchestrator rebased it, and git merges
     text, not meaning: two landings in a row, each green in its own slot, can
@@ -2044,7 +2052,7 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
     if HOST.landing_gate is None:
         if skip is not None:
             print("warning: --skip-landing-gate: this pool has no landing gate", file=sys.stderr)
-        return head
+        return head, None
     if git(["merge-base", "--is-ancestor", base, head], cwd=main_dir(), check=False).returncode != 0:
         raise Fail(f"{main} cannot fast-forward to {slot.branch}; the landing gate did not run.\n"
                    f"{moved_on(main, slot)}")
@@ -2055,7 +2063,7 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
         log_landing(slot, head, base, "skipped", skip, required=True)
         print(f"landing gate skipped for {slot.name}: {skip} (logged in .git/{LANDING_LOG})",
               file=sys.stderr)
-        return head
+        return head, None
     top, why = slot_top(slot.path)
     if top is None:
         raise Fail(f"no git runs in {slot.path}: {why}")
@@ -2078,12 +2086,9 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> str:
                    f"{refusal.rstrip()}\n"
                    f"Fix it in the slot and land again, or land anyway: "
                    f"`land {slot.name} --skip-landing-gate \"<reason>\"`.")
-    # A check that judged nothing exited 0: a bare "green" on the line a
-    # background land is read by would claim a judgement nobody made.
-    verdict = f"green, NOT_RUN: {', '.join(not_run)}" if not_run else "green"
+    verdict = landing_verdict(not_run)
     log_landing(slot, head, base, verdict, seconds)
-    print(f"landing gate: {verdict} in {seconds}", flush=True)
-    return head
+    return head, f"landing gate: {verdict} in {seconds}"
 
 
 @excluding_worker()
@@ -2120,7 +2125,7 @@ def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
     old_main = git(["rev-parse", main], cwd=main_dir()).stdout.strip()
     # The gated commit is what lands, by SHA: a commit made in the slot while
     # the gate ran would otherwise ride along unjudged.
-    head = gate_landing(args, slot, old_main)
+    head, verdict = gate_landing(args, slot, old_main)
     merge = git(["merge", "--ff-only", head], cwd=main_dir(), check=False)
     if merge.returncode != 0:
         detail = f"{merge.stdout}{merge.stderr}".rstrip()
@@ -2143,7 +2148,13 @@ def cmd_land(args: argparse.Namespace, slot: Slot) -> int:
     if not state.locked:
         init_missing_submodules(slot, strict=False)
     unclaim(slot)
-    return finish(args)
+    code = finish(args)
+    # Last, after the push: a background land is read by its final line, and
+    # a check that judged nothing must not read there as a bare "green". A
+    # failed push keeps its warning above and its exit code, and says so here.
+    if verdict is not None:
+        print(verdict + ("" if code == 0 else f"; landed, but the push failed (exit {code})"), flush=True)
+    return code
 
 
 def cmd_push(args: argparse.Namespace) -> int:

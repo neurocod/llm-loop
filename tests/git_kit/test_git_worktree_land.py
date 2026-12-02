@@ -746,7 +746,7 @@ def test_a_green_gate_judges_the_slot_tree_and_lands(repos, monkeypatch, capsys)
     land()
     assert seen == [(slot, base, head)]
     assert run(main, "rev-parse", "main") == head
-    assert "landing gate: green" in capsys.readouterr().out
+    assert re.fullmatch(r"landing gate: green in \d+ s", capsys.readouterr().out.splitlines()[-1])
     assert f"wt2 {head[:10]} onto {base[:10]} green" in landing_log(main)
 
 
@@ -754,17 +754,25 @@ def test_a_green_gate_with_checks_that_judged_nothing_says_so_last_and_lands(rep
     """A background land is read by its last line: checks that exited green
     having judged nothing are named there and in the log, not a bare green."""
     main, slot, _ = repos
-    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: (None, ["navverdicts", "ext"])))
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: (None, ["lint", "build"])))
     base = run(main, "rev-parse", "main")
     head = commit_file(slot, "one.txt", "first")
     land()
     assert run(main, "rev-parse", "main") == head
-    said = [line for line in capsys.readouterr().out.splitlines() if line.startswith("landing gate:")]
-    assert re.fullmatch(r"landing gate: green, NOT_RUN: navverdicts, ext in \d+ s", said[-1])
-    assert f"wt2 {head[:10]} onto {base[:10]} green, NOT_RUN: navverdicts, ext " in landing_log(main)
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert re.fullmatch(r"landing gate: green, NOT_RUN: lint, build in \d+ s", last)
+    assert f"wt2 {head[:10]} onto {base[:10]} green, NOT_RUN: lint, build " in landing_log(main)
+    # A failed push keeps its exit code and is said on the same last line.
+    monkeypatch.setattr(worktree, "push_main_branch", lambda: False)
+    head = commit_file(slot, "two.txt", "second")
+    assert command("land", "wt2", "--push") == 2
+    assert run(main, "rev-parse", "main") == head
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert re.fullmatch(r"landing gate: green, NOT_RUN: lint, build in \d+ s; landed, but the push failed "
+                        r"\(exit 2\)", last)
     # A pair with a refusal refuses like the bare text.
-    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: ("ext: RED", ["navverdicts"])))
-    commit_file(slot, "two.txt", "second")
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: ("build: RED", ["lint"])))
+    commit_file(slot, "three.txt", "third")
     with pytest.raises(worktree.Fail, match="landing gate refused wt2"):
         command("land", "wt2", "--no-push")
     assert run(main, "rev-parse", "main") == head
