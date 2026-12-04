@@ -29,9 +29,12 @@
 // WER, never to an in-process filter. WER keeps them: with the machine's
 // LocalDumps key present (HKLM\SOFTWARE\Microsoft\Windows\Windows Error
 // Reporting\LocalDumps, even empty) it writes `<exe>.<pid>.dmp` into
-// %LOCALAPPDATA%\CrashDumps. install() takes WER's UI away and clears the
-// SEM_NOGPFAULTERRORBOX a parent may hand down (Git Bash and Node's libuv do),
-// which would make WER skip this process and leave no dump at all.
+// %LOCALAPPDATA%\CrashDumps. install() takes WER's UI away for this process.
+// A parent may hand down SEM_NOGPFAULTERRORBOX (Git Bash and Node's libuv do),
+// with which WER skips the process and leaves no dump at all; install(...,
+// allowWerDumps = true) clears it. Opt-in, because children inherit the
+// cleared bit but NOT the NO_UI flag: a child of yours that crashes may then
+// raise WER's or a JIT debugger's prompt (AeDebug) on the desktop.
 //
 // Read a dump: cdb -z <dump> -y <dir with the .pdb> -c ".ecxr; kb 8; q"
 #pragma once
@@ -792,18 +795,22 @@ inline LONG WINAPI onUnhandled(EXCEPTION_POINTERS* pointers) {
 // once, first thing in main and on the main thread: whatever runs before it
 // is unprotected, and in a watcher process this call IS the program (it does
 // not return). Threads you start need guardThreadStack() themselves.
-inline void install(const wchar_t* tool, bool pruneStackReports = false) {
+// `allowWerDumps`: clear an inherited SEM_NOGPFAULTERRORBOX so a fail-fast
+// leaves WER's LocalDumps dump (see the top of this file for the price).
+inline void install(const wchar_t* tool, bool pruneStackReports = false,
+                    bool allowWerDumps = false) {
 	using namespace detail;
 	watcher::serveIfAsked();
 	g_pruneStackReports = pruneStackReports;
-	// The error mode is inherited by children, which is what a runner wants
-	// too. SEM_NOGPFAULTERRORBOX is CLEARED, whatever the parent passed down:
-	// with it WER skips the process and a fail-fast leaves no LocalDumps dump
-	// (exit 0xC0000409 and nothing on disk, measured 2026-12-04 under Git
-	// Bash). WER's UI stays off by the flag below, not by that bit.
-	SetErrorMode((GetErrorMode() & ~SEM_NOGPFAULTERRORBOX) | SEM_FAILCRITICALERRORS
-	             | SEM_NOOPENFILEERRORBOX);
-	WerSetFlags(WER_FAULT_REPORTING_NO_UI);
+	// The error mode is inherited by children, which is what a runner wants too.
+	const bool noUi = SUCCEEDED(WerSetFlags(WER_FAULT_REPORTING_NO_UI));
+	UINT mode = GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX;
+	// With the bit, a fail-fast left exit 0xC0000409 and nothing on disk
+	// (measured 2026-12-04 under Git Bash). Cleared only with WER's UI off:
+	// the bit is what kept it away until then.
+	if (allowWerDumps && noUi)
+		mode &= ~UINT(SEM_NOGPFAULTERRORBOX);
+	SetErrorMode(mode);
 	_set_abort_behavior(0, _WRITE_ABORT_MSG);
 #ifdef _DEBUG
 	// The debug CRT's assert and error reports are message boxes by default.
@@ -873,7 +880,7 @@ inline void install(const wchar_t* tool, bool pruneStackReports = false) {
 
 #else
 
-inline void install(const wchar_t*, bool = false) {}
+inline void install(const wchar_t*, bool = false, bool = false) {}
 inline void guardThreadStack() {}
 
 #endif
