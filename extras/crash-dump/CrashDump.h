@@ -170,6 +170,50 @@ inline void pruneOldDumps(const wchar_t* dir, const wchar_t* current, int keep,
 }  // namespace detail
 
 /**
+ * Whether WER should still add its own dump after a host wrote one (a host
+ * that suppresses WER's copy by setting SEM_NOGPFAULTERRORBOX once its own
+ * dump is saved asks this first). `keepEnv` is %CRASH_DUMP_KEEP_WER_COPY%
+ * (null when unset); `perAppType` and `globalType` are LocalDumps' DumpType
+ * for this exe and for all (null when absent). A positive keepEnv (set, not
+ * "0") keeps WER's copy; otherwise LocalDumps decides, the per-application
+ * value over the global one: DumpType 2 (full memory) holds the heap a
+ * minidump leaves out, so WER's copy is kept. "0" in the environment never
+ * hides a full-dump setting.
+ */
+inline bool keepWerCopy(const wchar_t* keepEnv, const unsigned long* perAppType,
+                        const unsigned long* globalType) {
+	if (keepEnv && keepEnv[0] && !(keepEnv[0] == L'0' && keepEnv[1] == 0))
+		return true;
+	const unsigned long* type = perAppType ? perAppType : globalType;
+	return type && *type == 2;
+}
+
+/** keepWerCopy for this process: its environment and HKLM's LocalDumps. */
+inline bool keepWerCopy() {
+	wchar_t env[64] = {};
+	const DWORD got = GetEnvironmentVariableW(L"CRASH_DUMP_KEEP_WER_COPY", env, DWORD(std::size(env)));
+	// A value that does not fit is set and long: positive.
+	const wchar_t* keepEnv = got == 0 ? nullptr : got < std::size(env) ? env : L"1";
+	wchar_t exe[MAX_PATH] = {};
+	GetModuleFileNameW(nullptr, exe, MAX_PATH);
+	const wchar_t* base = wcsrchr(exe, L'\\');
+	constexpr const wchar_t* kKey = L"SOFTWARE\\Microsoft\\Windows\\Windows Error Reporting\\LocalDumps";
+	wchar_t perAppKey[MAX_PATH + 96] = {};
+	swprintf(perAppKey, std::size(perAppKey), L"%ls\\%ls", kKey, base ? base + 1 : exe);
+	DWORD perApp = 0;
+	DWORD global = 0;
+	DWORD size = sizeof(DWORD);
+	const bool hasPerApp = RegGetValueW(HKEY_LOCAL_MACHINE, perAppKey, L"DumpType", RRF_RT_REG_DWORD,
+	                                    nullptr, &perApp, &size) == ERROR_SUCCESS;
+	size = sizeof(DWORD);
+	const bool hasGlobal = RegGetValueW(HKEY_LOCAL_MACHINE, kKey, L"DumpType", RRF_RT_REG_DWORD, nullptr,
+	                                    &global, &size) == ERROR_SUCCESS;
+	const unsigned long perAppType = perApp;
+	const unsigned long globalType = global;
+	return keepWerCopy(keepEnv, hasPerApp ? &perAppType : nullptr, hasGlobal ? &globalType : nullptr);
+}
+
+/**
  * Keep kStackGuaranteeBytes of the calling thread's stack for the fault
  * handler. install() does it for its own thread; call it first thing in every
  * thread you start. Margin, not a measured necessity: an overflow on a thread
