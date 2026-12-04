@@ -121,10 +121,11 @@ inline void formatDumpPath(wchar_t (&to)[kPathChars], const wchar_t* dir, const 
 	         now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
 }
 
-// Keep the newest `keep` *.dmp of `dir`, never `current`. One pass per
-// deletion over the whole directory: no list to allocate, and a directory is
-// never longer than `keep` plus whatever another writer left between runs.
-inline void pruneOldDumps(const wchar_t* dir, const wchar_t* current, int keep) {
+// Delete older *.dmp files beyond the retention limit, protecting current.
+// Hosts whose debugger writes <stem>.stack.txt may opt in to deleting that
+// companion after its dump. Scan once per deletion to avoid allocating a list.
+inline void pruneOldDumps(const wchar_t* dir, const wchar_t* current, int keep,
+                          bool pruneStackReports = false) {
 	wchar_t pattern[kPathChars + 8];
 	swprintf(pattern, std::size(pattern), L"%ls\\*.dmp", dir);
 	for (;;) {
@@ -147,10 +148,15 @@ inline void pruneOldDumps(const wchar_t* dir, const wchar_t* current, int keep) 
 		FindClose(search);
 		if (count <= keep || !oldest[0])
 			return;
-		wchar_t path[kPathChars + MAX_PATH];
+		wchar_t path[kPathChars + MAX_PATH + std::size(L".stack.txt")];
 		swprintf(path, std::size(path), L"%ls\\%ls", dir, oldest);
 		if (_wcsicmp(path, current) == 0 || !DeleteFileW(path))
 			return;  // never this run's dump; a file that will not go stops the loop
+		wchar_t* extension = wcsrchr(path, L'.');
+		if (pruneStackReports && extension && _wcsicmp(extension, L".dmp") == 0) {
+			wcscpy_s(extension, std::size(path) - (extension - path), L".stack.txt");
+			DeleteFileW(path);
+		}
 	}
 }
 
@@ -228,6 +234,7 @@ struct Request {
 	const char* text = nullptr;
 	size_t textBytes = 0;
 	const void* faultAddress = nullptr;
+	bool pruneStackReports = false;
 };
 
 enum class Outcome {
@@ -244,6 +251,7 @@ struct Shared {
 	DWORD threadId;
 	DWORD flags;
 	LONG keep;
+	BOOL pruneStackReports;
 	volatile LONG saved;  // set by the watcher once the dump is published
 	DWORD textBytes;
 	wchar_t dumpPath[detail::kPathChars];  // in: exact or empty; out: the file written
@@ -368,7 +376,8 @@ inline DWORD WINAPI dumpThread(LPVOID) {
 		// Told at once: the parent reads it even if what follows stalls.
 		InterlockedExchange(&shared->saved, 1);
 		if (shared->keep > 0 && shared->dumpDir[0])
-			detail::pruneOldDumps(shared->dumpDir, shared->dumpPath, shared->keep);
+			detail::pruneOldDumps(shared->dumpDir, shared->dumpPath, shared->keep,
+			                      shared->pruneStackReports);
 	}
 	if (shared->textPath[0]) {
 		const HANDLE text = CreateFileW(shared->textPath, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
@@ -581,6 +590,7 @@ inline Outcome capture(const Request& job, wchar_t (*written)[N] = nullptr) {
 	g_shared->threadId = job.threadId;
 	g_shared->flags = DWORD(job.flags);
 	g_shared->keep = job.keep;
+	g_shared->pruneStackReports = job.pruneStackReports;
 	g_shared->saved = 0;
 	// A path that does not fit is refused before any file is opened.
 	if (!detail::copyWide(g_shared->dumpPath, job.dumpPath)
@@ -622,6 +632,7 @@ namespace detail {
 
 // Decided at install: a handler running on a broken heap must not allocate.
 inline wchar_t g_dumpDir[MAX_PATH * 2] = {};
+inline bool g_pruneStackReports = false;
 inline wchar_t g_stem[MAX_PATH] = {};
 inline wchar_t g_dumpPath[kPathChars] = {};
 inline WriteDumpFn g_writeDump = nullptr;
@@ -679,6 +690,7 @@ inline void capture() {
 		job.dumpDir = g_dumpDir;
 		job.stem = g_stem;
 		job.keep = kKeepDumps;
+		job.pruneStackReports = g_pruneStackReports;
 		const watcher::Outcome outcome = watcher::capture(job, &g_dumpPath);
 		saved = outcome == watcher::Outcome::Saved;
 		inProcess = outcome == watcher::Outcome::Absent;
@@ -697,7 +709,7 @@ inline void capture() {
 			                    g_pointers ? &info : nullptr, nullptr, nullptr) != FALSE;
 			CloseHandle(file);
 			if (saved)
-				pruneOldDumps(g_dumpDir, g_dumpPath, kKeepDumps);
+				pruneOldDumps(g_dumpDir, g_dumpPath, kKeepDumps, g_pruneStackReports);
 			else
 				DeleteFileW(g_dumpPath);
 		}
@@ -776,9 +788,10 @@ inline LONG WINAPI onUnhandled(EXCEPTION_POINTERS* pointers) {
 // once, first thing in main and on the main thread: whatever runs before it
 // is unprotected, and in a watcher process this call IS the program (it does
 // not return). Threads you start need guardThreadStack() themselves.
-inline void install(const wchar_t* tool) {
+inline void install(const wchar_t* tool, bool pruneStackReports = false) {
 	using namespace detail;
 	watcher::serveIfAsked();
+	g_pruneStackReports = pruneStackReports;
 	// The error mode is inherited by children, which is what a runner wants
 	// too; WER keeps its fail-fast reports (and LocalDumps), without UI.
 	SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
@@ -852,7 +865,7 @@ inline void install(const wchar_t* tool) {
 
 #else
 
-inline void install(const wchar_t*) {}
+inline void install(const wchar_t*, bool = false) {}
 inline void guardThreadStack() {}
 
 #endif
