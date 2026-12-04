@@ -26,8 +26,12 @@
 //
 // What it does NOT catch: fail-fast exits (/GS cookie, heap corruption under
 // the release CRT, `__fastfail`, the tail of abort()) go through the kernel to
-// WER, never to an in-process filter. WER keeps them (its LocalDumps key is
-// the way to a dump for those); this only takes WER's UI away.
+// WER, never to an in-process filter. WER keeps them: with the machine's
+// LocalDumps key present (HKLM\SOFTWARE\Microsoft\Windows\Windows Error
+// Reporting\LocalDumps, even empty) it writes `<exe>.<pid>.dmp` into
+// %LOCALAPPDATA%\CrashDumps. install() takes WER's UI away and clears the
+// SEM_NOGPFAULTERRORBOX a parent may hand down (Git Bash and Node's libuv do),
+// which would make WER skip this process and leave no dump at all.
 //
 // Read a dump: cdb -z <dump> -y <dir with the .pdb> -c ".ecxr; kb 8; q"
 #pragma once
@@ -793,8 +797,12 @@ inline void install(const wchar_t* tool, bool pruneStackReports = false) {
 	watcher::serveIfAsked();
 	g_pruneStackReports = pruneStackReports;
 	// The error mode is inherited by children, which is what a runner wants
-	// too; WER keeps its fail-fast reports (and LocalDumps), without UI.
-	SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX);
+	// too. SEM_NOGPFAULTERRORBOX is CLEARED, whatever the parent passed down:
+	// with it WER skips the process and a fail-fast leaves no LocalDumps dump
+	// (exit 0xC0000409 and nothing on disk, measured 2026-12-04 under Git
+	// Bash). WER's UI stays off by the flag below, not by that bit.
+	SetErrorMode((GetErrorMode() & ~SEM_NOGPFAULTERRORBOX) | SEM_FAILCRITICALERRORS
+	             | SEM_NOOPENFILEERRORBOX);
 	WerSetFlags(WER_FAULT_REPORTING_NO_UI);
 	_set_abort_behavior(0, _WRITE_ABORT_MSG);
 #ifdef _DEBUG
