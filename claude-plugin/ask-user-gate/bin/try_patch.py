@@ -86,6 +86,7 @@ VOID_FILE_ENV) judged nothing whatever it exited: 6, with that line.
 import argparse
 import json
 import os
+import secrets
 import shutil
 import subprocess
 import sys
@@ -157,6 +158,14 @@ EXIT_TEMPFAIL = 75
 #   can say it, and a file is written before the process exits, so nothing
 #   races the verdict.
 VOID_FILE_ENV = "TRY_PATCH_VOID_FILE"
+
+# A fresh random token per patch application, nested runs included, in the
+# command's environment: what a host's "built under this very patch" word can
+# carry and compare EXACTLY. Not the void file, which nested runs share by
+# design: a word a build step wrote under the outer patch says nothing about
+# the inner one, and a timestamp compared against the shared file cannot tell
+# the two apart.
+PROOF_ID_ENV = "TRY_PATCH_PROOF_ID"
 
 
 class Triple(argparse.Action):
@@ -458,7 +467,8 @@ def main() -> int:
         print(f"try_patch: running {' '.join(command)}", flush=True)
         status = subprocess.call([resolve_program(command[0]), *command[1:]],
                                  cwd=options.cwd, shell=False,
-                                 env={**os.environ, VOID_FILE_ENV: str(void_file)})
+                                 env={**os.environ, VOID_FILE_ENV: str(void_file),
+                                      PROOF_ID_ENV: secrets.token_hex(16)})
         started = True
     except KeyboardInterrupt:
         print("try_patch: interrupted", file=sys.stderr)
@@ -942,6 +952,28 @@ def _case_nested_void_file_voids_the_outer_proof(work: Path) -> None:
         _expect_bytes(victim, GUARDS, result)
         _expect_bytes(other, GUARDS, result)
         _expect_no_journal(work)
+
+
+def _case_nested_run_gets_a_proof_id_of_its_own(work: Path) -> None:
+    """PROOF_ID_ENV: the outer command and a nested run's command see two
+    different fresh tokens, though they share the void file."""
+    _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    record = ("import os, sys; from pathlib import Path; "
+              f"Path(sys.argv[1]).write_text(os.environ[{PROOF_ID_ENV!r}] + ' ' + os.environ[{VOID_FILE_ENV!r}])")
+    inner = [sys.executable, str(Path(__file__).resolve()), "--file", str(other), "--old", "guardB = true;",
+             "--new", "guardB = false;", "--", sys.executable, "-c", record, "inner.txt"]
+    runner = (f"import subprocess, sys; subprocess.check_call([sys.executable, '-c', {record!r}, 'outer.txt']); "
+              f"raise SystemExit(subprocess.call({inner!r}))")
+    result = _run(work, *_flip("guardA"), "--", sys.executable, "-c", runner)
+    shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+    _expect(result.returncode == 0, f"the runs failed -- {shown}")
+    outer_id, outer_void = (work / "outer.txt").read_text().split(" ", 1)
+    inner_id, inner_void = (work / "inner.txt").read_text().split(" ", 1)
+    _expect(len(outer_id) == 32 and len(inner_id) == 32, f"not a fresh token: {outer_id!r} {inner_id!r}")
+    _expect(outer_id != inner_id, f"the nested run reused the outer proof id {outer_id}")
+    _expect(Path(outer_void).resolve() == Path(inner_void).resolve(), "the nested run did not share the void file")
 
 
 def _case_sibling_nested_runs_ignore_prior_refusals(work: Path) -> None:
@@ -1433,6 +1465,7 @@ SELFTEST_CASES = (
     _case_tempfail_judges_nothing_by_default,
     _case_void_file_voids_the_proof,
     _case_nested_void_file_voids_the_outer_proof,
+    _case_nested_run_gets_a_proof_id_of_its_own,
     _case_sibling_nested_runs_ignore_prior_refusals,
     _case_selftest_with_inherited_void_file,
     _case_nested_exit_six_is_not_a_caught_mutation,
