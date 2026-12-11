@@ -132,11 +132,11 @@ def main() -> int:
         if value is not None and not (math.isfinite(value) and value > 0):
             ap.error(f"{flag} must be a finite number of seconds above 0, not {value}")
 
-    presets ={name: list(patterns) for name, patterns in PRESETS.items()}
+    presets = {name: list(patterns) for name, patterns in PRESETS.items()}
     for name, pattern in args.define_preset:
         try:
             re.compile(pattern, re.MULTILINE)
-        except re.error as exc:
+        except (re.error, OverflowError) as exc:
             ap.error(f"--define-preset {name}: invalid regex {pattern!r}: {exc}")
         presets.setdefault(name, []).append(pattern)
     unknown = [name for name in args.preset if name not in presets]
@@ -147,7 +147,7 @@ def main() -> int:
     for pattern in args.until:
         try:
             patterns.append(re.compile(pattern, re.MULTILINE))
-        except re.error as exc:
+        except (re.error, OverflowError) as exc:
             ap.error(f"--until: invalid regex {pattern!r}: {exc}")
     for name in args.preset:
         patterns += [re.compile(p, re.MULTILINE) for p in presets[name]]
@@ -158,7 +158,7 @@ def main() -> int:
     for pattern in args.grep:
         try:
             greps.append(re.compile(pattern))
-        except re.error as exc:
+        except (re.error, OverflowError) as exc:
             ap.error(f"--grep: invalid regex {pattern!r}: {exc}")
 
     def marker_lines(text: str) -> list[int]:
@@ -198,8 +198,9 @@ def main() -> int:
         while True:
             chunk, offset = read_from(path, offset)
             # One line end for matching and printing: `$` does not match before
-            # "\r", so `^done$` would miss a CRLF writer's `done`.
-            chunk = chunk.replace("\r\n", "\n")
+            # "\r", so `^done$` would miss a CRLF writer's `done` (or a "\r\r\n"
+            # one's, written through a second text-mode layer).
+            chunk = re.sub(r"\r+\n", "\n", chunk)
             if chunk:
                 base = len(seen)
                 seen += chunk
@@ -227,6 +228,10 @@ def main() -> int:
                 if matched_polls >= args.settle:
                     code = 0
                     break
+            else:
+                # A match that went away (`done\n\Z` followed by more lines)
+                # settles nothing -- and would hold off the idle exit forever.
+                matched_polls = 0
             now = time.monotonic()
             try:
                 size = os.path.getsize(path)
@@ -255,8 +260,9 @@ def main() -> int:
                 code = 3
                 break
             if total_due:
-                print(f"[follow_file] timeout after {now - started:.0f} s: no end marker in {path}",
-                      flush=True)
+                what = ("the end marker was still settling" if matched_polls
+                        else f"no end marker in {path}")
+                print(f"[follow_file] timeout after {now - started:.0f} s: {what}", flush=True)
                 break
             if now - last_beat >= 60:
                 print(f"[follow_file] no new lines for {int(now - last_beat)} s "
@@ -267,7 +273,7 @@ def main() -> int:
         print("[follow_file] interrupted")
         return 130
     if args.tail > 0:
-        lines = seen.splitlines()
+        lines = (seen + unfinished(path, offset)).splitlines()
         print("\n".join(lines[-args.tail:]))
     return code
 

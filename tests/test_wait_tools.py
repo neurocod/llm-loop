@@ -87,11 +87,13 @@ def test_follow_file_idle_timeout_is_reset_by_a_partial_line(tmp_path):
          "--poll", "0.05", "--idle-timeout", "2", "--timeout", "30"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     try:
-        # Whole lines 2.4 s apart, past the 2 s bound; only the partial line
+        # The waiter has read `step 0` before the clock below starts, so it
+        # cannot meet `done` early. Whole lines 2.4 s apart, past the 2 s bound; only the partial line
         # written between them keeps the wait alive. A waiter counting whole
         # lines alone exits 3 here. 0.8 s of slack each side for the writer's
         # own scheduling (bound and gaps chosen, not measured: no timing table
         # on this box for sleep jitter under load).
+        assert waiter.stdout.readline().startswith("step 0")
         time.sleep(1.2)
         with log.open("a", encoding="utf-8", newline="") as handle:
             handle.write("progress 50%")
@@ -113,6 +115,51 @@ def test_follow_file_idle_timeout_waits_out_a_settling_match(tmp_path):
     done = _run("follow_file.py", str(log), "--until", "^done$", "--settle", "6",
                 "--poll", "0.1", "--idle-timeout", "0.2", "--timeout", "30")
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_follow_file_a_match_that_went_away_lets_the_idle_exit_through(tmp_path):
+    log = tmp_path / "flip.txt"
+    log.write_text("done\n", encoding="utf-8")
+    waiter = subprocess.Popen(
+        [sys.executable, str(TOOLS / "follow_file.py"), str(log), "--until", r"done\n\Z",
+         "--settle", "40", "--poll", "0.05", "--idle-timeout", "0.5"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    try:
+        # Seen and settling (40 polls = 2 s) -- then the match goes away. No
+        # --timeout: a stale settle count would wait forever (CAP_S stops it).
+        assert waiter.stdout.readline().startswith("done")
+        with log.open("a", encoding="utf-8", newline="") as handle:
+            handle.write("more\n")
+        out, _ = waiter.communicate(timeout=CAP_S)
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
+    assert waiter.returncode == 3, out
+
+
+def test_follow_file_matches_a_marker_after_doubled_carriage_returns(tmp_path):
+    log = tmp_path / "crcrlf.txt"
+    log.write_bytes(b"work\r\r\ndone\r\r\n")
+    done = _run("follow_file.py", str(log), "--until", "^done$", "--poll", "0.05",
+                "--timeout", "30")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("flag", ["--until", "--grep"])
+def test_follow_file_refuses_an_oversized_repeat(tmp_path, flag):
+    done = _run("follow_file.py", str(tmp_path / "x"), flag, "x{4294967296}", "--timeout", "30")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "invalid regex" in done.stderr
+
+
+def test_follow_file_explicit_tail_shows_the_unfinished_last_line(tmp_path):
+    log = tmp_path / "bar.txt"
+    log.write_text("start\nprogress 99%", encoding="utf-8")
+    done = _run("follow_file.py", str(log), "--until", "^never$", "--quiet", "--tail", "1",
+                "--poll", "0.05", "--idle-timeout", "0.3", "--timeout", "30")
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert done.stdout.rstrip().endswith("progress 99%")
 
 
 def test_follow_file_earlier_total_deadline_names_the_exit(tmp_path):
