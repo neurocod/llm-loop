@@ -16,6 +16,17 @@ TOOLS = Path(__file__).resolve().parents[1] / "agent-tools"
 CAP_S = 60
 
 
+def _first_line(proc: subprocess.Popen) -> str:
+    """The waiter's first output line, or a test failure after CAP_S -- a bare
+    readline() would hang the suite on a waiter that stopped flushing."""
+    lines: "queue.Queue[str]" = queue.Queue()
+    threading.Thread(target=lambda: lines.put(proc.stdout.readline()), daemon=True).start()
+    try:
+        return lines.get(timeout=CAP_S)
+    except queue.Empty:
+        pytest.fail(f"no output line within {CAP_S} s")
+
+
 def _run(script: str, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(TOOLS / script), *args],
                           capture_output=True, text=True, encoding="utf-8",
@@ -93,7 +104,7 @@ def test_follow_file_idle_timeout_is_reset_by_a_partial_line(tmp_path):
         # lines alone exits 3 here. 0.8 s of slack each side for the writer's
         # own scheduling (bound and gaps chosen, not measured: no timing table
         # on this box for sleep jitter under load).
-        assert waiter.stdout.readline().startswith("step 0")
+        assert _first_line(waiter).startswith("step 0")
         time.sleep(1.2)
         with log.open("a", encoding="utf-8", newline="") as handle:
             handle.write("progress 50%")
@@ -122,12 +133,12 @@ def test_follow_file_a_match_that_went_away_lets_the_idle_exit_through(tmp_path)
     log.write_text("done\n", encoding="utf-8")
     waiter = subprocess.Popen(
         [sys.executable, str(TOOLS / "follow_file.py"), str(log), "--until", r"done\n\Z",
-         "--settle", "40", "--poll", "0.05", "--idle-timeout", "0.5"],
+         "--settle", "200", "--poll", "0.05", "--idle-timeout", "0.5"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     try:
-        # Seen and settling (40 polls = 2 s) -- then the match goes away. No
+        # Seen and settling (200 polls = 10 s, chosen wide: the append below must land inside it) -- then the match goes away. No
         # --timeout: a stale settle count would wait forever (CAP_S stops it).
-        assert waiter.stdout.readline().startswith("done")
+        assert _first_line(waiter).startswith("done")
         with log.open("a", encoding="utf-8", newline="") as handle:
             handle.write("more\n")
         out, _ = waiter.communicate(timeout=CAP_S)
@@ -138,6 +149,22 @@ def test_follow_file_a_match_that_went_away_lets_the_idle_exit_through(tmp_path)
     assert waiter.returncode == 3, out
 
 
+def test_follow_file_a_late_settling_poll_does_not_outrun_the_timeout(tmp_path):
+    log = tmp_path / "done.txt"
+    log.write_text("done\n", encoding="utf-8")
+    done = _run("follow_file.py", str(log), "--until", "^done$", "--settle", "2",
+                "--poll", "1", "--timeout", "0.2")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "still settling" in done.stdout
+
+
+def test_wait_file_appears_refuses_an_oversized_repeat(tmp_path):
+    done = _run("wait_file_appears.py", str(tmp_path / "x"), "--contains", "x{4294967296}",
+                "--timeout", "1")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "invalid regex" in done.stderr
+
+
 def test_follow_file_matches_a_marker_after_doubled_carriage_returns(tmp_path):
     log = tmp_path / "crcrlf.txt"
     log.write_bytes(b"work\r\r\ndone\r\r\n")
@@ -146,9 +173,11 @@ def test_follow_file_matches_a_marker_after_doubled_carriage_returns(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
 
 
-@pytest.mark.parametrize("flag", ["--until", "--grep"])
+@pytest.mark.parametrize("flag", ["--until", "--grep", "--define-preset"])
 def test_follow_file_refuses_an_oversized_repeat(tmp_path, flag):
-    done = _run("follow_file.py", str(tmp_path / "x"), flag, "x{4294967296}", "--timeout", "30")
+    args = (["--define-preset", "p", "x{4294967296}"] if flag == "--define-preset"
+            else [flag, "x{4294967296}"])
+    done = _run("follow_file.py", str(tmp_path / "x"), *args, "--timeout", "30")
     assert done.returncode == 2, done.stdout + done.stderr
     assert "invalid regex" in done.stderr
 

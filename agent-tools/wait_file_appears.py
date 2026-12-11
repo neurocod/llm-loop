@@ -32,7 +32,10 @@ def main() -> int:
                     help="also wait until the file's text matches this regex")
     args = ap.parse_args()
     path = os.path.abspath(args.path)
-    pattern = re.compile(args.contains) if args.contains else None
+    try:
+        pattern = re.compile(args.contains) if args.contains else None
+    except (re.error, OverflowError) as exc:
+        ap.error(f"--contains: invalid regex {args.contains!r}: {exc}")
 
     def ready() -> bool:
         if not os.path.exists(path):

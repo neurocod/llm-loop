@@ -200,7 +200,9 @@ def main() -> int:
             # One line end for matching and printing: `$` does not match before
             # "\r", so `^done$` would miss a CRLF writer's `done` (or a "\r\r\n"
             # one's, written through a second text-mode layer).
-            chunk = re.sub(r"\r+\n", "\n", chunk)
+            # The lookbehind starts a match only at a run's first "\r": a long
+            # run followed by text would otherwise be rescanned from each "\r".
+            chunk = re.sub(r"(?<!\r)\r+\n", "\n", chunk)
             if chunk:
                 base = len(seen)
                 seen += chunk
@@ -225,7 +227,11 @@ def main() -> int:
                 last_beat = time.monotonic()
             if patterns and any(p.search(seen) for p in patterns):
                 matched_polls += 1
-                if matched_polls >= args.settle:
+                # A later settling poll does not outrun an expired --timeout; a
+                # match seen on the first poll still wins, as it always did.
+                late = (matched_polls > 1 and args.timeout is not None
+                        and time.monotonic() - started >= args.timeout)
+                if matched_polls >= args.settle and not late:
                     code = 0
                     break
             else:
@@ -260,7 +266,7 @@ def main() -> int:
                 code = 3
                 break
             if total_due:
-                what = ("the end marker was still settling" if matched_polls
+                what = (f"the end marker in {path} was still settling" if matched_polls
                         else f"no end marker in {path}")
                 print(f"[follow_file] timeout after {now - started:.0f} s: {what}", flush=True)
                 break
