@@ -159,6 +159,19 @@ class HostPolicy:
     gate_cwd: Callable[[str, Path], Path] = _project_root
     # Extra lines of the worker's role briefing, before the edit rule.
     worker_lines: tuple[str, ...] = ()
+    # The sandbox `spawn --role worker` gets when `--sandbox` is not given.
+    # "danger-full-access": the worker runs as a Claude subagent does, with
+    # no sandbox and nothing judged, and `worker_reminders` are its whole
+    # denylist — told, not enforced (first host's user decision 2026-12-11,
+    # "denylist as a reminder": every allowlist gap had cost a gate).
+    worker_sandbox: str = "workspace-write"
+    # What a worker without a sandbox is reminded is not its to do (the
+    # orchestrator's steps, the other checkouts), one line each, with the
+    # right way; told in its role briefing.
+    worker_reminders: tuple[str, ...] = ()
+    # How a worker without a sandbox commits (`worker_sandbox` above): told
+    # in its role briefing in place of "you cannot commit"; "": not told.
+    full_access_commit: str = ""
     # How a worker in a pool slot is told to commit: (where the message file
     # goes, the worker's model, the command that starts the commit broker)
     # -> text. None: workers are not told to commit, and the commit broker

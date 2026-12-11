@@ -104,11 +104,13 @@ def scratch_root(record: AgentRecord) -> Optional[Path]:
     and lacked only the name. The root is still sent, so the promise in the
     briefing does not rest on a default that a config line can switch off.
 
-    Only that mode: `scratch-write` already works inside the directory,
-    `read-only` has no writable root to add to, and `danger-full-access`
-    needs none.
+    `scratch-write` already works inside the directory and `read-only` has no
+    writable root to add to. A `danger-full-access` WORKER gets the same
+    directory, not as a root (it needs none) but as the place its briefing
+    names for throwaway files and its report file (`report_path`): the
+    default worker of a host whose `worker_sandbox` is full access.
     """
-    if record.effective_sandbox == "workspace-write":
+    if record.effective_sandbox == "workspace-write" or unsandboxed_worker(record):
         return scratch_dir(record.name)
     return None
 
@@ -217,9 +219,9 @@ def check_online_probes(record: AgentRecord) -> None:
     by `status`, and
     do nothing (review 2026-11-03) — the same refusal as `--writable`'s.
     Called by `spawn` before the name is claimed and on every turn."""
-    if record.allow_online_probes and not opens_commands(record):
+    if record.allow_online_probes and not (opens_commands(record) or unsandboxed_worker(record)):
         raise SystemExit(
-            f"--allow-online-probes needs --role worker under workspace-write; "
+            f"--allow-online-probes needs --role worker; "
             f"{record.name!r} is role {record.role or 'none'} under "
             f"{record.effective_sandbox}")
 
@@ -719,6 +721,36 @@ def opens_commands(record: AgentRecord) -> bool:
             and record.effective_sandbox == "workspace-write")
 
 
+def _full_access_fact(record: AgentRecord) -> str:
+    """What a worker with no sandbox (`unsandboxed_worker`) is told in place
+    of the sandbox's facts: that nothing is declined, where its scratch is,
+    how it commits (`HostPolicy.full_access_commit`) and the host's short
+    list of what is not its to do (`HostPolicy.worker_reminders`) — a
+    reminder of the process, not a fence: nothing checks it. "" when the
+    host says neither (then the role briefing says "you cannot commit")."""
+    policy = host_policy()
+    if not (policy.full_access_commit or policy.worker_reminders):
+        return ""
+    text = (f"You run with no sandbox, as the user does: every command, git "
+            f"and edit in your working directory {workspace_of(record)} runs "
+            f"directly, nothing asks for approval or is declined. Throwaway "
+            f"files go to {scratch_root(record)}, outside the project.")
+    if policy.full_access_commit:
+        text += f"\nCommitting: {policy.full_access_commit}"
+    if policy.worker_reminders:
+        text += ("\nNot yours to do (the process, not a technical limit — "
+                 "do not work around it, name the need in your report):\n"
+                 + "\n".join(f"- {line}" for line in policy.worker_reminders))
+    return text
+
+
+def unsandboxed_worker(record: AgentRecord) -> bool:
+    """A worker under `danger-full-access` (`HostPolicy.worker_sandbox`):
+    nothing is judged, so every grant flag holds already, and its denylist is
+    the host's `worker_reminders`, told in its role briefing."""
+    return record.role == "worker" and record.effective_sandbox == "danger-full-access"
+
+
 def asks_approval(record: AgentRecord) -> bool:
     """`approvalPolicy: on-request` — the agent may ask to leave the sandbox,
     and `escalation_judge` / `file_change_judge` answer."""
@@ -998,6 +1030,17 @@ def temp_environment(record: AgentRecord) -> dict[str, str]:
     return {name: str(root) for name in names}
 
 
+def agent_environment(record: AgentRecord) -> dict[str, str]:
+    """What the app-server's environment adds for the agent's commands:
+    `temp_environment`, and for a worker with no sandbox `GIT_EDITOR=true`,
+    since its own `git rebase --continue` would otherwise open the user's
+    configured editor — a window nobody is there to close."""
+    env = temp_environment(record)
+    if unsandboxed_worker(record):
+        env["GIT_EDITOR"] = "true"
+    return env
+
+
 def sandbox_temp_dirs(record: AgentRecord) -> list[Path]:
     """The temp folders the agent may write beside `writable_roots`: only
     `temp_root` -- `turn_sandbox_policy` excludes Codex's grants of the
@@ -1138,6 +1181,10 @@ def thread_params(record: AgentRecord) -> dict:
         params["developerInstructions"] = (
             _sandbox_facts(scratch_root(record), record.writable, edit_roots)
             + worktree_fact)
+    elif unsandboxed_worker(record):
+        worktree_fact = _full_access_fact(record)
+        if worktree_fact:
+            params["developerInstructions"] = worktree_fact
     if record.role:
         briefing = role_briefing(
             record.role, worktree_briefed=bool(worktree_fact),

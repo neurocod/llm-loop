@@ -1080,7 +1080,7 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
     workspace, sandbox_policy = sandbox.prepare_workspace(record)
     server = AppServer(workspace, log=log, approve=sandbox.escalation_judge(record),
                        approve_files=sandbox.file_change_judge(record), job=runner.job,
-                       env=sandbox.temp_environment(record))
+                       env=sandbox.agent_environment(record))
     if runner.on_server is not None:
         runner.on_server(server.pid)
     wait = SubAgentWait(log=log, name=record.name)

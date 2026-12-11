@@ -41,6 +41,25 @@ the ones Codex wrote. One commit reviewed by Codex and by a Claude subagent
 gave 8 and 11 findings with 4 in common (measured 2026-08-24): half of what
 each found was visible to it alone. A piece worth reviewing is worth both.
 
+## A worker with no sandbox: the denylist is a reminder
+
+Decision of the first host's user, 2026-12-11: a worker gets the rights a
+Claude subagent has in its slot — no sandbox, nothing judged: git (rebase,
+conflicts, submodules), the headed Godot gates, the core broker, online
+probes, the landing gate. The reason is the history above: an allowlist (and
+the escalation judge's denylist after it) refused one more needed command
+after every fix, and each gap cost a gate. A host says so with
+`HostPolicy.worker_sandbox = "danger-full-access"`: `spawn --role worker`
+without `--sandbox` then runs unsandboxed (`sandbox.unsandboxed_worker`), still
+with a scratch directory and a report file (`sandbox.scratch_root`), and
+`GIT_EDITOR=true` (`sandbox.agent_environment`). Its denylist is
+`HostPolicy.worker_reminders` — a short list of the PROCESS (landing and push
+are the orchestrator's, other checkouts are not yours, how to commit:
+`HostPolicy.full_access_commit`), told in the briefing
+(`sandbox._full_access_fact`) and enforced by nothing; it does not try to
+detect a way around it. `--sandbox workspace-write` still gives the judged
+worker below.
+
 ## Recipe
 
 Start a worker or a reviewer with `spawn --role worker|reviewer`; the prompt
@@ -166,7 +185,8 @@ resume, so `status` and the running agent cannot disagree about its rights).
 So "more rights" for an existing agent means a new `spawn`; a taken name
 starts a fresh agent by default.
 
-**An editing agent needs no flag: `workspace-write` is the default.** The care
+**An editing agent needs no flag: `workspace-write` is the default** (for
+`--role worker`, the host's `worker_sandbox`). The care
 is not with the flag but with the TREE: it edits exactly the root of its
 working directory, so either hand it the whole tree (and do not edit it
 meanwhile) or give it a directory of ITS own with `--cwd`. Without the flag

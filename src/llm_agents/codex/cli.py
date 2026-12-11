@@ -277,7 +277,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         name=args.name,
         cwd=str(project),
         model=args.model or "",
-        sandbox=args.sandbox,
+        sandbox=args.sandbox or (host_policy.active().worker_sandbox
+                                 if args.role == "worker" else "workspace-write"),
         created=time.strftime("%Y-%m-%d %H:%M:%S"),
         escalate=args.escalate or "",
         writable=[str(Path(root).resolve()) for root in args.writable],
@@ -1055,9 +1056,10 @@ def build_parser() -> argparse.ArgumentParser:
     # not even a temp directory — so a reviewer under it cannot run a test suite
     # and has to take the gate's result on trust. `scratch-write` is that
     # trade-off without the price; see `sandbox.SANDBOX_MODES`.
-    spawn.add_argument("--sandbox", default="workspace-write",
+    spawn.add_argument("--sandbox", default=None,
                        choices=sorted(SANDBOX_MODES),
-                       help="permissions for this agent (default: workspace-write). "
+                       help="permissions for this agent (default: workspace-write; "
+                            f"for --role worker {policy.worker_sandbox}). "
                             "read-only for review beside your own edits; "
                             "scratch-write for a reviewer that must run tests — "
                             "same unwritable project, plus a scratch directory")
