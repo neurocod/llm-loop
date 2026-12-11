@@ -136,8 +136,9 @@ def test_follow_file_a_match_that_went_away_lets_the_idle_exit_through(tmp_path)
          "--settle", "200", "--poll", "0.05", "--idle-timeout", "0.5"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     try:
-        # Seen and settling (200 polls = 10 s, chosen wide: the append below must land inside it) -- then the match goes away. No
-        # --timeout: a stale settle count would wait forever (CAP_S stops it).
+        # Seen and settling (200 polls = 10 s, chosen wide: the append below
+        # must land inside it) -- then the match goes away. No --timeout: a
+        # stale settle count would wait forever (CAP_S stops it).
         assert _first_line(waiter).startswith("done")
         with log.open("a", encoding="utf-8", newline="") as handle:
             handle.write("more\n")
@@ -158,8 +159,9 @@ def test_follow_file_a_late_settling_poll_does_not_outrun_the_timeout(tmp_path):
     assert "still settling" in done.stdout
 
 
-def test_wait_file_appears_refuses_an_oversized_repeat(tmp_path):
-    done = _run("wait_file_appears.py", str(tmp_path / "x"), "--contains", "x{4294967296}",
+@pytest.mark.parametrize("regex", ["x{4294967296}", "(" * 5000])
+def test_wait_file_appears_refuses_an_uncompilable_regex(tmp_path, regex):
+    done = _run("wait_file_appears.py", str(tmp_path / "x"), "--contains", regex,
                 "--timeout", "1")
     assert done.returncode == 2, done.stdout + done.stderr
     assert "invalid regex" in done.stderr

@@ -136,7 +136,7 @@ def main() -> int:
     for name, pattern in args.define_preset:
         try:
             re.compile(pattern, re.MULTILINE)
-        except (re.error, OverflowError) as exc:
+        except (re.error, OverflowError, RecursionError) as exc:
             ap.error(f"--define-preset {name}: invalid regex {pattern!r}: {exc}")
         presets.setdefault(name, []).append(pattern)
     unknown = [name for name in args.preset if name not in presets]
@@ -147,7 +147,7 @@ def main() -> int:
     for pattern in args.until:
         try:
             patterns.append(re.compile(pattern, re.MULTILINE))
-        except (re.error, OverflowError) as exc:
+        except (re.error, OverflowError, RecursionError) as exc:
             ap.error(f"--until: invalid regex {pattern!r}: {exc}")
     for name in args.preset:
         patterns += [re.compile(p, re.MULTILINE) for p in presets[name]]
@@ -158,7 +158,7 @@ def main() -> int:
     for pattern in args.grep:
         try:
             greps.append(re.compile(pattern))
-        except (re.error, OverflowError) as exc:
+        except (re.error, OverflowError, RecursionError) as exc:
             ap.error(f"--grep: invalid regex {pattern!r}: {exc}")
 
     def marker_lines(text: str) -> list[int]:

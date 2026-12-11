@@ -34,7 +34,7 @@ def main() -> int:
     path = os.path.abspath(args.path)
     try:
         pattern = re.compile(args.contains) if args.contains else None
-    except (re.error, OverflowError) as exc:
+    except (re.error, OverflowError, RecursionError) as exc:
         ap.error(f"--contains: invalid regex {args.contains!r}: {exc}")
 
     def ready() -> bool:
