@@ -4,6 +4,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,43 @@ def test_follow_file_times_out_with_exit_1(tmp_path):
                 "--poll", "0.05", "--timeout", "0.2")
     assert done.returncode == 1, done.stdout + done.stderr
     assert "timeout" in done.stdout
+
+
+def test_follow_file_idle_timeout_ends_a_silent_wait_with_exit_3(tmp_path):
+    log = tmp_path / "typecheck.txt"
+    log.write_text("82 jobs ok in 417.2 s\n", encoding="utf-8")
+    done = _run("follow_file.py", str(log), "--until", "^never$", "--quiet",
+                "--poll", "0.05", "--idle-timeout", "0.3", "--timeout", "30")
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "idle after" in done.stdout
+    # A quiet wait prints the last lines it saw: they say why it went silent.
+    assert "82 jobs ok" in done.stdout
+
+
+def test_follow_file_idle_timeout_is_reset_by_growth(tmp_path):
+    log = tmp_path / "build.txt"
+    log.write_text("", encoding="utf-8")
+    waiter = subprocess.Popen(
+        [sys.executable, str(TOOLS / "follow_file.py"), str(log), "--until", "^done$",
+         "--poll", "0.05", "--idle-timeout", "1.5", "--timeout", "30"],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
+    try:
+        # Writes 0.5 s apart for 3 s: the file never stays still for the 1.5 s
+        # the idle bound allows, though the whole wait is twice as long. A
+        # partial line (no newline) counts as growth too.
+        for step in range(6):
+            time.sleep(0.5)
+            with log.open("a", encoding="utf-8", newline="") as handle:
+                handle.write(f"step {step}" + ("" if step == 2 else "\n"))
+        with log.open("a", encoding="utf-8", newline="") as handle:
+            handle.write("\ndone\n")
+        out, _ = waiter.communicate(timeout=CAP_S)
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
+    assert waiter.returncode == 0, out
+    assert "idle after" not in out
 
 
 _PROBE_LOG = "boot\nFAIL one\nstep 2\nFAIL two\nVERDICT pass\n"

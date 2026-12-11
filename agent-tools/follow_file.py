@@ -25,10 +25,20 @@ Siblings for the simpler cases: `wait_file_appears.py` (a file exists, or
 matches once) and `wait_file_gone.py` (a stop file disappears).
 
 Exit codes: 0 -- a pattern matched (and stayed matched for --settle polls);
-1 -- --timeout ran out first; 130 -- interrupted. A file that does not exist yet
-is waited for, not an error. Keep --timeout under the calling tool's foreground
-cap (600 s for Claude Code's shell tool) so the wait ends by itself rather than
-being killed.
+1 -- --timeout ran out first; 3 -- --idle-timeout ran out first; 130 --
+interrupted. A file that does not exist yet is waited for, not an error. Keep
+--timeout under the calling tool's foreground cap (600 s for Claude Code's shell
+tool) so the wait ends by itself rather than being killed.
+
+--idle-timeout ends the wait once the file has not grown for that many seconds.
+A job's TOTAL time says little -- a long build can run for minutes and still be
+healthy -- while a writer that has gone silent has either finished with a last
+line the end pattern does not match, or hung. Waiting out --timeout then costs
+the whole cap and reports "no end marker", which reads as the job's failure; the
+idle exit says what was seen instead (measured: a typecheck that ended in
+"82 jobs ok in 417.2 s" was followed to a 540 s timeout by a pattern that never
+matched that line). Any growth counts, a partial line included, so a progress
+bar without newlines keeps the wait alive.
 
 Named end markers (`--preset`) save the caller from re-deriving a pattern per
 run. A host project names its own with `--define-preset`, typically from a
@@ -91,6 +101,9 @@ def main() -> int:
     ap.add_argument("--poll", type=float, default=1.0, help="seconds between reads (default 1)")
     ap.add_argument("--timeout", type=float, default=None,
                     help="give up after this many seconds (exit 1)")
+    ap.add_argument("--idle-timeout", type=float, default=None,
+                    help="give up once the file has not grown for this many seconds "
+                         "(exit 3): the writer finished without the end marker, or hung")
     ap.add_argument("--grep", action="append", default=[], metavar="REGEX",
                     help="stream only the lines matching this regex (repeatable), plus the "
                          "lines the end match spans; the --tail lines still print "
@@ -116,8 +129,9 @@ def main() -> int:
     patterns = [re.compile(p, re.MULTILINE) for p in args.until]
     for name in args.preset:
         patterns += [re.compile(p, re.MULTILINE) for p in presets[name]]
-    if not patterns and args.timeout is None:
-        ap.error("give --until/--preset, --timeout, or both: otherwise this never ends")
+    if not patterns and args.timeout is None and args.idle_timeout is None:
+        ap.error("give --until/--preset, --timeout, --idle-timeout, or several: "
+                 "otherwise this never ends")
     greps = []
     for pattern in args.grep:
         try:
@@ -152,6 +166,8 @@ def main() -> int:
     path = os.path.abspath(args.path)
     started = time.monotonic()
     last_beat = started
+    last_growth = started  # when the file last changed size (--idle-timeout)
+    last_size = -1         # -1: not seen yet
     offset = 0
     seen = ""          # everything read so far, for patterns spanning old lines
     matched_polls = 0
@@ -187,6 +203,24 @@ def main() -> int:
                     code = 0
                     break
             now = time.monotonic()
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                size = -1
+            if size != last_size:
+                last_size = size
+                last_growth = now
+            if args.idle_timeout is not None and now - last_growth >= args.idle_timeout:
+                state = "absent" if size < 0 else f"{size} bytes"
+                print(f"[follow_file] idle after {now - last_growth:.0f} s with no growth "
+                      f"({now - started:.0f} s total, {state}): no end marker in {path} -- "
+                      f"the writer finished without one, or hung", flush=True)
+                # Streamed output already shows the last lines; a filtered or
+                # quiet wait has not, and they are what tells the two apart.
+                if args.tail <= 0 and (args.quiet or greps):
+                    print("\n".join(seen.splitlines()[-10:]))
+                code = 3
+                break
             if args.timeout is not None and now - started >= args.timeout:
                 print(f"[follow_file] timeout after {now - started:.0f} s: no end marker in {path}",
                       flush=True)
