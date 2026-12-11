@@ -79,21 +79,23 @@ def test_follow_file_idle_timeout_ends_a_silent_wait_with_exit_3(tmp_path):
     assert "82 jobs ok" in done.stdout
 
 
-def test_follow_file_idle_timeout_is_reset_by_growth(tmp_path):
+def test_follow_file_idle_timeout_is_reset_by_a_partial_line(tmp_path):
     log = tmp_path / "build.txt"
-    log.write_text("", encoding="utf-8")
+    log.write_text("step 0\n", encoding="utf-8")
     waiter = subprocess.Popen(
         [sys.executable, str(TOOLS / "follow_file.py"), str(log), "--until", "^done$",
-         "--poll", "0.05", "--idle-timeout", "1.5", "--timeout", "30"],
+         "--poll", "0.05", "--idle-timeout", "2", "--timeout", "30"],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8")
     try:
-        # Writes 0.5 s apart for 3 s: the file never stays still for the 1.5 s
-        # the idle bound allows, though the whole wait is twice as long. A
-        # partial line (no newline) counts as growth too.
-        for step in range(6):
-            time.sleep(0.5)
-            with log.open("a", encoding="utf-8", newline="") as handle:
-                handle.write(f"step {step}" + ("" if step == 2 else "\n"))
+        # Whole lines 2.4 s apart, past the 2 s bound; only the partial line
+        # written between them keeps the wait alive. A waiter counting whole
+        # lines alone exits 3 here. 0.8 s of slack each side for the writer's
+        # own scheduling (bound and gaps chosen, not measured: no timing table
+        # on this box for sleep jitter under load).
+        time.sleep(1.2)
+        with log.open("a", encoding="utf-8", newline="") as handle:
+            handle.write("progress 50%")
+        time.sleep(1.2)
         with log.open("a", encoding="utf-8", newline="") as handle:
             handle.write("\ndone\n")
         out, _ = waiter.communicate(timeout=CAP_S)
@@ -103,6 +105,52 @@ def test_follow_file_idle_timeout_is_reset_by_growth(tmp_path):
             waiter.wait()
     assert waiter.returncode == 0, out
     assert "idle after" not in out
+
+
+def test_follow_file_idle_timeout_waits_out_a_settling_match(tmp_path):
+    log = tmp_path / "done.txt"
+    log.write_text("done\n", encoding="utf-8")
+    done = _run("follow_file.py", str(log), "--until", "^done$", "--settle", "6",
+                "--poll", "0.1", "--idle-timeout", "0.2", "--timeout", "30")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_follow_file_earlier_total_deadline_names_the_exit(tmp_path):
+    done = _run("follow_file.py", str(tmp_path / "never"), "--until", "x",
+                "--poll", "0.6", "--timeout", "0.2", "--idle-timeout", "0.5")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "timeout after" in done.stdout
+
+
+@pytest.mark.parametrize("flag", ["--timeout", "--idle-timeout"])
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1"])
+def test_follow_file_refuses_a_bound_that_never_or_always_ends(tmp_path, flag, value):
+    done = _run("follow_file.py", str(tmp_path / "x"), "--until", "x", flag, value)
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "finite number of seconds" in done.stderr
+
+
+def test_follow_file_refuses_an_invalid_until_regex(tmp_path):
+    done = _run("follow_file.py", str(tmp_path / "x"), "--until", "[", "--timeout", "30")
+    assert done.returncode == 2
+    assert "--until: invalid regex" in done.stderr
+
+
+def test_follow_file_matches_a_line_anchored_marker_from_a_crlf_writer(tmp_path):
+    log = tmp_path / "crlf.txt"
+    log.write_bytes(b"work\r\ndone\r\n")
+    done = _run("follow_file.py", str(log), "--until", "^done$", "--poll", "0.05",
+                "--timeout", "30")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_follow_file_idle_tail_shows_the_unfinished_last_line(tmp_path):
+    log = tmp_path / "bar.txt"
+    log.write_text("start\nprogress 99%", encoding="utf-8")
+    done = _run("follow_file.py", str(log), "--until", "^never$", "--quiet",
+                "--poll", "0.05", "--idle-timeout", "0.3", "--timeout", "30")
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "progress 99%" in done.stdout
 
 
 _PROBE_LOG = "boot\nFAIL one\nstep 2\nFAIL two\nVERDICT pass\n"

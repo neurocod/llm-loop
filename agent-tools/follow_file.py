@@ -48,6 +48,7 @@ the project rather than here.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import sys
@@ -81,6 +82,16 @@ def read_from(path: str, offset: int) -> tuple[str, int]:
     return data[:cut].decode("utf-8", errors="replace"), offset + cut
 
 
+def unfinished(path: str, offset: int) -> str:
+    """The bytes past `offset` that `read_from` holds back as a partial line."""
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("path", help="file to follow (may not exist yet)")
@@ -110,12 +121,18 @@ def main() -> int:
                          "unfiltered at exit. Do not pipe into grep -- use --grep")
     ap.add_argument("--quiet", action="store_true",
                     help="do not stream lines; print only the last --tail lines at the end "
-                         "(the --grep lines and end-marker lines still stream)")
+                         "(the --grep lines and end-marker lines still stream; an "
+                         "--idle-timeout exit without --tail prints the last 10)")
     ap.add_argument("--tail", type=int, default=0,
                     help="at exit, print the last N lines of the file (default 0)")
     args = ap.parse_args()
+    # A nan bound compares false forever and never ends the wait; a zero or
+    # negative idle bound ends it on the first poll, however fast the file grows.
+    for flag, value in (("--timeout", args.timeout), ("--idle-timeout", args.idle_timeout)):
+        if value is not None and not (math.isfinite(value) and value > 0):
+            ap.error(f"{flag} must be a finite number of seconds above 0, not {value}")
 
-    presets = {name: list(patterns) for name, patterns in PRESETS.items()}
+    presets ={name: list(patterns) for name, patterns in PRESETS.items()}
     for name, pattern in args.define_preset:
         try:
             re.compile(pattern, re.MULTILINE)
@@ -126,7 +143,12 @@ def main() -> int:
     if unknown:
         ap.error(f"unknown preset {', '.join(unknown)}; known: {', '.join(sorted(presets))}")
 
-    patterns = [re.compile(p, re.MULTILINE) for p in args.until]
+    patterns = []
+    for pattern in args.until:
+        try:
+            patterns.append(re.compile(pattern, re.MULTILINE))
+        except re.error as exc:
+            ap.error(f"--until: invalid regex {pattern!r}: {exc}")
     for name in args.preset:
         patterns += [re.compile(p, re.MULTILINE) for p in presets[name]]
     if not patterns and args.timeout is None and args.idle_timeout is None:
@@ -175,6 +197,9 @@ def main() -> int:
     try:
         while True:
             chunk, offset = read_from(path, offset)
+            # One line end for matching and printing: `$` does not match before
+            # "\r", so `^done$` would miss a CRLF writer's `done`.
+            chunk = chunk.replace("\r\n", "\n")
             if chunk:
                 base = len(seen)
                 seen += chunk
@@ -210,18 +235,26 @@ def main() -> int:
             if size != last_size:
                 last_size = size
                 last_growth = now
-            if args.idle_timeout is not None and now - last_growth >= args.idle_timeout:
+            # A match still settling is not a silent writer; when both bounds are
+            # overdue, the one whose deadline came first names the exit.
+            idle_due = (args.idle_timeout is not None and matched_polls == 0
+                        and now - last_growth >= args.idle_timeout)
+            total_due = args.timeout is not None and now - started >= args.timeout
+            if idle_due and not (total_due and started + args.timeout
+                                 <= last_growth + args.idle_timeout):
                 state = "absent" if size < 0 else f"{size} bytes"
-                print(f"[follow_file] idle after {now - last_growth:.0f} s with no growth "
+                print(f"[follow_file] idle after {now - last_growth:.0f} s with no size change "
                       f"({now - started:.0f} s total, {state}): no end marker in {path} -- "
                       f"the writer finished without one, or hung", flush=True)
                 # Streamed output already shows the last lines; a filtered or
-                # quiet wait has not, and they are what tells the two apart.
+                # quiet wait has not, and they are what tells the two apart. The
+                # unfinished last line (a progress bar, a final status) is read
+                # too: the streaming holds it back.
                 if args.tail <= 0 and (args.quiet or greps):
-                    print("\n".join(seen.splitlines()[-10:]))
+                    print("\n".join((seen + unfinished(path, offset)).splitlines()[-10:]))
                 code = 3
                 break
-            if args.timeout is not None and now - started >= args.timeout:
+            if total_due:
                 print(f"[follow_file] timeout after {now - started:.0f} s: no end marker in {path}",
                       flush=True)
                 break
