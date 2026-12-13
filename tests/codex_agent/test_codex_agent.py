@@ -3091,13 +3091,16 @@ _PROMPT_COMMAND_LINES = [
     ("spawn w a --bogus b", "unrecognized arguments: --bogus b"),
     ("send w a --bogus b -- c", "unrecognized arguments: --bogus b"),
     ("spawn w a --qiet b", "unrecognized arguments: --qiet b"),
-    # No abbreviations (`cli._PromptParser.__init__`): `--prompt` was read as
-    # `--prompt-file`, and the text as the name of a file to read.
     ("spawn w --prompt x", ["x"]),
     ("send w --prompt x", ["x"]),
+    # Only full option names select a prompt source.
     ("spawn w --prom x", "unrecognized arguments: --prom x"),
     ("send w --prompt-f x", "unrecognized arguments: --prompt-f x"),
     ("send w --prompt x y", "cannot combine --prompt with positional prompt text"),
+    ("spawn w --prompt x -- y", "cannot combine --prompt with positional prompt text"),
+    ("spawn w extra --prompt-file f", "cannot combine --prompt-file with positional prompt text"),
+    ("send w --prompt-file f extra", "cannot combine --prompt-file with positional prompt text"),
+    ("steer w --prompt-file f -- -x", "cannot combine --prompt-file with positional prompt text"),
     ("spawn w a --tim 5 b", "unrecognized arguments: --tim 5 b"),
     ("spawn w --e high a", "unrecognized arguments: --e high a"),
 ]

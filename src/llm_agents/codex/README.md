@@ -71,8 +71,15 @@ turns that off.
 A worker's report file is `sandbox.report_path`; the answer is chosen by
 `turn._read_report`.
 
-Write the prompt to a file and pass `--prompt-file`; run reviews with
-`--sandbox read-only`, so the agent cannot edit the tree you edit in parallel.
+Pass a review file with `--prompt-file` and a short follow-up with `--prompt`.
+Run reviews with `--sandbox read-only` so the agent cannot edit the tree you
+edit in parallel.
+
+```bash
+python -m llm_agents.codex spawn review-name --role reviewer --sandbox read-only --prompt-file review_prompt.txt
+python -m llm_agents.codex send review-name --prompt "Review the follow-up commit."
+```
+
 Background work is an ordinary background command: when it reports done, read
 `result <name>`; while the turn runs, `status` prints
 `RUNNING since … (N cmd, M edits)` and `logs <name>` what the agent is doing.

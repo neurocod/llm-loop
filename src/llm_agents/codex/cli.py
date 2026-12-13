@@ -908,10 +908,13 @@ def _finite_seconds(value: str) -> float:
 
 
 class _PromptParser(argparse.ArgumentParser):
-    """The prompt words of `spawn` and `send`, collected by this class rather
-    than by argparse, so that a command line means the same on every Python.
+    """Collect positional prompts for `spawn`, `send` and `steer` consistently
+    across Python versions.
 
     The rules, for a parser marked by `collect_prompt()`:
+    - choose one prompt source: `--prompt`, `--prompt-file` or positional
+      words, including words after `--`. Argparse checks the two flags
+      against each other. We check them against the remaining words;
     - options may stand anywhere before the first `--`, between prompt words
       too; an option's value is taken by argparse as usual;
     - the first word that is not an option or an option's value is `name`;
@@ -970,10 +973,11 @@ class _PromptParser(argparse.ArgumentParser):
                         if word.startswith("-") and word != "-"), None)
         if unknown is not None:
             return namespace, extras[unknown:]
+        if (extras or tail) and (namespace.prompt is not None or namespace.prompt_file is not None):
+            option = "--prompt" if namespace.prompt is not None else "--prompt-file"
+            self.error(f"cannot combine {option} with positional prompt text")
         if namespace.prompt is None:
             namespace.prompt = extras + tail
-        elif extras or tail:
-            self.error("cannot combine --prompt with positional prompt text")
         return namespace, []
 
 
