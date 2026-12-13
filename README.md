@@ -92,7 +92,7 @@ hands the bridge a policy with a `ReviewProfile` — `claude_agent_main` in
 [`examples/host_rules.py`](examples/host_rules.py) is one:
 
 ```bash
-python tools/claude_agent spawn review-2 --message-file review.txt
+python tools/claude_agent spawn review-2 --prompt-file review.txt
 python tools/claude_agent wait review-2 --until-done
 ```
 

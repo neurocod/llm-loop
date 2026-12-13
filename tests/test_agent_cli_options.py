@@ -5,7 +5,37 @@ import sys
 
 import pytest
 
+from llm_agents.claude import cli as claude
+from llm_agents.codex import cli as codex
 from llm_agents.git import commit, worktree
+
+
+@pytest.mark.parametrize("command", ["spawn", "send"])
+def test_shared_prompt_options(command, tmp_path, capsys):
+    prompt = "First line\nSecond line\n"
+    path = tmp_path / "review prompt.txt"
+    path.write_text(prompt, encoding="utf-8-sig")
+    for cli, read in [(claude, claude.read_message), (codex, codex._read_prompt)]:
+        parse = cli.build_parser().parse_args
+        argv = [command, "review"]
+        assert read(parse([*argv, "--prompt-file", str(path)])) == prompt
+        assert read(parse([*argv, "--prompt", prompt])) == prompt
+        with pytest.raises(SystemExit) as error:
+            parse([*argv, "--prompt", prompt, "--prompt-file", str(path)])
+        assert error.value.code == 2
+        with pytest.raises(SystemExit) as help_exit:
+            parse([command, "--help"])
+        assert help_exit.value.code == 0
+        help_text = capsys.readouterr().out
+        assert "--prompt-file PROMPT_FILE" in help_text
+        assert "--prompt PROMPT" in help_text
+        if cli is claude:
+            assert help_text.index("--prompt-file") < help_text.index("--message-file")
+            assert help_text.index("--prompt ") < help_text.index("--message ")
+            assert read(parse([*argv, "--message-file", str(path)])) == prompt
+            assert read(parse([*argv, "--message", prompt])) == prompt
+        else:
+            assert read(parse([*argv, prompt])) == prompt
 
 
 @pytest.mark.parametrize("module, argv", [

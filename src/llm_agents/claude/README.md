@@ -7,9 +7,9 @@ there).
 Recipe (Claude Code 2.1.259+; name the exact commit SHAs in the task file):
 
 ```text
-python -m llm_agents.claude spawn_agent review-name --message-file review_prompt.txt
+python -m llm_agents.claude spawn_agent review-name --prompt-file review_prompt.txt
 python -m llm_agents.claude wait_agent review-name --turn 1 --until-done
-python -m llm_agents.claude send_message review-name --message-file review_followup.txt
+python -m llm_agents.claude send_message review-name --prompt-file review_followup.txt
 python -m llm_agents.claude wait_agent review-name --turn 2 --until-done
 python -m llm_agents.claude list_agents
 python -m llm_agents.claude interrupt_agent review-name

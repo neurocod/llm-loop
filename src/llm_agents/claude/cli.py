@@ -40,7 +40,7 @@ def read_message(args) -> str:
     else:
         message = args.message or ""
     if not message.strip():
-        raise ValueError("Message is empty; use --message or --message-file")
+        raise ValueError("Empty prompt. Use --prompt or --prompt-file")
     return message
 
 
@@ -91,8 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
         cmd.set_defaults(action=name)
         cmd.add_argument("name")
         message = cmd.add_mutually_exclusive_group(required=True)
-        message.add_argument("--message", "--prompt", help="Task text, or '-' for stdin")
-        message.add_argument("--message-file", "--prompt-file", type=Path)
+        message.add_argument("--prompt", "--message", dest="message", metavar="PROMPT",
+                             help="Task text, or '-' for stdin")
+        message.add_argument("--prompt-file", "--message-file", dest="message_file",
+                             type=Path, metavar="PROMPT_FILE", help="Read the prompt from this file")
         if name == "spawn":
             cmd.add_argument("--cwd", type=Path)
             # opus unless named (operator's choice, 2026-11-03): left to the

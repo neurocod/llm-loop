@@ -201,12 +201,12 @@ def print_outcome(name: str, outcome: TurnOutcome, *, quiet: bool) -> int:
 
 def _read_prompt(args: argparse.Namespace) -> str:
     if getattr(args, "prompt_file", None):
-        return Path(args.prompt_file).read_text(encoding="utf-8")
+        return Path(args.prompt_file).read_text(encoding="utf-8-sig")
     prompt = " ".join(args.prompt) if isinstance(args.prompt, list) else args.prompt
     if prompt == "-":
         return sys.stdin.read()
     if not prompt:
-        raise SystemExit("empty prompt: pass text, `-` for stdin, or --prompt-file")
+        raise SystemExit("empty prompt: pass text, --prompt, `-` for stdin, or --prompt-file")
     return prompt
 
 
@@ -951,7 +951,9 @@ class _PromptParser(argparse.ArgumentParser):
     def collect_prompt(self, help_text: str) -> None:
         """Mark this parser as one whose leftover words are the prompt."""
         self._collects_prompt = True
-        self.set_defaults(prompt=[])
+        source = self.add_mutually_exclusive_group()
+        source.add_argument("--prompt", nargs=1, help="task text, or '-' for stdin")
+        source.add_argument("--prompt-file", help="read the prompt from this file")
         self.usage = "%(prog)s [options] name [prompt ...] [-- prompt ...]"
         self.epilog = f"prompt: {help_text}"
 
@@ -968,7 +970,10 @@ class _PromptParser(argparse.ArgumentParser):
                         if word.startswith("-") and word != "-"), None)
         if unknown is not None:
             return namespace, extras[unknown:]
-        namespace.prompt = extras + tail
+        if namespace.prompt is None:
+            namespace.prompt = extras + tail
+        elif extras or tail:
+            self.error("cannot combine --prompt with positional prompt text")
         return namespace, []
 
 
@@ -982,7 +987,6 @@ def build_parser() -> argparse.ArgumentParser:
     def add_turn_flags(sub: _PromptParser) -> None:
         sub.collect_prompt("the words after the name, and every word after "
                            "`--`; `-` alone reads it from stdin")
-        sub.add_argument("--prompt-file", help="read the prompt from this file")
         sub.add_argument("--timeout", type=_finite_seconds,
                          default=DEFAULT_TURN_TIMEOUT_S,
                          help="seconds before an ATTEMPT is abandoned; a turn "
@@ -1121,8 +1125,6 @@ def build_parser() -> argparse.ArgumentParser:
     steer_cmd.add_argument("name", type=agent_name)
     steer_cmd.collect_prompt("the words after the name, and every word after "
                              "`--`; `-` alone reads it from stdin")
-    steer_cmd.add_argument("--prompt-file",
-                           help="read the message from this file")
     steer_cmd.add_argument("--wait", type=_finite_seconds,
                            default=steer.STEER_CONFIRM_S,
                            help="seconds to wait for the turn to take the "
