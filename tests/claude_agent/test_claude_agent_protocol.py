@@ -10,7 +10,7 @@ import uuid
 import pytest
 
 from llm_agents import host_policy
-from llm_agents.claude import protocol
+from llm_agents.claude import cli, follow_up, protocol
 from llm_loop import procend
 
 
@@ -70,6 +70,28 @@ elif scenario == "error_subtype":
     result.update(subtype="error_max_turns", errors=["Maximum turns exceeded"])
 elif scenario == "denied":
     result["permission_denials"] = [{"tool_name": "Bash", "tool_input": {"command": "write"}}]
+elif scenario == "review_denials":
+    for key, command in [("a", "cd kit; git show HEAD"), ("b", "git ls-tree HEAD"),
+                         ("c", "git show HEAD"), ("d", "git show missing")]:
+        request = {"type": "tool_use", "id": key, "name": "Bash", "input": {"command": command}}
+        print(json.dumps({"type": "assistant", "message": {"content": [request]}}))
+        reason = "bad revision"
+        meta = []
+        if key == "a":
+            reason = "PreToolUse:Bash hook error: Blocked by gate.\n  - Run one command at a time."
+            meta = [{"id": key, "non_execution_kind": "permission-rule", "refused_by": "hook",
+                     "permission_decision": {"decision": "reject", "source": "hook", "reason_type": "hook"}}]
+        elif key in ("b", "c"):
+            reason = "Denied in don't ask mode. IMPORTANT: generic instructions"
+            meta = [{"id": key, "non_execution_kind": "permission-rule",
+                     "permission_decision": {"decision": "reject", "source": "config", "reason_type": "mode"}}]
+            print(json.dumps({"type": "system", "subtype": "permission_denied",
+                              "tool_use_id": key, "tool_name": "Bash", "message": reason,
+                              "decision_reason_type": "mode"}))
+            result["permission_denials"].append({"tool_use_id": key, "tool_name": "Bash",
+                                                  "tool_input": request["input"]})
+        error = {"type": "tool_result", "tool_use_id": key, "is_error": True, "content": reason}
+        print(json.dumps({"type": "user", "message": {"content": [error]}, "tool_result_meta": meta}))
 elif scenario == "context":
     result["modelUsage"] = {"auxiliary":{"contextWindow":200000},
                             "primary[1m]":{"canonicalModel":"primary","contextWindow":1000000}}
@@ -202,6 +224,49 @@ def test_permission_denials_are_preserved(fake_cli):
     outcome = run("denied")
     assert outcome["permission_denials"] == [
         {"tool_name": "Bash", "tool_input": {"command": "write"}}]
+
+
+def test_review_denials_survive_follow_up_without_counting_git_errors(fake_cli, capsys):
+    run, root, _ = fake_cli
+    outcome = run("review_denials")
+    assert outcome["status"] == "completed"
+    assert len(outcome["permission_denials"]) == 3
+    replay = {"status": "completed", "permission_denials": [
+        {"tool_use_id": "b", "tool_name": "Bash", "tool_input": {"command": "git ls-tree HEAD"}}]}
+    merged = follow_up.merge_follow_up(outcome | {"expect": "x", "follow_ups": 0}, replay, root)
+    assert len(merged["permission_denials"]) == 3
+    cli.emit(merged | {"name": "review", "turn": 1}, False)
+    printed = capsys.readouterr().out
+    assert "Tool requests denied: 3 (PreToolUse: 1, mode: 2)" in printed
+    assert "cd kit; git show HEAD" in printed and "Run one command at a time." in printed
+    assert printed.count("git ls-tree HEAD") == 1
+    assert printed.count("Denied in don't ask mode.") == 2
+    assert "generic instructions" not in printed
+    assert "git show missing" not in printed and "bad revision" not in printed
+    assert "DO_NOT_EXPOSE" not in printed
+
+
+def test_legacy_denials_without_source_or_id_stay_separate(capsys):
+    row = {"tool_name": "Bash", "tool_input": {"command": "git show HEAD"}}
+    cli.emit({"name": "old", "status": "completed", "turn": 1,
+              "permission_denials": [row, row]}, False)
+    printed = capsys.readouterr().out
+    assert "unknown: 2" in printed
+    assert printed.count("git show HEAD") == 2
+
+
+def test_partial_stream_matches_parallel_replies_by_id_and_keeps_system_denial():
+    tracker = protocol.Denials()
+    tracker.observe({"type": "system", "subtype": "permission_denied", "tool_use_id": "first",
+                     "tool_name": "Bash", "message": "Unavailable", "decision_reason_type": "mode"})
+    tracker.observe({"type": "user", "tool_result_meta": [
+        {"id": "second", "non_execution_kind": "permission-rule", "refused_by": "hook"}],
+        "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "other", "content": "bad revision", "is_error": True},
+            {"type": "tool_result", "tool_use_id": "second", "content": "Review only", "is_error": True}]}})
+    rows = tracker.finish({})
+    assert [(row["decision_reason_type"], row["message"]) for row in rows] == [
+        ("mode", "Unavailable"), ("hook", "Review only")]
 
 
 def test_session_is_recorded_before_outcome_is_returned(fake_cli):

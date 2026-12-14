@@ -8,6 +8,7 @@ from ..answer_contract import (
     EXPECT_FOLLOWUP_PROMPT, expect_follow_up, expect_verdict, follow_up_failed,
     join_answers, needs_expect_follow_up)
 
+from .denials import merge_denials
 from .protocol import run_turn, save_outcome
 from .state import Store
 
@@ -55,8 +56,8 @@ def merge_follow_up(first: dict, followed: dict, follow_up_dir: Path) -> dict:
     merged = followed | {
         "expect": expect, "follow_ups": first["follow_ups"] + 1, "log_dir": first.get("log_dir"),
         "follow_up_log_dirs": [*first.get("follow_up_log_dirs", []), str(follow_up_dir)],
-        "permission_denials": [*first.get("permission_denials", []),
-                               *followed.get("permission_denials", [])],
+        "permission_denials": merge_denials(first.get("permission_denials"),
+                                           followed.get("permission_denials")),
         "usage": add_usage(first.get("usage") or {}, followed.get("usage") or {}),
         # NOT summed: on a resumed session the CLI reports the session's
         # running total. Same 2026-09-28 measurement: every pair since

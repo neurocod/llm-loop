@@ -15,6 +15,7 @@ from .. import host_policy
 from ..answer_contract import (
     checked_expect, coverage_expect, followed_up_note, incomplete_note)
 
+from . import denials
 from .protocol import invocation_root
 from .state import Store
 from .worker import entered, entry_point, launch, work
@@ -232,8 +233,8 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None) -> None:
         print(incomplete_note(value.get("expect"), value.get("follow_ups", 0)))
     if value.get("error"):
         print(f"Error: {value['error']}")
-    if value.get("permission_denials"):
-        print(f"Tool requests denied: {len(value['permission_denials'])}; see logs")
+    for line in denials.summary(value.get("permission_denials")):
+        print(line)
     if value.get("log_dir"):
         print(f"Logs: {value['log_dir']}")
     for directory in value.get("follow_up_log_dirs") or []:

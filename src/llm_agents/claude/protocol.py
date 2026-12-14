@@ -27,6 +27,7 @@ from .. import host_policy
 from ..answer_contract import REVIEWER_BRIEFING
 from ..child_job import ChildJob
 from ..gitlib import git
+from .denials import Denials
 
 # Outside a work tree `git` answers non-zero, and that is an answer here (the
 # cwd stands in), not a failure to report — so the returncode is read rather
@@ -332,6 +333,7 @@ def run_turn(agent: dict, turn: dict, directory: Path,
     session = False
     events: queue.Queue = queue.Queue()
     context = ContextTracker(agent.get("context"))
+    denials = Denials()
     opts = agent["options"]
     timeout = opts.get("turn_timeout")  # No model deadline unless requested.
     if deadline is None and timeout:
@@ -405,6 +407,7 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                     continue  # Preserve diagnostics in the raw log.
                 if not isinstance(event, dict):
                     continue
+                denials.observe(event)
                 snapshot = context.observe(event)
                 if snapshot is not None and on_context:
                     on_context(snapshot)
@@ -448,7 +451,7 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                "duration_s": round(time.monotonic() - started, 3),
                "usage": (result or {}).get("usage", {}),
                "total_cost_usd": (result or {}).get("total_cost_usd"),
-               "permission_denials": (result or {}).get("permission_denials", []),
+               "permission_denials": denials.finish(result or {}),
                "context": context.snapshot(),
                "log_dir": str(directory)}
     save_outcome(directory, outcome)
