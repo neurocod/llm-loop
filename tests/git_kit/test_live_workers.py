@@ -17,6 +17,7 @@ import pytest
 
 from llm_agents.git import live_workers
 
+from _runfixtures import DIRECT_PYTHON
 from kit_support import kit_env
 
 
@@ -107,7 +108,7 @@ HOLDER = textwrap.dedent("""
 
 
 def test_a_killed_holder_leaves_no_slot_operation_behind(tmp_path):
-    holder = subprocess.Popen([sys.executable, "-c", HOLDER, str(tmp_path)],
+    holder = subprocess.Popen([DIRECT_PYTHON, "-c", HOLDER, str(tmp_path)],
                               stdout=subprocess.PIPE, text=True, env=kit_env())
     try:
         assert holder.stdout.readline().strip() == "held"
@@ -176,7 +177,7 @@ def test_a_reused_pid_with_another_creation_time_is_stale(tmp_path):
 def test_adding_a_process_never_rewrites_a_record_a_reader_may_prune(tmp_path):
     """A reader that loaded the wrapper's file, saw its pid dead and unlinked
     it must not take the server's entry with it: each lives in its own file."""
-    server = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    server = subprocess.Popen([DIRECT_PYTHON, "-c", "import time; time.sleep(60)"])
     try:
         with live_workers.recorded("w", [tmp_path]) as record:
             first = record.paths[0]
@@ -323,7 +324,7 @@ def test_a_wrapper_killed_outright_takes_its_whole_tree_with_it(tmp_path):
     """`taskkill /F` of the wrapper: no `finally` runs, yet the job closes
     with the process, every descendant ends, and the guard and the record
     stop holding the slot."""
-    wrapper = subprocess.Popen([sys.executable, "-c", WRAPPER, str(tmp_path)],
+    wrapper = subprocess.Popen([DIRECT_PYTHON, "-c", WRAPPER, str(tmp_path)],
                                stdout=subprocess.PIPE, text=True, env=kit_env())
     grandchild = int(wrapper.stdout.readline())
     with pytest.raises(live_workers.Busy):

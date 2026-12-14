@@ -34,6 +34,13 @@ from llm_loop.drivers import ListFileDriver
 from llm_loop.stopchannel import RunResult
 
 
+# On Windows a venv's python.exe starts a second process. Killing the launcher
+# can leave the interpreter holding its lock. For crash tests the Popen PID
+# must own the resource. These children import the checkout directly.
+DIRECT_PYTHON = (getattr(sys, "_base_executable", sys.executable)
+                 if os.name == "nt" else sys.executable)
+
+
 @contextmanager
 def isolated_launch_locks(monkeypatch, tmp_path):
     """Keep locks local and close them before the caller's monkeypatch teardown.

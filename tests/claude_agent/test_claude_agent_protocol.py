@@ -12,6 +12,7 @@ import pytest
 from llm_agents import host_policy
 from llm_agents.claude import cli, follow_up, protocol
 from llm_loop import procend
+from _runfixtures import DIRECT_PYTHON
 
 
 FAKE_CLAUDE = r'''
@@ -557,7 +558,7 @@ def test_owner_crash_kills_assigned_child_and_grandchild(tmp_path):
     helper = tmp_path / "job_owner.py"
     helper.write_text(JOB_OWNER, encoding="utf-8")
     owner = subprocess.Popen(
-        [sys.executable, str(helper), "owner", str(Path(__file__).resolve().parents[2] / "src")],
+        [DIRECT_PYTHON, str(helper), "owner", str(Path(__file__).resolve().parents[2] / "src")],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         text=True, encoding="utf-8", creationflags=subprocess.CREATE_NO_WINDOW)
     handles = []

@@ -39,6 +39,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from _runfixtures import DIRECT_PYTHON
+
 SRC = Path(__file__).resolve().parents[2] / "src"
 
 from llm_agents.codex import (
@@ -2070,17 +2072,17 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
                                      "at": "2026-12-01 10:00:00",
                                      "timeout": 1800.0, "owned": True}])
     holder = subprocess.Popen(
-        [sys.executable, "-c",
-         "import sys, time\n"
+        [DIRECT_PYTHON, "-c",
+         "import os, sys, time\n"
          f"sys.path.insert(0, {str(SRC)!r})\n"
          "from llm_agents.codex.store import AgentStore\n"
          "with AgentStore('w').turn_lock() as held:\n"
-         "    print(held, flush=True)\n"
+         "    print(held, os.getpid(), flush=True)\n"
          "    time.sleep(600)\n"],
         stdout=subprocess.PIPE, text=True,
         env={**os.environ, paths.STATE_DIR_ENV: str(tmp_path)})
     try:
-        assert holder.stdout.readline().strip() == "True"
+        assert holder.stdout.readline().strip() == f"True {holder.pid}"
         assert AgentStore("w").turn_running()
         assert "RUNNING since 2026-12-01 10:00:00" in _cli(capsys, "status", "w")
         with pytest.raises(SystemExit, match="holds"):

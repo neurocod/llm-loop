@@ -4,13 +4,13 @@ The bridges' own tests pin what each does with a refusal."""
 
 import os
 import subprocess
-import sys
 import threading
 from pathlib import Path
 
 import pytest
 
 from llm_agents import ownership_lock
+from _runfixtures import DIRECT_PYTHON
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
@@ -19,12 +19,12 @@ def _holder(path: Path, body: str = "    time.sleep(600)\n", *, stdin=None) -> s
     """A process that takes the lock on `path`, prints whether it got it,
     then runs `body` inside the block."""
     return subprocess.Popen(
-        [sys.executable, "-c",
+        [DIRECT_PYTHON, "-c",
          "import os, sys, time\n"
          f"sys.path.insert(0, {str(SRC)!r})\n"
          "from llm_agents.ownership_lock import owned\n"
          f"with owned({str(path)!r}) as held:\n"
-         "    print(held, flush=True)\n" + body],
+         "    print(held, os.getpid(), flush=True)\n" + body],
         stdin=stdin, stdout=subprocess.PIPE, text=True)
 
 
@@ -32,7 +32,7 @@ def test_another_process_is_refused_until_the_holder_dies(tmp_path):
     path = tmp_path / "agent" / "x.lock"
     holder = _holder(path)
     try:
-        assert holder.stdout.readline().strip() == "True"
+        assert holder.stdout.readline().strip() == f"True {holder.pid}"
         assert ownership_lock.is_held(path)
         with ownership_lock.owned(path) as owned:
             assert not owned
@@ -248,7 +248,7 @@ def test_a_forked_child_does_not_keep_a_dead_parents_lock(tmp_path):
             # Bound a missing acknowledgment. Success means the child has
             # returned from fork and cannot leave until we close its stdin.
             assert holder.wait(60) == 0
-            assert holder.stdout.readline().strip() == "True"
+            assert holder.stdout.readline().strip() == f"True {holder.pid}"
             assert not ownership_lock.is_held(path)
         finally:
             holder.stdin.close()
