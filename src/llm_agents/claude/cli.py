@@ -205,13 +205,13 @@ def result_code(result: dict, *, waiting: bool) -> int:
     return 0 if result["status"] == "completed" else 1
 
 
-def emit(value, structured: bool, *, wait_hint: Path | None = None) -> None:
+def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "review") -> None:
     if structured:
         print(json.dumps(value, ensure_ascii=False))
         return
     if isinstance(value, list):
         for item in value:
-            emit(item, False)
+            emit(item, False, profile=profile)
         return
     activity = value.get("last_activity_s")
     suffix = f" · stream active {activity:g}s ago" if activity is not None else ""
@@ -233,7 +233,7 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None) -> None:
         print(incomplete_note(value.get("expect"), value.get("follow_ups", 0)))
     if value.get("error"):
         print(f"Error: {value['error']}")
-    for line in denials.summary(value.get("permission_denials")):
+    for line in denials.summary(value.get("permission_denials"), profile=profile):
         print(line)
     if value.get("log_dir"):
         print(f"Logs: {value['log_dir']}")
@@ -294,7 +294,7 @@ def _run(args) -> int:
             launch(store, agent["name"])
             if args.wait is not None:
                 result = wait_result(store, agent["name"], agent["turn"], args.wait)
-                emit(result, args.json, wait_hint=store.root)
+                emit(result, args.json, wait_hint=store.root, profile=args.profile)
                 return result_code(result, waiting=True)
             emit(brief(agent, store), args.json, wait_hint=store.root)
         elif args.action == "send":
@@ -305,7 +305,7 @@ def _run(args) -> int:
             launch(store, args.name)
             if args.wait is not None:
                 result = wait_result(store, args.name, turn, args.wait)
-                emit(result, args.json, wait_hint=store.root)
+                emit(result, args.json, wait_hint=store.root, profile=profile)
                 return result_code(result, waiting=True)
             value = brief(store.get(args.name), store)
             value.update(turn=turn, status="queued")
@@ -332,7 +332,8 @@ def _run(args) -> int:
                 result = {"name": result["name"], "turn": result["turn"],
                           "status": result["status"], "log_dir": str(directory),
                           "follow_up_log_dirs": result.get("follow_up_log_dirs") or []}
-            emit(result, args.json, wait_hint=store.root if args.action != "logs" else None)
+            emit(result, args.json, wait_hint=store.root if args.action != "logs" else None,
+                 profile=store.get(args.name)["options"].get("profile", "review"))
             if args.action != "logs":
                 return result_code(result, waiting=args.action == "wait")
         return 0

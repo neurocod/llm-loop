@@ -13,6 +13,22 @@ def _text(value) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _reply(content) -> str:
+    if isinstance(content, str):
+        return content
+    return "\n".join(_text(block.get("text")) for block in _rows(content)
+                     if block.get("type") == "text")
+
+
+def _target(name, data) -> dict:
+    # A tool input may also contain a whole file, replacement text or credentials.
+    field = {"Bash": "command", "PowerShell": "command", "Read": "file_path",
+             "Edit": "file_path", "Write": "file_path", "Glob": "path", "Grep": "path",
+             "NotebookEdit": "notebook_path"}.get(name)
+    value = _text(data.get(field)) if field and isinstance(data, dict) else ""
+    return {field: value} if value else {}
+
+
 def merge_denials(*groups) -> list[dict]:
     """A resumed turn may repeat an earlier decision. Without an ID, two
     identical commands could be separate requests, so preserve both."""
@@ -57,11 +73,10 @@ class Denials:
             for block in blocks:
                 key = _text(block.get("id"))
                 if key and block.get("type") == "tool_use":
-                    data = block.get("input")
-                    command = _text(data.get("command")) if isinstance(data, dict) else ""
-                    self.requests[key] = (_text(block.get("name")), command)
+                    name = _text(block.get("name"))
+                    self.requests[key] = (name, _target(name, block.get("input")))
         elif kind == "user":
-            replies = {_text(block.get("tool_use_id")): _text(block.get("content"))
+            replies = {_text(block.get("tool_use_id")): _reply(block.get("content"))
                        for block in blocks if block.get("type") == "tool_result"}
             for meta in _rows(event.get("tool_result_meta")):
                 if meta.get("non_execution_kind") != "permission-rule":
@@ -76,32 +91,44 @@ class Denials:
     def finish(self, result: dict) -> list[dict]:
         rows = merge_denials(self.decisions, result.get("permission_denials"))
         for row in rows:
-            name, command = self.requests.get(_text(row.get("tool_use_id")), ("", ""))
+            name, target = self.requests.get(_text(row.get("tool_use_id")), ("", {}))
             if name and not row.get("tool_name"):
                 row["tool_name"] = name
-            if command and not row.get("tool_input"):
-                row["tool_input"] = {"command": command}
+            if target and not row.get("tool_input"):
+                row["tool_input"] = target
         return rows
 
 
-def summary(denials) -> list[str]:
+def _compact(text: str, limit: int) -> str:
+    # Hook advice often follows the echoed command.
+    line = " ".join(text.split())
+    if len(line) <= limit:
+        return line
+    half = (limit - 5) // 2
+    return f"{line[:half]} ... {line[-half:]}"
+
+
+def summary(denials, *, profile: str) -> list[str]:
     counts: Counter = Counter()
     details = []
     for row in merge_denials(denials):
-        source = _text(row.get("decision_reason_type")) or "unknown"
+        source = _compact(_text(row.get("decision_reason_type")), 50) or "unknown"
         if source == "hook":
             source = "PreToolUse"
         counts[source] += 1
-        data = row.get("tool_input")
-        command = _text(data.get("command")) if isinstance(data, dict) else ""
+        # Configured tools may echo sensitive arguments in the refusal itself.
+        if profile != "review":
+            continue
         name = _text(row.get("tool_name")) or "unknown tool"
+        target = _target(name, row.get("tool_input"))
+        request = _compact(next(iter(target.values()), "(target unavailable)"), 160)
         reason = _text(row.get("message")) or "reason unavailable"
         # The mode message can end with a long, repeated list of generic
         # instructions. Keep the full message in the structured result.
         if source == "mode":
             reason = reason.partition(" IMPORTANT:")[0]
-        details.append(f"  [{source}] {name} {command or '(command unavailable)'} — {reason}")
-    if not details:
+        details.append(f"  [{source}] {_compact(name, 80)} {request} — {_compact(reason, 300)}")
+    if not counts:
         return []
     totals = ", ".join(f"{source}: {count}" for source, count in counts.items())
-    return [f"Tool requests denied: {len(details)} ({totals})", *details]
+    return [f"Tool requests denied: {sum(counts.values())} ({totals})", *details]

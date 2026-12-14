@@ -246,6 +246,33 @@ def test_review_denials_survive_follow_up_without_counting_git_errors(fake_cli, 
     assert "DO_NOT_EXPOSE" not in printed
 
 
+def test_hook_text_blocks_keep_advice_and_compact_only_the_display(capsys):
+    tracker = protocol.Denials()
+    command = "git show\n" + "x" * 600 + " HEAD"
+    tracker.observe({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": command}},
+        {"type": "tool_use", "id": "b", "name": "Write",
+         "input": {"file_path": "notes.txt", "content": "PRIVATE"}}]}})
+    tracker.observe({"type": "user", "tool_result_meta": [
+        {"id": key, "non_execution_kind": "permission-rule", "refused_by": "hook"}
+        for key in ("a", "b")], "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "a", "content": [
+                {"type": "text", "text": command}, {"type": "image", "text": "PRIVATE"},
+                {"type": "text", "text": "Try again with a shorter path."}]}]}})
+    rows = tracker.finish({"permission_denials": [
+        {"tool_name": "Custom", "tool_input": {"command": "PRIVATE", "path": "PRIVATE"}}]})
+    cli.emit({"name": "review", "status": "completed", "turn": 1,
+              "permission_denials": rows}, False)
+    output = capsys.readouterr().out
+    assert "Tool requests denied: 3" in output
+    assert len(output.splitlines()) == 5 and len(output) < 900
+    assert "git show" in output and "HEAD Try again with a shorter path." in output
+    assert "Write notes.txt" in output and "PRIVATE" not in output
+    assert rows[0]["tool_input"] == {"command": command}
+    assert rows[0]["message"] == command + "\nTry again with a shorter path."
+    assert rows[1]["tool_input"] == {"file_path": "notes.txt"}
+
+
 def test_legacy_denials_without_source_or_id_stay_separate(capsys):
     row = {"tool_name": "Bash", "tool_input": {"command": "git show HEAD"}}
     cli.emit({"name": "old", "status": "completed", "turn": 1,
