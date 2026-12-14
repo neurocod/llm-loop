@@ -77,7 +77,7 @@ STEER_REPLY_TIMEOUT_S = 15.0
 STEER_CONFIRM_S = 2 * STEER_POLL_S + STEER_REPLY_TIMEOUT_S
 
 # Publishers hold the lock across a directory read and one atomic JSON write.
-# Allow a busy filesystem a full registry lock interval before refusing input.
+# Allow a busy filesystem time to finish before refusing input.
 STEER_QUEUE_LOCK_S = 10.0
 
 # Where notes addressed to another thread of the name go (`for_thread`).

@@ -10,11 +10,12 @@ from __future__ import annotations
 import json
 import os
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional, TypeVar
 
+from .. import ownership_lock
 from .paths import state_dir
 
 REGISTRY_NAME = "registry.json"
@@ -101,19 +102,9 @@ class AgentRecord:
         )
 
 
-# How long a writer waits for the registry lock. Long enough that a machine
-# briefly busy with several finishing agents still gets its turn, short enough
-# that a stale lock (a killed process) does not hang the caller: past it the
-# lock is taken anyway, because losing one registry entry is a smaller loss than
-# a wedged command.
-LOCK_WAIT_S = 10.0
-
-# How many times a waiter may break a lock it believes to be stale before it
-# gives up on locking altogether. More than one because the break can lose a
-# race (another waiter takes the freed lock first, and this one must wait it
-# out); bounded because "break, wait, break again" against a live holder would
-# otherwise never return.
-LOCK_BREAK_ATTEMPTS = 3
+# Keep the former four 10 s waits as one deadline. Slow readers and
+# replacements may each use a full FILE_RETRY_S while holding the lock.
+LOCK_WAIT_S = 40.0
 
 # Windows can deny a rename during a concurrent read and can also deny a read
 # just after a rename (CI run 46686761068). Retry both operations briefly so a
@@ -163,51 +154,28 @@ class Registry:
 
     @contextmanager
     def _locked(self):
-        """Hold an exclusive lock around one read-modify-write.
+        """Lock the same persistent file across each read-modify-write.
 
-        A lock left behind by a killed process is BROKEN rather than waited on
-        forever — and breaking it means deleting it, not proceeding without it.
-        An earlier version just gave up waiting and wrote unlocked, which turned
-        one hard kill (`taskkill /F`, which this script itself uses) into
-        permanently disabled mutual exclusion: the stale file stayed, so every
-        later write in every later invocation waited LOCK_WAIT_S and then raced.
+        The OS releases ownership on exit. Unlinking a presumed stale file
+        can leave two writers locking different files at the same path.
+        A sharing violation during acquisition must never let a writer
+        proceed unlocked, even briefly.
         """
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         deadline = time.monotonic() + LOCK_WAIT_S
-        breaks_left = LOCK_BREAK_ATTEMPTS
-        handle = None
-        while handle is None:
-            try:
-                handle = os.open(str(self.lock_path),
-                                 os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            except FileExistsError:
-                if time.monotonic() < deadline:
-                    time.sleep(0.05)
-                    continue
-                if breaks_left <= 0:
-                    break  # heavily contended: write unlocked rather than never
-                breaks_left -= 1
+        while True:
+            with ExitStack() as stack:
                 try:
-                    os.unlink(str(self.lock_path))  # break it, then take it
-                except OSError:
-                    pass  # someone broke it first — the retry below settles it
-                # Back to waiting rather than straight to a break: if another
-                # process took the freed lock, we must WAIT for it, not write
-                # alongside it. Giving up here left the lock file in place and
-                # wrote unlocked, which is the permanently-disabled mutual
-                # exclusion this whole path exists to prevent.
-                deadline = time.monotonic() + LOCK_WAIT_S
-            except OSError:
-                break  # unlockable filesystem: the write is still better than nothing
-        try:
-            yield
-        finally:
-            if handle is not None:
-                try:
-                    os.close(handle)
-                    os.unlink(str(self.lock_path))
-                except OSError:
-                    pass
+                    acquired = stack.enter_context(ownership_lock.owned(self.lock_path))
+                except OSError as exc:
+                    if not isinstance(exc, PermissionError) or time.monotonic() >= deadline:
+                        raise RegistryError(f"cannot open {self.lock_path}: {exc}") from exc
+                else:
+                    if acquired:
+                        yield
+                        return
+                    if time.monotonic() >= deadline:
+                        raise RegistryError(f"timed out waiting for {self.lock_path}")
+            time.sleep(0.05)
 
     def load(self) -> dict[str, AgentRecord]:
         """Read the registry, or raise if it exists but cannot be read.

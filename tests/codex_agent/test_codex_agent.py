@@ -50,7 +50,7 @@ from llm_agents.codex import (
 )
 from llm_loop import appserver
 from llm_agents import agent_counter as beacon
-from llm_agents import host_policy
+from llm_agents import host_policy, ownership_lock
 from llm_agents.answer_contract import followed_up_note
 from llm_agents.codex.paths import agent_name
 from llm_agents.codex.registry import AgentRecord, Registry, RegistryError
@@ -2629,6 +2629,7 @@ def test_parallel_writers_all_survive_in_the_registry(tmp_path, monkeypatch):
     stored = Registry().load()
     assert sorted(stored) == sorted(f"racer{i}" for i in range(WRITERS))
     assert all(stored[f"racer{i}"].thread_id == f"t{i}" for i in range(WRITERS))
+    assert all(record.cwd == str(tmp_path) for record in stored.values())
 
 
 def test_the_environment_override_reaches_a_spawned_child(tmp_path, monkeypatch):
@@ -2697,20 +2698,63 @@ def test_registry_put_retries_a_transient_read_permission_error(tmp_path, monkey
     assert sorted(registry.load()) == ["keeper", "newcomer"]
 
 
-def test_a_stale_lock_is_broken_rather_than_waited_on_forever(tmp_path, monkeypatch):
-    """`taskkill /F` (which this script itself uses) leaves the lock file
-    behind. Waiting it out and then writing unlocked would disable mutual
-    exclusion permanently, so the lock must be REMOVED, not ignored."""
+def test_registry_reuses_a_stale_lock_file(tmp_path, monkeypatch):
+    """The file alone, including one left by an older writer, is not a lock."""
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
-    monkeypatch.setattr(registry_module, "LOCK_WAIT_S", 0.2)
+    monkeypatch.setattr(registry_module, "LOCK_WAIT_S", 0)
     registry = Registry()
-    registry.lock_path.parent.mkdir(parents=True, exist_ok=True)
     registry.lock_path.write_text("dead pid", encoding="utf-8")
 
     registry.put(AgentRecord(name="rev", thread_id="abc"))
 
     assert registry.get("rev").thread_id == "abc"
-    assert not registry.lock_path.exists()
+    assert registry.lock_path.exists()
+    assert not ownership_lock.is_held(registry.lock_path)
+
+
+def test_registry_never_breaks_a_live_lock_at_the_deadline(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(registry_module, "LOCK_WAIT_S", 0)
+    registry = Registry()
+    registry.put(AgentRecord(name="keeper"))
+    with ownership_lock.owned(registry.lock_path) as held:
+        assert held
+        with pytest.raises(RegistryError, match="registry.lock"):
+            registry.drop("keeper")
+        assert registry.lock_path.exists()
+    assert registry.drop("keeper")
+
+
+def test_registry_retries_a_denied_lock_before_reading(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    registry = Registry()
+    original_open = Path.open
+    denied = False
+
+    def deny_once(path, *args, **kwargs):
+        nonlocal denied
+        if path == registry.lock_path and not denied:
+            denied = True
+            raise PermissionError("transient sharing conflict")
+        if path == registry.path:
+            assert ownership_lock.is_held(registry.lock_path)
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", deny_once)
+        registry.put(AgentRecord(name="rev"))
+    assert denied
+    assert registry.get("rev") is not None
+
+
+def test_registry_fails_closed_when_the_lock_cannot_be_opened(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(registry_module, "LOCK_WAIT_S", 0)
+    registry = Registry()
+    registry.lock_path.mkdir()
+    with pytest.raises(RegistryError, match="registry.lock"):
+        registry.reserve(AgentRecord(name="rev"), replace=False)
+    assert not registry.path.exists()
 
 
 def test_reserve_refuses_a_name_that_is_already_taken(tmp_path, monkeypatch):
