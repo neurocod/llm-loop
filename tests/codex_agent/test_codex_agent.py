@@ -1807,6 +1807,26 @@ def test_the_thread_id_is_handed_over_before_the_turn_ends(tmp_path, monkeypatch
     assert seen.read_text(encoding="utf-8") == "th-fake"
 
 
+@pytest.mark.parametrize("error", [RegistryError, OSError])
+def test_spawn_reports_an_unsaved_thread_before_starting_the_turn(
+        tmp_path, monkeypatch, capsys, error):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    wire.install_fake_server(monkeypatch, tmp_path, "ok")
+
+    def refuse_write(self, record):
+        assert record.thread_id == "th-fake"
+        raise error("registry unavailable")
+
+    monkeypatch.setattr(Registry, "put", refuse_write)
+    assert core_main(["spawn", "w", "private task", "--cwd", str(tmp_path), "--quiet"]) == 2
+    captured = capsys.readouterr()
+    assert "th-fake" in captured.err
+    assert "registry unavailable" in captured.err
+    assert "private task" not in captured.err + captured.out
+    assert wire.turn_starts(tmp_path) == []
+    assert not Registry().get("w").thread_id
+
+
 # --- a running turn: `send` refuses, `steer` joins it ------------------------
 
 
@@ -2698,12 +2718,13 @@ def test_registry_put_retries_a_transient_read_permission_error(tmp_path, monkey
     assert sorted(registry.load()) == ["keeper", "newcomer"]
 
 
-def test_registry_reuses_a_stale_lock_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize("contents", ["", "dead pid"])
+def test_registry_reuses_a_stale_lock_file(tmp_path, monkeypatch, contents):
     """The file alone, including one left by an older writer, is not a lock."""
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(registry_module, "LOCK_WAIT_S", 0)
     registry = Registry()
-    registry.lock_path.write_text("dead pid", encoding="utf-8")
+    registry.lock_path.write_text(contents, encoding="utf-8")
 
     registry.put(AgentRecord(name="rev", thread_id="abc"))
 
@@ -2717,15 +2738,28 @@ def test_registry_never_breaks_a_live_lock_at_the_deadline(tmp_path, monkeypatch
     monkeypatch.setattr(registry_module, "LOCK_WAIT_S", 0)
     registry = Registry()
     registry.put(AgentRecord(name="keeper"))
-    with ownership_lock.owned(registry.lock_path) as held:
-        assert held
+    # Hold the OS lock outside this interpreter's in-process map. Closing
+    # stdin releases the child even if an assertion fails.
+    with subprocess.Popen(
+            [DIRECT_PYTHON, "-c",
+             "import os, sys\n"
+             f"sys.path.insert(0, {str(SRC)!r})\n"
+             "from llm_agents.ownership_lock import owned\n"
+             f"with owned({str(registry.lock_path)!r}) as held:\n"
+             "    print(held, os.getpid(), flush=True)\n"
+             "    sys.stdin.readline()\n"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as holder:
+        assert holder.stdout.readline().strip() == f"True {holder.pid}"
         with pytest.raises(RegistryError, match="registry.lock"):
             registry.drop("keeper")
         assert registry.lock_path.exists()
+        assert ownership_lock.is_held(registry.lock_path)
+    assert holder.returncode == 0
     assert registry.drop("keeper")
 
 
-def test_registry_retries_a_denied_lock_before_reading(tmp_path, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_registry_retries_a_denied_lock_before_reading(tmp_path, monkeypatch, expired):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     registry = Registry()
     original_open = Path.open
@@ -2742,9 +2776,14 @@ def test_registry_retries_a_denied_lock_before_reading(tmp_path, monkeypatch):
 
     with monkeypatch.context() as patch:
         patch.setattr(Path, "open", deny_once)
-        registry.put(AgentRecord(name="rev"))
+        if expired:
+            patch.setattr(registry_module, "LOCK_WAIT_S", 0)
+            with pytest.raises(RegistryError, match="transient sharing conflict"):
+                registry.put(AgentRecord(name="rev"))
+        else:
+            registry.put(AgentRecord(name="rev"))
     assert denied
-    assert registry.get("rev") is not None
+    assert (registry.get("rev") is None) == expired
 
 
 def test_registry_fails_closed_when_the_lock_cannot_be_opened(tmp_path, monkeypatch):

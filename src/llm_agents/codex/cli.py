@@ -341,16 +341,14 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
         sys.stdout.write(f"[codex:{args.name}] report {report}\n")
 
     def remember_thread(thread_id: str) -> None:
-        """Store the id the moment the server hands it over, not at the end.
-
-        A named function rather than a lambda because the storing is two steps,
-        and the helper that used to squeeze them into one expression was named
-        for the thread REPLACEMENT `spawn` performs a few lines above
-        (`reserve(replace=True)` plus the archive) — which this has nothing to
-        do with, and which cost a reader the trace either way.
-        """
+        """Preserve the server's thread id even if storage fails before turn/start."""
         record.thread_id = thread_id
-        registry.put(record)
+        try:
+            registry.put(record)
+        except (RegistryError, OSError) as exc:
+            # run_turn would treat a raw OSError as a server failure.
+            raise RegistryError(
+                f"could not save thread {thread_id!r} for {record.name!r}: {exc}") from exc
 
     outcome = run_turn(record=record, prompt=prompt, resume=False,
                        timeout=args.timeout, effort=args.effort,

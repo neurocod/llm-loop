@@ -18,6 +18,9 @@ output, `paths` — the leaf the others stand on.
 The tests need no network: the real `codex` is never started, and a stand-in
 app-server answers on the wire (`tests/codex_agent/` of this repository).
 
+Before upgrading, let all Codex workers sharing the registry finish. Older
+versions can delete `registry.lock` while a new writer holds it.
+
 ## A host's rules
 
 The core knows no project. A project's command tables, protected paths, gate
