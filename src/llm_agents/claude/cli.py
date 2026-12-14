@@ -205,7 +205,16 @@ def result_code(result: dict, *, waiting: bool) -> int:
     return 0 if result["status"] == "completed" else 1
 
 
-def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "review") -> None:
+def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool) -> int:
+    # Only a known review profile opts into printing tool arguments and refusal text.
+    profile = "configured"
+    if not structured and result.get("permission_denials"):
+        profile = store.get(result["name"])["options"].get("profile", profile)
+    emit(result, structured, wait_hint=store.root, profile=profile)
+    return result_code(result, waiting=waiting)
+
+
+def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "configured") -> None:
     if structured:
         print(json.dumps(value, ensure_ascii=False))
         return
@@ -294,8 +303,7 @@ def _run(args) -> int:
             launch(store, agent["name"])
             if args.wait is not None:
                 result = wait_result(store, agent["name"], agent["turn"], args.wait)
-                emit(result, args.json, wait_hint=store.root, profile=args.profile)
-                return result_code(result, waiting=True)
+                return emit_result(store, result, args.json, waiting=True)
             emit(brief(agent, store), args.json, wait_hint=store.root)
         elif args.action == "send":
             message = read_message(args)
@@ -305,8 +313,7 @@ def _run(args) -> int:
             launch(store, args.name)
             if args.wait is not None:
                 result = wait_result(store, args.name, turn, args.wait)
-                emit(result, args.json, wait_hint=store.root, profile=profile)
-                return result_code(result, waiting=True)
+                return emit_result(store, result, args.json, waiting=True)
             value = brief(store.get(args.name), store)
             value.update(turn=turn, status="queued")
             emit(value, args.json, wait_hint=store.root)
@@ -327,15 +334,12 @@ def _run(args) -> int:
         elif args.action in {"result", "wait", "logs"}:
             result = (wait_result(store, args.name, args.turn, args.timeout)
                       if args.action == "wait" else turn_result(store, args.name, args.turn))
-            if args.action == "logs":
-                directory = store.root / result["name"] / f"turn-{result['turn']:04d}"
-                result = {"name": result["name"], "turn": result["turn"],
-                          "status": result["status"], "log_dir": str(directory),
-                          "follow_up_log_dirs": result.get("follow_up_log_dirs") or []}
-            emit(result, args.json, wait_hint=store.root if args.action != "logs" else None,
-                 profile=store.get(args.name)["options"].get("profile", "review"))
             if args.action != "logs":
-                return result_code(result, waiting=args.action == "wait")
+                return emit_result(store, result, args.json, waiting=args.action == "wait")
+            directory = store.root / result["name"] / f"turn-{result['turn']:04d}"
+            emit({"name": result["name"], "turn": result["turn"],
+                  "status": result["status"], "log_dir": str(directory),
+                  "follow_up_log_dirs": result.get("follow_up_log_dirs") or []}, args.json)
         return 0
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         message = str(exc.args[0]) if isinstance(exc, KeyError) else str(exc)

@@ -67,18 +67,41 @@ class CliWorkerTests(unittest.TestCase):
     def test_configured_denials_keep_sensitive_arguments_in_structured_result_only(self):
         rows = [{"tool_name": "Bash", "tool_input": {"command": "echo PRIVATE"},
                  "message": "Denied echo PRIVATE", "decision_reason_type": "hook"}]
-        self.invoke("spawn", "custom", "--cwd", str(self.cwd), "--message", "run",
-                    "--profile", "configured")
+        self.launch.side_effect = lambda store, name: worker.work(store, name)
         self.run_turn.side_effect = lambda *a, **kw: dict(self.successful(*a, **kw),
                                                          permission_denials=rows)
-        worker.work(self.store, "custom")
-        for action in ("result", "wait"):
-            code, output, _ = self.invoke(action, "custom")
-            self.assertEqual(code, 0)
-            self.assertIn("Tool requests denied: 1 (PreToolUse: 1)", output)
-            self.assertNotIn("PRIVATE", output)
-        data = json.loads(self.invoke("result", "custom", "--json")[1])
-        self.assertEqual(data["permission_denials"], rows)
+        for profile in ("configured", "review"):
+            for flags in ((), ("--json",)):
+                name = profile + ("-json" if flags else "-text")
+                for action, options in (
+                    ("spawn", ("--cwd", str(self.cwd), "--profile", profile, "--message", "run", "--wait", "0")),
+                    ("send", ("--message", "again", "--wait", "0")),
+                    ("result", ()),
+                    ("wait", ()),
+                ):
+                    with self.subTest(profile=profile, action=action, flags=flags):
+                        code, output, _ = self.invoke(action, name, *options, *flags)
+                        self.assertEqual(code, 0)
+                        if flags:
+                            data = json.loads(output)
+                            self.assertEqual(data["permission_denials"], rows)
+                            self.assertNotIn("profile", data)
+                        else:
+                            self.assertIn("Tool requests denied: 1 (PreToolUse: 1)", output)
+                            if profile == "review":
+                                self.assertIn("Bash echo PRIVATE — Denied echo PRIVATE", output)
+                            else:
+                                self.assertNotIn("PRIVATE", output)
+
+    def test_missing_saved_profile_keeps_denial_details_private(self):
+        self.store.create("old", self.cwd, {}, "run")
+        self.run_turn.side_effect = lambda *a, **kw: dict(self.successful(*a, **kw),
+                                                         permission_denials=[{"message": "PRIVATE"}])
+        worker.work(self.store, "old")
+        code, output, _ = self.invoke("result", "old")
+        self.assertEqual(code, 0)
+        self.assertIn("Tool requests denied: 1", output)
+        self.assertNotIn("PRIVATE", output)
 
     def test_spawn_alias_launches_and_returns_before_provider_runs(self):
         code, output, _ = self.spawn(command="spawn_agent")

@@ -235,7 +235,7 @@ def test_review_denials_survive_follow_up_without_counting_git_errors(fake_cli, 
         {"tool_use_id": "b", "tool_name": "Bash", "tool_input": {"command": "git ls-tree HEAD"}}]}
     merged = follow_up.merge_follow_up(outcome | {"expect": "x", "follow_ups": 0}, replay, root)
     assert len(merged["permission_denials"]) == 3
-    cli.emit(merged | {"name": "review", "turn": 1}, False)
+    cli.emit(merged | {"name": "review", "turn": 1}, False, profile="review")
     printed = capsys.readouterr().out
     assert "Tool requests denied: 3 (PreToolUse: 1, mode: 2)" in printed
     assert "cd kit; git show HEAD" in printed and "Run one command at a time." in printed
@@ -262,7 +262,7 @@ def test_hook_text_blocks_keep_advice_and_compact_only_the_display(capsys):
     rows = tracker.finish({"permission_denials": [
         {"tool_name": "Custom", "tool_input": {"command": "PRIVATE", "path": "PRIVATE"}}]})
     cli.emit({"name": "review", "status": "completed", "turn": 1,
-              "permission_denials": rows}, False)
+              "permission_denials": rows}, False, profile="review")
     output = capsys.readouterr().out
     assert "Tool requests denied: 3" in output
     assert len(output.splitlines()) == 5 and len(output) < 900
@@ -275,8 +275,11 @@ def test_hook_text_blocks_keep_advice_and_compact_only_the_display(capsys):
 
 def test_legacy_denials_without_source_or_id_stay_separate(capsys):
     row = {"tool_name": "Bash", "tool_input": {"command": "git show HEAD"}}
-    cli.emit({"name": "old", "status": "completed", "turn": 1,
-              "permission_denials": [row, row]}, False)
+    result = {"name": "old", "status": "completed", "turn": 1,
+              "permission_denials": [row, row]}
+    cli.emit(result, False)
+    assert "git show HEAD" not in capsys.readouterr().out
+    cli.emit(result, False, profile="review")
     printed = capsys.readouterr().out
     assert "unknown: 2" in printed
     assert printed.count("git show HEAD") == 2
