@@ -139,8 +139,8 @@ class ReviewProfile:
     review reuses, all relative to the root. `settings` is the project
     settings file whose PreToolUse entry names the hook, `gate` the
     ask-user-gate directory (`hooks/ask_user_gate.exe`, its `cpp/` sources),
-    `submodule` a submodule the reviewer may read with `git -C` templates
-    ("" for none), `note` what the host says about other checkouts' commits."""
+    `submodule` an optional path for the briefing's `git -C` example,
+    `note` the host's checkout and workflow guidance."""
     settings: str
     gate: str
     submodule: str = ""

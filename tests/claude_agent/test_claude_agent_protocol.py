@@ -121,7 +121,7 @@ def fake_cli(tmp_path, monkeypatch):
 
 
 # The core tests' review host: a settings file naming the gate hook, a
-# built gate newer than its sources, and a submodule for the templates.
+# built gate newer than its sources, and a submodule for the briefing.
 SUBMODULE = "sub/module"
 
 
@@ -405,20 +405,16 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     settings = json.loads(argv[argv.index("--settings") + 1])
     hooks = settings["hooks"]["PreToolUse"]
     assert set(settings) == {"hooks"} and set(settings["hooks"]) == {"PreToolUse"}
-    assert len(hooks) == 1 and hooks[0]["matcher"] == "Bash|PowerShell|Monitor"
+    assert len(hooks) == 2 and hooks[0]["matcher"] == "Bash|PowerShell|Monitor"
+    assert hooks[1]["matcher"] == "Bash"
     # Bound to the host's gate, resolved under its root, not to $CLAUDE_PROJECT_DIR.
     assert hooks[0]["hooks"] == [{"type": "command", "command":
         f'"{(review_host / "gate/hooks/ask_user_gate.exe").resolve().as_posix()}"'}]
     grants = argv[argv.index("--allowedTools") + 1:argv.index("--setting-sources")]
-    assert grants == ["Read", "Glob", "Grep",
-                      *(f"Bash(git -C {SUBMODULE} {rule} *)" for rule in protocol.REVIEW_RULES)]
-    for rule in grants[3:]:  # The wildcard follows the option terminator.
-        terminator = " -- *)" if " grep " in rule else " --end-of-options *)"
-        assert rule.count("*") == 1 and rule.endswith(terminator), rule
+    assert grants == ["Read", "Glob", "Grep", "Bash(git *)"]
     instructions = argv[argv.index("--append-system-prompt") + 1]
-    for rule in grants[3:]:  # The briefing spells out every template it may type.
-        template = rule[len("Bash("):-len(" *)")].removeprefix("git ")
-        assert template.removeprefix(f"-C {SUBMODULE} ") in instructions, rule
+    assert f"git -C {SUBMODULE} show HASH" in instructions
+    assert "Do not edit files" in instructions
     assert "Core test note." in instructions
     assert "--strict-mcp-config" in argv and "--bare" not in argv
     assert "--dangerously-skip-permissions" not in argv
@@ -430,73 +426,40 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
         protocol.command(agent, resume=False)
 
 
-@pytest.fixture(scope="module")
-def review_git_repo(tmp_path_factory):
-    """A real repository: one commit plus a modified worktree file to grep."""
-    root = tmp_path_factory.mktemp("review git")
-    env = os.environ.copy()
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
-
-    def git(*args):
-        return subprocess.run(["git", *args], cwd=root, env=env, capture_output=True,
-                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                              check=False)
-
-    assert git("-c", "init.templateDir=", "init", "-q").returncode == 0
-    (root / "sample.txt").write_text("review needle\n", encoding="utf-8")
-    assert git("add", ".").returncode == 0
-    assert git("-c", "user.name=Review Test", "-c", "user.email=review@example.invalid",
-               "-c", "commit.gpgSign=false", "commit", "-qm", "review fixture").returncode == 0
-    (root / "sample.txt").write_text("worktree needle\n", encoding="utf-8")
-    marker = root / "helper-ran"
-    (root / "helper.sh").write_text(f'#!/bin/sh\necho fired >> "{marker.as_posix()}"\n',
-                                    encoding="utf-8")
-    return root, marker, git
-
-
-def review_template(rule):
-    """Git arguments a grant fixes before its '*', minus `git` and its -C path."""
-    words = rule[len("Bash(git "):-len(" *)")].split()
-    return words[2:] if words[0] == "-C" else words
-
-
-REVIEW_BASH = [rule for rule in protocol.review_allow(SUBMODULE) if rule.startswith("Bash(")]
-
-
-@pytest.mark.parametrize("rule", REVIEW_BASH)
-def test_review_git_templates_read_committed_objects(review_git_repo, rule):
-    _, marker, git = review_git_repo
-    args = review_template(rule)
-    # The briefed operands: a hash, for grep a pattern first, a path after --.
-    operands = (["needle", "HEAD", "--", "sample.txt"] if args[0] == "grep"
-                else ["HEAD", "--", "sample.txt"])
-    result = git(*args, *operands)
-    # Red on git 2.43.0 if grep's terminator were `--end-of-options`
-    # (`protocol.REVIEW_RULES`): "unable to resolve revision: needle".
-    assert result.returncode == 0, (git("--version").stdout, result.stderr)
-    expected = {"show": "review needle", "log": "review fixture", "grep": "HEAD:sample.txt:1"}
-    assert ("sample.txt |" if "--stat" in args else expected[args[0]]) in result.stdout
-    assert not marker.exists()
-
-
-# Each row runs a program or writes a file once its option is parsed: the
-# worktree grep matches `needle`, so -O starts helper.sh on sample.txt.
-@pytest.mark.parametrize(("rule", "operands"), [
-    *((rule, ["--output=written", "HEAD"]) for rule in REVIEW_BASH
-      if review_template(rule)[0] in ("show", "log")),
-    *((rule, operands) for rule in REVIEW_BASH if review_template(rule)[0] == "grep"
-      # As the pattern, and after it: where `-e PATTERN` would let it through.
-      for operands in (["-O./helper.sh", "needle"], ["needle", "-O./helper.sh"])),
+@pytest.mark.parametrize(("command", "advice"), [
+    ("git ls-tree --name-only HEAD phone/src/", ""),
+    ("git ls-tree HEAD sub/module", ""),
+    ("git -C sub/module grep -n -E -C30 'push|commit' HEAD -- src", ""),
+    ("git -C 'a b' show HEAD --stat", ""),
+    ("git diff A B -- --output", ""),
+    ("git branch --show-current", ""),
+    ("git stash list", ""),
+    ("git worktree list --porcelain", ""),
+    ("git branch -D topic", "inspect refs"),
+    ("git worktree remove slot", "worktree list"),
+    ("git stash", "git diff"),
+    ("git -C sub/module commit -m x", "author"),
+    ("git --no-pager reset --hard", "author"),
+    ("git push origin master", "orchestrator"),
+    ("git merge topic", "orchestrator"),
+    ("git show --output=written HEAD", "directly"),
+    ("git grep -O./helper.sh needle", "directly"),
+    ("git show HEAD > written", "read-only"),
+    ("python build.py", "read-only"),
 ])
-def test_review_git_wildcard_cannot_reenable_options(review_git_repo, rule, operands):
-    root, marker, git = review_git_repo
-    for leftover in (root / "written", marker):  # A red row must not redden the next.
-        leftover.unlink(missing_ok=True)
-    result = git(*review_template(rule), *operands)
-    assert not (root / "written").exists()
-    assert not marker.exists()
-    # The option became a bad revision, or an option after a non-option.
-    assert result.returncode != 0, result.stdout
+def test_review_bash_hook_only_denies_with_advice(review_host, command, advice):
+    import shlex
+    hook = json.loads(protocol.review_settings())["hooks"]["PreToolUse"][1]["hooks"][0]
+    result = subprocess.run(shlex.split(hook["command"]), check=True, capture_output=True,
+                            text=True, encoding="utf-8",
+                            input=json.dumps({"tool_input": {"command": command}}))
+    if not advice:
+        assert not result.stdout
+        return
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["hookEventName"] == "PreToolUse"
+    assert output["permissionDecision"] == "deny"
+    assert advice in output["permissionDecisionReason"]
 
 
 def test_review_refuses_to_start_without_compiled_gate(monkeypatch, review_host):

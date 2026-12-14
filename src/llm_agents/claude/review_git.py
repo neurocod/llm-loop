@@ -1,0 +1,54 @@
+"""Review-only Bash PreToolUse hook. Leave approvals to Claude and the host gate."""
+import json
+import shlex
+import sys
+
+
+def reminder(command: str) -> str:
+    # Prefer a short denylist over a growing allowlist. Remind cooperative
+    # reviewers how to follow the workflow (e.g. how changes land on master).
+    # Deliberate attempts to bypass these reminders are outside their scope.
+    usage = "Use one read-only Git command per call, or use Read, Glob or Grep."
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        words = list(lexer)
+    except ValueError:
+        return usage
+    if not words or words[0] != "git" or "\n" in command.strip():
+        return usage
+    if any(word and not word.strip(";&|<>") for word in words):
+        return usage
+    args = words[1:]
+    while args and args[0].startswith("-"):
+        args = args[2:] if args[0] in ("-C", "-c", "--git-dir", "--work-tree") else args[1:]
+    if not args:
+        return ""
+    verb, *options = args
+    if "--" in options:
+        options = options[:options.index("--")]
+    if verb in {"push", "merge", "rebase", "pull", "cherry-pick"}:
+        return "Leave publication and landing to the orchestrator using the project's landing process."
+    if verb == "worktree" and options[:1] != ["list"]:
+        return "Use git worktree list and leave checkout management to the orchestrator."
+    if verb == "stash" and options[:1] not in (["list"], ["show"]):
+        return "Inspect changes with git diff and leave the working tree intact."
+    if verb in {"branch", "tag"} and set(options) & {"-d", "-D", "-m", "-M", "-f", "--delete", "--move"}:
+        return "Use git branch --list or git tag --list to inspect refs without changing them."
+    if verb in {"add", "commit", "am", "apply", "checkout", "switch", "restore",
+                "reset", "revert", "clean", "rm", "mv", "clone", "init", "fetch"}:
+        return "Review only. Report the proposed change and leave edits and commits to the author."
+    if any(opt == "--output" or opt.startswith("--output=") or opt in {"--ext-diff", "--textconv"}
+           or verb == "grep" and opt.startswith(("-O", "--open-files-in-pager")) for opt in options):
+        return "Read Git output directly without writing files or launching helpers."
+    return ""
+
+
+if __name__ == "__main__":
+    reason = reminder(json.load(sys.stdin.buffer)["tool_input"]["command"])
+    if reason:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }}))

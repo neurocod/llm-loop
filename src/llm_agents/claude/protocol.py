@@ -14,6 +14,7 @@ import queue
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -49,42 +50,7 @@ from .context import ContextTracker
 
 
 REVIEW_TOOLS = "Read,Glob,Grep,Bash"
-# Claude Code's own read-only classifier is the main policy. Live dontAsk run
-# 2026-11-03 (two smoke agents): it approves `git show HEAD
-# --stat`, `git diff HEAD~1 HEAD --stat`, `git status --short`, `git log
-# --oneline -3`, `git grep -n -C 3 ...`, `git grep -n -A 22 ...` and pipes into
-# head with no rule here; it refuses any `git -C <dir>`, an attached context
-# count (`-A22`, `-B2`, `-C30`), `show --output=FILE`, `show --ext-diff`. Older
-# logs (126 reviewer events.jsonl: 735 Bash calls, 72 denied) add `$`/`$?`,
-# redirects and `cd`; 12 of those denials were `git -C <submodule> grep`,
-# and the earlier unterminated `git -C <submodule> show *` carried 27 calls.
-# So rules exist only for the host's submodule (`ReviewProfile.submodule`), as
-# templates the briefing spells out.
-# A rule matches the literal command text and '*' spans options as well, so
-# every template ends option parsing BEFORE the wildcard: `--end-of-options`
-# for show and log, a leading `--` for grep. Grep cannot take the marker:
-# git 2.43.0 (Ubuntu 24.04's) keeps it in argv and reads it as the PATTERN,
-# so the real pattern becomes a revision and no search runs (2.53.0 parses
-# it). A leading `--` ends grep's options on both, and the first word after
-# it is the pattern (measured 2026-11-08). `-e PATTERN` would not do: option
-# parsing resumes after its value, so `-e x -O./prog` runs prog. Trust model: a
-# cooperative reviewer, guarded against accidents, not an attacker; still the
-# classifier refuses --output=FILE (the one way to write a file), --ext-diff /
-# --textconv (run configured programs) and worktree grep -O (runs a program)
-# in the main tree, and the submodule must not be the weaker door, so the old
-# `show *` is not restored. Cost: no option after the hash (2 of the 27 used
-# --stat, hence its own form; `HASH -- path` still works after the marker),
-# and log is limited by a range (HASH~10..HASH), not -N. Show and log keep
-# `--end-of-options` because there a `--` would make the hash a path.
-# Slot commits share the main tree's object store: no slot -C paths.
-# https://code.claude.com/docs/en/permissions#wildcard-patterns
-REVIEW_RULES = (
-    "show --end-of-options",
-    "show --stat --end-of-options",
-    "log --end-of-options",
-    "grep -n -E --",
-    "grep -n -E -C 30 --",
-)
+REVIEW_GRANTS = ("Read", "Glob", "Grep", "Bash(git *)")
 
 
 class ReviewUnavailable(RuntimeError):
@@ -104,48 +70,21 @@ def review_profile() -> host_policy.ReviewProfile:
     return profile
 
 
-def review_allow(submodule: str) -> list[str]:
-    """The profile's tool grants: the read tools, and the `git -C <submodule>`
-    templates (`REVIEW_RULES`) when the host names a submodule."""
-    rules = [f"Bash(git -C {submodule} {rule} *)" for rule in REVIEW_RULES] if submodule else []
-    return ["Read", "Glob", "Grep"] + rules
-
-
-# The answer skeleton is `codex_agent --role reviewer`'s, verbatim: the
-# orchestrator merges both reviews of one commit, and this profile used to ask
-# for neither missed siblings nor a verdict. Only what this profile's tool
-# policy implies is added in front of it.
 def review_instructions() -> str:
-    """The review profile's system-prompt addition; what the host says about
-    reading other checkouts' commits (`ReviewProfile.note`) and its
-    submodule's templates (`ReviewProfile.submodule`) sit between the grep
-    rule and the shared skeleton. Without a host, neither."""
+    """The read-only role, checkout guidance and shared review contract."""
     profile = host_policy.active().review
     note = profile.note if profile else ""
     submodule = profile.submodule if profile else ""
-    prefix = f"git -C {submodule}"
-    templates = (
-        f"The {submodule} submodule "
-        "takes only these templates, typed as shown up to the marker (`--end-of-options`, "
-        "or grep's first `--`), with no option after it (a path after a later `--` is "
-        f"fine): `{prefix} show --end-of-options HASH` (`show --stat --end-of-options HASH` "
-        f"for the file list), `{prefix} log --end-of-options HASH~10..HASH`, "
-        f"`{prefix} grep -n -E -- PATTERN HASH -- PATH`, "
-        f"`{prefix} grep -n -E -C 30 -- PATTERN HASH -- PATH`. "
-    ) if submodule else ""
     return (
         "You are a delegated code reviewer. Read the exact hashes the caller gives. "
-        "Plain read-only git from the repository root is approved automatically: "
-        "`git show HASH` (HASH:path for a whole committed file, --stat after it is fine), "
-        "`git log`, `git diff A B`, `git grep -n -E PATTERN HASH -- PATH`, `git ls-tree`, "
-        "`git ls-files`, `git status`. Give a grep context count as a separate word "
-        "(`-C 30`, `-A 22`); an attached one (`-C30`, `-B2`) is refused. "
-        + (note + " " if note else "") + templates +
-        "These are refused: any `$` (also a regex end anchor) or `$?`, redirects into "
-        "files, `cd`, temporary files. Pipes into head or grep are fine. "
-        "Do not edit files, commit, or delegate "
-        "further. Distinguish confirmed defects from plausible risks, and state "
-        "which checks were actually run. Your tools cannot run tests, builds or "
+        "Use Read, Glob, Grep or one read-only Git command per Bash call, "
+        "e.g. `git show HASH:path`, `git diff A B`, `git ls-tree HASH PATH`, "
+        "`git grep -n -E PATTERN HASH -- PATH`. No pipes, redirects or temporary files. "
+        + (f"Inspect the submodule with `git -C {submodule} show HASH`. " if submodule else "")
+        + (note + " " if note else "") +
+        "Do not edit files, commit, push, or delegate further. "
+        "Distinguish confirmed defects from plausible risks, and state "
+        "which checks were actually run. Do not run tests, builds or "
         "scripts: report a gate the task asks you to run as not run.\n" + REVIEWER_BRIEFING
     )
 
@@ -169,7 +108,10 @@ def review_settings() -> str:
     # CLAUDE_PROJECT_DIR follows the child cwd, which may be another worktree.
     # Bind the hook to the executable verified by verify_review_gate().
     expected["hooks"][0]["command"] = f'"{review_gate_path().as_posix()}"'
-    return json.dumps({"hooks": {"PreToolUse": [expected]}})
+    script = Path(__file__).resolve().with_name("review_git.py")
+    command = f'"{Path(sys.executable).as_posix()}" -I "{script.as_posix()}"'
+    review = {"matcher": "Bash", "hooks": [{"type": "command", "command": command}]}
+    return json.dumps({"hooks": {"PreToolUse": [expected, review]}})
 
 
 def review_gate_path() -> Path:
@@ -217,7 +159,7 @@ def command(agent: dict, resume: bool) -> list[str]:
         argv += ["--effort", opts["effort"]]
     if opts.get("profile", "review") == "review":
         argv += ["--tools", REVIEW_TOOLS, "--allowedTools",
-                 *review_allow(review_profile().submodule),
+                 *REVIEW_GRANTS,
                  "--setting-sources", "", "--settings", review_settings(),
                  "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                  "--disable-slash-commands", "--append-system-prompt", review_instructions()]
