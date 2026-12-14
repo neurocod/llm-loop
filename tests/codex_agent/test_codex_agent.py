@@ -1820,11 +1820,36 @@ def test_spawn_reports_an_unsaved_thread_before_starting_the_turn(
     monkeypatch.setattr(Registry, "put", refuse_write)
     assert core_main(["spawn", "w", "private task", "--cwd", str(tmp_path), "--quiet"]) == 2
     captured = capsys.readouterr()
-    assert "th-fake" in captured.err
+    assert "created thread 'th-fake'" in captured.err
     assert "registry unavailable" in captured.err
+    assert "task was not sent" in captured.err
+    assert "spawn w" in captured.err
     assert "private task" not in captured.err + captured.out
     assert wire.turn_starts(tmp_path) == []
     assert not Registry().get("w").thread_id
+
+
+def test_spawn_does_not_rewrite_the_same_thread_on_follow_up(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    wire.install_fake_server(monkeypatch, tmp_path, "partial")
+    put = Registry.put
+    writes = []
+
+    def refuse_duplicate(self, record):
+        update = (record.thread_id, record.turns)
+        if update in writes:
+            raise RegistryError("redundant registry write")
+        writes.append(update)
+        put(self, record)
+
+    monkeypatch.setattr(Registry, "put", refuse_duplicate)
+    assert core_main(["spawn", "w", "review", "--cwd", str(tmp_path),
+                      "--expect", "^## Coverage"]) == 0
+    assert len(wire.turn_starts(tmp_path)) == 2
+    assert wire.first_request(tmp_path, "thread/resume")["params"]["threadId"] == "th-fake"
+    assert writes == [("th-fake", 0), ("th-fake", 1)]
+    assert "## Coverage\nall of them" in capsys.readouterr().out
 
 
 # --- a running turn: `send` refuses, `steer` joins it ------------------------
@@ -2900,7 +2925,7 @@ def test_send_refuses_a_record_whose_thread_was_never_stored(tmp_path, monkeypat
 
     monkeypatch.setattr(cli, "run_turn", spy)
     args = cli.build_parser().parse_args(["send", "ghost", "hello"])
-    with pytest.raises(SystemExit):
+    with pytest.raises(SystemExit, match="no thread ID recorded.*spawn ghost"):
         cli.cmd_send(args)
     assert turns == []
 

@@ -342,13 +342,22 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
 
     def remember_thread(thread_id: str) -> None:
         """Preserve the server's thread id even if storage fails before turn/start."""
+        # Retries and follow-ups announce the same thread again.
+        if thread_id == record.thread_id:
+            return
+        first = not record.thread_id
         record.thread_id = thread_id
         try:
             registry.put(record)
         except (RegistryError, OSError) as exc:
             # run_turn would treat a raw OSError as a server failure.
+            if first:
+                raise RegistryError(
+                    f"created thread {thread_id!r} but could not save its ID for "
+                    f"{record.name!r}: {exc}. The task was not sent. "
+                    f"Use `spawn {record.name} ...` to start over.") from exc
             raise RegistryError(
-                f"could not save thread {thread_id!r} for {record.name!r}: {exc}") from exc
+                f"could not save resumed thread {thread_id!r} for {record.name!r}: {exc}") from exc
 
     outcome = run_turn(record=record, prompt=prompt, resume=False,
                        timeout=args.timeout, effort=args.effort,
@@ -375,8 +384,8 @@ def _sendable(registry: Registry, name: str) -> AgentRecord:
         # context, while the empty id stayed empty and the next message did it
         # again.
         raise SystemExit(
-            f"agent {name!r} has no thread recorded — its first turn never "
-            f"reached the server. Use `spawn {name} ...` to start it over.")
+            f"agent {name!r} has no thread ID recorded. "
+            f"Use `spawn {name} ...` to start over.")
     return record
 
 
