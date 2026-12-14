@@ -9,16 +9,18 @@ def reminder(command: str) -> str:
     # reviewers how to follow the workflow (e.g. how changes land on master).
     # Deliberate attempts to bypass these reminders are outside their scope.
     usage = "Use one read-only Git command per call, or use Read, Glob or Grep."
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    # Treating operators as whitespace changes the split only outside quotes and escapes.
+    lexer = shlex.shlex(command, posix=True)
     lexer.whitespace_split = True
     lexer.commenters = ""
+    lexer.whitespace += ";&|<>"
     try:
-        words = list(lexer)
+        words = shlex.split(command)
+        if list(lexer) != words:
+            return usage
     except ValueError:
         return usage
     if not words or words[0] != "git" or "\n" in command.strip():
-        return usage
-    if any(word and not word.strip(";&|<>") for word in words):
         return usage
     args = words[1:]
     while args and args[0].startswith("-"):
