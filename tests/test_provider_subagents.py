@@ -68,7 +68,8 @@ class Server:
         on_other(message("root", "follow-up", "combined answer"))
         if self.outcome == "failed":
             on_other(turn("turn/completed", "root", "follow-up", status="failed",
-                          error={"message": "follow-up failed"}))
+                          error={"message": "follow-up failed",
+                                 "codexErrorInfo": "usageLimitExceeded"}))
         else:
             on_other(turn("turn/completed", "root", "follow-up", status="completed"))
         return {"turn": {"id": "follow-up"}}
@@ -124,6 +125,11 @@ def test_runners_wait_for_children(monkeypatch, tmp_path, capsys,
         if outcome in ("rejected", "failed"):
             assert proc.stdout._wait.text == "initial answer"
             assert "combined answer" not in output
+            assert "consider pausing" not in output
+            failure = proc.stdout._wait.sub_agents.failure
+            assert failure.kind == ("usageLimitExceeded" if outcome == "failed" else "")
+            assert expected[outcome] in failure.message
+            assert proc.stdout._wait.main_verdict() is None
 
 
 def test_notes_disabled_still_uses_controllable_transport(monkeypatch, tmp_path):
@@ -503,6 +509,8 @@ def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, conti
     kinds = [event.get("item", {}).get("type") for event in events]
     assert "command_execution" in kinds and "file_change" in kinds
     assert "partial follow-up" not in str(events)
+    assert proc.stdout._wait.sub_agents.failure.kind == ""
+    assert proc.stdout._wait.main_verdict() is None
     assert events[-2]["item"]["text"].startswith("initial answer\n")
     assert events[-1]["type"] == "turn.completed"
     assert clock[0] <= 3.0

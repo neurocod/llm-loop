@@ -118,6 +118,12 @@ class SubAgentFate:
     error_kind: str = ""
 
 
+@dataclass(frozen=True)
+class TurnFailure:
+    message: str
+    kind: str = ""
+
+
 @dataclass
 class SubAgentAccount:
     """What the sub-agents came to: one attempt's (`turn.TurnOutcome.
@@ -133,8 +139,7 @@ class SubAgentAccount:
     turn: str = ""
     # Why that turn's (or a continuation's) answer is not the one kept, when
     # it failed.
-    note: str = ""
-    note_kind: str = ""
+    failure: Optional[TurnFailure] = None
     # Their account when there is no answer text to put it under
     # (`under_answer`).
     block: str = ""
@@ -145,6 +150,10 @@ class SubAgentAccount:
 
     # The CLI can omit its own advice only if this rendering included it.
     shows_limit: bool = False
+
+    @property
+    def note(self) -> str:
+        return self.failure.message if self.failure else ""
 
     @property
     def cut(self) -> list[SubAgentFate]:
@@ -176,12 +185,13 @@ class SubAgentAccount:
         `cli.print_outcome` prints: as the text it would be stored as the
         agent's answer, and `last.md` must never trade a real answer of an
         earlier turn for a list of children (`turn.run_turn`'s guard)."""
+        self.block = ""
         self.shows_limit = False
         if not self.late and not self.note:
             return text
         verdicts: list[SubAgentFate] = []
         block = render_block(self.late, self.note, agent, verdicts=verdicts)
-        note_limit = self.note and usage_limited(self.note_kind, self.note)
+        note_limit = self.failure and usage_limited(self.failure.kind, self.note)
         if agent is not None and (note_limit or any(
                 usage_limited(fate.error_kind, fate.error) for fate in verdicts)):
             block += LIMIT_ADVICE + "\n"
@@ -206,8 +216,7 @@ _FOLD = {
     # The last attempt that sent one: a later attempt without one (a
     # follow-up) does not unsay the turn the children got.
     "turn": _last_set,
-    "note": _last_set,
-    "note_kind": _last_set,
+    "failure": lambda values: next((v for v in reversed(values) if v), None),
     # Rendered after the fold (`under_answer`); no attempt sets it.
     "block": lambda values: "",
     "shows_limit": lambda values: False,

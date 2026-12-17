@@ -31,7 +31,7 @@ from . import sandbox
 from .subagent_wait import (
     SubAgentWait, await_main_and_sub_agents, settle_sub_agents,
 )
-from .subagents import SubAgentAccount, SubAgentTracker
+from .subagents import SubAgentAccount, SubAgentTracker, TurnFailure
 from .steer import (
     SteerInbox, SteeringServer, carried_input, mark_carried, turn_id_of,
 )
@@ -302,10 +302,11 @@ class TurnRunner:
     def sub_agents(self) -> SubAgentAccount:
         return self.outcome.sub_agents
 
-    def main_verdict(self) -> str:
+    def main_verdict(self) -> Optional[TurnFailure]:
         if _completed(self.outcome):
-            return ""
-        return self.outcome.error or self.outcome.status or "not completed"
+            return None
+        return TurnFailure(self.outcome.error or self.outcome.status or "not completed",
+                           self.outcome.error_kind)
 
     def answer(self) -> tuple:
         """What a completed main turn answered, to put back if a later main
@@ -316,9 +317,6 @@ class TurnRunner:
                 self.outcome.error_kind)
 
     def restore_answer(self, kept: tuple) -> None:
-        # The discarded turn's error becomes the account's note. Keep its
-        # typed verdict alongside that note, even when only text was sent.
-        self.sub_agents.note_kind = self.outcome.error_kind or "other"
         (self.outcome.text, self.outcome.message_text, self.outcome.status,
          self.outcome.error, self.outcome.error_kind) = kept
 

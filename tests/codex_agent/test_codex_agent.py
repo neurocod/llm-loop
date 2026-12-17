@@ -810,6 +810,19 @@ def test_limit_advice_tracks_printed_verdict(capsys, state, told, status, visibl
     assert not subagents.SubAgentAccount.fold([account]).shows_limit
     assert "consider pausing" not in account.under_answer("first", None)
     assert not account.shows_limit
+    assert not account.block
+
+
+def test_latest_untyped_failure_replaces_the_previous_limit():
+    previous = subagents.TurnFailure("discarded turn", "usageLimitExceeded")
+    current = subagents.TurnFailure("transport stopped")
+    account = subagents.SubAgentAccount.fold([
+        subagents.SubAgentAccount(failure=previous),
+        subagents.SubAgentAccount(failure=current),
+        subagents.SubAgentAccount(),
+    ])
+    assert account.failure == current
+    assert "consider pausing" not in account.under_answer("first", "w")
 
 
 def test_worker_failed_attempt_does_not_select_its_file(
@@ -1608,7 +1621,8 @@ def test_a_caller_turn_s_sub_agent_account_folds_each_field_by_its_rule():
                                     state="cut")
     folded = subagents.SubAgentAccount.fold([
         subagents.SubAgentAccount(late=[first], wait_s=2.0,
-                                  turn=subagents.DONE_TURN, note="lost one",
+                                  turn=subagents.DONE_TURN,
+                                  failure=subagents.TurnFailure("lost one"),
                                   block="stale", reply="first reply"),
         subagents.SubAgentAccount(late=[second], wait_s=3.5,
                                   turn=subagents.RESTART_TURN, reply="second"),

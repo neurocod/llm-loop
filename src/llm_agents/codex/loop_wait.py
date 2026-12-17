@@ -8,8 +8,8 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .service import NetworkWait
-from .subagents import SubAgentAccount, SubAgentTracker
+from .service import NetworkWait, error_kind
+from .subagents import SubAgentAccount, SubAgentTracker, TurnFailure
 from .subagent_wait import SubAgentWait, await_main_and_sub_agents, settle_sub_agents
 from . import subagents
 
@@ -71,6 +71,7 @@ class LoopWait:
         self.network = NetworkWait()
         self.done = False
         self.terminal = None
+        self.terminal_kind = ""
         self.text = ""
         self.events = []
         self.settling = False
@@ -186,18 +187,20 @@ class LoopWait:
             self.done = True
             self.subs.main_completed()
             self.terminal = event
+            self.terminal_kind = error_kind(turn.get("error"))
         return event
 
     def main_verdict(self):
         if self.terminal and wire.event_type(self.terminal) == wire.TURN_COMPLETED:
-            return ""
-        return wire.codex_error(self.terminal or {}) or "main turn failed"
+            return None
+        return TurnFailure(str(wire.codex_error(self.terminal or {}) or "main turn failed"),
+                           self.terminal_kind)
 
     def answer(self):
-        return self.terminal, self.text, len(self.events)
+        return self.terminal, self.terminal_kind, self.text, len(self.events)
 
     def restore_answer(self, kept):
-        self.terminal, self.text, count = kept
+        self.terminal, self.terminal_kind, self.text, count = kept
         self.events[count:] = [event for event in self.events[count:]
                                if not (isinstance(event, dict) and
                                        wire.codex_item_type(wire.codex_item(event))
@@ -252,7 +255,7 @@ class LoopWait:
                 self, self, {"threadId": self.stream.thread_id},
                 DEFAULT_TURN_TIMEOUT_S, None, wait)
         except WaitStopped as exc:
-            self.sub_agents.note = str(exc)
+            self.sub_agents.failure = TurnFailure(str(exc))
         finally:
             self.settling = True
             try:

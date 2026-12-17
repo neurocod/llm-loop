@@ -28,7 +28,7 @@ from .events import (
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
 from .service import NetworkWait
-from .subagents import SubAgentAccount, SubAgentTracker
+from .subagents import SubAgentAccount, SubAgentTracker, TurnFailure
 
 
 class Server(Protocol):
@@ -68,9 +68,8 @@ class Attempt(Protocol):
         """`on_event` for sub-agents' events only: the drain after the
         attempt's verdict is final."""
 
-    def main_verdict(self) -> str:
-        """"" when the main thread's last turn completed without an error;
-        otherwise why not (non-empty)."""
+    def main_verdict(self) -> Optional[TurnFailure]:
+        """The main thread's last failure, or None on success."""
 
     def answer(self) -> Any:
         """The current answer and verdict, opaque, for `restore_answer`."""
@@ -316,26 +315,26 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
 
 def _extra_main_turn(server: Server, attempt: Attempt, timeout: float,
                      wait: SubAgentWait,
-                     start: Optional[dict] = None) -> str:
+                     start: Optional[dict] = None) -> Optional[TurnFailure]:
     """Pump a main turn after the attempt's first answer — the one sent
     with `start` as its `turn/start` params, or a continuation — under its
-    own `timeout`: why it did not complete, "" when it did."""
+    own `timeout`: why it did not complete, None when it did."""
     try:
         if start is not None:
             server.request(M_TURN_START, start, on_event=attempt.on_event)
         _pump_main(server, attempt, time.monotonic() + timeout, wait)
     except (TimeoutError, RuntimeError, OSError) as exc:
-        return str(exc)
+        return TurnFailure(str(exc) or type(exc).__name__)
     return attempt.main_verdict()
 
 
 def _keep_first_answer(attempt: Attempt, kept: Any, what: str,
-                       reason: str) -> None:
+                       reason: TurnFailure) -> None:
     """A main turn after the first answer failed: the answer and its status
     are put back, `sub_agents.note` names `what` was lost, and the main
     thread is no longer waited for."""
     attempt.restore_answer(kept)
-    attempt.sub_agents.note = follow_up_failed(what, reason)
+    attempt.sub_agents.failure = TurnFailure(follow_up_failed(what, reason.message), reason.kind)
     attempt.done = True
 
 
