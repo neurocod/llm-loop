@@ -193,9 +193,10 @@ def print_outcome(name: str, outcome: TurnOutcome, *, quiet: bool) -> int:
                   f"carries them as input\n")
     if outcome.error:
         out.write(f"\n[codex:{name}] error: {outcome.error}\n")
-    if (outcome.error_kind in {"usageLimitExceeded", "rateLimitExceeded"}
-            or (not outcome.error_kind and reports_usage_limit(outcome.error))
-            or reports_usage_limit(outcome.sub_agents.note)):
+    # The sub-agent block already includes its own advice for live and saved output.
+    limited = (outcome.error_kind in {"usageLimitExceeded", "rateLimitExceeded"}
+               or (outcome.error_kind in {"", "other"} and reports_usage_limit(outcome.error)))
+    if limited and not reports_usage_limit(outcome.sub_agents.note):
         out.write(LIMIT_ADVICE + "\n")
     out.flush()
     return 0 if ok else 1

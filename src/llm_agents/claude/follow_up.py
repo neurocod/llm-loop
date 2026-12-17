@@ -6,7 +6,7 @@ from time import monotonic
 
 from ..answer_contract import (
     EXPECT_FOLLOWUP_PROMPT, expect_follow_up, expect_verdict, follow_up_failed,
-    join_answers, needs_expect_follow_up)
+    join_answers, needs_expect_follow_up, reports_usage_limit)
 
 from .denials import merge_denials
 from .protocol import run_turn, save_outcome
@@ -72,9 +72,13 @@ def merge_follow_up(first: dict, followed: dict, follow_up_dir: Path) -> dict:
         merged["duration_s"] = round(first["duration_s"] + followed["duration_s"], 6)
     if not _completed(followed):
         merged["answer"] = first.get("answer", "")
-        merged["error"] = follow_up_failed(
-            expect_follow_up(expect), followed.get("error") or followed.get("status"),
-            logs=follow_up_dir)
+        reason = followed.get("error") or followed.get("status")
+        # A generic API error may leave the limit in the discarded result.
+        # Keep the diagnosis without copying arbitrary text into the error.
+        if (followed.get("status") == "failed" and not reports_usage_limit(reason)
+                and reports_usage_limit(followed.get("answer") or "")):
+            reason = f"{reason} (usage limit reached)"
+        merged["error"] = follow_up_failed(expect_follow_up(expect), reason, logs=follow_up_dir)
     else:
         merged["answer"] = join_answers(first.get("answer", ""), followed.get("answer") or "")
     return merged

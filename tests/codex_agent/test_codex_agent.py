@@ -738,6 +738,8 @@ def test_worker_aborted_turn_has_no_report_selection(
 @pytest.mark.parametrize("kind, error, advise", [
     ("usageLimitExceeded", "No more requests", True),
     ("rateLimitExceeded", "Try later", True),
+    ("other", "You've hit your usage limit.", True),
+    ("contextWindowExceeded", "Usage limit reached", False),
     ("", "You've hit your usage limit.", True),
     ("contextWindowExceeded", "Context limit reached", False),
     ("sessionBudgetExceeded", "Session limit reached", False),
@@ -1510,10 +1512,14 @@ def test_a_worker_report_is_set_aside_for_the_sub_agent_turn(
     assert cli.print_outcome("w", outcome, quiet=True) == 0
     output = capsys.readouterr().out
     assert "Note: sub-agent done turn failed" in output
-    assert "consider pausing the current task" in output
+    assert output.count("consider pausing the current task") == 1
     # `result` too, and the child the failed turn never delivered is quoted.
     stored = AgentStore("w").read_answer()
     assert "Note: sub-agent done turn failed" in stored
+    assert cli.cmd_result(SimpleNamespace(name="w")) == 0
+    replay = capsys.readouterr().out
+    assert replay == stored
+    assert replay.count("consider pausing the current task") == 1
     assert "UNREAD by the main thread" in stored and "> the kid's result" in stored
 
 

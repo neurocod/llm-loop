@@ -19,6 +19,11 @@ from _runfixtures import DIRECT_PYTHON
     ("You've hit your limit · resets 5pm", "", True),
     ("['API error']", "You’ve hit your weekly limit", True),
     ("API Error: 429 rate_limit_error", "", True),
+    ("Error 429 Too Many Requests. Retry-After: 42", "", True),
+    ("too many requests, wait 30 seconds", "", True),
+    ("You've hit your Opus limit", "", True),
+    ("5-hour limit reached ∙ resets 3am", "", True),
+    ("Disk quota exceeded", "", False),
     ("Account quota exhausted", "", True),
     ("Follow-up failed: usage limit reached", "first answer", True),
     ("error_max_turns", "", False),
@@ -38,6 +43,17 @@ def test_limit_advice(tmp_path, capsys, error, answer, advise):
             else:
                 assert error in output
                 assert output.count("consider pausing the current task") == int(advise)
+
+
+def test_follow_up_limit_advice(tmp_path, capsys):
+    first = dict(expect="x", follow_ups=0, answer="Original answer")
+    failure = dict(name="review", turn=1, status="failed", error="['API error']",
+                   answer="You’ve hit your weekly limit. Private details")
+    result = follow_up.merge_follow_up(first, failure, tmp_path)
+    assert result["answer"] == first["answer"]
+    assert "API error" in result["error"] and "Private details" not in result["error"]
+    assert cli.emit_result(cli.Store(tmp_path), result, False, waiting=True) == 1
+    assert capsys.readouterr().out.count("consider pausing the current task") == 1
 
 
 FAKE_CLAUDE = r'''

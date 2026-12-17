@@ -14,6 +14,7 @@ import enum
 from dataclasses import dataclass, field
 from typing import Optional
 
+from ..answer_contract import LIMIT_ADVICE, reports_usage_limit
 from .events import text_of, changed_paths
 from .paths import bridge_command
 
@@ -500,4 +501,6 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str) -> str:
                               fate.path).splitlines()]
     if note:
         lines.append(f"Note: {note}")
+        if reports_usage_limit(note):
+            lines.append(LIMIT_ADVICE)
     return "\n".join(lines) + "\n"

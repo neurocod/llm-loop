@@ -20,11 +20,12 @@ def reports_usage_limit(error: str) -> bool:
     follow-up failures. Never scan successful answers or generic 'limit'
     messages such as a turn budget or a context window."""
     return bool(re.search(
-        r"\b(?:you['’]ve hit your (?:usage |session |weekly )?limit"
+        r"\b(?:you['’]ve hit your (?:(?:usage|session|weekly|opus|sonnet|haiku) )?limit"
         r"|(?:usage|rate|session|weekly) limit (?:reached|exceeded|exhausted)"
-        r"|quota (?:exhausted|exceeded)"
+        r"|(?<!disk )quota (?:exhausted|exceeded)"
+        r"|too many requests"
         r"|(?:usageLimitExceeded|rateLimitExceeded|rate_limit_error)"
-        r"|limit reached\. your limit resets"
+        r"|\d+-hour limit reached\s*[·∙.]\s*resets|limit reached\. your limit resets"
         r"|(?:out of|exceeded your) (?:extra )?(?:usage|quota))\b",
         error, re.IGNORECASE))
 
