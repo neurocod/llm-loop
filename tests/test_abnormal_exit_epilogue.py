@@ -29,6 +29,7 @@ was not at first (see `_seq_args`).
 
 import _thread
 import contextlib
+import re
 import threading
 import time
 
@@ -1313,8 +1314,11 @@ def test_an_exception_does_not_wait_out_a_stuck_exit_push(
         "the abandoned exit push may still start git")
     assert driver.limit_policy.snapshots[-1] == snapshot
     captured = capsys.readouterr()
-    assert "waiting at most 0.5 s for the exit push" in captured.out, (
-        "the run went quiet without saying why")
+    # Starting the pusher can spend part of the budget. The announcement
+    # rounds the remainder to tenths, while stderr reports the full budget.
+    notice = re.search(r"waiting at most (\d+(?:\.\d+)?) s for the exit push", captured.out)
+    assert notice, "the run went quiet without saying why"
+    assert 0 <= float(notice[1]) <= runlifecycle.UNWIND_PUSH_DEADLINE_S
     assert "did not finish within 0.5 s" in captured.err
     assert NOTE in captured.out and "undelivered operator note" in captured.out
 
