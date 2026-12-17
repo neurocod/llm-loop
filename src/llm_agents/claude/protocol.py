@@ -29,6 +29,7 @@ from ..answer_contract import REVIEWER_BRIEFING
 from ..child_job import ChildJob
 from ..gitlib import git
 from .denials import Denials
+from .review_git import SNAPSHOT_READS
 
 # Outside a work tree `git` answers non-zero, and that is an answer here (the
 # cwd stands in), not a failure to report — so the returncode is read rather
@@ -78,8 +79,9 @@ def review_instructions() -> str:
     return (
         "You are a delegated code reviewer. Read the exact hashes the caller gives. "
         "Use Read, Glob, Grep or one read-only Git command per Bash call, "
-        "e.g. `git show HASH:path`, `git diff A B`, `git ls-tree HASH PATH`, "
+        "e.g. `git diff A B`, `git ls-tree HASH PATH`, "
         "`git grep -n -E PATTERN HASH -- PATH`. No pipes, redirects or temporary files. "
+        f"{SNAPSHOT_READS} "
         + (f"Inspect the submodule with `git -C {submodule} show HASH`. " if submodule else "")
         + (note + " " if note else "") +
         "Do not edit files, commit, push, or delegate further. "

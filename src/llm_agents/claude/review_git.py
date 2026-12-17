@@ -3,6 +3,11 @@ import json
 import shlex
 import sys
 
+SNAPSHOT_READS = (
+    "Use `git cat-file blob HASH:path` for raw contents or "
+    "`git blame --no-textconv -L 10,20 HASH -- path` for annotated lines."
+)
+
 
 def reminder(command: str) -> str:
     # Prefer a short denylist over a growing allowlist. Remind cooperative
@@ -41,7 +46,9 @@ def reminder(command: str) -> str:
     if verb in {"add", "commit", "am", "apply", "checkout", "switch", "restore",
                 "reset", "revert", "clean", "rm", "mv", "clone", "init", "fetch"}:
         return "Review only. Report the proposed change and leave edits and commits to the author."
-    if any(opt == "--output" or opt.startswith("--output=") or opt in {"--ext-diff", "--textconv"}
+    if "--textconv" in options:
+        return "Avoid --textconv because it can launch a helper. " + SNAPSHOT_READS
+    if any(opt == "--output" or opt.startswith("--output=") or opt == "--ext-diff"
            or verb == "grep" and opt.startswith(("-O", "--open-files-in-pager")) for opt in options):
         return "Read Git output directly without writing files or launching helpers."
     return ""

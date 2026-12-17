@@ -418,6 +418,8 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     assert grants == ["Read", "Glob", "Grep", "Bash(git *)"]
     instructions = argv[argv.index("--append-system-prompt") + 1]
     assert f"git -C {SUBMODULE} show HASH" in instructions
+    assert "git cat-file blob HASH:path" in instructions
+    assert "git blame --no-textconv -L 10,20 HASH -- path" in instructions
     assert "Do not edit files" in instructions
     assert "Core test note." in instructions
     assert "--strict-mcp-config" in argv and "--bare" not in argv
@@ -441,6 +443,13 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     ("git show HEAD|more", "read-only"),
     ("git -C 'a b' show HEAD --stat", ""),
     ("git diff A B -- --output", ""),
+    ("git diff A B -- --textconv", ""),
+    ("git cat-file blob HEAD:src/file.py", ""),
+    ("git blame --no-textconv -L 10,20 HEAD -- src/file.py", ""),
+    ("git show HEAD:src/file.py --textconv", "git cat-file blob HASH:path"),
+    ("git -C sub/module show HEAD:src/file.py --textconv -L 10,20",
+     "git blame --no-textconv -L 10,20 HASH -- path"),
+    ("git diff --ext-diff A B", "directly"),
     ("git branch --show-current", ""),
     ("git stash list", ""),
     ("git worktree list --porcelain", ""),
