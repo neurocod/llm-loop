@@ -19,8 +19,7 @@ from llm_loop.wire import (
     codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
 )
 from .. import host_policy
-from ..answer_contract import (
-    LIMIT_ADVICE, followed_up_note, incomplete_note, reports_usage_limit)
+from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
 
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
@@ -42,6 +41,7 @@ from .sandbox import (
 )
 from .service import (
     NETWORK_WAIT_GAP_S, network_wait_note, reconnecting_note, retried_note,
+    usage_limited,
 )
 from .subagents import (
     DONE_TURN, RESTART_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
@@ -194,9 +194,8 @@ def print_outcome(name: str, outcome: TurnOutcome, *, quiet: bool) -> int:
     if outcome.error:
         out.write(f"\n[codex:{name}] error: {outcome.error}\n")
     # The sub-agent block already includes its own advice for live and saved output.
-    limited = (outcome.error_kind in {"usageLimitExceeded", "rateLimitExceeded"}
-               or (outcome.error_kind in {"", "other"} and reports_usage_limit(outcome.error)))
-    if limited and not reports_usage_limit(outcome.sub_agents.note):
+    if (usage_limited(outcome.error_kind, outcome.error, outcome.expect)
+            and not outcome.sub_agents.shows_limit):
         out.write(LIMIT_ADVICE + "\n")
     out.flush()
     return 0 if ok else 1

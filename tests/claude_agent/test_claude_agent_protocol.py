@@ -17,13 +17,15 @@ from _runfixtures import DIRECT_PYTHON
 
 @pytest.mark.parametrize("error, answer, advise", [
     ("You've hit your limit · resets 5pm", "", True),
-    ("['API error']", "You’ve hit your weekly limit", True),
+    ("Claude returned a result but exited 1", "handle Too Many Requests", False),
     ("API Error: 429 rate_limit_error", "", True),
     ("Error 429 Too Many Requests. Retry-After: 42", "", True),
     ("too many requests, wait 30 seconds", "", True),
     ("You've hit your Opus limit", "", True),
     ("5-hour limit reached ∙ resets 3am", "", True),
     ("Disk quota exceeded", "", False),
+    ("storage quota exceeded", "", False),
+    ("disk-quota exceeded", "", False),
     ("Account quota exhausted", "", True),
     ("Follow-up failed: usage limit reached", "first answer", True),
     ("error_max_turns", "", False),
@@ -45,15 +47,18 @@ def test_limit_advice(tmp_path, capsys, error, answer, advise):
                 assert output.count("consider pausing the current task") == int(advise)
 
 
-def test_follow_up_limit_advice(tmp_path, capsys):
-    first = dict(expect="x", follow_ups=0, answer="Original answer")
-    failure = dict(name="review", turn=1, status="failed", error="['API error']",
-                   answer="You’ve hit your weekly limit. Private details")
+@pytest.mark.parametrize("scenario, advise", [("limit", True), ("nonzero", False)])
+def test_follow_up_limit_advice(tmp_path, capsys, fake_cli, scenario, advise):
+    first = dict(expect="Too Many Requests", follow_ups=0, answer="Original answer")
+    run, _, _ = fake_cli
+    failure = run(scenario, prompt="handle Too Many Requests")
+    failure.update(name="review", turn=1)
     result = follow_up.merge_follow_up(first, failure, tmp_path)
     assert result["answer"] == first["answer"]
-    assert "API error" in result["error"] and "Private details" not in result["error"]
+    assert ("usage limit reached" in result["error"]) == advise
+    assert "Private details" not in result["error"]
     assert cli.emit_result(cli.Store(tmp_path), result, False, waiting=True) == 1
-    assert capsys.readouterr().out.count("consider pausing the current task") == 1
+    assert capsys.readouterr().out.count("consider pausing the current task") == int(advise)
 
 
 FAKE_CLAUDE = r'''
@@ -108,6 +113,8 @@ result = {"type": "result", "subtype": "success", "is_error": False,
           "total_cost_usd": 0.125, "permission_denials": []}
 if scenario == "is_error":
     result.update(is_error=True, result="Provider refused the request")
+elif scenario == "limit":
+    result.update(is_error=True, errors=["API error"], result="You've hit your weekly limit. Private details")
 elif scenario == "error_subtype":
     result.update(subtype="error_max_turns", errors=["Maximum turns exceeded"])
 elif scenario == "denied":

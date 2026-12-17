@@ -14,7 +14,8 @@ import enum
 from dataclasses import dataclass, field
 from typing import Optional
 
-from ..answer_contract import LIMIT_ADVICE, reports_usage_limit
+from ..answer_contract import LIMIT_ADVICE
+from .service import error_kind, usage_limited
 from .events import text_of, changed_paths
 from .paths import bridge_command
 
@@ -114,6 +115,7 @@ class SubAgentFate:
     error: str = ""
     # Cut once and then given a new turn — the main thread restarting it.
     restarted: bool = False
+    error_kind: str = ""
 
 
 @dataclass
@@ -132,6 +134,7 @@ class SubAgentAccount:
     # Why that turn's (or a continuation's) answer is not the one kept, when
     # it failed.
     note: str = ""
+    note_kind: str = ""
     # Their account when there is no answer text to put it under
     # (`under_answer`).
     block: str = ""
@@ -139,6 +142,13 @@ class SubAgentAccount:
     # the first, complete report was put back: joined under that report
     # (`turn._read_report`).
     reply: str = ""
+
+    @property
+    def shows_limit(self) -> bool:
+        """Only verdicts printed in the account count, never quoted answers."""
+        return usage_limited(self.note_kind, self.note) or any(
+            fate.state != "cut" and not fate.told and _verdict(fate)
+            and usage_limited(fate.error_kind, fate.error) for fate in self.late)
 
     @property
     def cut(self) -> list[SubAgentFate]:
@@ -173,6 +183,8 @@ class SubAgentAccount:
         if not self.late and not self.note:
             return text
         block = render_block(self.late, self.note, agent)
+        if agent is not None and self.shows_limit:
+            block += LIMIT_ADVICE + "\n"
         if text:
             return text.rstrip() + "\n\n" + block
         self.block = block
@@ -194,6 +206,7 @@ _FOLD = {
     # follow-up) does not unsay the turn the children got.
     "turn": _last_set,
     "note": _last_set,
+    "note_kind": _last_set,
     # Rendered after the fold (`under_answer`); no attempt sets it.
     "block": lambda values: "",
     # The last attempt's own: `turn._read_report` has already joined each
@@ -235,6 +248,7 @@ class _Child:
     answer: str = ""
     status: str = ""
     error: str = ""
+    error_kind: str = ""
     # The current generation — set when the child (re)opens. `late`: it runs
     # on the attempt's deadline — open when a main turn completed, or opened
     # while the main thread was idle (a grandchild spawned during the wait).
@@ -287,13 +301,13 @@ class SubAgentTracker:
         if child.phase is not _Phase.RUNNING:
             child.late = not self.main_running
             child.told = False
-            child.answer = child.status = child.error = ""
+            child.answer = child.status = child.error = child.error_kind = ""
             if child.phase is _Phase.CUT:
                 child.restarted = True
         elif turn_id and child.turn_id and turn_id != child.turn_id:
             # A newer turn on a thread whose older one never completed: its
             # words are the newer turn's from here on.
-            child.answer = child.status = child.error = ""
+            child.answer = child.status = child.error = child.error_kind = ""
         child.phase = _Phase.RUNNING
         child.turn_id = turn_id
 
@@ -342,6 +356,7 @@ class SubAgentTracker:
                 child.answer = text_of(done_item)
         child.status = str(turn.get("status") or "completed")
         error = turn.get("error")
+        child.error_kind = error_kind(error)
         child.error = str((error.get("message") if isinstance(error, dict)
                            else error) or "")
         if running:
@@ -462,6 +477,7 @@ class SubAgentTracker:
                              files=list(child.files), told=child.told,
                              answer="" if child.told else child.answer,
                              status=child.status, error=child.error,
+                             error_kind=child.error_kind,
                              restarted=child.restarted)
                 for thread, child in self._children.items()
                 if child.late or child.phase is _Phase.CUT or child.restarted]
@@ -501,6 +517,4 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str) -> str:
                               fate.path).splitlines()]
     if note:
         lines.append(f"Note: {note}")
-        if reports_usage_limit(note):
-            lines.append(LIMIT_ADVICE)
     return "\n".join(lines) + "\n"

@@ -294,11 +294,7 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
         print(incomplete_note(value.get("expect"), value.get("follow_ups", 0)))
     if value.get("error"):
         print(f"Error: {value['error']}")
-        # Claude can put the specific failure in result alongside a generic
-        # errors list. A failed follow-up instead keeps the first answer.
-        if (reports_usage_limit(value["error"])
-                or (value["status"] == "failed" and not value.get("follow_ups")
-                    and reports_usage_limit(value.get("answer") or ""))):
+        if reports_usage_limit(value["error"], value.get("expect")):
             print(LIMIT_ADVICE)
     for line in denials.summary(value.get("permission_denials"), profile=profile):
         print(line)

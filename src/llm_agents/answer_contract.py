@@ -15,14 +15,16 @@ LIMIT_ADVICE = ("Calling agent: consider pausing the current task until "
                 "the usage limit resets.")
 
 
-def reports_usage_limit(error: str) -> bool:
+def reports_usage_limit(error: str, expect: str = "") -> bool:
     """Match provider errors without a typed reason, including wrapped
     follow-up failures. Never scan successful answers or generic 'limit'
     messages such as a turn budget or a context window."""
+    if expect:
+        error = error.removeprefix(f"{expect_follow_up(expect)} failed: ")
     return bool(re.search(
         r"\b(?:you['’]ve hit your (?:(?:usage|session|weekly|opus|sonnet|haiku) )?limit"
         r"|(?:usage|rate|session|weekly) limit (?:reached|exceeded|exhausted)"
-        r"|(?<!disk )quota (?:exhausted|exceeded)"
+        r"|(?<!disk[ -])(?<!storage[ -])quota (?:exhausted|exceeded)"
         r"|too many requests"
         r"|(?:usageLimitExceeded|rateLimitExceeded|rate_limit_error)"
         r"|\d+-hour limit reached\s*[·∙.]\s*resets|limit reached\. your limit resets"

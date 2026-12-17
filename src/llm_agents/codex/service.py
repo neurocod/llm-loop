@@ -18,6 +18,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
 
+from ..answer_contract import reports_usage_limit
+
 # The closed set of `codexErrorInfo` values, read from the schema bundle
 # `codex app-server generate-json-schema --out <dir>` (`CodexErrorInfo` in
 # `codex_app_server_protocol.v2.schemas.json`, codex-cli 2026-09-13) rather than
@@ -84,6 +86,11 @@ def retried_note(count: int) -> str:
     others.
     """
     return f"retried {count}× after a service drop"
+
+
+def usage_limited(kind: str, error: str, expect: str = "") -> bool:
+    return (kind in {"usageLimitExceeded", "rateLimitExceeded"}
+            or (kind in {"", "other"} and reports_usage_limit(error, expect)))
 
 
 def error_kind(error: object) -> str:

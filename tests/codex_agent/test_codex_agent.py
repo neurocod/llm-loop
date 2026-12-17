@@ -754,6 +754,43 @@ def test_limit_advice(capsys, kind, error, advise):
         assert output.count("consider pausing the current task") == int(advise)
 
 
+def test_limit_advice_ignores_expect(capsys):
+    failed = TurnOutcome(status="failed", expect="Too Many Requests",
+                         error="follow-up for /Too Many Requests/ failed: offline")
+    assert cli.print_outcome("w", failed, quiet=True) == 1
+    assert "consider pausing" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("kind, message, advise", [
+    ("usageLimitExceeded", "No more requests", True),
+    ("sessionBudgetExceeded", "Session limit reached", False),
+])
+def test_limit_advice_keeps_discarded_kind(kind, message, advise):
+    from llm_agents.codex import subagent_wait
+    runner = TurnRunner()
+    runner.outcome.status = "completed"
+    kept = runner.answer()
+    runner.outcome.status = "failed"
+    runner.outcome.error = message
+    runner.outcome.error_kind = kind
+    subagent_wait._keep_first_answer(runner, kept, "continuation", runner.main_verdict())
+    account = subagents.SubAgentAccount.fold([runner.sub_agents, subagents.SubAgentAccount()])
+    assert ("consider pausing" in account.under_answer("first", "w")) == advise
+
+
+def test_limit_advice_for_unread_child(capsys):
+    fate = subagents.SubAgentFate("child", "id", status="failed", error="Usage limit reached")
+    account = subagents.SubAgentAccount(late=[fate])
+    assert "consider pausing" not in account.under_answer("first", None)
+    text = account.under_answer("first", "w")
+    assert text.count("consider pausing") == 1
+    failed = TurnOutcome(status="failed", text=text, sub_agents=account, error="Usage limit reached")
+    assert cli.print_outcome("w", failed, quiet=True) == 1
+    assert capsys.readouterr().out.count("consider pausing") == 1
+    fate.told = True
+    assert "consider pausing" not in account.under_answer("first", "w")
+
+
 def test_worker_failed_attempt_does_not_select_its_file(
         tmp_path, monkeypatch, worker_report):
     record, report = worker_report

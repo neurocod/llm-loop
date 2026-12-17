@@ -316,6 +316,9 @@ class TurnRunner:
                 self.outcome.error_kind)
 
     def restore_answer(self, kept: tuple) -> None:
+        # The discarded turn's error becomes the account's note. Keep its
+        # typed verdict alongside that note, even when only text was sent.
+        self.sub_agents.note_kind = self.outcome.error_kind or "other"
         (self.outcome.text, self.outcome.message_text, self.outcome.status,
          self.outcome.error, self.outcome.error_kind) = kept
 

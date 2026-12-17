@@ -25,7 +25,7 @@ from functools import partial
 from llm_loop import procend
 
 from .. import host_policy
-from ..answer_contract import REVIEWER_BRIEFING
+from ..answer_contract import REVIEWER_BRIEFING, reports_usage_limit
 from ..child_job import ChildJob
 from ..gitlib import git
 from .denials import Denials, LITERAL_SEARCH
@@ -370,6 +370,11 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                 elif result.get("is_error") or result.get("subtype") != "success":
                     details = result.get("errors") or result.get("result") or result.get("subtype")
                     failure = str(details)
+                    # A generic errors list can hide the provider's actual
+                    # refusal in result. A successful result is model prose.
+                    if (not reports_usage_limit(failure)
+                            and reports_usage_limit(str(result.get("result") or ""))):
+                        failure += " (usage limit reached)"
                 elif code:
                     failure = f"Claude returned a result but exited {code}; see stderr.log"
                 else:
