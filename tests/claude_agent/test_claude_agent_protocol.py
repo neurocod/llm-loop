@@ -437,7 +437,7 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     assert f"git -C {SUBMODULE} show HASH" in instructions
     assert "git diff --no-textconv A B" in instructions
     assert "git grep -n -F 'word' HASH -- path" in instructions
-    assert "Keep any `-C`" in instructions and "verified checkout" in instructions
+    assert "git -C <directory>" in instructions and "verified checkout" in instructions
     assert "git cat-file blob HASH:path" in instructions
     assert "git blame --no-textconv -L 10,20 HASH -- path" in instructions
     assert "Do not edit files" in instructions

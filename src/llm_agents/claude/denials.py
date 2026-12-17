@@ -7,7 +7,7 @@ import shlex
 
 LITERAL_SEARCH = (
     "Try a plain fragment without backticks: `git grep -n -F 'word' HASH -- path`. "
-    "Keep any `-C` after `git`. Use Grep only in a verified checkout of that revision."
+    "Preserve `git -C <directory>` if present. Use Grep only in a verified checkout of that revision."
 )
 
 
