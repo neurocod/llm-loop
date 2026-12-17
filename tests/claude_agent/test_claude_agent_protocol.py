@@ -10,7 +10,7 @@ import uuid
 import pytest
 
 from llm_agents import host_policy
-from llm_agents.claude import cli, follow_up, protocol
+from llm_agents.claude import cli, denials, follow_up, protocol
 from llm_loop import procend
 from _runfixtures import DIRECT_PYTHON
 
@@ -73,7 +73,7 @@ elif scenario == "denied":
     result["permission_denials"] = [{"tool_name": "Bash", "tool_input": {"command": "write"}}]
 elif scenario == "review_denials":
     for key, command in [("a", "cd kit; git show HEAD"), ("b", "git ls-tree HEAD"),
-                         ("c", "git show HEAD"), ("d", "git show missing")]:
+                         ("c", 'git grep -n -i -E "private|needle`" HEAD -- src'), ("d", "git show missing")]:
         request = {"type": "tool_use", "id": key, "name": "Bash", "input": {"command": command}}
         print(json.dumps({"type": "assistant", "message": {"content": [request]}}))
         reason = "bad revision"
@@ -242,9 +242,26 @@ def test_review_denials_survive_follow_up_without_counting_git_errors(fake_cli, 
     assert "cd kit; git show HEAD" in printed and "Run one command at a time." in printed
     assert printed.count("git ls-tree HEAD") == 1
     assert printed.count("Denied in don't ask mode.") == 2
+    assert printed.count("git grep -n -F 'word' HASH -- path") == 1
+    assert "private|needle" not in printed
     assert "generic instructions" not in printed
     assert "git show missing" not in printed and "bad revision" not in printed
     assert "DO_NOT_EXPOSE" not in printed
+
+
+def test_literal_search_hint_uses_full_command_only_in_reviews():
+    pattern = "secret" * 40 + "`" + "suffix" * 40
+    command = f'git -C "sub module" grep -E "{pattern}" HEAD -- src'
+    row = {"tool_name": "Bash", "decision_reason_type": "mode", "tool_input": {"command": command}}
+    assert denials.summary([row], profile="configured") == ["Tool requests denied: 1 (mode: 1)"]
+    result = denials.summary([row], profile="review")[-1]
+    assert "git grep -n -F" in result and "secret" not in result
+    assert "suffix" not in result and "sub module" not in result
+    for change in ({"decision_reason_type": "hook"}, {"tool_name": "PowerShell"},
+                   {"tool_input": {"command": "git grep word HEAD -- 'file`'"}},
+                   {"tool_input": {"command": "git grep 'unfinished`"}},
+                   {"tool_input": {"command": "git show 'word`'"}}, {"tool_input": None}):
+        assert "plain fragment" not in denials.summary([row | change], profile="review")[-1]
 
 
 def test_hook_text_blocks_keep_advice_and_compact_only_the_display(capsys):
@@ -418,6 +435,9 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     assert grants == ["Read", "Glob", "Grep", "Bash(git *)"]
     instructions = argv[argv.index("--append-system-prompt") + 1]
     assert f"git -C {SUBMODULE} show HASH" in instructions
+    assert "git diff --no-textconv A B" in instructions
+    assert "git grep -n -F 'word' HASH -- path" in instructions
+    assert "Keep any `-C`" in instructions and "verified checkout" in instructions
     assert "git cat-file blob HASH:path" in instructions
     assert "git blame --no-textconv -L 10,20 HASH -- path" in instructions
     assert "Do not edit files" in instructions

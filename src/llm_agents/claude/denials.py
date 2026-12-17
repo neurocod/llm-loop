@@ -2,6 +2,35 @@
 from __future__ import annotations
 
 from collections import Counter
+import shlex
+
+
+LITERAL_SEARCH = (
+    "Try a plain fragment without backticks: `git grep -n -F 'word' HASH -- path`. "
+    "Keep any `-C` after `git`. Use Grep only in a verified checkout of that revision."
+)
+
+
+def _quoted_search(command: str) -> bool:
+    if "`" not in command:
+        return False
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        return False
+    if words[:1] != ["git"]:
+        return False
+    i = 1
+    while i < len(words) and words[i].startswith("-C"):
+        i += 2 if words[i] == "-C" else 1
+    if words[i:i + 1] != ["grep"]:
+        return False
+    for arg in words[i + 1:]:
+        if arg == "--":
+            break
+        if "`" in arg:
+            return True
+    return False
 
 
 def _rows(value):
@@ -127,6 +156,9 @@ def summary(denials, *, profile: str) -> list[str]:
         # instructions. Keep the full message in the structured result.
         if source == "mode":
             reason = reason.partition(" IMPORTANT:")[0]
+            if name == "Bash" and _quoted_search(target.get("command", "")):
+                details.append(f"  [{source}] Bash git grep — {_compact(reason, 300)} {LITERAL_SEARCH}")
+                continue
         details.append(f"  [{source}] {_compact(name, 80)} {request} — {_compact(reason, 300)}")
     if not counts:
         return []
