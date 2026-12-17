@@ -263,6 +263,10 @@ def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool) 
     if not structured and result.get("permission_denials"):
         profile = store.get(result["name"])["options"].get("profile", profile)
     emit(result, structured, wait_hint=store.root, profile=profile)
+    # Historical status rows omit the expect pattern needed to interpret follow-up errors.
+    if (not structured and result.get("error")
+            and reports_usage_limit(result["error"], result.get("expect"))):
+        print(LIMIT_ADVICE)
     return result_code(result, waiting=waiting)
 
 
@@ -294,8 +298,6 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
         print(incomplete_note(value.get("expect"), value.get("follow_ups", 0)))
     if value.get("error"):
         print(f"Error: {value['error']}")
-        if reports_usage_limit(value["error"], value.get("expect")):
-            print(LIMIT_ADVICE)
     for line in denials.summary(value.get("permission_denials"), profile=profile):
         print(line)
     if value.get("log_dir"):

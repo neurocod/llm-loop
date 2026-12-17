@@ -267,6 +267,24 @@ class CliWorkerTests(unittest.TestCase):
         self.assertIn("resume that session instead of starting another wait", output)
         self.assertNotIn("Wait once:", self.invoke("status", "review")[1])
 
+    def test_status_lists_old_errors_without_recommending_a_pause(self):
+        for name, error in (("ordinary", "Claude exited 1"), ("limited", "Usage limit reached")):
+            self.invoke("spawn", name, "--cwd", str(self.cwd), "--message", "review",
+                        "--expect", "Too Many Requests")
+            self.run_turn.side_effect = [{"status": "completed", "answer": "first"},
+                                         {"status": "failed", "error": error}]
+            worker.work(self.store, name)
+            for action in ("wait", "result"):
+                code, output, _ = self.invoke(action, name)
+                self.assertEqual(code, 1)
+                self.assertEqual(output.count("consider pausing the current task"), int(name == "limited"))
+        code, output, _ = self.invoke("status")
+        self.assertEqual(code, 0)
+        self.assertIn("Too Many Requests", output)
+        self.assertIn("Claude exited 1", output)
+        self.assertIn("Usage limit reached", output)
+        self.assertNotIn("consider pausing the current task", output)
+
     def test_until_done_waits_for_selected_turn_without_chasing_a_followup(self):
         self.spawn()
         self.run_turn.side_effect = self.successful
