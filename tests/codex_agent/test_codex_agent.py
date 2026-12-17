@@ -735,6 +735,23 @@ def test_worker_aborted_turn_has_no_report_selection(
     assert notes[-1]["status"] == "aborted"
 
 
+@pytest.mark.parametrize("kind, error, advise", [
+    ("usageLimitExceeded", "No more requests", True),
+    ("rateLimitExceeded", "Try later", True),
+    ("", "You've hit your usage limit.", True),
+    ("contextWindowExceeded", "Context limit reached", False),
+    ("sessionBudgetExceeded", "Session limit reached", False),
+    ("", "Server unavailable", False),
+])
+def test_limit_advice(capsys, kind, error, advise):
+    failed = TurnOutcome(status="failed", error_kind=kind, error=error)
+    for quiet in (True, False):
+        assert cli.print_outcome("w", failed, quiet=quiet) == 1
+        output = capsys.readouterr().out
+        assert error in output
+        assert output.count("consider pausing the current task") == int(advise)
+
+
 def test_worker_failed_attempt_does_not_select_its_file(
         tmp_path, monkeypatch, worker_report):
     record, report = worker_report
@@ -1491,7 +1508,9 @@ def test_a_worker_report_is_set_aside_for_the_sub_agent_turn(
     assert outcome.sub_agents.note.startswith(
         "sub-agent done turn failed: You've hit your usage limit.")
     assert cli.print_outcome("w", outcome, quiet=True) == 0
-    assert "Note: sub-agent done turn failed" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "Note: sub-agent done turn failed" in output
+    assert "consider pausing the current task" in output
     # `result` too, and the child the failed turn never delivered is quoted.
     stored = AgentStore("w").read_answer()
     assert "Note: sub-agent done turn failed" in stored

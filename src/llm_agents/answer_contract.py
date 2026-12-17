@@ -11,6 +11,24 @@ wrapper adds only what its own transport and permissions need.
 import re
 from typing import Optional
 
+LIMIT_ADVICE = ("Calling agent: consider pausing the current task until "
+                "the usage limit resets.")
+
+
+def reports_usage_limit(error: str) -> bool:
+    """Match provider errors without a typed reason, including wrapped
+    follow-up failures. Never scan successful answers or generic 'limit'
+    messages such as a turn budget or a context window."""
+    return bool(re.search(
+        r"\b(?:you['’]ve hit your (?:usage |session |weekly )?limit"
+        r"|(?:usage|rate|session|weekly) limit (?:reached|exceeded|exhausted)"
+        r"|quota (?:exhausted|exceeded)"
+        r"|(?:usageLimitExceeded|rateLimitExceeded|rate_limit_error)"
+        r"|limit reached\. your limit resets"
+        r"|(?:out of|exceeded your) (?:extra )?(?:usage|quota))\b",
+        error, re.IGNORECASE))
+
+
 # Measured 2026-09-13 on rev_panerun: five questions were answered in progress
 # notes, only the last reached the final message, and a Coverage follow-up
 # claimed all five answered. Require both answers and Coverage in the final

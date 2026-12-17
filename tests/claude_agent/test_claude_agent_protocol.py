@@ -15,6 +15,31 @@ from llm_loop import procend
 from _runfixtures import DIRECT_PYTHON
 
 
+@pytest.mark.parametrize("error, answer, advise", [
+    ("You've hit your limit · resets 5pm", "", True),
+    ("['API error']", "You’ve hit your weekly limit", True),
+    ("API Error: 429 rate_limit_error", "", True),
+    ("Account quota exhausted", "", True),
+    ("Follow-up failed: usage limit reached", "first answer", True),
+    ("error_max_turns", "", False),
+    ("Connection failed", "", False),
+    ("", "You've hit your limit", False),
+])
+def test_limit_advice(tmp_path, capsys, error, answer, advise):
+    store = cli.Store(tmp_path)
+    result = dict(name="review", turn=1, error=error, answer=answer,
+                  status="failed" if error else "completed")
+    for waiting in (True, False):
+        for structured in (True, False):
+            assert cli.emit_result(store, result, structured, waiting=waiting) == int(bool(error))
+            output = capsys.readouterr().out
+            if structured:
+                assert json.loads(output) == result
+            else:
+                assert error in output
+                assert output.count("consider pausing the current task") == int(advise)
+
+
 FAKE_CLAUDE = r'''
 import json
 from pathlib import Path

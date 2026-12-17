@@ -13,7 +13,8 @@ import time
 
 from .. import host_policy
 from ..answer_contract import (
-    checked_expect, coverage_expect, followed_up_note, incomplete_note)
+    LIMIT_ADVICE, checked_expect, coverage_expect, followed_up_note,
+    incomplete_note, reports_usage_limit)
 
 from . import denials
 from .protocol import invocation_root
@@ -293,6 +294,12 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
         print(incomplete_note(value.get("expect"), value.get("follow_ups", 0)))
     if value.get("error"):
         print(f"Error: {value['error']}")
+        # Claude can put the specific failure in result alongside a generic
+        # errors list. A failed follow-up instead keeps the first answer.
+        if (reports_usage_limit(value["error"])
+                or (value["status"] == "failed" and not value.get("follow_ups")
+                    and reports_usage_limit(value.get("answer") or ""))):
+            print(LIMIT_ADVICE)
     for line in denials.summary(value.get("permission_denials"), profile=profile):
         print(line)
     if value.get("log_dir"):

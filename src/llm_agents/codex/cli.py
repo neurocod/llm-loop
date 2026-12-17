@@ -19,7 +19,8 @@ from llm_loop.wire import (
     codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
 )
 from .. import host_policy
-from ..answer_contract import followed_up_note, incomplete_note
+from ..answer_contract import (
+    LIMIT_ADVICE, followed_up_note, incomplete_note, reports_usage_limit)
 
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
@@ -192,6 +193,10 @@ def print_outcome(name: str, outcome: TurnOutcome, *, quiet: bool) -> int:
                   f"carries them as input\n")
     if outcome.error:
         out.write(f"\n[codex:{name}] error: {outcome.error}\n")
+    if (outcome.error_kind in {"usageLimitExceeded", "rateLimitExceeded"}
+            or (not outcome.error_kind and reports_usage_limit(outcome.error))
+            or reports_usage_limit(outcome.sub_agents.note)):
+        out.write(LIMIT_ADVICE + "\n")
     out.flush()
     return 0 if ok else 1
 
