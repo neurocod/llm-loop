@@ -143,12 +143,8 @@ class SubAgentAccount:
     # (`turn._read_report`).
     reply: str = ""
 
-    @property
-    def shows_limit(self) -> bool:
-        """Only verdicts printed in the account count, never quoted answers."""
-        return usage_limited(self.note_kind, self.note) or any(
-            fate.state != "cut" and not fate.told and _verdict(fate)
-            and usage_limited(fate.error_kind, fate.error) for fate in self.late)
+    # The CLI can omit its own advice only if this rendering included it.
+    shows_limit: bool = False
 
     @property
     def cut(self) -> list[SubAgentFate]:
@@ -180,11 +176,16 @@ class SubAgentAccount:
         `cli.print_outcome` prints: as the text it would be stored as the
         agent's answer, and `last.md` must never trade a real answer of an
         earlier turn for a list of children (`turn.run_turn`'s guard)."""
+        self.shows_limit = False
         if not self.late and not self.note:
             return text
-        block = render_block(self.late, self.note, agent)
-        if agent is not None and self.shows_limit:
+        verdicts: list[SubAgentFate] = []
+        block = render_block(self.late, self.note, agent, verdicts=verdicts)
+        note_limit = self.note and usage_limited(self.note_kind, self.note)
+        if agent is not None and (note_limit or any(
+                usage_limited(fate.error_kind, fate.error) for fate in verdicts)):
             block += LIMIT_ADVICE + "\n"
+            self.shows_limit = True
         if text:
             return text.rstrip() + "\n\n" + block
         self.block = block
@@ -209,6 +210,7 @@ _FOLD = {
     "note_kind": _last_set,
     # Rendered after the fold (`under_answer`); no attempt sets it.
     "block": lambda values: "",
+    "shows_limit": lambda values: False,
     # The last attempt's own: `turn._read_report` has already joined each
     # attempt's reply under that attempt's report.
     "reply": lambda values: values[-1] if values else "",
@@ -483,9 +485,11 @@ class SubAgentTracker:
                 if child.late or child.phase is _Phase.CUT or child.restarted]
 
 
-def render_block(fates: list[SubAgentFate], note: str, agent: str) -> str:
+def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
+                 verdicts: Optional[list[SubAgentFate]] = None) -> str:
     """The account put under the answer (`SubAgentAccount.under_answer`), with the
-    note of a turn about them that failed — `result` must say it too."""
+    note of a turn about them that failed — `result` must say it too.
+    Collect only printed verdicts for advice, never quoted child answers."""
     lines = [BLOCK_HEADING]
     for fate in fates:
         touched = (f"; touched {', '.join(fate.files)}" if fate.files
@@ -508,6 +512,8 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str) -> str:
                    "its turn" if fate.restarted else
                    "finished after the main answer, UNREAD by the main thread")
             verdict = _verdict(fate)
+            if verdict and verdicts is not None:
+                verdicts.append(fate)
             lines.append(f"- {fate.path}: {how}{verdict}{touched}."
                          + (" Its answer" + (" (PARTIAL)" if verdict else "")
                             + ":" if fate.answer.strip()

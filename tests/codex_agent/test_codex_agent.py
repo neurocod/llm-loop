@@ -791,6 +791,27 @@ def test_limit_advice_for_unread_child(capsys):
     assert "consider pausing" not in account.under_answer("first", "w")
 
 
+@pytest.mark.parametrize("state,told,status,visible", [
+    ("finished", False, "failed", True),
+    ("finished", True, "failed", False),
+    ("cut", False, "failed", False),
+    ("finished", False, "completed", False),
+])
+def test_limit_advice_tracks_printed_verdict(capsys, state, told, status, visible):
+    child = subagents.SubAgentFate("child", "id", state=state, told=told, status=status,
+                                 error="Usage limit reached", answer="Usage limit reached")
+    account = subagents.SubAgentAccount(late=[child])
+    assert account.under_answer("", "w") == ""
+    assert account.block.count("consider pausing") == int(visible)
+    failed = TurnOutcome(status="failed", sub_agents=account, error="Usage limit reached")
+    assert cli.print_outcome("w", failed, quiet=True) == 1
+    assert capsys.readouterr().out.count("consider pausing") == 1
+    # Neither the anonymous provider nor a fresh fold inherits CLI advice.
+    assert not subagents.SubAgentAccount.fold([account]).shows_limit
+    assert "consider pausing" not in account.under_answer("first", None)
+    assert not account.shows_limit
+
+
 def test_worker_failed_attempt_does_not_select_its_file(
         tmp_path, monkeypatch, worker_report):
     record, report = worker_report
