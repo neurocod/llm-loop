@@ -751,6 +751,62 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(self.store.result("review", 1)["answer"], "no contract here")
         self.assertEqual(self.store.result("edit", 1)["status"], "completed")
 
+    def test_status_recent_window_named_lookup_and_full_history(self):
+        self.run_turn.side_effect = self.successful
+        now = 2_000_000_000
+        for name, days in [("old", 4), ("recent", 2)]:
+            with patch.object(cli.time, "time", return_value=now - days * 86400):
+                self.spawn(name)
+                worker.work(self.store, name)
+        with patch.object(cli.time, "time", return_value=now):
+            with patch.object(cli, "brief", wraps=cli.brief) as brief:
+                code, output, _ = self.invoke("list_agents")
+                self.assertEqual(code, 0)
+                self.assertIn("[claude:recent]", output)
+                self.assertNotIn("[claude:old]", output)
+                self.assertIn("status --all", output)
+                brief.assert_called_once()
+            for flags in [("--days", "0"), ("--days", "5"), ("--all", "--days", "1")]:
+                self.assertIn("[claude:old]", self.invoke("status", *flags)[1])
+            self.assertNotIn("[claude:recent]", self.invoke("status", "--days", "1")[1])
+            self.assertIn("[claude:old]", self.invoke("status", "OLD", "--days", "1")[1])
+            for flags in [(), ("--all",)]:
+                rows = json.loads(self.invoke("list_agents", "--json", *flags)[1])
+                self.assertEqual([row["name"] for row in rows], ["old", "recent"])
+            rows = json.loads(self.invoke("status", "--json", "--days", "3")[1])
+            self.assertEqual([row["name"] for row in rows], ["recent"])
+
+    def test_status_running_keeps_recovery_until_interrupt_releases_owner(self):
+        with patch.object(cli.time, "time", return_value=100):
+            for name in ["queued", "running", "stopping", "stopped"]:
+                self.spawn(name)
+            for name in ["running", "stopping"]:
+                self.store.claim(name, "owner")
+                self.store.next_turn(name, "owner")
+            self.store.interrupt("stopping")
+            self.store.interrupt("stopped")
+        self.launch.reset_mock()
+        code, output, _ = self.invoke("status", "--running", "--days", "1", "--json")
+        self.assertEqual(code, 0)
+        names = ["queued", "running", "stopping"]
+        self.assertEqual([row["name"] for row in json.loads(output)], names)
+        self.assertEqual([call.args[1] for call in self.launch.call_args_list], names)
+        self.store.recover("stopping")
+        output = self.invoke("list_agents", "--running")[1]
+        self.assertIn("[claude:running]", output)
+        self.assertIn("[claude:queued]", output)
+        self.assertNotIn("[claude:stopp", output)
+        self.assertIn("2 idle", output)
+        self.assertIn("interrupted", self.invoke("status", "stopped")[1])
+
+    def test_status_preserves_records_of_unknown_age(self):
+        self.spawn("legacy")
+        self.store.interrupt("legacy")
+        with closing(sqlite3.connect(self.store.path)) as db, db:
+            db.execute("UPDATE agents SET updated = 'unknown'")
+        self.assertIn("[claude:legacy]", self.invoke("status")[1])
+        self.assertEqual(json.loads(self.invoke("status", "--running", "--json")[1]), [])
+
     def test_status_reports_stream_liveness_without_content(self):
         self.spawn()
         directory = self.root / "review" / "turn-0001"

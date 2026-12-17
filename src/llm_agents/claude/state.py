@@ -94,10 +94,12 @@ class Store:
         with self._transaction(write=False) as db:
             return self._get(db, name)
 
-    def list(self) -> list[dict]:
+    def list(self, *, include=None) -> list[dict]:
+        """Filter on registry metadata before loading answers and context."""
         with self._transaction(write=False) as db:
-            names = [row[0] for row in db.execute("SELECT name FROM agents ORDER BY name")]
-            return [self._get(db, name) for name in names]
+            rows = db.execute("SELECT name, status, owner, updated FROM agents ORDER BY name")
+            return [self._get(db, row["name"]) for row in rows
+                    if include is None or include(row)]
 
     def enqueue(self, name, prompt, expect: str = "") -> int:
         with self._transaction() as db:

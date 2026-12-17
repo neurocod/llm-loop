@@ -11,9 +11,18 @@ python -m llm_agents.claude spawn_agent review-name --prompt-file review_prompt.
 python -m llm_agents.claude wait_agent review-name --turn 1 --until-done
 python -m llm_agents.claude send_message review-name --prompt-file review_followup.txt
 python -m llm_agents.claude wait_agent review-name --turn 2 --until-done
-python -m llm_agents.claude list_agents
+python -m llm_agents.claude list_agents --running
+python -m llm_agents.claude status --days 7
+python -m llm_agents.claude status review-name
+python -m llm_agents.claude status --all --json
 python -m llm_agents.claude interrupt_agent review-name
 ```
+
+`status` and `list_agents` show the last three days in text. Use `--all` or
+`--days 0` for the full history. A named lookup ignores age. The JSON array
+retains the full history by default and accepts the same filters. Use
+`--running` to see only queued, running or still owned agents, including
+interruptions awaiting worker cleanup. These agents remain visible at any age.
 
 A project with rules of its own runs its own entry point instead, which calls
 `cli.main(policy=..., root=..., entry=...)`; `entry` is the path the detached

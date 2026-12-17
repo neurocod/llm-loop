@@ -23,6 +23,8 @@ from .worker import entered, entry_point, launch, work
 # The model a spawned Claude runs on when `--model` names none (see the flag).
 DEFAULT_MODEL = "opus"
 
+STATUS_RECENT_DAYS = 3
+
 # User-requested progress reminder, not a task deadline: long read-only reviews
 # may leave the working tree unchanged. The waiter and worker keep running.
 WAIT_REMINDER_SECONDS = 30 * 60
@@ -131,10 +133,17 @@ def build_parser() -> argparse.ArgumentParser:
                                  help="Wait without a deadline; remind on stderr every 30 minutes to check progress")
         cmd.add_argument("--json", action="store_true")
     cmd = sub.add_parser("status", aliases=["list_agents"],
-                         help="List status/activity; recover abandoned workers with pending work")
+                         help="List recent and active agents and recover abandoned workers")
     cmd.set_defaults(action="status")
-    cmd.add_argument("name", nargs="?")
-    cmd.add_argument("--json", action="store_true")
+    cmd.add_argument("name", nargs="?", help="Look up one agent regardless of age")
+    cmd.add_argument("--all", action="store_true", help="Disable the age limit")
+    cmd.add_argument("--days", type=float,
+                     help=f"Show idle agents updated within N days (text default {STATUS_RECENT_DAYS}, "
+                          "0 disables the limit)")
+    cmd.add_argument("--running", action="store_true",
+                     help="Only queued, running or still owned agents")
+    cmd.add_argument("--json", action="store_true",
+                     help="Return a JSON array (no age limit unless --days is given)")
     cmd = sub.add_parser("logs")
     cmd.set_defaults(action="logs")
     cmd.add_argument("name")
@@ -155,6 +164,48 @@ def brief(agent: dict, store: Store) -> dict:
     last_event = max((path.stat().st_mtime for path in logs), default=None)
     result["last_activity_s"] = round(max(0, time.time() - last_event), 1) if last_event else None
     return result
+
+
+def show_status(store: Store, args) -> None:
+    days = args.days if args.days is not None else (0 if args.json else STATUS_RECENT_DAYS)
+    cutoff = None if args.name or args.all or days <= 0 else time.time() - days * 86400
+    hidden = idle = 0
+
+    def active(row):
+        # Even an interrupted turn can still have an owner awaiting recovery.
+        # Only the worker's OS lock can establish liveness, never the timestamp.
+        return row["status"] in {"queued", "running"} or bool(row["owner"])
+
+    def include(row):
+        nonlocal hidden, idle
+        if active(row):
+            return True
+        if args.running:
+            idle += 1
+            return False
+        updated = row["updated"]
+        # Keep records of unknown age visible, including legacy placeholders.
+        if (cutoff is not None and isinstance(updated, (int, float))
+                and 0 < updated < cutoff):
+            hidden += 1
+            return False
+        return True
+
+    if args.name:
+        agent = store.get(args.name)
+        agents = [agent] if include(agent) else []
+    else:
+        agents = store.list(include=include)
+    for agent in agents:
+        if active(agent):
+            launch(store, agent["name"])
+    emit([brief(agent, store) for agent in agents], args.json)
+    if not args.json:
+        if idle:
+            print(f"({idle} idle agent(s) not listed)")
+        if hidden:
+            print(f"({hidden} agent(s) idle for over {days:g} day(s) not listed. "
+                  "Use status --all to see them.)")
 
 
 def turn_result(store: Store, name: str, turn: int | None = None) -> dict:
@@ -318,11 +369,7 @@ def _run(args) -> int:
             value.update(turn=turn, status="queued")
             emit(value, args.json, wait_hint=store.root)
         elif args.action == "status":
-            agents = [store.get(args.name)] if args.name else store.list()
-            for agent in agents:
-                if agent["status"] in {"queued", "running"} or agent["owner"]:
-                    launch(store, agent["name"])
-            emit([brief(agent, store) for agent in agents], args.json)
+            show_status(store, args)
         elif args.action == "interrupt":
             store.interrupt(args.name)
             # Recover a crashed owner too; active owners observe the flag.
