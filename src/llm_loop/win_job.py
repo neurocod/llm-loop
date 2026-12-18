@@ -188,12 +188,25 @@ def abort_start(process: int, code: int) -> None:
         raise OSError("WaitForSingleObject did not confirm child exit")
 
 
+class StartCleanupError(OSError):
+    """A suspended launch failed and cleanup could not confirm child exit."""
+
+    def __init__(self, start_error: OSError, cleanup_error: OSError):
+        self.start_error = start_error
+        self.cleanup_error = cleanup_error
+        if getattr(cleanup_error, "winerror", None) is not None:
+            super().__init__(cleanup_error.errno, cleanup_error.strerror, None, cleanup_error.winerror)
+        else:
+            super().__init__(*cleanup_error.args)
+
+
 def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
                       already_assigned: bool = False, failure_code: int = 1) -> None:
     """Start a suspended CreateProcessW child. Skip assignment only when
     JOB_LIST put it in the job at creation. On failure terminate and wait
     for the child even if it never joined the job. Both handles stay owned
-    by the caller on every path. A cleanup error chains the start error."""
+    by the caller on every path. Two OS failures raise StartCleanupError
+    with both original errors. A startup interrupt still propagates."""
     try:
         import ctypes
 
@@ -205,8 +218,10 @@ def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
     except BaseException as start_error:
         try:
             abort_start(process_handle, failure_code)
-        except BaseException as cleanup_error:
-            raise cleanup_error from start_error
+        except OSError as cleanup_error:
+            if not isinstance(start_error, OSError):
+                raise start_error from cleanup_error
+            raise StartCleanupError(start_error, cleanup_error) from start_error
         raise
 
 

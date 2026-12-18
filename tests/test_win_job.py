@@ -162,15 +162,34 @@ def test_synchronize_only_handle_never_blocks_failed_start(monkeypatch, exited):
                     with pytest.raises(OSError) as caught:
                         win_job.assign_and_resume(0, handle, 0, already_assigned=True)
                 error = caught.value
-                if not exited:
+                if exited:
+                    assert not isinstance(error, win_job.StartCleanupError)
+                else:
+                    assert isinstance(error, win_job.StartCleanupError)
                     assert "TerminateProcess" in str(error) and error.winerror == 5
-                    error = error.__cause__
+                    assert error.cleanup_error.winerror == 5
+                    assert str(error.cleanup_error) == str(error)
+                    error = error.start_error
                 assert "ResumeThread" in str(error) and error.winerror == 6
             finally:
                 _winapi.CloseHandle(handle)
         finally:
             if child.poll() is None:
                 child.kill()
+
+
+def test_failed_cleanup_preserves_start_interrupt(monkeypatch):
+    def interrupt():
+        raise KeyboardInterrupt
+
+    def fail_cleanup(process, code):
+        raise OSError("cleanup failed")
+
+    monkeypatch.setattr(win_job, "kernel32", interrupt)
+    monkeypatch.setattr(win_job, "abort_start", fail_cleanup)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        win_job.assign_and_resume(0, 0, 0)
+    assert str(caught.value.__cause__) == "cleanup failed"
 
 
 def _interrupted_child_job(argv, popen):
