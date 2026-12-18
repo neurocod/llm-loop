@@ -427,7 +427,7 @@ def test_read_only_owner_reopens_same_inode(tmp_path, monkeypatch, replace):
     assert path.read_bytes() == b"record"
 
 
-@pytest.mark.parametrize("denied", ["read", "chmod"])
+@pytest.mark.parametrize("denied", ["read", "chmod", "transient"])
 def test_guarded_denial_releases_guard_and_shares_deadline(tmp_path, monkeypatch, denied):
     import sys
 
@@ -453,6 +453,8 @@ def test_guarded_denial_releases_guard_and_shares_deadline(tmp_path, monkeypatch
         if name == tmp_path:
             return directory
         assert held
+        if denied == "transient" and events.count("lock") == 2:
+            return original(name, flags, *args)
         if flags & os.O_RDWR or denied == "read":
             raise PermissionError("denied")
         return original(name, flags, *args)
@@ -460,6 +462,9 @@ def test_guarded_denial_releases_guard_and_shares_deadline(tmp_path, monkeypatch
     def unauthorized(fd, mode):
         assert held
         events.append("chmod")
+        if denied == "transient" and events.count("lock") == 2:
+            assert mode == 0o660
+            return
         raise PermissionError("denied")
 
     def sleep(delay):
@@ -471,6 +476,13 @@ def test_guarded_denial_releases_guard_and_shares_deadline(tmp_path, monkeypatch
     monkeypatch.setattr(live_workers, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleep))
     monkeypatch.setattr(os, "open", restricted)
     monkeypatch.setattr(os, "fchmod", unauthorized, raising=False)
+    if denied == "transient":
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fstat", lambda fd: SimpleNamespace(
+                st_mode=stat.S_IFREG | 0o600, st_nlink=1))
+            os.close(live_workers._open_shared_posix(path, 0o660))
+        assert events == ["busy", "sleep", "lock", "chmod", "unlock", "sleep", "lock", "chmod"]
+        return
     with pytest.raises(PermissionError, match="denied"):
         live_workers._open_shared_posix(path, 0o660)
     attempt = ["lock", "unlock"] if denied == "read" else ["lock", "chmod", "unlock"]
