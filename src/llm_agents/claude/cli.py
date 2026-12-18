@@ -16,7 +16,7 @@ from ..answer_contract import (
     LIMIT_ADVICE, checked_expect, coverage_expect, followed_up_note,
     incomplete_note, reports_usage_limit)
 
-from . import denials
+from . import activity, denials
 from .protocol import invocation_root
 from .state import Store
 from .worker import entered, entry_point, launch, work
@@ -149,6 +149,8 @@ def build_parser() -> argparse.ArgumentParser:
     cmd.set_defaults(action="logs")
     cmd.add_argument("name")
     cmd.add_argument("--turn", type=int)
+    cmd.add_argument("--tail", type=activity.tail_size, metavar="N",
+                     help=f"Show up to N recent tool activity summaries (1-{activity.MAX_TAIL})")
     cmd.add_argument("--json", action="store_true")
     cmd = sub.add_parser("_worker")
     cmd.set_defaults(action="_worker")
@@ -304,6 +306,8 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
         print(f"Logs: {value['log_dir']}")
     for directory in value.get("follow_up_log_dirs") or []:
         print(f"Follow-up logs: {directory}")
+    for summary in value.get("activity", []):
+        print(summary)
     if wait_hint is not None and value["status"] in {"queued", "running"}:
         # PowerShell needs a call operator before a quoted executable and
         # literal single quotes for paths containing '$' or backticks.
@@ -389,9 +393,12 @@ def _run(args) -> int:
             if args.action != "logs":
                 return emit_result(store, result, args.json, waiting=args.action == "wait")
             directory = store.root / result["name"] / f"turn-{result['turn']:04d}"
-            emit({"name": result["name"], "turn": result["turn"],
-                  "status": result["status"], "log_dir": str(directory),
-                  "follow_up_log_dirs": result.get("follow_up_log_dirs") or []}, args.json)
+            metadata = {"name": result["name"], "turn": result["turn"],
+                        "status": result["status"], "log_dir": str(directory),
+                        "follow_up_log_dirs": result.get("follow_up_log_dirs") or []}
+            if args.tail is not None:
+                metadata["activity"] = activity.tail(directory, args.tail)
+            emit(metadata, args.json)
         return 0
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         message = str(exc.args[0]) if isinstance(exc, KeyError) else str(exc)

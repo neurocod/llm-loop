@@ -552,6 +552,68 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(self.store.result("review", 2)["status"], "queued")
         self.worker_launch.assert_called_once()
 
+    def test_logs_tail_only_emits_public_activity(self):
+        self.spawn()
+        self.store.claim("review", "live-owner")
+        self.store.next_turn("review", "live-owner")
+        directory = self.root / "review" / "turn-0001"
+        directory.mkdir(parents=True, exist_ok=True)
+
+        def record(kind, *blocks):
+            return json.dumps({"type": kind, "message": {"content": blocks}}).encode() + b"\n"
+
+        request = {"type": "tool_use", "name": "Bash", "input": {"command": "SECRET"}}
+        reply = {"type": "tool_result", "content": "SECRET"}
+        partial = record("assistant", request | {"name": "Edit"})
+        stream = directory / "events.jsonl"
+        stream.write_bytes(
+            record("assistant", {"type": "thinking", "thinking": "SECRET"},
+                   {"type": "text", "text": "SECRET"}, request,
+                   request | {"name": "Bash\nSECRET"}, request | {"name": "SECRET"}) +
+            b'\xff\n{bad SECRET\nnull\n{"message":{"content":42}}\n' +
+            record("user", reply, request, reply) + b'{"type":"result","result":"SECRET"}\n' +
+            partial.rstrip())
+        metadata = {"name": "review", "turn": 1, "status": "running",
+                    "log_dir": str(directory), "follow_up_log_dirs": []}
+        args = ("logs", "review")
+        self.assertEqual(json.loads(self.invoke(*args, "--json")[1]), metadata)
+        header = f"[claude:review] running · turn 1\nLogs: {directory}\n"
+        self.assertEqual(self.invoke(*args), (0, header, ""))
+        expected = ["Tool request: Bash", "Tool request: other", "Tool request: other",
+                    "Tool results: 2"]
+        code, output, errors = self.invoke(*args, "--tail", "4", "--json")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(json.loads(output), metadata | {"activity": expected})
+        self.assertEqual(self.invoke(*args, "--tail", "2"),
+                         (0, header + "Tool request: other\nTool results: 2\n", ""))
+        with stream.open("ab") as file:
+            file.write(b"\n")
+        self.assertEqual(self.invoke(*args, "--tail", "1")[1], header + "Tool request: Edit\n")
+        # A valid-looking suffix of a clipped record must not become an event.
+        stream.write_bytes(b"prefix" + partial + record("user", reply))
+        with patch.object(cli.activity, "_SCAN_BYTES", len(partial + record("user", reply))):
+            self.assertEqual(self.invoke(*args, "--tail", "2")[1], header + "Tool results: 1\n")
+
+    def test_logs_tail_selects_turn_and_includes_live_follow_up(self):
+        self.spawn()
+        self.store.enqueue("review", "next")
+        for suffix, name in [("", "Read"), ("-follow-up-1", "Write")]:
+            directory = self.root / "review" / ("turn-0001" + suffix)
+            directory.mkdir(parents=True, exist_ok=True)
+            event = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": name}]}}
+            (directory / "events.jsonl").write_text(json.dumps(event) + "\n", encoding="utf-8")
+        args = ("logs", "review", "--json", "--tail", "100")
+        latest = json.loads(self.invoke(*args)[1])
+        self.assertEqual((latest["turn"], latest["activity"]), (2, []))
+        first = json.loads(self.invoke(*args, "--turn", "1")[1])
+        self.assertEqual(first["activity"], ["Tool request: Read", "Tool request: Write"])
+
+    def test_logs_tail_bounds(self):
+        for size in ("-1", "0", "101", "invalid"):
+            with self.subTest(size=size), self.assertRaises(SystemExit) as error:
+                self.invoke("logs", "review", "--tail", size)
+            self.assertEqual(error.exception.code, 2)
+
     def test_fake_stream_process_preserves_logs_but_exposes_only_final_result(self):
         self.spawn(message="secret prompt")
         script = (

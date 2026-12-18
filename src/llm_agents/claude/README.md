@@ -14,6 +14,7 @@ python -m llm_agents.claude wait_agent review-name --turn 2 --until-done
 python -m llm_agents.claude list_agents --running
 python -m llm_agents.claude status --days 7
 python -m llm_agents.claude status review-name
+python -m llm_agents.claude logs review-name --turn 2 --tail 4
 python -m llm_agents.claude status --all --json
 python -m llm_agents.claude interrupt_agent review-name
 ```
@@ -23,6 +24,11 @@ python -m llm_agents.claude interrupt_agent review-name
 retains the full history by default and accepts the same filters. Use
 `--running` to see only queued, running or still owned agents, including
 interruptions awaiting worker cleanup. These agents remain visible at any age.
+
+`logs --tail N` adds up to 100 recent tool summaries in chronological order
+(`activity` in JSON). It checks the last MiB of each stream for the selected
+turn, including automatic follow-ups. Missing streams and incomplete records
+contribute no entries.
 
 A project with rules of its own runs its own entry point instead, which calls
 `cli.main(policy=..., root=..., entry=...)`; `entry` is the path the detached
