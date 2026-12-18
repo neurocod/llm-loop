@@ -74,6 +74,12 @@ def _environment(env):
     return c.create_unicode_buffer("\0".join(entries) + "\0")
 
 
+class _PendingHandle(subprocess.Handle):
+    # A temporary Handle can be destroyed between construction and
+    # STORE_ATTR. Let it own the process only once Popen has stored it.
+    closed = True
+
+
 class _JobAPI:
     STARTF_USESTDHANDLES = _winapi.STARTF_USESTDHANDLES
     STARTF_USESHOWWINDOW = _winapi.STARTF_USESHOWWINDOW
@@ -84,31 +90,16 @@ class _JobAPI:
         # CreateProcessW fills this even if Ctrl+C interrupts its return.
         # Keep ownership across attribute cleanup and Popen's pipe cleanup.
         self.info = _ProcessInfo()
-        self.process_handle = None
-
-    def Handle(self, handle):
-        self.process_handle = subprocess.Handle(handle)
-        return self.process_handle
 
     def CloseHandle(self, handle):
-        _winapi.CloseHandle(handle)
-        if handle == self.info.thread:
-            self.info.thread = None
+        # Popen releases the thread here. Defer the native close to the
+        # single finally below, including failures before Popen gets here.
+        if handle != self.info.thread:
+            raise RuntimeError("unexpected Popen handle close")
 
-    def abort(self):
-        info = self.info
-        try:
-            if info.process:
-                try:
-                    win_job._abort_start(info.process, 1)
-                finally:
-                    if self.process_handle is None:
-                        _winapi.CloseHandle(info.process)
-                    else:
-                        self.process_handle.Close()
-        finally:
-            if info.thread:
-                _winapi.CloseHandle(info.thread)
+    def close_thread(self):
+        if self.info.thread:
+            _winapi.CloseHandle(self.info.thread)
 
     def CreateProcess(self, exe, command, process_sa, thread_sa, inherit, flags, env, cwd, si):
         if process_sa is not None or thread_sa is not None:
@@ -158,23 +149,33 @@ class _JobAPI:
 
 class JobPopen(win_job._POpen):
     def __init__(self, args, *, job, **options):
-        self._job = job
-        super().__init__(args, **options)
+        self._api = _JobAPI(job)
+        try:
+            super().__init__(args, **options)
+            self._handle.closed = False
+        except BaseException:
+            self._child_created = False
+            process = self._api.info.process
+            if process:
+                if hasattr(self, "_handle"):
+                    self._handle.closed = True
+                try:
+                    win_job._abort_start(process, 1)
+                finally:
+                    _winapi.CloseHandle(process)
+            raise
 
     def _execute_child(self, *args, **kwargs):
         # Keep the running interpreter's quoting, shell lookup, handle
         # filtering and pipe cleanup. Only this invocation sees our API.
         base = super()._execute_child.__func__
-        if not {"_winapi", "CreateProcess"}.issubset(base.__code__.co_names):
+        if not {"_winapi", "CreateProcess", "Handle", "CloseHandle"}.issubset(base.__code__.co_names):
             raise RuntimeError("unsupported Windows Popen implementation")
-        api = _JobAPI(self._job)
-        namespace = dict(base.__globals__, _winapi=api, Handle=api.Handle)
+        namespace = dict(base.__globals__, _winapi=self._api, Handle=_PendingHandle)
         execute = FunctionType(base.__code__, namespace, base.__name__,
                                base.__defaults__, base.__closure__)
         execute.__kwdefaults__ = base.__kwdefaults__
         try:
             execute(self, *args, **kwargs)
-        except BaseException:
-            self._child_created = False
-            api.abort()
-            raise
+        finally:
+            self._api.close_thread()

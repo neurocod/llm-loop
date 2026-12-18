@@ -124,13 +124,16 @@ print('error stream', file=sys.stderr)
         assert _winapi.PeekNamedPipe(msvcrt.get_osfhandle(reader), 2)[0] == b"xx"
 
 
-@pytest.mark.parametrize("stage", ["attributes", "resume", "handoff"])
+@pytest.mark.parametrize("stage", ["attributes", "resume", "handoff", "after_close"])
 def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
+    import ctypes
     import _winapi
     from llm_loop import _job_popen
 
     job = ChildJob()
-    copies = []
+    originals, copies, replacements = [], [], []
+    same = ctypes.WinDLL("kernelbase").CompareObjectHandles
+    same.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     original = _job_popen._kernel.CreateProcessW
 
     def capture(*args):
@@ -138,15 +141,32 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         info = args[-1]._obj
         current = _winapi.GetCurrentProcess()
         for handle in (info.process, info.thread):
+            originals.append(handle)
             copies.append(_winapi.DuplicateHandle(current, handle, current, 0, False,
                                                   _winapi.DUPLICATE_SAME_ACCESS))
         return result
 
     delete = _job_popen._kernel.DeleteProcThreadAttributeList
+    pending = _job_popen._PendingHandle
+    close = _job_popen._JobAPI.close_thread
 
     def interrupt(*args, **kwargs):
         if stage == "attributes":
             delete(*args)
+        elif stage == "handoff":
+            # Drop the temporary wrapper before Popen can store it.
+            pending(*args)
+        elif stage == "after_close":
+            close(*args)
+            # Force reuse before unwinding. A second CloseHandle on the
+            # thread number would now close a different kernel object.
+            current = _winapi.GetCurrentProcess()
+            for _ in range(1024):
+                replacement = _winapi.DuplicateHandle(current, copies[0], current, 0,
+                                                       False, _winapi.DUPLICATE_SAME_ACCESS)
+                replacements.append(replacement)
+                if replacement == originals[1]:
+                    break
         raise KeyboardInterrupt
 
     monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", capture)
@@ -154,16 +174,25 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         monkeypatch.setattr(_job_popen._kernel, "DeleteProcThreadAttributeList", interrupt)
     elif stage == "resume":
         monkeypatch.setattr(win_job, "assign_and_resume", interrupt)
+    elif stage == "handoff":
+        monkeypatch.setattr(_job_popen, "_PendingHandle", interrupt)
     else:
-        monkeypatch.setattr(_job_popen._JobAPI, "Handle", interrupt)
+        monkeypatch.setattr(_job_popen._JobAPI, "close_thread", interrupt)
     try:
         with pytest.raises(KeyboardInterrupt):
             job.start([DIRECT_PYTHON, "-c", "import time; time.sleep(60)"])
         assert len(copies) == 2
-        for handle in copies:
+        for raw, handle in zip(originals, copies):
             assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
+            assert not same(raw, handle)
+        if stage == "after_close":
+            assert originals[1] in replacements
+            assert same(originals[1], copies[0])
     finally:
         job.close()
+        for handle in replacements:
+            if same(handle, copies[0]):
+                _winapi.CloseHandle(handle)
         for handle in copies:
             _winapi.CloseHandle(handle)
 
