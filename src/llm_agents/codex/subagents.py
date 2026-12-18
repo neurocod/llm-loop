@@ -263,6 +263,9 @@ class _Child:
     # by long enough for the main turn to complete in between (rev-a: lines
     # 52 and 57, 36 ms).
     turn_id: str = ""
+    # Between spawn and turn/started the first tagged message supplies a
+    # provisional interrupt target. Keep other candidates until confirmation.
+    early: Optional[list[tuple[str, dict]]] = None
     phase: _Phase = _Phase.NEW
     # Turn ids that reached `turn/completed`: a late completion of an older
     # turn closes nothing and says nothing, and a `turn/started` replayed for
@@ -301,12 +304,17 @@ class _Child:
         # Completion can fill gaps before an already streamed final. Use
         # shared messages as anchors and retain live-only messages in order.
         live = self.finals
+        progress = self.commentary
         self.finals = ()
         for item in items:
             if isinstance(item, dict):
                 self.observe_message(item)
+        self.commentary = progress or self.commentary
         if live:
-            merged = list(live)
+            # A live suffix can see a repeated final first. Order shared
+            # slots by first occurrence in the replay, keeping live-only slots.
+            shared = iter(text for text in self.finals if text in live)
+            merged = [next(shared) if text in self.finals else text for text in live]
             before = len(merged)
             for text in reversed(self.finals):
                 if text in live:
@@ -393,12 +401,17 @@ class SubAgentTracker:
         if (child.phase not in (_Phase.RUNNING, _Phase.CUT)
                 and not child.ended):
             self._open(child, "")
+            child.early = []
 
     def on_turn_started(self, thread: str, turn_id: str) -> None:
         child = self._child(thread)
         if turn_id and turn_id in child.ended:
             return
         self._open(child, turn_id)
+        for tag, item in child.early or ():
+            if tag == turn_id:
+                child.observe_message(item)
+        child.early = None
 
     def on_turn_completed(self, thread: str, turn: dict) -> None:
         """Only the child's CURRENT turn speaks: an older turn's completion
@@ -412,6 +425,7 @@ class SubAgentTracker:
         running = child.phase is _Phase.RUNNING
         if not (turn_id == child.turn_id or (running and not child.turn_id)):
             return
+        child.early = None
         child.replay(turn.get("items") or [])
         child.status = str(turn.get("status") or "completed")
         error = turn.get("error")
@@ -433,6 +447,9 @@ class SubAgentTracker:
             child.turn_id = turn_id
         if not turn_id or not child.turn_id or turn_id == child.turn_id:
             child.observe_message(item)
+        elif (child.early is not None and turn_id not in child.ended
+              and item.get("type") == "agentMessage"):
+            child.early.append((turn_id, item))
         if item.get("type") == "fileChange":
             child.files += (changed_paths(item)
                             or ["(an edit the server named no file for)"])
