@@ -22,6 +22,46 @@ from llm_agents.claude.state import Store
 TEST_HOST = host_policy.HostPolicy()
 
 
+class ActivityTailTests(unittest.TestCase):
+    def test_scan_budget_and_exact_record_boundary(self):
+        directory = Path("turn")
+        follow_up = Path("turn-follow-up-1")
+        event = b'{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read"}]}}\n'
+        window = len(event)
+        requested = {}
+
+        class RecordingStream(io.BytesIO):
+            def __init__(self, path):
+                super().__init__(b"{}\n" * window + event)
+                self.path = path
+                requested.setdefault(path, 0)
+
+            def read(self, size=-1):
+                if size is None or size < 0:
+                    raise AssertionError("unbounded event read")
+                requested[self.path] += size
+                return super().read(size)
+
+        def open_stream(path, mode):
+            if path.parent not in (directory, follow_up):
+                raise FileNotFoundError(path)
+            return RecordingStream(path)
+
+        with patch.object(cli.activity, "_SCAN_BYTES", window), patch.object(Path, "open", open_stream):
+            self.assertEqual(cli.activity.tail(directory, 3), ["Tool request: Read"] * 2)
+        self.assertEqual(set(requested), {directory / "events.jsonl", follow_up / "events.jsonl"})
+        for path, total in requested.items():
+            self.assertLessEqual(total, window + 1, path)
+
+    def test_full_follow_up_tail_skips_older_streams(self):
+        directory = Path("turn")
+        newest = directory.with_name(f"turn-follow-up-{cli.activity.MAX_EXPECT_FOLLOWUPS}")
+        event = b'{"type":"user","message":{"content":[{"type":"tool_result"}]}}\n'
+        with patch.object(Path, "open", autospec=True, side_effect=lambda *args: io.BytesIO(event)) as opened:
+            self.assertEqual(cli.activity.tail(directory, 1), ["Tool results: 1"])
+        opened.assert_called_once_with(newest / "events.jsonl", "rb")
+
+
 class CliWorkerTests(unittest.TestCase):
     def enter(self, manager):
         """`TestCase.enterContext`, which exists only from 3.11: the package
