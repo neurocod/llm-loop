@@ -395,22 +395,31 @@ def _reopen_read_only(path: Path, mode: int, flags: int) -> int:
         raise
 
 
-def _open_or_create(path: Path, mode: int, flags: int) -> int:
-    try:
-        return os.open(path, os.O_RDWR | flags)
-    except FileNotFoundError:
-        _create_in_place(path, mode)
-        return os.open(path, os.O_RDWR | flags)
+def _open_or_create(path: Path, mode: int, *, widen: bool) -> int:
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    deadline = time.monotonic() + PROBE_S if not widen else None
+    attempted_creation = False
+    while True:
+        try:
+            return os.open(path, os.O_RDWR | flags)
+        except FileNotFoundError:
+            if attempted_creation:
+                raise
+            attempted_creation = True
+            _create_in_place(path, mode)
+        except PermissionError:
+            if deadline is None:
+                return _reopen_read_only(path, mode, flags)
+            # Without the directory guard we may see a creator's umask
+            # between exclusive creation and fchmod. Only the creator writes.
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
 
 
 def _open_winner(path: Path, mode: int, *, widen: bool = True) -> int:
-    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
-    try:
-        fd = _open_or_create(path, mode, flags)
-    except PermissionError:
-        if not widen:
-            raise
-        return _reopen_read_only(path, mode, flags)
+    fd = _open_or_create(path, mode, widen=widen)
     try:
         current = stat.S_IMODE(_lock_info(fd, path).st_mode)
         if widen and mode & ~current:
@@ -463,7 +472,9 @@ def _open_shared_posix(path: Path, mode: int) -> int:
 
 
 class _FileLock:
-    """A whole-file OS lock, shared or exclusive, never waited for. On
+    """A shared or exclusive whole-file lock. Acquisition never waits.
+    POSIX shared-file setup may retry directory guard contention or
+    incomplete publication for up to PROBE_S before acquisition. On
     Windows `LockFileEx` (byte 0), elsewhere `flock`: both belong to the open
     handle, so two handles in one process exclude each other as two
     processes would, and both are released by the kernel when the process

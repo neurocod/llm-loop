@@ -231,6 +231,51 @@ def test_search_only_directory_still_allows_existing_lock(tmp_path, monkeypatch,
     assert path.stat().st_mode & 0o777 == (0o600 if existing else 0o660)
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_unguarded_open_retries_only_until_publication_deadline(tmp_path, monkeypatch, persistent):
+    _posix_flags(monkeypatch)
+    path = tmp_path / "lock"
+    path.touch()
+    original = os.open
+    attempts = []
+    sleeps = []
+    ticks = iter([0, live_workers.PROBE_S / 2, live_workers.PROBE_S])
+
+    def restricted(name, flags, *args):
+        assert name == path and flags & os.O_RDWR
+        attempts.append(name)
+        if persistent or len(attempts) == 1:
+            raise PermissionError("publication pending")
+        return original(name, flags, *args)
+
+    monkeypatch.setattr(live_workers, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks), sleep=sleeps.append))
+    monkeypatch.setattr(os, "open", restricted)
+    monkeypatch.setattr(os, "fchmod", lambda *args: pytest.fail("unguarded chmod"), raising=False)
+    if persistent:
+        with pytest.raises(PermissionError, match="publication pending"):
+            live_workers._open_winner(path, 0o660, widen=False)
+    else:
+        os.close(live_workers._open_winner(path, 0o660, widen=False))
+    assert len(attempts) == 2
+    assert len(sleeps) == 1 and 0 < sleeps[0] <= live_workers.PROBE_S / 2
+
+
+@pytest.mark.parametrize("widen", [False, True])
+def test_unwritable_directory_preserves_creation_error(tmp_path, monkeypatch, widen):
+    _posix_flags(monkeypatch)
+    original = os.open
+
+    def restricted(name, flags, *args):
+        if flags & os.O_CREAT:
+            raise PermissionError("directory unwritable")
+        return original(name, flags, *args)
+
+    monkeypatch.setattr(os, "open", restricted)
+    with pytest.raises(PermissionError, match="directory unwritable"):
+        live_workers._open_winner(tmp_path / "lock", 0o660, widen=widen)
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor permissions")
 @pytest.mark.parametrize("existing", [False, True])
 def test_mode_failure_closes_descriptors_and_keeps_visible_inode(tmp_path, monkeypatch, existing):
