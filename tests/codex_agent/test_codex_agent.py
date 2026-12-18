@@ -915,8 +915,10 @@ def test_stale_final_cannot_supply_coverage_before_start_reply(tmp_path, monkeyp
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "early-final",
                                  expect=r"^## Coverage")
     assert outcome.expect_met is False and outcome.follow_ups == 1
-    assert outcome.message_text == outcome.text == "current answer"
-    assert AgentStore("w").read_answer() == "current answer"
+    assert not outcome.error and len(wire.turn_starts(tmp_path)) == 2
+    assert outcome.message_text == "answer 2"
+    assert outcome.text == "answer 1\n\nanswer 2"
+    assert AgentStore("w").read_answer() == outcome.text
 
 
 @pytest.mark.parametrize("source", ["reply", "notification"])
@@ -931,11 +933,20 @@ def test_turn_identity_and_late_events(source):
     def boundary(method, turn_id):
         runner.on_event({"method": method, "params": {"turn": {"id": turn_id}}})
 
+    final("old", "## Coverage")
+    boundary("turn/completed", "old")
+    assert not runner.done and not runner.message()
+    stale = {"method": "error", "params": {"turnId": "old", "willRetry": False,
+                                           "error": {"message": "stale"}}}
+    runner.on_event(stale)
     final("new", "first")
     if source == "reply":
         runner.turn_start_answered("new")
     else:
         boundary("turn/started", "new")
+    assert not runner.outcome.error
+    runner.on_event(stale)
+    assert not runner.outcome.error
     boundary("turn/completed", "old")
     assert not runner.done and runner.active_turn == "new"
     final("new", "second")
@@ -947,6 +958,17 @@ def test_turn_identity_and_late_events(source):
     final("", "continuation")
     boundary("turn/completed", "")
     assert runner.done and runner.message() == "continuation"
+
+
+def test_matching_early_error_and_completion_survive_start_reply():
+    runner = TurnRunner()
+    runner.on_event(_event("error", {"turnId": "new", "willRetry": False,
+                                     "error": {"message": "current failure"}}))
+    runner.on_event(_event("turn/completed", {"turn": {"id": "new", "status": "failed"}}))
+    assert not runner.done and not runner.outcome.error
+    runner.turn_start_answered("new")
+    assert runner.done and runner.outcome.error == "current failure"
+    assert runner.outcome.status == "failed" and not runner.active_turn
 
 
 def test_message_phases_across_main_turns():
@@ -2523,6 +2545,7 @@ def test_the_drop_predicate_is_pinned_to_the_outage_it_was_written_for():
     # `willRetry` reconnect must not become the verdict, and the verdict's own
     # kind is what the retry decision sees.
     runner = TurnRunner()
+    runner.turn_start_answered(LOGGED_DROP["params"]["turnId"])
     runner.on_event(LOGGED_RECONNECT)
     runner.on_event(LOGGED_DROP)
     runner.on_event(_event("turn/completed", {"turn": {
@@ -3584,14 +3607,19 @@ def test_a_failed_turn_reports_the_servers_reason():
     assert "usage limit" in runner.outcome.error
 
 
-def test_a_verdict_with_no_error_object_keeps_the_reason_already_given():
+@pytest.mark.parametrize("tagged", [True, False])
+def test_a_verdict_with_no_error_object_keeps_the_reason_already_given(tagged):
     """`turn/completed` may carry `status: failed` and no error at all, and
     the loose `error` notification before it is then the only thing that named
     the reason. Overwriting it with the word "failed" lost the message the
     caller is shown AND the kind's company — leaving a service drop that reads
     as an unexplained failure and is therefore never resent."""
     runner = TurnRunner()
-    runner.on_event(LOGGED_DROP)
+    if tagged:
+        runner.turn_start_answered(LOGGED_DROP["params"]["turnId"])
+        runner.on_event(LOGGED_DROP)
+    else:
+        runner.on_event(_event("error", {"error": LOGGED_DROP["params"]["error"]}))
     runner.on_event(_event("turn/completed", {"turn": {"status": "failed"}}))
     assert runner.outcome.error == LOGGED_DROP["params"]["error"]["message"]
     assert turn._service_drop(runner.outcome) == "other"

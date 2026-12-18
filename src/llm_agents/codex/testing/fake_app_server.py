@@ -935,13 +935,22 @@ def main():
                 root_done("t1")
                 continue
             if SCENARIO == "early-final":
-                note("item/completed", {"threadId": "th-fake", "turnId": "old",
+                attempt = attempt_number()
+                old, current = f"t{attempt - 1}", f"t{attempt}"
+                note("item/completed", {"threadId": "th-fake", "turnId": old,
                      "item": {"type": "agentMessage", "phase": "final_answer",
                               "text": "## Coverage\nstale"}})
+                root_done(old)
+                stale_error = {"threadId": "th-fake", "turnId": old,
+                               "willRetry": False, "error": {"message": "stale"}}
+                note("error", stale_error)
                 out({"jsonrpc": "2.0", "id": request_id,
-                     "result": {"turn": {"id": "new"}}})
-                root_says("current answer")
-                root_done("new")
+                     "result": {"turn": {"id": current}}})
+                note("error", stale_error)
+                note("item/completed", {"threadId": "th-fake", "turnId": current,
+                     "item": {"type": "agentMessage", "phase": "final_answer",
+                              "text": f"answer {attempt}"}})
+                root_done(current)
                 continue
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"turn": {"id": "t1", "status": "inProgress"}}})

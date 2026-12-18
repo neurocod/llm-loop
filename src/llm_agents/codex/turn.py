@@ -274,7 +274,6 @@ class TurnRunner:
         # The main thread's turn in progress, "" between turns: the one a
         # `steer` note is sent into (`steer.SteeringServer`).
         self.active_turn = ""
-        self._answer_turn = ""
         self._early_messages: list[tuple[str, dict]] = []
         self._finals: dict[str, str] = {}
         self._week_used = week_used or (earlier._week_used if earlier else None)
@@ -365,24 +364,37 @@ class TurnRunner:
             self.active_turn = started or self.active_turn
             self._resolve_messages(self.active_turn)
         elif item is not None:
-            self._on_item(item, str(params.get("turnId") or ""))
+            self._on_item(item)
+            if item.get("type") == "agentMessage":
+                self._on_answer(method, params)
         elif method == N_TOKEN_USAGE:
             self._on_usage(params, codex_app_event_thread(message))
-        elif method == N_ERROR:
-            # `willRetry` means the server is already handling it (a dropped
-            # response stream, a 429). Recording it as the turn's error would
-            # report a failure for a turn that then completes normally.
-            if params.get("willRetry"):
-                return
+        elif method in (N_ERROR, N_TURN_COMPLETED):
+            self._on_answer(method, params)
+
+    def _on_answer(self, method: str, params: dict) -> None:
+        # A retryable error is already being handled by the server.
+        if self.done or (method == N_ERROR and params.get("willRetry")):
+            return
+        # A resumed thread can replay a whole earlier answer, including its
+        # verdict, before turn/start replies. Only the reply or turn/started
+        # identifies our turn. Keep subsequent untagged events in wire order.
+        source = turn_id_of(params) or str(params.get("turnId") or "")
+        if not self.active_turn and (source or self._early_messages):
+            # An untagged answer before a tagged boundary belongs to the
+            # turn that ended. Keep its text for a silent continuation.
+            if method == N_TURN_COMPLETED and not self._early_messages:
+                self._finals.clear()
+            self._early_messages.append((method, params))
+            return
+        if source and source != self.active_turn:
+            return
+        if method == N_ERROR:
             error = params.get("error") or params
             detail = error.get("message") if isinstance(error, dict) else error
             self.outcome.error = self.outcome.error or str(detail)
             self.outcome.error_kind = self.outcome.error_kind or error_kind(error)
         elif method == N_TURN_COMPLETED:
-            completed = turn_id_of(params) or str(params.get("turnId") or "")
-            if self.active_turn and completed and completed != self.active_turn:
-                return
-            self._resolve_messages(completed or self._answer_turn)
             turn = params.get("turn") or {}
             self.outcome.status = str(turn.get("status") or "completed")
             if self.outcome.status != "completed":
@@ -405,8 +417,9 @@ class TurnRunner:
             # A silent continuation keeps the previous answer, but its first
             # message must start a fresh answer even on streams without ids.
             self._finals.clear()
-            self._answer_turn = ""
             self.subs.main_completed()
+        else:
+            self._on_message(params["item"])
 
     def steer_target(self) -> tuple[str, str]:
         """(main thread, its active turn) for `steer.SteeringServer`."""
@@ -424,10 +437,8 @@ class TurnRunner:
     def _resolve_messages(self, turn_id: str) -> None:
         if not turn_id:
             return
-        self._answer_turn = turn_id
-        for source, item in self._early_messages:
-            if not source or source == turn_id:
-                self._on_message(item)
+        for method, params in self._early_messages:
+            self._on_answer(method, params)
         self._early_messages.clear()
 
     def log_network_wait(self) -> None:
@@ -464,18 +475,10 @@ class TurnRunner:
         self._week_used(week, "" if week is not None else
                         f"{N_RATE_LIMITS} carried no window of a day or longer")
 
-    def _on_item(self, item: dict, turn_id: str = "") -> None:
+    def _on_item(self, item: dict) -> None:
         kind = str(item.get("type") or "")
         self.outcome.items.append(kind)
         self.subs.on_record(item)
-        if kind == "agentMessage" and not self.done:
-            # Tagged messages can race the start reply. Keep their order
-            # with later untagged messages until the server identifies the turn.
-            if not self.active_turn and (turn_id or self._early_messages):
-                self._answer_turn = self._answer_turn or turn_id
-                self._early_messages.append((turn_id, item))
-            elif not turn_id or turn_id == self.active_turn:
-                self._on_message(item)
         self._count_work(item)
 
     def _on_message(self, item: dict) -> None:
