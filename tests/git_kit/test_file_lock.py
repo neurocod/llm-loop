@@ -427,6 +427,60 @@ def test_read_only_owner_reopens_same_inode(tmp_path, monkeypatch, replace):
     assert path.read_bytes() == b"record"
 
 
+@pytest.mark.parametrize("denied", ["read", "chmod"])
+def test_guarded_denial_releases_guard_and_shares_deadline(tmp_path, monkeypatch, denied):
+    import sys
+
+    _posix_flags(monkeypatch)
+    path = tmp_path / "lock"
+    path.touch()
+    original = os.open
+    directory = os.open(path, os.O_RDONLY)
+    events = []
+    held = False
+
+    def flock(fd, flags):
+        nonlocal held
+        assert fd == directory
+        if not events:
+            events.append("busy")
+            raise BlockingIOError(errno.EAGAIN, "busy")
+        assert flags == (4 if held else 3)
+        held = not held
+        events.append("lock" if held else "unlock")
+
+    def restricted(name, flags, *args):
+        if name == tmp_path:
+            return directory
+        assert held
+        if flags & os.O_RDWR or denied == "read":
+            raise PermissionError("denied")
+        return original(name, flags, *args)
+
+    def unauthorized(fd, mode):
+        assert held
+        events.append("chmod")
+        raise PermissionError("denied")
+
+    def sleep(delay):
+        assert not held
+        events.append("sleep")
+
+    ticks = iter([0, live_workers.PROBE_S / 4, live_workers.PROBE_S / 2, live_workers.PROBE_S])
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, LOCK_NB=2, LOCK_UN=4, flock=flock))
+    monkeypatch.setattr(live_workers, "time", SimpleNamespace(monotonic=lambda: next(ticks), sleep=sleep))
+    monkeypatch.setattr(os, "open", restricted)
+    monkeypatch.setattr(os, "fchmod", unauthorized, raising=False)
+    with pytest.raises(PermissionError, match="denied"):
+        live_workers._open_shared_posix(path, 0o660)
+    attempt = ["lock", "unlock"] if denied == "read" else ["lock", "chmod", "unlock"]
+    assert events == ["busy", "sleep", *attempt, "sleep", *attempt]
+    assert not held
+    with pytest.raises(OSError) as error:
+        os.fstat(directory)
+    assert error.value.errno == errno.EBADF
+
+
 @pytest.mark.parametrize("result", ["busy", "retry", "close_error"])
 def test_directory_guard_is_bounded_and_closes_descriptors(tmp_path, monkeypatch, result):
     import sys

@@ -395,9 +395,11 @@ def _reopen_read_only(path: Path, mode: int, flags: int) -> int:
         raise
 
 
-def _open_or_create(path: Path, mode: int, *, widen: bool) -> int:
+def _open_or_create(path: Path, mode: int, *, widen: bool, directory: Optional[int]) -> int:
     flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
     deadline = time.monotonic() + PROBE_S
+    if directory is not None:
+        _guard_directory(directory, deadline)
     attempted_creation = False
     while True:
         try:
@@ -414,15 +416,22 @@ def _open_or_create(path: Path, mode: int, *, widen: bool) -> int:
                 except PermissionError:
                     pass
             # Even a guarded opener can see a search-only creator's umask
-            # between exclusive creation and fchmod.
+            # between exclusive creation and fchmod. Let the owner through
+            # to repair permissions while we wait.
+            if directory is not None:
+                import fcntl
+                fcntl.flock(directory, fcntl.LOCK_UN)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
             time.sleep(min(0.01, remaining))
+            if directory is not None:
+                _guard_directory(directory, deadline)
 
 
-def _open_winner(path: Path, mode: int, *, widen: bool = True) -> int:
-    fd = _open_or_create(path, mode, widen=widen)
+def _open_winner(path: Path, mode: int, *, widen: bool = True,
+                 directory: Optional[int] = None) -> int:
+    fd = _open_or_create(path, mode, widen=widen, directory=directory)
     try:
         current = stat.S_IMODE(_lock_info(fd, path).st_mode)
         if widen and mode & ~current:
@@ -436,10 +445,9 @@ def _open_winner(path: Path, mode: int, *, widen: bool = True) -> int:
         raise
 
 
-def _guard_directory(directory: int) -> None:
+def _guard_directory(directory: int, deadline: float) -> None:
     import fcntl
 
-    deadline = time.monotonic() + PROBE_S
     while True:
         try:
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -463,8 +471,7 @@ def _open_shared_posix(path: Path, mode: int) -> int:
     fd = None
     try:
         try:
-            _guard_directory(directory)
-            fd = _open_winner(path, mode)
+            fd = _open_winner(path, mode, directory=directory)
         finally:
             os.close(directory)
     except BaseException:
