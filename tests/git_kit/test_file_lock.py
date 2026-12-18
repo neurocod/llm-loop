@@ -261,6 +261,50 @@ def test_unguarded_open_retries_only_until_publication_deadline(tmp_path, monkey
     assert len(sleeps) == 1 and 0 < sleeps[0] <= live_workers.PROBE_S / 2
 
 
+@pytest.mark.parametrize("denied", ["unguarded", "read", "chmod"])
+def test_losing_creator_retries_until_winner_is_accessible(tmp_path, monkeypatch, denied):
+    _posix_flags(monkeypatch)
+    path = tmp_path / "lock"
+    original = os.open
+    winner = []
+    events = []
+
+    def race(name, flags, *args):
+        if flags & os.O_EXCL:
+            path.write_bytes(b"winner")
+            if os.name != "nt":
+                path.chmod(0o600)
+            winner.append(path.stat())
+            events.append("race")
+        elif not flags & os.O_RDWR:
+            events.append("read")
+            if denied == "read":
+                raise PermissionError
+        elif winner and "retry" not in events:
+            events.append("denied")
+            raise PermissionError
+        return original(name, flags, *args)
+
+    def unauthorized(fd, mode):
+        events.append("chmod")
+        raise PermissionError
+
+    ticks = iter([0, live_workers.PROBE_S / 2, live_workers.PROBE_S])
+    monkeypatch.setattr(live_workers, "time", SimpleNamespace(
+        monotonic=lambda: next(ticks), sleep=lambda delay: events.append("retry")))
+    monkeypatch.setattr(os, "open", race)
+    monkeypatch.setattr(os, "fchmod", unauthorized, raising=False)
+    fd = live_workers._open_winner(path, 0o600, widen=denied != "unguarded")
+    try:
+        assert os.path.samestat(winner[0], os.fstat(fd))
+        assert os.read(fd, 10) == b"winner"
+    finally:
+        os.close(fd)
+    recovery = {"unguarded": [], "read": ["read"], "chmod": ["read", "chmod"]}
+    assert events == ["race", "denied", *recovery[denied], "retry"]
+    assert path.stat().st_mode == winner[0].st_mode
+
+
 @pytest.mark.parametrize("widen", [False, True])
 def test_unwritable_directory_preserves_creation_error(tmp_path, monkeypatch, widen):
     _posix_flags(monkeypatch)

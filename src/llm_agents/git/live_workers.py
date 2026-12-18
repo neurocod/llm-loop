@@ -397,7 +397,7 @@ def _reopen_read_only(path: Path, mode: int, flags: int) -> int:
 
 def _open_or_create(path: Path, mode: int, *, widen: bool) -> int:
     flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
-    deadline = time.monotonic() + PROBE_S if not widen else None
+    deadline = time.monotonic() + PROBE_S
     attempted_creation = False
     while True:
         try:
@@ -408,10 +408,13 @@ def _open_or_create(path: Path, mode: int, *, widen: bool) -> int:
             attempted_creation = True
             _create_in_place(path, mode)
         except PermissionError:
-            if deadline is None:
-                return _reopen_read_only(path, mode, flags)
-            # Without the directory guard we may see a creator's umask
-            # between exclusive creation and fchmod. Only the creator writes.
+            if widen:
+                try:
+                    return _reopen_read_only(path, mode, flags)
+                except PermissionError:
+                    pass
+            # Even a guarded opener can see a search-only creator's umask
+            # between exclusive creation and fchmod.
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise
