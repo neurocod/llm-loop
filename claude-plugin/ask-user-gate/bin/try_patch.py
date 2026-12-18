@@ -158,6 +158,9 @@ EXIT_TEMPFAIL = 75
 #   can say it, and a file is written before the process exits, so nothing
 #   races the verdict.
 VOID_FILE_ENV = "TRY_PATCH_VOID_FILE"
+# An inner run may lose both read and append access to the verdict file.
+# Report that failure through a separate file even if a runner masks its exit.
+VOID_ERROR_ENV = "TRY_PATCH_VOID_ERROR_FILE"
 
 # A fresh random token per patch application, nested runs included, in the
 # command's environment: what a host's "built under this very patch" word can
@@ -446,28 +449,28 @@ def main() -> int:
     status = 1
     started = False
     restored = True
-    inherited_void = os.environ.get(VOID_FILE_ENV)
-    void_file = None
-    void_offset = 0
+    markers: dict[str, Path] = {}
+    offsets: dict[Path, int] = {}
+    voided = ""
     try:
         # Allocation can fail after mutation, so it belongs to the restore
         # scope too. Nested runs share the marker; only its creator removes it.
-        if inherited_void:
-            void_file = Path(inherited_void).resolve()
-            # Siblings share the marker, but only this command's appended
-            # bytes can void its proof. The owner still reads every refusal.
-            try:
-                void_offset = void_file.stat().st_size
-            except FileNotFoundError:
-                pass
-        else:
-            void_handle, void_name = tempfile.mkstemp(prefix="try_patch_void_", suffix=".txt")
-            void_file = Path(void_name)
-            os.close(void_handle)
+        for key in (VOID_FILE_ENV, VOID_ERROR_ENV):
+            inherited_void = os.environ.get(key)
+            if inherited_void:
+                # Never recreate an absent inherited file. A stale path and
+                # an active owner's deleted marker are indistinguishable.
+                void_file = Path(inherited_void).resolve()
+                offsets[void_file] = void_file.stat().st_size
+                markers[key] = void_file
+            else:
+                void_handle, void_name = tempfile.mkstemp(prefix="try_patch_void_", suffix=".txt")
+                markers[key] = Path(void_name)
+                os.close(void_handle)
         print(f"try_patch: running {' '.join(command)}", flush=True)
         status = subprocess.call([resolve_program(command[0]), *command[1:]],
                                  cwd=options.cwd, shell=False,
-                                 env={**os.environ, VOID_FILE_ENV: str(void_file),
+                                 env={**os.environ, **{k: str(v) for k, v in markers.items()},
                                       PROOF_ID_ENV: secrets.token_hex(16)})
         started = True
     except KeyboardInterrupt:
@@ -485,8 +488,9 @@ def main() -> int:
             restored = restore(touched)
             # A failed restore keeps its entry: the next run gets to judge it.
             journal.finish(remove=restored)
-        voided = (_read_void(void_file, offset=void_offset, remove=not inherited_void)
-                  if void_file is not None else "")
+        for void_file in markers.values():
+            reason = _read_void(void_file, offsets)
+            voided = voided or reason
 
     if voided:
         print(f"try_patch: the command said it judged nothing ({VOID_FILE_ENV}): "
@@ -540,25 +544,29 @@ def main() -> int:
     return status
 
 
-def _read_void(path: Path, *, offset: int = 0, remove: bool = True) -> str:
+def _read_void(path: Path, inherited: dict[Path, int]) -> str:
     """The first non-blank refusal after a byte offset, or an empty string;
     only the owning run removes the file."""
     try:
         with path.open("rb") as handle:
-            handle.seek(offset)
+            # Ignore earlier siblings' refusals. The owner reads all rows.
+            void_offset = inherited.get(path, 0)
+            handle.seek(void_offset)
             text = handle.read().decode("utf-8", errors="replace")
     except OSError as exc:
         text = f"cannot read verdict marker {path}: {exc}"
-        if not remove:
-            # A runner can rewrite our exit code, and the owner's read may
-            # succeed. Leave it a refusal even if the original file vanished.
+        # Prefer the other file. A caller providing only the original
+        # marker can still receive the reason if it allows appends.
+        for target in sorted(inherited, key=lambda candidate: candidate == path):
             try:
-                with path.open("a", encoding="utf-8", errors="backslashreplace") as marker:
+                with open(target, "a", encoding="utf-8", errors="backslashreplace",
+                          opener=lambda name, flags: os.open(name, flags & ~os.O_CREAT)) as marker:
                     marker.write(f"\n{text}\n")
+                break
             except OSError as write_error:
-                print(f"try_patch: cannot propagate refusal to {path}: {write_error}",
+                print(f"try_patch: cannot propagate refusal to {target}: {write_error}",
                       file=sys.stderr)
-    if remove:
+    if path not in inherited:
         try:
             path.unlink()
         except OSError:
@@ -689,7 +697,8 @@ def _expect(condition: bool, message: str) -> None:
 def _selftest_env() -> dict[str, str]:
     # A selftest may itself be a mutation judge. Its fixtures must not write
     # refusals into that caller's marker or inherit another fixture's refusal.
-    return {key: value for key, value in os.environ.items() if key != VOID_FILE_ENV}
+    return {key: value for key, value in os.environ.items()
+            if key not in (VOID_FILE_ENV, VOID_ERROR_ENV)}
 
 
 def _run(work: Path, *args: str,
@@ -1080,34 +1089,64 @@ def _case_deleted_void_file_refuses_proof(work: Path) -> None:
         _expect_no_journal(work)
 
 
+def _case_missing_inherited_marker(work: Path) -> None:
+    victim = _victim(work)
+    absent = work / "stale.txt"
+    env = dict(_selftest_env(), **{VOID_FILE_ENV: str(absent)})
+    result = _run(work, "--expect-fail", *_flip("guardA"), *CMD_FAIL, env=env)
+    shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+    _expect(result.returncode == 127 and "try_patch: running" not in result.stdout,
+            f"ran without an inherited marker -- {shown}")
+    _expect(not absent.exists(), f"recreated a missing marker -- {shown}")
+    _expect_bytes(victim, GUARDS, result)
+    _expect_no_journal(work)
+
+
 def _case_nested_void_read_denied(work: Path) -> None:
-    """Only the inner reader fails. The outer reader needs a new refusal."""
+    for failure in ("delete", "read", "both"):
+        _check_nested_marker_loss(work, failure)
+
+
+def _check_nested_marker_loss(work: Path, failure: str) -> None:
     victim = _victim(work)
     other = work / "other.cpp"
     other.write_bytes(GUARDS)
     script = str(Path(__file__).resolve())
+    command = CMD_FAIL
+    if failure == "delete":
+        command = ["--", sys.executable, "-c",
+                   "import os; from pathlib import Path; "
+                   f"Path(os.environ[{VOID_FILE_ENV!r}]).unlink(); raise SystemExit(1)"]
     argv = [script, "--expect-fail", "--file", str(other), "--old", "guardB = true;",
-            "--new", "guardB = false;", *CMD_FAIL]
+            "--new", "guardB = false;", *command]
     runner = (
         "import os, runpy, sys\nfrom pathlib import Path\n"
         f"marker = Path(os.environ[{VOID_FILE_ENV!r}]).resolve()\n"
-        "original = Path.open\n"
-        "def deny(path, mode='r', *args, **kwargs):\n"
-        "    if path == marker and mode == 'rb':\n"
-        "        raise PermissionError('injected read denial')\n"
-        "    return original(path, mode, *args, **kwargs)\n"
-        "Path.open = deny\n"
+        f"errors = Path(os.environ[{VOID_ERROR_ENV!r}])\n"
+        "Path('seen.txt').write_text(str(marker) + '\\n' + str(errors))\n"
+        f"failure = {failure!r}\n"
+        "def deny(event, args):\n"
+        "    if event == 'open' and args[0] == str(marker):\n"
+        "        if failure == 'both' or failure == 'read' and args[1] == 'r':\n"
+        "            raise PermissionError('injected read denial')\n"
+        "sys.addaudithook(deny)\n"
         f"sys.argv = {argv!r}\n"
         "try:\n"
         f"    runpy.run_path({script!r}, run_name='__main__')\n"
         "except SystemExit as exc:\n"
         "    print('inner exit', exc.code)\n"
+        "print('markers remain', marker.exists(), errors.exists())\n"
         "raise SystemExit(1)\n")
     result = _run(work, "--expect-fail", *_flip("guardA"), "--", sys.executable, "-c", runner)
     shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
     _expect(f"inner exit {EXIT_GATE_REFUSED}" in result.stdout, f"inner counted -- {shown}")
     _expect(result.returncode == EXIT_GATE_REFUSED, f"outer counted -- {shown}")
-    _expect(result.stderr.count("injected read denial") == 2, f"lost reason -- {shown}")
+    reason = "cannot read verdict marker" if failure == "delete" else "injected read denial"
+    _expect(result.stderr.count(reason) == 2, f"lost reason -- {shown}")
+    _expect(f"markers remain {failure != 'delete'} True" in result.stdout,
+            f"inner changed marker ownership -- {shown}")
+    for name in (work / "seen.txt").read_text().splitlines():
+        _expect(not Path(name).exists(), f"owner leaked {name} -- {shown}")
     _expect_bytes(victim, GUARDS, result)
     _expect_bytes(other, GUARDS, result)
     _expect_no_journal(work)
@@ -1526,6 +1565,7 @@ SELFTEST_CASES = (
     _case_selftest_with_inherited_void_file,
     _case_nested_exit_six_is_not_a_caught_mutation,
     _case_deleted_void_file_refuses_proof,
+    _case_missing_inherited_marker,
     _case_nested_void_read_denied,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
