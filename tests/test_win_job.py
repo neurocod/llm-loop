@@ -87,6 +87,36 @@ def test_a_child_that_cannot_join_the_job_is_killed_never_run():
     assert started[0].poll() is not None, "a child outside the job was left running"
 
 
+@pytest.mark.parametrize("fault", [None, "AssignProcessToJobObject", "ResumeThread"])
+def test_raw_handles_are_borrowed_and_failures_reaped(fault):
+    import _winapi
+
+    job = win_job.create(None, win_job.KILL_ON_JOB_CLOSE)
+    try:
+        argv = [sys.executable, "-c", "import sys; sys.exit(7)"]
+        process, thread, _, _ = _winapi.CreateProcess(
+            None, subprocess.list2cmdline(argv), None, None, False,
+            win_job.CREATE_SUSPENDED, None, None, subprocess.STARTUPINFO())
+        try:
+            if fault:
+                with pytest.raises(OSError, match=fault):
+                    win_job.assign_and_resume(0 if fault.startswith("Assign") else job,
+                                              process, 0 if fault == "ResumeThread" else thread)
+                assert _winapi.WaitForSingleObject(process, 0) == 0
+                assert _winapi.GetExitCodeProcess(process) == 1
+            else:
+                win_job.assign_and_resume(job, process, thread)
+                assert _winapi.WaitForSingleObject(process, _EXIT_TIMEOUT_MS) == 0
+                assert _winapi.GetExitCodeProcess(process) == 7
+        finally:
+            if _winapi.WaitForSingleObject(process, 0) == 258:
+                _winapi.TerminateProcess(process, 1)
+            _winapi.CloseHandle(thread)
+            _winapi.CloseHandle(process)
+    finally:
+        _winapi.CloseHandle(job)
+
+
 def _interrupted_child_job(argv, popen):
     job = ChildJob()
     return job.close, lambda: job.start(argv, popen)

@@ -11,6 +11,11 @@ spawned in the child's first instruction can begin outside the job. A
 spawned in it outlives the job. A child that cannot be put in the job is
 killed and reaped before the error is raised: it never runs uncontained.
 
+Suspension cannot protect a child if its owner dies before assignment.
+Popen's lpAttributeList only forwards handle_list. Raw CreateProcessW
+callers can supply PROC_THREAD_ATTRIBUTE_JOB_LIST at creation and pass
+already_assigned=True to assign_and_resume.
+
 Windows only: every function here needs `ctypes.wintypes`, imported inside
 them so that importing this module stays harmless elsewhere (before Python
 3.12 `ctypes.wintypes` raises on import off Windows).
@@ -36,6 +41,11 @@ def kernel32():
     k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
                                             wintypes.DWORD]
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    k32.ResumeThread.argtypes = [wintypes.HANDLE]
+    k32.ResumeThread.restype = wintypes.DWORD  # failure is 0xFFFFFFFF, not signed -1
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
     k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     return k32
@@ -103,8 +113,6 @@ def terminate_and_wait(handle: int, code: int, timeout_ms: int) -> bool:
                                               wintypes.DWORD, ctypes.c_void_p]
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    k32.WaitForSingleObject.restype = wintypes.DWORD
     k32.GetTickCount64.restype = ctypes.c_uint64
     listed = IdList()
     known = k32.QueryInformationJobObject(handle, _BASIC_PROCESS_ID_LIST, ctypes.byref(listed),
@@ -148,6 +156,33 @@ def create(name: Optional[str], flags: int) -> int:
     return handle
 
 
+def _assign(k32, job: int, process: int) -> None:
+    import ctypes
+
+    if not k32.AssignProcessToJobObject(job, process):
+        raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+
+
+def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
+                      already_assigned: bool = False, failure_code: int = 1) -> None:
+    """Start a suspended CreateProcessW child. Skip assignment only when
+    JOB_LIST put it in the job at creation. On failure terminate and wait
+    for the child even if it never joined the job. Both handles stay owned
+    by the caller on every path."""
+    import ctypes
+
+    k32 = kernel32()
+    try:
+        if not already_assigned:
+            _assign(k32, job, process_handle)
+        if k32.ResumeThread(thread_handle) == 0xFFFFFFFF:
+            raise ctypes.WinError(ctypes.get_last_error(), "ResumeThread failed")
+    except BaseException:
+        k32.TerminateProcess(process_handle, failure_code)
+        k32.WaitForSingleObject(process_handle, 0xFFFFFFFF)
+        raise
+
+
 def adopt(handle: int, child) -> None:
     """Assign a `Popen` started with CREATE_SUSPENDED to the job and resume
     it. ANY way out before the resume succeeded — a refusal, a Ctrl+C, any
@@ -159,8 +194,7 @@ def adopt(handle: int, child) -> None:
 
     try:
         process = int(child._handle)
-        if not kernel32().AssignProcessToJobObject(handle, process):
-            raise ctypes.WinError(ctypes.get_last_error())
+        _assign(kernel32(), handle, process)
         # NtResumeProcess: the one call that resumes a whole process from its
         # handle (Popen keeps no thread handle to ResumeThread).
         if ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(process)) != 0:
