@@ -766,8 +766,7 @@ class CliWorkerTests(unittest.TestCase):
             calls.append((agent["session_id"], turn, directory))
             answer = ("## Findings\nnone\n## Coverage\n2: answered" if len(calls) == 1
                       else "## Coverage\n1: nothing found\n2: answered")
-            # Usage per invocation, cost the session's running total — the
-            # shape the CLI reports on a resumed session (`follow_up.add_usage`).
+            # Usage sums across results (protocol.add_usage), cost is cumulative.
             return {"status": "completed", "answer": answer, "session_id": agent["session_id"],
                     "duration_s": 2.0, "total_cost_usd": 0.25 * len(calls),
                     "usage": {"output_tokens": 100 // len(calls), "service_tier": "standard",

@@ -243,13 +243,16 @@ def test_failed_turns_are_not_reported_as_success(fake_cli, scenario, reason):
         assert outcome["answer"] == "FINAL ANSWER"
 
 
-@pytest.mark.parametrize("scenario, diagnostic", [
-    ("success-error", "API error (usage limit reached)"),
-    ("error-success", "error_max_turns"),
-    ("nonzero", "exited 7"),
-    ("deadline", "exceeded caller deadline"),
+@pytest.mark.parametrize("scenario, diagnostic, expected, tokens, code", [
+    ("success-error", "API error (usage limit reached)", "Findings", 14, 0),
+    ("error-success", "error_max_turns", "Update", 14, 0),
+    ("success-error-success", "Provider refused", "Findings\n\nUpdate", 19, 0),
+    ("missing-usage", "Provider refused", "Findings\n\nUpdate", None, 7),
+    ("nonzero", "exited 7", "Findings\n\nUpdate", 14, 7),
+    ("deadline", "exceeded caller deadline", "Findings", 11, 0),
 ])
-def test_failed_stream_keeps_successful_text_without_follow_up(fake_cli, monkeypatch, scenario, diagnostic):
+def test_failed_stream_keeps_successful_text_without_follow_up(
+        fake_cli, monkeypatch, scenario, diagnostic, expected, tokens, code):
     _, root, agent = fake_cli
     store = Mock()
     store.get.return_value = agent
@@ -257,10 +260,18 @@ def test_failed_stream_keeps_successful_text_without_follow_up(fake_cli, monkeyp
     first = dict(type="result", session_id=agent["session_id"], subtype="success",
                  result="Findings", usage={"output_tokens": 11}, total_cost_usd=0.1)
     last = dict(first, result="Update", usage={"output_tokens": 3}, total_cost_usd=0.2)
+    events = [first, last]
     if scenario == "success-error":
         last.update(is_error=True, errors="API error", result="You've hit your weekly limit")
     elif scenario == "error-success":
         first.update(subtype="error_max_turns", result="")
+    elif scenario in ("success-error-success", "missing-usage"):
+        middle = dict(first, is_error=True, result="Provider refused", total_cost_usd=0.15)
+        if scenario == "missing-usage":
+            del middle["usage"]
+        else:
+            middle["usage"] = {"output_tokens": 5}
+        events.insert(1, middle)
     elif scenario == "deadline":
         # Advance a synthetic clock when the first result establishes the session.
         agent["options"]["turn_timeout"] = 1
@@ -268,8 +279,7 @@ def test_failed_stream_keeps_successful_text_without_follow_up(fake_cli, monkeyp
         clock.monotonic.side_effect = lambda: 2 if store.session_ready.called else 0
         monkeypatch.setattr(protocol, "time", clock)
         monkeypatch.setattr(follow_up, "monotonic", clock.monotonic)
-    stream = "\n".join(map(json.dumps, [first, last]))
-    code = 7 if scenario == "nonzero" else 0
+    stream = "\n".join(map(json.dumps, events))
     script = f"import sys; sys.stdin.read(); print({stream!r}); sys.exit({code})"
     command = Mock(return_value=[sys.executable, "-c", script])
     monkeypatch.setattr(protocol, "command", command)
@@ -278,11 +288,15 @@ def test_failed_stream_keeps_successful_text_without_follow_up(fake_cli, monkeyp
     command.assert_called_once()
     assert outcome["status"] == "failed"
     assert diagnostic in outcome["error"]
+    if code:
+        assert f"exited {code}" in outcome["error"]
     assert outcome["follow_ups"] == 0
-    expected = {"nonzero": "Findings\n\nUpdate", "error-success": "Update"}.get(scenario, "Findings")
     assert outcome["answer"] == expected
     assert (root / "logs" / "answer.md").read_text(encoding="utf-8") == expected
-    assert outcome["usage"] == {"output_tokens": 11 if scenario == "deadline" else 14}
+    saved = json.loads((root / "logs" / "result.json").read_text(encoding="utf-8"))
+    assert saved["answer"] == expected
+    assert saved["error"] == outcome["error"]
+    assert outcome["usage"] == ({} if tokens is None else {"output_tokens": tokens})
     assert outcome["total_cost_usd"] == (0.1 if scenario == "deadline" else 0.2)
 
 

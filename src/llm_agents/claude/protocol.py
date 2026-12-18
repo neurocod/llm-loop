@@ -416,7 +416,7 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                 code = proc.wait()
                 if result is None:
                     failure = f"Claude exited {code} without a result event; see stderr.log"
-                elif code and not result_errors:
+                elif code:
                     failure = f"Claude returned a result but exited {code}; see stderr.log"
                 elif not result_errors:
                     status = "completed"
