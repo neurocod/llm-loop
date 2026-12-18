@@ -142,10 +142,27 @@ print('error stream', file=sys.stderr)
         assert _winapi.PeekNamedPipe(msvcrt.get_osfhandle(reader), 2)[0] == b"xx"
 
 
-def test_successful_launch_transfers_process_handle_ownership():
+def test_successful_launch_transfers_process_handle_ownership(monkeypatch):
     import ctypes
     import gc
     import _winapi
+    from llm_loop import _job_popen
+
+    create = _job_popen._kernel.CreateProcessW
+    threads, closes = [], []
+
+    def capture(*args):
+        result = create(*args)
+        threads.append(args[-1]._obj.thread)
+        return result
+
+    def count_close(handle):
+        closes.append(handle)
+        assert closes.count(handle) == 1
+        _winapi.CloseHandle(handle)
+
+    monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", capture)
+    monkeypatch.setattr(_job_popen, "_close_handle", count_close)
 
     same = ctypes.WinDLL("kernelbase").CompareObjectHandles
     same.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -154,6 +171,8 @@ def test_successful_launch_transfers_process_handle_ownership():
     unowned = False
     try:
         child = job.start([DIRECT_PYTHON, "-c", "pass"])
+        assert len(threads) == 1
+        assert closes == threads
         raw = int(child._handle)
         current = _winapi.GetCurrentProcess()
         copy = _winapi.DuplicateHandle(current, raw, current, 0, False,

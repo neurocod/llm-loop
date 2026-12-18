@@ -98,8 +98,10 @@ class _JobAPI:
         self.close_thread()
 
     def close_thread(self):
-        # Until detached, constructor cleanup still owns the thread. Once
-        # detached, only this finally may close it, even on interruption.
+        # Constructor cleanup owns the thread until we detach it. An async
+        # interruption in finally itself, before entering _close_handle, can
+        # leak it. Never retry after detaching: an interruption on return
+        # from CloseHandle looks the same and Windows may reuse the value.
         thread = self.info.thread
         try:
             self.info.thread = None
