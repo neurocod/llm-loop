@@ -900,6 +900,36 @@ def test_the_thread_opener_is_bracketed_in_the_log(tmp_path, monkeypatch):
     assert events.last_turn_trace(AgentStore("w").events_path).opener_grace_s == 0
 
 
+def test_explicit_finals_share_one_durable_answer(tmp_path, monkeypatch, capsys):
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "split-finals",
+                                 expect=r"^## Coverage")
+    answer = "## Coverage\nfirst\n\n## Findings\nsecond"
+    assert outcome.status == "completed" and outcome.expect_met
+    assert outcome.follow_ups == 0 and len(wire.turn_starts(tmp_path)) == 1
+    assert outcome.message_text == outcome.text == AgentStore("w").read_answer() == answer
+    cli.print_outcome("w", outcome, quiet=True)
+    assert capsys.readouterr().out.rstrip() == answer
+
+
+def test_message_phases_across_main_turns():
+    runner = turn.TurnRunner()
+
+    def say(text, **fields):
+        runner.on_event({"method": "item/completed", "params": {"item": {
+            "type": "agentMessage", "text": text, **fields}}})
+
+    say("progress", phase="commentary")
+    assert runner.message() == ""
+    say("draft")
+    say("legacy answer", phase=None)
+    assert runner.message() == "legacy answer"
+    say("first", phase="final_answer")
+    runner.on_event({"method": "turn/completed", "params": {"turn": {"id": "a"}}})
+    runner.on_event({"method": "turn/started", "params": {"turn": {"id": "b"}}})
+    say("replacement", phase="final_answer")
+    assert runner.message() == "replacement"
+
+
 def test_an_answer_lacking_the_expected_section_is_followed_up_once(
         tmp_path, monkeypatch, capsys):
     """Codex answers one question of five and stops; the operator's fix was

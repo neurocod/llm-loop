@@ -274,6 +274,8 @@ class TurnRunner:
         # The main thread's turn in progress, "" between turns: the one a
         # `steer` note is sent into (`steer.SteeringServer`).
         self.active_turn = ""
+        self._answer_turn = ""
+        self._finals: dict[str, str] = {}
         self._week_used = week_used or (earlier._week_used if earlier else None)
         # Each thread's own cumulative `tokenUsage.total` (in, cached, out):
         # the main thread and every sub-agent report theirs separately
@@ -357,8 +359,11 @@ class TurnRunner:
             self.subs.main_started()
             self.done = False
             self.active_turn = turn_id_of(params)
+            if self.active_turn and self.active_turn != self._answer_turn:
+                self._finals.clear()
+                self._answer_turn = self.active_turn
         elif item is not None:
-            self._on_item(item)
+            self._on_item(item, str(params.get("turnId") or ""))
         elif method == N_TOKEN_USAGE:
             self._on_usage(params, codex_app_event_thread(message))
         elif method == N_ERROR:
@@ -391,6 +396,10 @@ class TurnRunner:
                 self.outcome.error_kind = error_kind(error) or self.outcome.error_kind
             self.done = True
             self.active_turn = ""
+            # A silent continuation keeps the previous answer, but its first
+            # message must start a fresh answer even on streams without ids.
+            self._finals.clear()
+            self._answer_turn = ""
             self.subs.main_completed()
 
     def steer_target(self) -> tuple[str, str]:
@@ -439,17 +448,25 @@ class TurnRunner:
         self._week_used(week, "" if week is not None else
                         f"{N_RATE_LIMITS} carried no window of a day or longer")
 
-    def _on_item(self, item: dict) -> None:
+    def _on_item(self, item: dict, turn_id: str = "") -> None:
         kind = str(item.get("type") or "")
         self.outcome.items.append(kind)
         self.subs.on_record(item)
-        if kind == "agentMessage":
+        if kind == "agentMessage" and not self.done:
+            current = self.active_turn or self._answer_turn
+            if current and turn_id and current != turn_id:
+                return
+            self._answer_turn = current or turn_id
             text = text_of(item)
-            if text:
-                # Later messages replace earlier ones: the final assistant
-                # message is the turn's answer, and a turn may emit several.
-                self.outcome.text = text
-                self.outcome.message_text = text
+            phase = item.get("phase")
+            if phase == "final_answer" and text.strip():
+                self._finals.setdefault(text.strip(), text)
+                self.outcome.text = self.outcome.message_text = "\n\n".join(
+                    self._finals.values())
+            elif phase is None and text and not self._finals:
+                # Older servers leave the phase unset. Only the last such
+                # message counts, and an explicit final takes precedence.
+                self.outcome.text = self.outcome.message_text = text
         self._count_work(item)
 
     def _count_work(self, item: dict) -> None:

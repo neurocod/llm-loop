@@ -527,6 +527,19 @@ def on_steer(request_id, params):
 
 
 def run_turn():
+    if SCENARIO == "split-finals":
+        root_turn("t1")
+        item({"type": "agentMessage", "text": "legacy draft"})
+        root_says("## Coverage\nfirst")
+        child_says("th-child", "child answer")
+        note("item/completed", {"threadId": "th-fake", "turnId": "old", "item": {
+            "type": "agentMessage", "phase": "final_answer", "text": "stale"}})
+        root_says("## Findings\nsecond")
+        root_says("## Coverage\nfirst")
+        item({"type": "agentMessage", "text": "unphased tail"})
+        item({"type": "agentMessage", "phase": "commentary", "text": "progress"})
+        root_done("t1")
+        return
     if SCENARIO in ("loop-turn", "id-clash"):
         # The loop's provider stream reads only notifications that name its
         # turn (`wire.codex_app_in_turn`), as the real server's all do.
