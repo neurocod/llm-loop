@@ -130,17 +130,17 @@ class _JobAPI:
             for key, array in attributes:
                 if not _kernel.UpdateProcThreadAttribute(
                         storage, 0, key, array, c.sizeof(array), None, None):
-                    raise c.WinError(c.get_last_error())
+                    error = c.WinError(c.get_last_error())
+                    if key == _JOB_LIST and error.winerror in (5, 50):
+                        error.job_refused = True
+                    raise error
             if not _kernel.CreateProcessW(
                     exe, c.create_unicode_buffer(command), None, None, inherit,
                     flags | _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT,
                     block, cwd, c.byref(startup), c.byref(info)):
-                error = c.WinError(c.get_last_error())
-                # Job nesting can be denied or unsupported. Only an
-                # unsuccessful creation is safe for procend to retry.
-                if error.winerror in (5, 50):
-                    error.job_refused = True
-                raise error
+                # Even access denied / unsupported here can refer to the
+                # executable. Never retry an ambiguous failure unowned.
+                raise c.WinError(c.get_last_error())
         finally:
             _kernel.DeleteProcThreadAttributeList(storage)
         win_job.assign_and_resume(self.job, info.process, info.thread, already_assigned=True)

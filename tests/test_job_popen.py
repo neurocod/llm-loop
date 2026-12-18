@@ -19,21 +19,36 @@ _START = 30
 _EXIT = 10
 
 _OWNER = """
-import ctypes, pathlib, sys, time
+import ctypes, msvcrt, os, pathlib, subprocess, sys, time
+from llm_loop._job_popen import JobPopen
 from llm_loop import win_job
 from llm_agents.child_job import ChildJob
 
 def before_resume(frame, event, arg):
+    global reader
+    if event == 'call' and frame.f_code is JobPopen._execute_child.__code__:
+        reader = msvcrt.get_osfhandle(frame.f_locals['self'].stdout.fileno())
     if event == 'call' and frame.f_code is win_job.assign_and_resume.__code__:
         process = frame.f_locals['process_handle']
         pid = ctypes.windll.kernel32.GetProcessId(ctypes.c_void_p(process))
         path = pathlib.Path('writing')
-        path.write_text(str(pid))
+        path.write_text(f'{pid} {reader}')
         path.rename('ready')
         time.sleep(60)
         raise TimeoutError('test did not stop owner')
 
-if sys.argv[1] == 'tree':
+if sys.argv[1] == 'codex':
+    from llm_agents.codex import protocol
+    from llm_agents.git.live_workers import WorkerJob
+    cwd = pathlib.Path.cwd()
+    shim = cwd / 'codex.cmd'
+    shim.write_text('@exit /b 0')
+    os.environ.update(PATH=str(cwd), PATHEXT='.CMD')
+    assert pathlib.Path(protocol._server_argv()[0]).samefile(shim)
+    sys.setprofile(before_resume)
+    protocol.AppServer(cwd, job=WorkerJob.create())
+    raise AssertionError('server returned before owner death')
+elif sys.argv[1] == 'tree':
     from llm_loop import procend
     start = procend.start_tree
 elif sys.argv[1] == 'worker':
@@ -42,38 +57,41 @@ elif sys.argv[1] == 'worker':
 else:
     start = ChildJob().start
 sys.setprofile(before_resume)
-start([sys.executable, '-c', 'pass'], stdout=sys.stdout)
+start([sys.executable, '-c', 'pass'], stdout=subprocess.PIPE)
 """
 
 
-@pytest.mark.parametrize("route", ["child", "tree", "worker"])
+@pytest.mark.parametrize("route", ["child", "tree", "worker", "codex"])
 def test_owner_death_before_resume_closes_child_and_pipe(tmp_path, route):
     import _winapi
-    import msvcrt
 
     source = str(Path(win_job.__file__).parents[1])
     owner = subprocess.Popen([DIRECT_PYTHON, "-c", _OWNER, route], cwd=tmp_path,
-                             env=dict(os.environ, PYTHONPATH=source), stdout=subprocess.PIPE)
-    process = None
+                             env=dict(os.environ, PYTHONPATH=source))
+    process = reader = None
     try:
         ready = tmp_path / "ready"
         deadline = time.monotonic() + _START
         while not ready.exists():
             assert owner.poll() is None and time.monotonic() < deadline
             time.sleep(.01)
-        process = _winapi.OpenProcess(0x100000 | 1,  # SYNCHRONIZE | PROCESS_TERMINATE
-                                      False, int(ready.read_text()))
+        pid, remote = map(int, ready.read_text().split())
+        process = _winapi.OpenProcess(0x100000 | 1, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
+        reader = _winapi.DuplicateHandle(int(owner._handle), remote, _winapi.GetCurrentProcess(),
+                                         0, False, _winapi.DUPLICATE_SAME_ACCESS)
+        _winapi.PeekNamedPipe(reader, 0)  # still connected
         assert _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT
         owner.kill()
         owner.wait(timeout=_EXIT)
         assert _winapi.WaitForSingleObject(process, _EXIT * 1000) == _winapi.WAIT_OBJECT_0
         # A blocking read or communicate could hang on a leaked writer.
         with pytest.raises(BrokenPipeError):
-            _winapi.PeekNamedPipe(msvcrt.get_osfhandle(owner.stdout.fileno()), 0)
+            _winapi.PeekNamedPipe(reader, 0)
     finally:
         owner.kill()
         owner.wait(timeout=_EXIT)
-        owner.stdout.close()
+        if reader is not None:
+            _winapi.CloseHandle(reader)
         if process is not None:
             try:
                 if _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT:
@@ -197,28 +215,50 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
             _winapi.CloseHandle(handle)
 
 
-def test_tree_retries_only_a_job_refusal(monkeypatch):
+@pytest.mark.parametrize("code", [5, 50])
+@pytest.mark.parametrize("stage", ["job", "handles", "create"])
+@pytest.mark.parametrize("required", [True, False])
+def test_tree_retries_only_a_job_refusal(monkeypatch, stage, code, required):
     import ctypes
     from llm_loop import _job_popen, procend
 
+    kernel = _job_popen._kernel
+    update = kernel.UpdateProcThreadAttribute
+    refusals = []
+
     def refused(*args):
-        ctypes.set_last_error(5)
+        refusals.append(stage)
+        ctypes.set_last_error(code)
         return False
 
-    monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", refused)
-    argv = [DIRECT_PYTHON, "-c", "pass"]
-    with pytest.raises(PermissionError):
-        procend.start_tree(argv, require_owned=True)
-    proc = procend.start_tree(argv)
-    assert not procend.owns(proc)
-    assert proc.wait(timeout=_START) == 0
+    def attribute(*args):
+        if args[2] == (_job_popen._JOB_LIST if stage == "job" else _job_popen._HANDLE_LIST):
+            return refused()
+        return update(*args)
 
-    def denied(*args, **kwargs):
-        raise ctypes.WinError(5)
+    if stage == "create":
+        monkeypatch.setattr(kernel, "CreateProcessW", refused)
+    else:
+        monkeypatch.setattr(kernel, "UpdateProcThreadAttribute", attribute)
+    # Iterating argv counts both job and plain Popen attempts.
+    attempts = []
 
-    monkeypatch.setattr(win_job, "start", denied)
-    with pytest.raises(PermissionError):
-        procend.start_tree(argv)
+    class Command:
+        def __iter__(self):
+            attempts.append(1)
+            return iter([DIRECT_PYTHON, "-c", "print('started')"])
+
+    if stage == "job" and not required:
+        proc = procend.start_tree(Command(), stdout=subprocess.PIPE)
+        assert not procend.owns(proc)
+        assert proc.communicate(timeout=_START)[0].strip() == b"started"
+        assert len(attempts) == 2
+    else:
+        with pytest.raises(OSError) as error:
+            procend.start_tree(Command(), stdout=subprocess.PIPE, require_owned=required)
+        assert error.value.winerror == code
+        assert len(attempts) == 1
+    assert refusals == [stage]
 
 
 def test_shell_and_launch_errors():
