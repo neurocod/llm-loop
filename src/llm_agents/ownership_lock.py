@@ -24,6 +24,7 @@ because the OS alone answers the in-process questions by accident of platform:
 
 from __future__ import annotations
 
+import errno
 import os
 import threading
 from contextlib import ExitStack, contextmanager
@@ -94,7 +95,7 @@ def _pad(stream: BinaryIO) -> None:
                 raise
 
 
-def _try_lock(stream: BinaryIO) -> bool:
+def _try_lock(stream: BinaryIO, *, strict: bool = False) -> bool:
     """Lock byte 0 of `stream` without waiting; False when another handle
     holds it. Released by the OS when the process dies."""
     stream.seek(0)
@@ -105,7 +106,11 @@ def _try_lock(stream: BinaryIO) -> bool:
         else:
             import fcntl
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as exc:
+        # msvcrt reports contention as EACCES. Nonblocking flock uses
+        # EWOULDBLOCK (usually EAGAIN). Ownership always fails closed.
+        if strict and exc.errno not in (errno.EACCES, errno.EWOULDBLOCK, errno.EAGAIN):
+            raise
         return False
     return True
 
@@ -166,8 +171,9 @@ def owned(path: Union[str, Path], *, reentrant: bool = False) -> Iterator[bool]:
                     _unlock(stream)
 
 
-def is_held(path: Union[str, Path]) -> bool:
-    """Whether some process holds `owned(path)` now (this one included)."""
+def is_held(path: Union[str, Path], *, strict: bool = False) -> bool:
+    """Whether some process holds `owned(path)` now (this one included).
+    Strict probes propagate locking errors other than contention."""
     path = Path(path)
     with _GUARD:
         owner = _HELD.get(os.path.abspath(path))
@@ -178,7 +184,7 @@ def is_held(path: Union[str, Path]) -> bool:
         except FileNotFoundError:
             return False
         with stream:
-            if not _try_lock(stream):
+            if not _try_lock(stream, strict=strict):
                 return True
             _unlock(stream)
             return False

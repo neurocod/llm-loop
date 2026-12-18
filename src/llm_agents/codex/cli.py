@@ -750,7 +750,7 @@ def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace], *,
     (`subagents.SUB_AGENT_GRACE_S`), plus the heartbeat allowance of an
     announced network wait (`service.NETWORK_WAIT_GAP_S`).
     """
-    state = _turn_liveness(store, trace)
+    state = _turn_liveness(store, trace, held=store.turn_running(strict=True))
     if not state or (state == TURN_KILLED and not include_killed):
         return ""
     if trace is None or trace.ended:
@@ -782,7 +782,7 @@ TURN_RUNNING = "running"
 TURN_KILLED = "killed"
 
 
-def _turn_liveness(store: AgentStore, trace: Optional[TurnTrace]) -> str:
+def _turn_liveness(store: AgentStore, trace: Optional[TurnTrace], *, held: bool) -> str:
     """Whether the agent's turn is running — the ONE answer `status`, `send`
     and `spawn` share (`steer` asks the lock alone, `cmd_steer`).
 
@@ -793,7 +793,7 @@ def _turn_liveness(store: AgentStore, trace: Optional[TurnTrace]) -> str:
     (`TurnTrace.owned`). Only a log written without the lock (an older
     bridge) is still judged by its silence, against the bounds
     `_turn_in_progress` lists."""
-    if store.turn_running():
+    if held:
         return TURN_RUNNING
     if trace is None or trace.ended:
         return ""
@@ -812,11 +812,12 @@ def _busy_note(name: str) -> str:
     second app-server, in the same tree, while the first still ran."""
     store = AgentStore(name)
     trace = store.last_turn()
-    if _turn_liveness(store, trace) != TURN_RUNNING:
+    held = store.turn_running()
+    if _turn_liveness(store, trace, held=held) != TURN_RUNNING:
         return ""
     since = (f"turn running since {trace.started}" if trace and trace.started
              and not trace.ended else "turn running")
-    how = (f"its process holds {store.lock_path}" if store.turn_running()
+    how = (f"its process holds {store.lock_path}" if held
            else "its log, written by a bridge without the turn lock, is "
                 "still fresh")
     return f"agent {name!r}: {since} ({how})"
@@ -834,7 +835,7 @@ def _may_still_run(store: AgentStore) -> bool:
     With no holder, inspect only logs updated in
     the default window, even if --days is shorter than a turn timeout.
     An unusually long silent legacy turn needs --all or a named lookup."""
-    if store.turn_running():
+    if store.turn_running(strict=True):
         return True
     try:
         return store.events_silent_s() <= STATUS_RECENT_DAYS * 86400

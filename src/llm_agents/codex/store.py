@@ -89,9 +89,9 @@ class AgentStore:
         with ownership_lock.owned(self.lock_path, reentrant=True) as owned:
             yield owned
 
-    def turn_running(self) -> bool:
+    def turn_running(self, *, strict: bool = False) -> bool:
         """Whether some process holds `turn_lock` now (this one included)."""
-        return ownership_lock.is_held(self.lock_path)
+        return ownership_lock.is_held(self.lock_path, strict=strict)
 
     # --- the event log ----------------------------------------------------
 

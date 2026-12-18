@@ -22,6 +22,7 @@ a coincidence, not the rule.
 """
 
 import dataclasses
+import errno
 import json
 import math
 import multiprocessing as mp
@@ -3656,6 +3657,27 @@ def test_status_reports_inaccessible_lock_and_keeps_listing(tmp_path, monkeypatc
             assert "blocked: turn status unknown (cannot open turn.lock)" in output
             assert "worker: thread" in output and "RUNNING" in output
             assert "idle" not in output
+
+
+def test_status_reports_lock_probe_io_error(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="worker", touched="2000-01-01 00:00:00"))
+    store = AgentStore("worker")
+    with store.turn_lock() as held:
+        assert held
+
+    def fail_lock(*args):
+        raise OSError(errno.EIO, "lock probe failed")
+
+    monkeypatch.setattr("msvcrt.locking" if os.name == "nt" else "fcntl.flock", fail_lock)
+    for flags in ([], ["worker"]):
+        output = _cli(capsys, "status", *flags)
+        assert "worker: turn status unknown" in output and "lock probe failed" in output
+        assert "RUNNING" not in output
+    # Non-status callers still treat a failed probe as busy.
+    assert store.turn_running()
+    with store.turn_lock() as held:
+        assert not held
 
 
 @pytest.mark.parametrize("released_lock", [False, True])
