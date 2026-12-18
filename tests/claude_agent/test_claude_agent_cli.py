@@ -30,17 +30,26 @@ class ActivityTailTests(unittest.TestCase):
         window = len(event)
         requested = {}
 
-        class RecordingStream(io.BytesIO):
+        class RecordingStream:
             def __init__(self, path):
-                super().__init__(b"{}\n" * window + event)
-                self.path = path
+                self._stream = io.BytesIO(b"{}\n" * window + event)
+                self._path = path
                 requested.setdefault(path, 0)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self._stream.close()
+
+            def seek(self, offset, whence=0):
+                return self._stream.seek(offset, whence)
 
             def read(self, size=-1):
                 if size is None or size < 0:
                     raise AssertionError("unbounded event read")
-                requested[self.path] += size
-                return super().read(size)
+                requested[self._path] += size
+                return self._stream.read(size)
 
         def open_stream(path, mode):
             if path.parent not in (directory, follow_up):
@@ -51,6 +60,7 @@ class ActivityTailTests(unittest.TestCase):
             self.assertEqual(cli.activity.tail(directory, 3), ["Tool request: Read"] * 2)
         self.assertEqual(set(requested), {directory / "events.jsonl", follow_up / "events.jsonl"})
         for path, total in requested.items():
+            self.assertGreater(total, 0, path)
             self.assertLessEqual(total, window + 1, path)
 
     def test_full_follow_up_tail_skips_older_streams(self):
