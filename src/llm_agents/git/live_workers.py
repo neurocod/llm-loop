@@ -43,6 +43,7 @@ only, like the rest of the kit.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -352,6 +353,58 @@ PROBE_S = 1.0
 _SIDES = ("worker", "pool")
 
 
+_NO_HARD_LINKS = frozenset(code for code in (
+    getattr(errno, name, None) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV"))
+    if code is not None)
+
+
+def _create_in_place(path: Path, mode: int) -> None:
+    # Without hard links another user may briefly see umask-restricted
+    # permissions. Never replace or unlink a visible lock, even on failure.
+    try:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
+    except FileExistsError:
+        return
+    try:
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _publish_posix(path: Path, mode: int) -> None:
+    """Publish with the requested permissions already set. A concurrent
+    creator wins, and existing access permissions are only widened."""
+    try:
+        current = path.stat().st_mode & 0o777
+    except FileNotFoundError:
+        pass
+    else:
+        if current | mode != current:
+            try:
+                os.chmod(path, current | mode)
+            except PermissionError:
+                pass  # Another user's file may still be openable.
+        return
+
+    private = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}")
+    fd = os.open(private, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        try:
+            os.link(private, path)
+        except FileExistsError:
+            pass
+        except OSError as error:
+            if error.errno not in _NO_HARD_LINKS:
+                raise
+            _create_in_place(path, mode)
+    finally:
+        private.unlink()
+
+
 class _FileLock:
     """A whole-file OS lock, shared or exclusive, never waited for. On
     Windows `LockFileEx` (byte 0), elsewhere `flock`: both belong to the open
@@ -359,12 +412,38 @@ class _FileLock:
     processes would, and both are released by the kernel when the process
     ends."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, mode: Optional[int] = None) -> None:
+        """Default to private creation. On POSIX an explicit mode also
+        widens existing permissions where allowed, independently of umask."""
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        # Binary: `slot_operation` writes its holder line through this fd.
-        self._fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+        flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
+        if mode is not None and os.name != "nt":
+            _publish_posix(path, mode)
+        else:
+            flags |= os.O_CREAT
+        self._fd = os.open(path, flags, 0o600)
         self._held = False
+
+    def write_record(self, record: bytes) -> None:
+        """Replace the exclusive holder's record completely or raise OSError.
+        Readers skip byte zero, the locked range on Windows."""
+        data = b"\n" + record
+        os.ftruncate(self._fd, 0)
+        os.lseek(self._fd, 0, os.SEEK_SET)
+        done = 0
+        while done < len(data):
+            wrote = os.write(self._fd, data[done:])
+            if wrote <= 0:
+                raise OSError(f"short write of lock record ({done} of {len(data)} bytes)")
+            done += wrote
+
+    def clear(self) -> None:
+        """Best-effort removal of the holder record before unlocking."""
+        try:
+            os.ftruncate(self._fd, 0)
+        except OSError:
+            pass
 
     def try_lock(self, exclusive: bool) -> bool:
         if os.name == "nt":
@@ -508,10 +587,9 @@ class SlotOperation:
             return
         lock, self._lock = self._lock, None
         try:
-            os.ftruncate(lock._fd, 0)
-        except OSError:
-            pass
-        lock.close()
+            lock.clear()
+        finally:
+            lock.close()
 
     def __enter__(self) -> "SlotOperation":
         return self
@@ -571,9 +649,7 @@ def slot_operation(slot: Path, what: str, *, wait_s: Optional[float] = None,
                        "what": what or "a pool command",
                        "since": time.strftime("%Y-%m-%d %H:%M:%S")}).encode("utf-8")
     try:
-        os.ftruncate(lock._fd, 0)
-        os.lseek(lock._fd, 0, os.SEEK_SET)
-        os.write(lock._fd, b"\n" + line)
+        lock.write_record(line)
     except OSError:
         pass    # the holder line is a courtesy to the refused; the lock is held
     return SlotOperation(lock)
