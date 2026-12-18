@@ -155,6 +155,18 @@ class _JobAPI:
         return info.process, info.thread, info.pid, info.tid
 
 
+def _report_cleanup_failure(start_error: BaseException, cleanup_error: OSError) -> None:
+    # Preserve any existing cause, including an earlier cleanup failure.
+    try:
+        note = f"Failed to clean up the child after launch failure: {cleanup_error}"
+        if sys.version_info >= (3, 11):
+            BaseException.add_note(start_error, note)
+        else:
+            print(note, file=sys.stderr)
+    except Exception:
+        pass  # Formatting, malformed __notes__ or a broken stderr can all fail.
+
+
 class JobPopen(win_job.NativePopen):
     def __init__(self, args, *, job, **options):
         self._api = _JobAPI(job)
@@ -174,15 +186,7 @@ class JobPopen(win_job.NativePopen):
                     # A retry must not replace its first failure or an interrupt.
                     if isinstance(start_error, OSError) and not isinstance(start_error, win_job.StartCleanupError):
                         raise win_job.StartCleanupError(start_error, cleanup_error) from start_error
-                    # Preserve any existing cause, including an earlier cleanup failure.
-                    note = f"Failed to clean up the child after launch failure: {cleanup_error}"
-                    if sys.version_info >= (3, 11):
-                        BaseException.add_note(start_error, note)
-                    else:
-                        try:
-                            print(note, file=sys.stderr)
-                        except (OSError, ValueError):
-                            pass  # stderr may already be closed
+                    _report_cleanup_failure(start_error, cleanup_error)
                 finally:
                     try:
                         _close_handle(process)

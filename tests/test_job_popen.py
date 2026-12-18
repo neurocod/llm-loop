@@ -257,7 +257,7 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
 
 
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, interrupted):
+def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, capsys, interrupted):
     import ctypes
     import _winapi
     from llm_loop import _job_popen
@@ -275,7 +275,7 @@ def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, interrup
         return 0xFFFFFFFF
 
     def refuse_cleanup(process, code):
-        error = ctypes.WinError(5, "TerminateProcess failed")
+        error = ctypes.WinError(5, f"TerminateProcess failed on attempt {len(attempts) + 1}")
         attempts.append((process, error))
         raise error
 
@@ -293,6 +293,11 @@ def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, interrup
         process, first = attempts[0]
         assert [handle for handle, _ in attempts] == [process, process]
         assert sorted(closed) == sorted([process, *threads])
+        retry = attempts[1][1]
+        if sys.version_info >= (3, 11):
+            assert any(str(retry) in note for note in caught.value.__notes__)
+        else:
+            assert str(retry) in capsys.readouterr().err
         if interrupted:
             assert caught.value is interrupt
             assert caught.value.__cause__ is first
@@ -302,6 +307,40 @@ def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, interrup
             assert "ResumeThread" in str(caught.value.start_error)
     finally:
         job.close()  # KILL_ON_JOB_CLOSE ends the suspended child.
+
+
+@pytest.mark.skipif(sys.version_info < (3, 11), reason="exception notes require Python 3.11")
+def test_cleanup_report_tolerates_malformed_notes():
+    from llm_loop import _job_popen
+
+    original = KeyboardInterrupt()
+    original.__notes__ = "invalid"
+    _job_popen._report_cleanup_failure(original, OSError("cleanup failed"))
+
+
+def test_cleanup_report_tolerates_broken_stderr(monkeypatch):
+    from types import SimpleNamespace
+    from llm_loop import _job_popen
+
+    def write(text):
+        raise RuntimeError("writer failed")
+
+    legacy = SimpleNamespace(version_info=(3, 10), stderr=SimpleNamespace(write=write))
+    monkeypatch.setattr(_job_popen, "sys", legacy)
+    _job_popen._report_cleanup_failure(KeyboardInterrupt(), OSError("cleanup failed"))
+
+
+def test_cleanup_report_ignores_format_errors_but_propagates_interrupts():
+    from llm_loop import _job_popen
+
+    class BrokenError(OSError):
+        def __str__(self):
+            raise self.args[0]
+
+    original = RuntimeError("launch failed")
+    _job_popen._report_cleanup_failure(original, BrokenError(ValueError()))
+    with pytest.raises(KeyboardInterrupt):
+        _job_popen._report_cleanup_failure(original, BrokenError(KeyboardInterrupt()))
 
 
 @pytest.mark.parametrize("failure", [OSError, RuntimeError, KeyboardInterrupt])
