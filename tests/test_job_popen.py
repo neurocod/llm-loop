@@ -304,6 +304,54 @@ def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, interrup
         job.close()  # KILL_ON_JOB_CLOSE ends the suspended child.
 
 
+@pytest.mark.parametrize("failure", [OSError, RuntimeError, KeyboardInterrupt])
+def test_first_cleanup_failure_before_assignment(monkeypatch, capsys, failure):
+    import ctypes
+    import _winapi
+    from llm_loop import _job_popen
+
+    job = ChildJob()
+    create = _job_popen._kernel.CreateProcessW
+    original = failure("process handoff failed")
+    cause = ValueError("handoff cause")
+    cleanup = ctypes.WinError(5, "TerminateProcess failed")
+    handles, closed = [], []
+
+    def fail_after_creation(*args):
+        assert create(*args)
+        info = args[-1]._obj
+        handles.extend([info.process, info.thread])
+        raise original from cause
+
+    def refuse_cleanup(process, code):
+        assert process == handles[0]
+        raise cleanup
+
+    def close(handle):
+        _winapi.CloseHandle(handle)
+        closed.append(handle)
+
+    monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", fail_after_creation)
+    monkeypatch.setattr(win_job, "abort_start", refuse_cleanup)
+    monkeypatch.setattr(_job_popen, "_close_handle", close)
+    try:
+        with pytest.raises(win_job.StartCleanupError if failure is OSError else failure) as caught:
+            job.start([DIRECT_PYTHON, "-c", "pass"])
+        assert closed == handles
+        assert original.__cause__ is cause
+        if failure is OSError:
+            assert caught.value.start_error is original
+            assert caught.value.cleanup_error is cleanup
+        else:
+            assert caught.value is original
+            if sys.version_info >= (3, 11):
+                assert any(str(cleanup) in note for note in original.__notes__)
+            else:
+                assert str(cleanup) in capsys.readouterr().err
+    finally:
+        job.close()
+
+
 @pytest.mark.parametrize("code", [5, 50, 87])
 @pytest.mark.parametrize("stage", ["job", "handles", "create"])
 @pytest.mark.parametrize("required", [True, False])

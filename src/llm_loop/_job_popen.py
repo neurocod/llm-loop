@@ -174,6 +174,15 @@ class JobPopen(win_job.NativePopen):
                     # A retry must not replace its first failure or an interrupt.
                     if isinstance(start_error, OSError) and not isinstance(start_error, win_job.StartCleanupError):
                         raise win_job.StartCleanupError(start_error, cleanup_error) from start_error
+                    # Preserve any existing cause, including an earlier cleanup failure.
+                    note = f"Failed to clean up the child after launch failure: {cleanup_error}"
+                    if sys.version_info >= (3, 11):
+                        BaseException.add_note(start_error, note)
+                    else:
+                        try:
+                            print(note, file=sys.stderr)
+                        except (OSError, ValueError):
+                            pass  # stderr may already be closed
                 finally:
                     try:
                         _close_handle(process)
