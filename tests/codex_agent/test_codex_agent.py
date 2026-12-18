@@ -2236,6 +2236,8 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
         holder.kill()
         holder.wait(30)
     assert not AgentStore("w").turn_running()
+    plain = _cli(capsys, "status")
+    assert "w:" not in plain and "1 agent(s) idle for over" in plain
     assert "1 agent(s) idle for over" in _cli(capsys, "status", "--running")
     assert "never ended" in _cli(capsys, "status", "w")
 
@@ -3656,12 +3658,17 @@ def test_status_reports_inaccessible_lock_and_keeps_listing(tmp_path, monkeypatc
             assert "idle" not in output
 
 
-def test_status_checks_only_fresh_legacy_logs_past_window(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("released_lock", [False, True])
+def test_status_checks_only_fresh_legacy_logs_past_window(
+        tmp_path, monkeypatch, capsys, released_lock):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     old = "2000-01-01 00:00:00"
     for name in ("busy", "done", "silent", "stale"):
         Registry().put(AgentRecord(name=name, touched=old))
         store = AgentStore(name)
+        if released_lock:
+            with store.turn_lock() as held:
+                assert held
         store.append_events([{"_meta": events.TURN_META, "name": name, "at": old}])
         if name == "done":
             store.append_events([{"_meta": events.END_META, "name": name,

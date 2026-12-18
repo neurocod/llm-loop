@@ -830,14 +830,12 @@ def _touch(registry: Registry, record: AgentRecord) -> None:
 
 
 def _may_still_run(store: AgentStore) -> bool:
-    """Cheap prefilter for old records. A released lock leaves its file
-    behind. For older bridges without one, inspect only logs updated in
+    """A released lock file can predate a legacy turn on the same agent.
+    With no holder, inspect only logs updated in
     the default window, even if --days is shorter than a turn timeout.
     An unusually long silent legacy turn needs --all or a named lookup."""
     if store.turn_running():
         return True
-    if store.lock_path.exists():
-        return False
     try:
         return store.events_silent_s() <= STATUS_RECENT_DAYS * 86400
     except FileNotFoundError:
