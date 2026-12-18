@@ -47,6 +47,7 @@ import errno
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import time
 import uuid
@@ -372,20 +373,7 @@ def _create_in_place(path: Path, mode: int) -> None:
 
 
 def _publish_posix(path: Path, mode: int) -> None:
-    """Publish with the requested permissions already set. A concurrent
-    creator wins, and existing access permissions are only widened."""
-    try:
-        current = path.stat().st_mode & 0o777
-    except FileNotFoundError:
-        pass
-    else:
-        if current | mode != current:
-            try:
-                os.chmod(path, current | mode)
-            except PermissionError:
-                pass  # Another user's file may still be openable.
-        return
-
+    """Attempt publication. The caller opens the winner in every case."""
     private = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}")
     fd = os.open(private, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -405,6 +393,51 @@ def _publish_posix(path: Path, mode: int) -> None:
         private.unlink()
 
 
+def _open_winner(path: Path, mode: Optional[int]) -> int:
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        if mode is None:
+            raise
+        _publish_posix(path, mode)
+        fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise OSError(errno.EINVAL, "expected a single-link regular lock file", path)
+        current = stat.S_IMODE(info.st_mode)
+        if mode is not None and mode & ~current:
+            try:
+                os.fchmod(fd, current | mode)
+            except PermissionError:
+                pass  # We already have read/write access to another owner's lock.
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _open_shared_posix(path: Path, mode: int) -> int:
+    import fcntl
+
+    # Serialize publication (including the transient second link) and the
+    # permission read/modify/write across threads and processes. Never take
+    # or convert the holder's flock here. As with the lock itself, the
+    # directory must be trusted against entry replacement.
+    try:
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except PermissionError:
+        # Search-only directory access can suffice for an existing lock.
+        # Without the directory flock we cannot safely widen it.
+        return _open_winner(path, None)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        return _open_winner(path, mode)
+    finally:
+        os.close(directory)
+
+
 class _FileLock:
     """A whole-file OS lock, shared or exclusive, never waited for. On
     Windows `LockFileEx` (byte 0), elsewhere `flock`: both belong to the open
@@ -417,12 +450,11 @@ class _FileLock:
         widens existing permissions where allowed, independently of umask."""
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        flags = os.O_RDWR | getattr(os, "O_BINARY", 0)
         if mode is not None and os.name != "nt":
-            _publish_posix(path, mode)
+            self._fd = _open_shared_posix(path, mode)
         else:
-            flags |= os.O_CREAT
-        self._fd = os.open(path, flags, 0o600)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            self._fd = os.open(path, flags, 0o600)
         self._held = False
 
     def write_record(self, record: bytes) -> None:
@@ -432,11 +464,15 @@ class _FileLock:
         os.ftruncate(self._fd, 0)
         os.lseek(self._fd, 0, os.SEEK_SET)
         done = 0
-        while done < len(data):
-            wrote = os.write(self._fd, data[done:])
-            if wrote <= 0:
-                raise OSError(f"short write of lock record ({done} of {len(data)} bytes)")
-            done += wrote
+        try:
+            while done < len(data):
+                wrote = os.write(self._fd, data[done:])
+                if wrote <= 0:
+                    raise OSError(f"short write of lock record ({done} of {len(data)} bytes)")
+                done += wrote
+        except OSError:
+            self.clear()
+            raise
 
     def clear(self) -> None:
         """Best-effort removal of the holder record before unlocking."""
