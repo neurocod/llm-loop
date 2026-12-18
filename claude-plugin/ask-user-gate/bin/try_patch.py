@@ -547,8 +547,17 @@ def _read_void(path: Path, *, offset: int = 0, remove: bool = True) -> str:
         with path.open("rb") as handle:
             handle.seek(offset)
             text = handle.read().decode("utf-8", errors="replace")
-    except OSError:
-        text = ""
+    except OSError as exc:
+        text = f"cannot read verdict marker {path}: {exc}"
+        if not remove:
+            # A runner can rewrite our exit code, and the owner's read may
+            # succeed. Leave it a refusal even if the original file vanished.
+            try:
+                with path.open("a", encoding="utf-8", errors="backslashreplace") as marker:
+                    marker.write(f"\n{text}\n")
+            except OSError as write_error:
+                print(f"try_patch: cannot propagate refusal to {path}: {write_error}",
+                      file=sys.stderr)
     if remove:
         try:
             path.unlink()
@@ -1057,6 +1066,53 @@ def _case_nested_exit_six_is_not_a_caught_mutation(work: Path) -> None:
         _expect_no_journal(work)
 
 
+def _case_deleted_void_file_refuses_proof(work: Path) -> None:
+    victim = _victim(work)
+    command = ("import os; from pathlib import Path; "
+               f"marker = Path(os.environ[{VOID_FILE_ENV!r}]); "
+               "marker.write_bytes(b'refused\\n'); marker.unlink(); raise SystemExit(1)")
+    for flags, expected in ((["--expect-fail"], EXIT_GATE_REFUSED), ([], 1)):
+        result = _run(work, *flags, *_flip("guardA"), "--", sys.executable, "-c", command)
+        shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+        _expect(result.returncode == expected, f"wrong verdict -- {shown}")
+        _expect("cannot read verdict marker" in result.stderr, f"silent loss -- {shown}")
+        _expect_bytes(victim, GUARDS, result)
+        _expect_no_journal(work)
+
+
+def _case_nested_void_read_denied(work: Path) -> None:
+    """Only the inner reader fails. The outer reader needs a new refusal."""
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    script = str(Path(__file__).resolve())
+    argv = [script, "--expect-fail", "--file", str(other), "--old", "guardB = true;",
+            "--new", "guardB = false;", *CMD_FAIL]
+    runner = (
+        "import os, runpy, sys\nfrom pathlib import Path\n"
+        f"marker = Path(os.environ[{VOID_FILE_ENV!r}]).resolve()\n"
+        "original = Path.open\n"
+        "def deny(path, mode='r', *args, **kwargs):\n"
+        "    if path == marker and mode == 'rb':\n"
+        "        raise PermissionError('injected read denial')\n"
+        "    return original(path, mode, *args, **kwargs)\n"
+        "Path.open = deny\n"
+        f"sys.argv = {argv!r}\n"
+        "try:\n"
+        f"    runpy.run_path({script!r}, run_name='__main__')\n"
+        "except SystemExit as exc:\n"
+        "    print('inner exit', exc.code)\n"
+        "raise SystemExit(1)\n")
+    result = _run(work, "--expect-fail", *_flip("guardA"), "--", sys.executable, "-c", runner)
+    shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+    _expect(f"inner exit {EXIT_GATE_REFUSED}" in result.stdout, f"inner counted -- {shown}")
+    _expect(result.returncode == EXIT_GATE_REFUSED, f"outer counted -- {shown}")
+    _expect(result.stderr.count("injected read denial") == 2, f"lost reason -- {shown}")
+    _expect_bytes(victim, GUARDS, result)
+    _expect_bytes(other, GUARDS, result)
+    _expect_no_journal(work)
+
+
 def _case_void_file_allocation_failure_restores(work: Path) -> None:
     """Fail mkstemp in a fresh interpreter, after the files were mutated."""
     victim = _victim(work)
@@ -1469,6 +1525,8 @@ SELFTEST_CASES = (
     _case_sibling_nested_runs_ignore_prior_refusals,
     _case_selftest_with_inherited_void_file,
     _case_nested_exit_six_is_not_a_caught_mutation,
+    _case_deleted_void_file_refuses_proof,
+    _case_nested_void_read_denied,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
     _case_pathext_shim_runs_by_its_bare_name,
