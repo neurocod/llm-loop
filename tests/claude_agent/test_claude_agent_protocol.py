@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from unittest.mock import Mock
 import uuid
 
 import pytest
@@ -240,6 +241,49 @@ def test_failed_turns_are_not_reported_as_success(fake_cli, scenario, reason):
     assert reason in outcome["error"]
     if scenario == "nonzero":
         assert outcome["answer"] == "FINAL ANSWER"
+
+
+@pytest.mark.parametrize("scenario, diagnostic", [
+    ("success-error", "API error (usage limit reached)"),
+    ("error-success", "error_max_turns"),
+    ("nonzero", "exited 7"),
+    ("deadline", "exceeded caller deadline"),
+])
+def test_failed_stream_keeps_successful_text_without_follow_up(fake_cli, monkeypatch, scenario, diagnostic):
+    _, root, agent = fake_cli
+    store = Mock()
+    store.get.return_value = agent
+    store.cancelled.return_value = False
+    first = dict(type="result", session_id=agent["session_id"], subtype="success",
+                 result="Findings", usage={"output_tokens": 11}, total_cost_usd=0.1)
+    last = dict(first, result="Update", usage={"output_tokens": 3}, total_cost_usd=0.2)
+    if scenario == "success-error":
+        last.update(is_error=True, errors="API error", result="You've hit your weekly limit")
+    elif scenario == "error-success":
+        first.update(subtype="error_max_turns", result="")
+    elif scenario == "deadline":
+        # Advance a synthetic clock when the first result establishes the session.
+        agent["options"]["turn_timeout"] = 1
+        clock = Mock()
+        clock.monotonic.side_effect = lambda: 2 if store.session_ready.called else 0
+        monkeypatch.setattr(protocol, "time", clock)
+        monkeypatch.setattr(follow_up, "monotonic", clock.monotonic)
+    stream = "\n".join(map(json.dumps, [first, last]))
+    code = 7 if scenario == "nonzero" else 0
+    script = f"import sys; sys.stdin.read(); print({stream!r}); sys.exit({code})"
+    command = Mock(return_value=[sys.executable, "-c", script])
+    monkeypatch.setattr(protocol, "command", command)
+    turn = dict(turn=1, resume=False, prompt="Review", expect="## Coverage")
+    outcome = follow_up.answer_turn(store, "review", "owner", turn, root / "logs")
+    command.assert_called_once()
+    assert outcome["status"] == "failed"
+    assert diagnostic in outcome["error"]
+    assert outcome["follow_ups"] == 0
+    expected = {"nonzero": "Findings\n\nUpdate", "error-success": "Update"}.get(scenario, "Findings")
+    assert outcome["answer"] == expected
+    assert (root / "logs" / "answer.md").read_text(encoding="utf-8") == expected
+    assert outcome["usage"] == {"output_tokens": 11 if scenario == "deadline" else 14}
+    assert outcome["total_cost_usd"] == (0.1 if scenario == "deadline" else 0.2)
 
 
 def test_unicode_and_raw_diagnostics_survive_without_polluting_answer(fake_cli):

@@ -693,7 +693,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(result["answer"], answer)
         self.assertTrue(result["expect_met"])
         self.assertEqual(result["follow_ups"], 0)
-        self.assertEqual(result["usage"], {"output_tokens": 18})
+        self.assertEqual(result["usage"], {"output_tokens": 30})
         self.assertEqual(result["total_cost_usd"], 0.2)
         self.assertEqual(self.store.get("review")["answer"], answer)
         directory = self.root / "review" / "turn-0001"

@@ -9,34 +9,8 @@ from ..answer_contract import (
     join_answers, needs_expect_follow_up)
 
 from .denials import merge_denials
-from .protocol import run_turn, save_outcome
+from .protocol import add_usage, run_turn, save_outcome
 from .state import Store
-
-
-def add_usage(first: dict, followed: dict) -> dict:
-    """Two attempts' `result.usage`, summed; either one missing makes it `{}`.
-
-    The counters are per CLI invocation, so they add up: measured 2026-09-28
-    over 69 resumed turn pairs in `.claude-agents/`, output tokens fell from
-    one turn to the next by up to ×33 (`review-developer-flight` 48416 → 1442).
-    Nested counters recurse, lists (`iterations`) concatenate, labels
-    (`service_tier`, `speed`) keep the follow-up's. A missing measurement
-    stays missing rather than passing one attempt off as the total.
-    """
-    if not first or not followed:
-        return {}
-    merged = dict(followed)
-    for key, value in first.items():
-        other = followed.get(key)
-        if key not in followed:
-            merged[key] = value
-        elif isinstance(value, dict) and isinstance(other, dict):
-            merged[key] = add_usage(value, other)
-        elif isinstance(value, list) and isinstance(other, list):
-            merged[key] = [*value, *other]
-        elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (value, other)):
-            merged[key] = value + other
-    return merged
 
 
 def _completed(outcome: dict) -> bool:

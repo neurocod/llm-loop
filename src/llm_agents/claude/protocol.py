@@ -250,6 +250,42 @@ def week_used_percent(event: dict) -> tuple[float | None, str]:
     return None, f"{RATE_LIMIT_EVENT} without unifiedWindows.seven_day.utilization"
 
 
+def add_usage(first: dict, followed: dict) -> dict:
+    """Two results' `result.usage`, summed; either one missing makes it `{}`.
+
+    Usage resets even within a single invocation (measured 2026-12-18:
+    18291 then 547 output tokens), while total_cost_usd is cumulative.
+    Nested counters recurse, lists (`iterations`) concatenate, labels
+    (`service_tier`, `speed`) keep the later result's. A missing measurement
+    stays missing rather than passing one result off as the total.
+    """
+    if not first or not followed:
+        return {}
+    merged = dict(followed)
+    for key, value in first.items():
+        other = followed.get(key)
+        if key not in followed:
+            merged[key] = value
+        elif isinstance(value, dict) and isinstance(other, dict):
+            merged[key] = add_usage(value, other)
+        elif isinstance(value, list) and isinstance(other, list):
+            merged[key] = [*value, *other]
+        elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (value, other)):
+            merged[key] = value + other
+    return merged
+
+
+def _result_error(result: dict) -> str:
+    if not result.get("is_error") and result.get("subtype") == "success":
+        return ""
+    text = result.get("result")
+    reason = str(result.get("errors") or text or result.get("subtype") or "Unknown Claude error")
+    # A generic errors list can hide the provider's actual refusal in result.
+    if not reports_usage_limit(reason) and reports_usage_limit(str(text or "")):
+        reason += " (usage limit reached)"
+    return reason
+
+
 def run_turn(agent: dict, turn: dict, directory: Path,
              cancelled: Callable[[], bool], *,
              on_session: Callable[[str], None] | None = None,
@@ -266,7 +302,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
     directory.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     result = None
-    successful = False
+    usage = {}
+    result_errors: list[str] = []
     answer_parts: list[str] = []
     failure = ""
     status = "failed"
@@ -365,27 +402,23 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                         on_session(session_id)
                 if event.get("type") == "result":
                     # Background tools can prompt another answer in the same
-                    # invocation. Only the last result owns status and metadata.
+                    # invocation. Keep reading even after a provider error.
+                    counters = event.get("usage", {})
+                    usage = counters if result is None else add_usage(usage, counters)
                     result = event
-                    successful = not result.get("is_error") and result.get("subtype") == "success"
+                    reason = _result_error(result)
                     part = result.get("result")
-                    if successful and isinstance(part, str) and part:
+                    if reason:
+                        result_errors.append(reason)
+                    elif isinstance(part, str) and part:
                         answer_parts.append(part)
             if not failure:
                 code = proc.wait()
                 if result is None:
                     failure = f"Claude exited {code} without a result event; see stderr.log"
-                elif not successful:
-                    details = result.get("errors") or result.get("result") or result.get("subtype")
-                    failure = str(details)
-                    # A generic errors list can hide the provider's actual
-                    # refusal in result. A successful result is model prose.
-                    if (not reports_usage_limit(failure)
-                            and reports_usage_limit(str(result.get("result") or ""))):
-                        failure += " (usage limit reached)"
-                elif code:
+                elif code and not result_errors:
                     failure = f"Claude returned a result but exited {code}; see stderr.log"
-                else:
+                elif not result_errors:
                     status = "completed"
         except Exception as exc:
             failure = f"{type(exc).__name__}: {exc}"
@@ -403,11 +436,13 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                         stream.close()
             elif job:
                 job.close()
-    answer = "\n\n".join(answer_parts) if successful and answer_parts else (result or {}).get("result", "")
+    if result_errors:
+        failure = "\n".join(filter(None, [failure, *result_errors]))
+    answer = "\n\n".join(answer_parts) if answer_parts else (result or {}).get("result", "")
     outcome = {"status": status, "answer": answer,
                "error": failure, "session_id": session_id,
                "duration_s": round(time.monotonic() - started, 3),
-               "usage": (result or {}).get("usage", {}),
+               "usage": usage,
                "total_cost_usd": (result or {}).get("total_cost_usd"),
                "permission_denials": denials.finish(result or {}),
                "context": context.snapshot(),
