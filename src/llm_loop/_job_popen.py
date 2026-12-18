@@ -4,6 +4,7 @@ from __future__ import annotations
 import _winapi
 import ctypes as c
 from ctypes import wintypes as w
+import subprocess
 import sys
 from types import FunctionType
 
@@ -77,10 +78,37 @@ class _JobAPI:
     STARTF_USESTDHANDLES = _winapi.STARTF_USESTDHANDLES
     STARTF_USESHOWWINDOW = _winapi.STARTF_USESHOWWINDOW
     SW_HIDE = _winapi.SW_HIDE
-    CloseHandle = staticmethod(_winapi.CloseHandle)
 
     def __init__(self, job):
         self.job = job
+        # CreateProcessW fills this even if Ctrl+C interrupts its return.
+        # Keep ownership across attribute cleanup and Popen's pipe cleanup.
+        self.info = _ProcessInfo()
+        self.process_handle = None
+
+    def Handle(self, handle):
+        self.process_handle = subprocess.Handle(handle)
+        return self.process_handle
+
+    def CloseHandle(self, handle):
+        _winapi.CloseHandle(handle)
+        if handle == self.info.thread:
+            self.info.thread = None
+
+    def abort(self):
+        info = self.info
+        try:
+            if info.process:
+                try:
+                    win_job._abort_start(info.process, 1)
+                finally:
+                    if self.process_handle is None:
+                        _winapi.CloseHandle(info.process)
+                    else:
+                        self.process_handle.Close()
+        finally:
+            if info.thread:
+                _winapi.CloseHandle(info.thread)
 
     def CreateProcess(self, exe, command, process_sa, thread_sa, inherit, flags, env, cwd, si):
         if process_sa is not None or thread_sa is not None:
@@ -99,7 +127,7 @@ class _JobAPI:
         if handles:
             attributes.append((_HANDLE_LIST, (w.HANDLE * len(handles))(*handles)))
 
-        info = _ProcessInfo()
+        info = self.info
         size = c.c_size_t()
         init = _kernel.InitializeProcThreadAttributeList
         init(None, len(attributes), 0, c.byref(size))
@@ -119,12 +147,7 @@ class _JobAPI:
                 raise c.WinError(c.get_last_error())
         finally:
             _kernel.DeleteProcThreadAttributeList(storage)
-        try:
-            win_job.assign_and_resume(self.job, info.process, info.thread, already_assigned=True)
-        except BaseException:
-            _winapi.CloseHandle(info.thread)
-            _winapi.CloseHandle(info.process)
-            raise
+        win_job.assign_and_resume(self.job, info.process, info.thread, already_assigned=True)
         return info.process, info.thread, info.pid, info.tid
 
 
@@ -139,8 +162,14 @@ class JobPopen(win_job._POpen):
         base = super()._execute_child.__func__
         if not {"_winapi", "CreateProcess"}.issubset(base.__code__.co_names):
             raise RuntimeError("unsupported Windows Popen implementation")
-        namespace = dict(base.__globals__, _winapi=_JobAPI(self._job))
+        api = _JobAPI(self._job)
+        namespace = dict(base.__globals__, _winapi=api, Handle=api.Handle)
         execute = FunctionType(base.__code__, namespace, base.__name__,
                                base.__defaults__, base.__closure__)
         execute.__kwdefaults__ = base.__kwdefaults__
-        execute(self, *args, **kwargs)
+        try:
+            execute(self, *args, **kwargs)
+        except BaseException:
+            self._child_created = False
+            api.abort()
+            raise

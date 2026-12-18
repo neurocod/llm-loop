@@ -78,38 +78,86 @@ def test_owner_death_before_resume_closes_child_and_pipe(tmp_path):
 def test_pipes_environment_and_handle_isolation(tmp_path):
     import _winapi
 
-    allowed, private = os.pipe()
-    handles = []
-    job = ChildJob()
-    try:
-        import msvcrt
-        for fd in (allowed, private):
-            os.set_inheritable(fd, True)
-            handles.append(msvcrt.get_osfhandle(fd))
-        startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles[:1]})
-        code = """
-import os, sys, _winapi
+    import msvcrt
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        job = ChildJob()
+        stack.callback(job.close)
+        reader, writer = os.pipe()
+        private, excluded = os.pipe()
+        for fd in (reader, writer, private):
+            stack.callback(os.close, fd)
+        with os.fdopen(excluded, "wb") as private_writer:
+            os.set_inheritable(writer, True)
+            os.set_inheritable(private_writer.fileno(), True)
+            handle = msvcrt.get_osfhandle(writer)
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [handle]})
+            code = """
+import os, sys, msvcrt
 print(os.getcwd(), os.getenv('MIX'), os.getenv('UNICODE'), input())
-for handle in sys.argv[1:]:
-    try:
-        print(_winapi.GetFileType(int(handle)), file=sys.stderr)
-    except OSError:
-        print('closed', file=sys.stderr)
+os.write(msvcrt.open_osfhandle(int(sys.argv[1]), os.O_WRONLY), b'x')
+print('error stream', file=sys.stderr)
 """
-        argv = [DIRECT_PYTHON, "-X", "utf8", "-c", code, *map(str, handles)]
-        options = dict(stdin=-1, stdout=-1, stderr=-1, text=True, encoding="utf8",
-                       env=dict(os.environ, Mix="one", MIX="two", UNICODE="🌐"),
-                       startupinfo=startup, cwd=tmp_path, creationflags=subprocess.CREATE_NO_WINDOW)
-        with subprocess.Popen(argv, **options) as plain:
-            expected = plain.communicate("hello\n", timeout=_START)
-            assert plain.returncode == 0 and "closed" in expected[1]
-        child = job.start(argv, **options)
+            argv = [DIRECT_PYTHON, "-X", "utf8", "-c", code, str(handle)]
+            options = dict(stdin=-1, stdout=-1, stderr=-1, text=True, encoding="utf8",
+                           env=dict(os.environ, Mix="one", MIX="two", UNICODE="🌐"),
+                           startupinfo=startup, cwd=tmp_path, creationflags=subprocess.CREATE_NO_WINDOW)
+            with subprocess.Popen(argv, **options) as plain:
+                expected = plain.communicate("hello\n", timeout=_START)
+                assert plain.returncode == 0
+            child = job.start(argv, **options)
+        # The child is waiting on stdin. An inherited private writer would
+        # keep this pipe open regardless of its numeric handle in the child.
+        with pytest.raises(BrokenPipeError):
+            _winapi.PeekNamedPipe(msvcrt.get_osfhandle(private), 0)
         assert child.communicate("hello\n", timeout=_START) == expected
         assert child.returncode == 0
+        assert _winapi.PeekNamedPipe(msvcrt.get_osfhandle(reader), 2)[0] == b"xx"
+
+
+@pytest.mark.parametrize("stage", ["attributes", "resume", "handoff"])
+def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
+    import _winapi
+    from llm_loop import _job_popen
+
+    job = ChildJob()
+    copies = []
+    original = _job_popen._kernel.CreateProcessW
+
+    def capture(*args):
+        result = original(*args)
+        info = args[-1]._obj
+        current = _winapi.GetCurrentProcess()
+        for handle in (info.process, info.thread):
+            copies.append(_winapi.DuplicateHandle(current, handle, current, 0, False,
+                                                  _winapi.DUPLICATE_SAME_ACCESS))
+        return result
+
+    delete = _job_popen._kernel.DeleteProcThreadAttributeList
+
+    def interrupt(*args, **kwargs):
+        if stage == "attributes":
+            delete(*args)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", capture)
+    if stage == "attributes":
+        monkeypatch.setattr(_job_popen._kernel, "DeleteProcThreadAttributeList", interrupt)
+    elif stage == "resume":
+        monkeypatch.setattr(win_job, "assign_and_resume", interrupt)
+    else:
+        monkeypatch.setattr(_job_popen._JobAPI, "Handle", interrupt)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            job.start([DIRECT_PYTHON, "-c", "import time; time.sleep(60)"])
+        assert len(copies) == 2
+        for handle in copies:
+            assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
     finally:
         job.close()
-        os.close(allowed)
-        os.close(private)
+        for handle in copies:
+            _winapi.CloseHandle(handle)
 
 
 def test_shell_and_launch_errors():
