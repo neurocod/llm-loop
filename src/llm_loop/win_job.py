@@ -41,6 +41,11 @@ def kernel32():
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateJobObjectW.restype = wintypes.HANDLE
     k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    k32.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.OpenJobObjectW.restype = wintypes.HANDLE
+    k32.GetCurrentProcess.argtypes = []
+    k32.GetCurrentProcess.restype = wintypes.HANDLE
+    k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
     k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
                                             wintypes.DWORD]
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
@@ -51,6 +56,22 @@ def kernel32():
     k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
     return k32
+
+
+def in_job(process: int, job: int) -> bool:
+    """True only for verified membership in this job. A null job would
+    ask Windows about *any* job, including an unrelated outer one."""
+    import ctypes
+    from ctypes import wintypes
+
+    inside = wintypes.BOOL()
+    return bool(job and kernel32().IsProcessInJob(process, job, ctypes.byref(inside)) and inside.value)
+
+
+def assign_current(job: int) -> None:
+    """Join the calling process to a caller-owned job or raise OSError."""
+    kernel = kernel32()
+    _assign(kernel, job, kernel.GetCurrentProcess())
 
 
 def set_limits(handle: int, flags: int) -> None:

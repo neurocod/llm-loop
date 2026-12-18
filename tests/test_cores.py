@@ -91,16 +91,16 @@ def test_a_grant_reaches_the_child_and_its_exit_code_comes_back(wire, tmp_path):
 
 
 _IN_JOB = """
-import ctypes, sys
-from ctypes import wintypes
-k32 = ctypes.WinDLL("kernel32")
-k32.OpenJobObjectW.restype = wintypes.HANDLE
-k32.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+import sys
+sys.path.insert(0, sys.argv[2])
+from llm_loop import win_job
+k32 = win_job.kernel32()
 job = k32.OpenJobObjectW(0x0004, False, sys.argv[1])
-inside = wintypes.BOOL(False)
-k32.IsProcessInJob.argtypes = [wintypes.HANDLE, wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
-k32.IsProcessInJob(wintypes.HANDLE(-1), job, ctypes.byref(inside))
-sys.exit(0 if job and inside.value else 9)
+try:
+    sys.exit(0 if job and win_job.in_job(k32.GetCurrentProcess(), job) else 9)
+finally:
+    if job:
+        k32.CloseHandle(job)
 """
 
 
@@ -110,7 +110,8 @@ def test_the_child_runs_inside_the_named_job(wire):
     wrapper; a child started outside it gets neither."""
     job = cores.Job.create()
     counter = FakeCounter(_grant(2))
-    code = cores.run([sys.executable, "-c", _IN_JOB, job.name], want=2, make_job=lambda say: job,
+    source = str(Path(cores.__file__).parents[1])
+    code = cores.run([sys.executable, "-c", _IN_JOB, job.name, source], want=2, make_job=lambda say: job,
                      **wire["options"](counter))
     assert code == 0, "the child did not find itself in the job"
     assert counter.sent[0]["job"] == job.name

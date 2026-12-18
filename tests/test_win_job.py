@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +21,33 @@ from llm_agents.git import live_workers
 from llm_loop import win_job
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="job objects are Windows'")
+
+
+def test_assign_current_and_verify_membership():
+    # A process cannot leave the job afterwards, so use a disposable one.
+    script = """
+import sys
+sys.path.insert(0, sys.argv[1])
+from llm_loop import win_job
+kernel = win_job.kernel32()
+process = kernel.GetCurrentProcess()
+job = win_job.create(None, 0)
+try:
+    assert not win_job.in_job(process, job)
+    win_job.assign_current(job)
+    assert win_job.in_job(process, job)
+    assert not win_job.in_job(process, 0)
+    assert not win_job.in_job(0, job)
+finally:
+    kernel.CloseHandle(job)
+"""
+    subprocess.run([sys.executable, "-c", script, str(Path(win_job.__file__).parents[1])], check=True)
+
+
+def test_assign_current_reports_failure():
+    with pytest.raises(OSError, match="AssignProcessToJobObject"):
+        win_job.assign_current(0)
+
 
 _CHILD = """
 import subprocess, sys, time
