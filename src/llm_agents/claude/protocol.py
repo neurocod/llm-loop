@@ -1,6 +1,6 @@
 """Claude print/SDK transport, independent of the worker registry.
 
-The CLI's result is the turn boundary. Process exit 0 alone is insufficient:
+The CLI can emit several results before EOF. Process exit 0 alone is insufficient:
 budget/turn limits and API failures can arrive as result.is_error. Conversely,
 a successful result followed by a failing process is retained but not reported
 as a successful turn. Never expose assistant/thinking/tool events as answers.
@@ -266,6 +266,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
     directory.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     result = None
+    successful = False
+    answer_parts: list[str] = []
     failure = ""
     status = "failed"
     session_id = ""
@@ -362,12 +364,18 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                     if on_session:
                         on_session(session_id)
                 if event.get("type") == "result":
+                    # Background tools can prompt another answer in the same
+                    # invocation. Only the last result owns status and metadata.
                     result = event
+                    successful = not result.get("is_error") and result.get("subtype") == "success"
+                    part = result.get("result")
+                    if successful and isinstance(part, str) and part:
+                        answer_parts.append(part)
             if not failure:
                 code = proc.wait()
                 if result is None:
                     failure = f"Claude exited {code} without a result event; see stderr.log"
-                elif result.get("is_error") or result.get("subtype") != "success":
+                elif not successful:
                     details = result.get("errors") or result.get("result") or result.get("subtype")
                     failure = str(details)
                     # A generic errors list can hide the provider's actual
@@ -395,7 +403,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                         stream.close()
             elif job:
                 job.close()
-    outcome = {"status": status, "answer": (result or {}).get("result", ""),
+    answer = "\n\n".join(answer_parts) if successful and answer_parts else (result or {}).get("result", "")
+    outcome = {"status": status, "answer": answer,
                "error": failure, "session_id": session_id,
                "duration_s": round(time.monotonic() - started, 3),
                "usage": (result or {}).get("usage", {}),

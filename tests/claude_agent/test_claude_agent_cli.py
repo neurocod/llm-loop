@@ -669,8 +669,13 @@ class CliWorkerTests(unittest.TestCase):
         script = (
             "import json,sys; request=json.loads(sys.stdin.readline()); "
             "print(json.dumps({'type':'assistant','message':{'content':'intermediate chatter'}}),flush=True); "
-            "print(json.dumps({'type':'result','subtype':'success','is_error':False,"
-            "'result':'Reviewed successfully\\n## Coverage\\nnone','session_id':request['session_id']}),flush=True)"
+            "base={'type':'result','subtype':'success','is_error':False,'session_id':request['session_id']}; "
+            "print(json.dumps(dict(base,uuid='a',result='Reviewed successfully\\n## Coverage\\nnone',"
+            "usage={'output_tokens':12},total_cost_usd=0.1))); "
+            "print(json.dumps({'type':'keep_alive'})); "
+            "print(json.dumps({'type':'keep_alive'})); "
+            "print(json.dumps(dict(base,uuid='b',result='Background check passed',"
+            "usage={'output_tokens':18},total_cost_usd=0.2)))"
         )
         self.run_turn.side_effect = protocol.run_turn
         # The subject is the stream, not the review hook: the fake CLI never
@@ -683,7 +688,17 @@ class CliWorkerTests(unittest.TestCase):
         verify.assert_called_once()  # the review turn still asks for its gate
         code, output, _ = self.invoke("result", "review", "--json")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(output)["answer"], "Reviewed successfully\n## Coverage\nnone")
+        result = json.loads(output)
+        answer = "Reviewed successfully\n## Coverage\nnone\n\nBackground check passed"
+        self.assertEqual(result["answer"], answer)
+        self.assertTrue(result["expect_met"])
+        self.assertEqual(result["follow_ups"], 0)
+        self.assertEqual(result["usage"], {"output_tokens": 18})
+        self.assertEqual(result["total_cost_usd"], 0.2)
+        self.assertEqual(self.store.get("review")["answer"], answer)
+        directory = self.root / "review" / "turn-0001"
+        self.assertEqual((directory / "answer.md").read_text(encoding="utf-8"), answer)
+        self.assertEqual(json.loads((directory / "result.json").read_text(encoding="utf-8"))["answer"], answer)
         self.assertNotIn("secret prompt", output)
         self.assertNotIn("intermediate chatter", output)
         self.assertIn("intermediate chatter", (self.root / "review" / "turn-0001" / "events.jsonl").read_text())
