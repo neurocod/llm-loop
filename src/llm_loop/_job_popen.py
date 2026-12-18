@@ -10,6 +10,7 @@ from types import FunctionType
 
 from . import win_job
 
+_close_handle = _winapi.CloseHandle
 _JOB_LIST = 0x0002000D
 _HANDLE_LIST = 0x00020002
 _EXTENDED_STARTUPINFO_PRESENT = 0x80000
@@ -92,14 +93,19 @@ class _JobAPI:
         self.info = _ProcessInfo()
 
     def CloseHandle(self, handle):
-        # Popen releases the thread here. Defer the native close to the
-        # single finally below, including failures before Popen gets here.
         if handle != self.info.thread:
             raise RuntimeError("unexpected Popen handle close")
+        self.close_thread()
 
     def close_thread(self):
-        if self.info.thread:
-            _winapi.CloseHandle(self.info.thread)
+        # Until detached, constructor cleanup still owns the thread. Once
+        # detached, only this finally may close it, even on interruption.
+        thread = self.info.thread
+        try:
+            self.info.thread = None
+        finally:
+            if not self.info.thread:
+                _close_handle(thread)
 
     def CreateProcess(self, exe, command, process_sa, thread_sa, inherit, flags, env, cwd, si):
         if process_sa is not None or thread_sa is not None:
@@ -162,7 +168,11 @@ class JobPopen(win_job._POpen):
                 try:
                     win_job._abort_start(process, 1)
                 finally:
-                    _winapi.CloseHandle(process)
+                    try:
+                        _close_handle(process)
+                    finally:
+                        if self._api.info.thread:
+                            _close_handle(self._api.info.thread)
             raise
 
     def _execute_child(self, *args, **kwargs):
@@ -175,7 +185,4 @@ class JobPopen(win_job._POpen):
         execute = FunctionType(base.__code__, namespace, base.__name__,
                                base.__defaults__, base.__closure__)
         execute.__kwdefaults__ = base.__kwdefaults__
-        try:
-            execute(self, *args, **kwargs)
-        finally:
-            self._api.close_thread()
+        execute(self, *args, **kwargs)

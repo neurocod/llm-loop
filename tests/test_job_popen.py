@@ -142,14 +142,44 @@ print('error stream', file=sys.stderr)
         assert _winapi.PeekNamedPipe(msvcrt.get_osfhandle(reader), 2)[0] == b"xx"
 
 
-@pytest.mark.parametrize("stage", ["attributes", "resume", "handoff", "after_close"])
+def test_successful_launch_transfers_process_handle_ownership():
+    import ctypes
+    import gc
+    import _winapi
+
+    same = ctypes.WinDLL("kernelbase").CompareObjectHandles
+    same.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    job = ChildJob()
+    copy = None
+    unowned = False
+    try:
+        child = job.start([DIRECT_PYTHON, "-c", "pass"])
+        raw = int(child._handle)
+        current = _winapi.GetCurrentProcess()
+        copy = _winapi.DuplicateHandle(current, raw, current, 0, False,
+                                       _winapi.DUPLICATE_SAME_ACCESS)
+        assert child.wait(timeout=_START) == 0
+        assert same(raw, copy)
+        unowned = child._handle.closed
+        del child
+        gc.collect()
+        assert not same(raw, copy)
+    finally:
+        job.close()
+        if copy is not None:
+            if unowned and same(raw, copy):
+                _winapi.CloseHandle(raw)
+            _winapi.CloseHandle(copy)
+
+
+@pytest.mark.parametrize("stage", ["attributes", "resume", "handoff", "before_close", "after_close"])
 def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
     import ctypes
     import _winapi
     from llm_loop import _job_popen
 
     job = ChildJob()
-    originals, copies, replacements = [], [], []
+    originals, copies, closes = [], [], []
     same = ctypes.WinDLL("kernelbase").CompareObjectHandles
     same.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     original = _job_popen._kernel.CreateProcessW
@@ -166,7 +196,15 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
 
     delete = _job_popen._kernel.DeleteProcThreadAttributeList
     pending = _job_popen._PendingHandle
-    close = _job_popen._JobAPI.close_thread
+
+    def count_close(handle):
+        closes.append(handle)
+        assert closes.count(handle) == 1
+        _winapi.CloseHandle(handle)
+        if stage == "after_close" and handle == originals[1]:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(_job_popen, "_close_handle", count_close)
 
     def interrupt(*args, **kwargs):
         if stage == "attributes":
@@ -174,17 +212,6 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         elif stage == "handoff":
             # Drop the temporary wrapper before Popen can store it.
             pending(*args)
-        elif stage == "after_close":
-            close(*args)
-            # Force reuse before unwinding. A second CloseHandle on the
-            # thread number would now close a different kernel object.
-            current = _winapi.GetCurrentProcess()
-            for _ in range(1024):
-                replacement = _winapi.DuplicateHandle(current, copies[0], current, 0,
-                                                       False, _winapi.DUPLICATE_SAME_ACCESS)
-                replacements.append(replacement)
-                if replacement == originals[1]:
-                    break
         raise KeyboardInterrupt
 
     monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", capture)
@@ -194,7 +221,7 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         monkeypatch.setattr(win_job, "assign_and_resume", interrupt)
     elif stage == "handoff":
         monkeypatch.setattr(_job_popen, "_PendingHandle", interrupt)
-    else:
+    elif stage == "before_close":
         monkeypatch.setattr(_job_popen._JobAPI, "close_thread", interrupt)
     try:
         with pytest.raises(KeyboardInterrupt):
@@ -203,14 +230,9 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         for raw, handle in zip(originals, copies):
             assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
             assert not same(raw, handle)
-        if stage == "after_close":
-            assert originals[1] in replacements
-            assert same(originals[1], copies[0])
+        assert sorted(closes) == sorted(originals)
     finally:
         job.close()
-        for handle in replacements:
-            if same(handle, copies[0]):
-                _winapi.CloseHandle(handle)
         for handle in copies:
             _winapi.CloseHandle(handle)
 
