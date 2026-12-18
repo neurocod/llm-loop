@@ -43,7 +43,6 @@ def kernel32():
     k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     k32.ResumeThread.argtypes = [wintypes.HANDLE]
     k32.ResumeThread.restype = wintypes.DWORD  # failure is 0xFFFFFFFF, not signed -1
-    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
     k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     k32.WaitForSingleObject.restype = wintypes.DWORD
     k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
@@ -156,11 +155,33 @@ def create(name: Optional[str], flags: int) -> int:
     return handle
 
 
+def _operation_error(operation: str, code: int) -> OSError:
+    import ctypes
+
+    return ctypes.WinError(code, f"{operation} failed: {ctypes.FormatError(code).strip()}")
+
+
 def _assign(k32, job: int, process: int) -> None:
     import ctypes
 
     if not k32.AssignProcessToJobObject(job, process):
-        raise ctypes.WinError(ctypes.get_last_error(), "AssignProcessToJobObject failed")
+        raise _operation_error("AssignProcessToJobObject", ctypes.get_last_error())
+
+
+def _abort_start(process: int, code: int) -> None:
+    # Independent of kernel32(): even binding the job APIs can fail.
+    import _winapi
+
+    try:
+        _winapi.TerminateProcess(process, code)
+    except OSError as error:
+        # Access denied can also mean the process has already exited.
+        # With only SYNCHRONIZE rights a live child may stay suspended forever.
+        if _winapi.WaitForSingleObject(process, 0) == _WAIT_OBJECT_0:
+            return
+        raise _operation_error("TerminateProcess", error.winerror) from error
+    if _winapi.WaitForSingleObject(process, _winapi.INFINITE) != _WAIT_OBJECT_0:
+        raise OSError("WaitForSingleObject did not confirm child exit")
 
 
 def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
@@ -168,18 +189,20 @@ def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
     """Start a suspended CreateProcessW child. Skip assignment only when
     JOB_LIST put it in the job at creation. On failure terminate and wait
     for the child even if it never joined the job. Both handles stay owned
-    by the caller on every path."""
-    import ctypes
-
-    k32 = kernel32()
+    by the caller on every path. A cleanup error chains the start error."""
     try:
+        import ctypes
+
+        k32 = kernel32()
         if not already_assigned:
             _assign(k32, job, process_handle)
         if k32.ResumeThread(thread_handle) == 0xFFFFFFFF:
-            raise ctypes.WinError(ctypes.get_last_error(), "ResumeThread failed")
-    except BaseException:
-        k32.TerminateProcess(process_handle, failure_code)
-        k32.WaitForSingleObject(process_handle, 0xFFFFFFFF)
+            raise _operation_error("ResumeThread", ctypes.get_last_error())
+    except BaseException as start_error:
+        try:
+            _abort_start(process_handle, failure_code)
+        except BaseException as cleanup_error:
+            raise cleanup_error from start_error
         raise
 
 

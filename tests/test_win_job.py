@@ -87,9 +87,13 @@ def test_a_child_that_cannot_join_the_job_is_killed_never_run():
     assert started[0].poll() is not None, "a child outside the job was left running"
 
 
-@pytest.mark.parametrize("fault", [None, "AssignProcessToJobObject", "ResumeThread"])
-def test_raw_handles_are_borrowed_and_failures_reaped(fault):
+@pytest.mark.parametrize("fault, preassigned", [
+    (None, False), ("AssignProcessToJobObject", False), ("ResumeThread", False),
+    (None, True), ("ResumeThread", True), ("kernel", False),
+])
+def test_raw_handles_are_borrowed_and_failures_reaped(monkeypatch, fault, preassigned):
     import _winapi
+    import ctypes
 
     job = win_job.create(None, win_job.KILL_ON_JOB_CLOSE)
     try:
@@ -98,14 +102,33 @@ def test_raw_handles_are_borrowed_and_failures_reaped(fault):
             None, subprocess.list2cmdline(argv), None, None, False,
             win_job.CREATE_SUSPENDED, None, None, subprocess.STARTUPINFO())
         try:
+            if preassigned:
+                assert win_job.kernel32().AssignProcessToJobObject(job, process)
+            if fault == "kernel":
+                def interrupt():
+                    raise KeyboardInterrupt
+
+                monkeypatch.setattr(win_job, "kernel32", interrupt)
+
+            def begin():
+                # A second assignment must fail even if the OS permits nesting.
+                target = 0 if preassigned or fault == "AssignProcessToJobObject" else job
+                win_job.assign_and_resume(target, process, 0 if fault == "ResumeThread" else thread,
+                                          already_assigned=preassigned, failure_code=83)
+
             if fault:
-                with pytest.raises(OSError, match=fault):
-                    win_job.assign_and_resume(0 if fault.startswith("Assign") else job,
-                                              process, 0 if fault == "ResumeThread" else thread)
+                if fault == "kernel":
+                    with pytest.raises(KeyboardInterrupt):
+                        begin()
+                else:
+                    with pytest.raises(OSError, match=fault) as caught:
+                        begin()
+                    assert caught.value.winerror == 6
+                    assert ctypes.FormatError(6).strip() in str(caught.value)
                 assert _winapi.WaitForSingleObject(process, 0) == 0
-                assert _winapi.GetExitCodeProcess(process) == 1
+                assert _winapi.GetExitCodeProcess(process) == 83
             else:
-                win_job.assign_and_resume(job, process, thread)
+                begin()
                 assert _winapi.WaitForSingleObject(process, _EXIT_TIMEOUT_MS) == 0
                 assert _winapi.GetExitCodeProcess(process) == 7
         finally:
@@ -115,6 +138,39 @@ def test_raw_handles_are_borrowed_and_failures_reaped(fault):
             _winapi.CloseHandle(process)
     finally:
         _winapi.CloseHandle(job)
+
+
+@pytest.mark.parametrize("exited", [False, True])
+def test_synchronize_only_handle_never_blocks_failed_start(monkeypatch, exited):
+    import _winapi
+
+    wait = _winapi.WaitForSingleObject
+    with subprocess.Popen([sys.executable, "-c", "pass"], creationflags=win_job.CREATE_SUSPENDED) as child:
+        try:
+            if exited:
+                child.kill()
+                child.wait()
+            owner = _winapi.GetCurrentProcess()
+            handle = _winapi.DuplicateHandle(owner, int(child._handle), owner, 0x100000, False, 0)
+            try:
+                def poll(process, timeout):
+                    assert timeout == 0
+                    return wait(process, timeout)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(_winapi, "WaitForSingleObject", poll)
+                    with pytest.raises(OSError) as caught:
+                        win_job.assign_and_resume(0, handle, 0, already_assigned=True)
+                error = caught.value
+                if not exited:
+                    assert "TerminateProcess" in str(error) and error.winerror == 5
+                    error = error.__cause__
+                assert "ResumeThread" in str(error) and error.winerror == 6
+            finally:
+                _winapi.CloseHandle(handle)
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def _interrupted_child_job(argv, popen):
