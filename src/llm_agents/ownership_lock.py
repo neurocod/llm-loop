@@ -109,7 +109,8 @@ def _try_lock(stream: BinaryIO, *, strict: bool = False) -> bool:
     except OSError as exc:
         # msvcrt reports contention as EACCES. Nonblocking flock uses
         # EWOULDBLOCK (usually EAGAIN). Ownership always fails closed.
-        if strict and exc.errno not in (errno.EACCES, errno.EWOULDBLOCK, errno.EAGAIN):
+        contention = (errno.EACCES,) if os.name == "nt" else (errno.EWOULDBLOCK, errno.EAGAIN)
+        if strict and exc.errno not in contention:
             raise
         return False
     return True

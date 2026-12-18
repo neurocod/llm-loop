@@ -2,10 +2,13 @@
 refused, who may re-enter, and what a killed or forked holder leaves behind.
 The bridges' own tests pin what each does with a refusal."""
 
+import errno
 import os
 import subprocess
+import sys
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +16,30 @@ from llm_agents import ownership_lock
 from _runfixtures import DIRECT_PYTHON
 
 SRC = Path(__file__).resolve().parents[1] / "src"
+
+
+@pytest.mark.parametrize("platform,code,contended", [
+    ("nt", errno.EACCES, True),
+    ("nt", errno.EAGAIN, False),
+    ("posix", errno.EWOULDBLOCK, True),
+    ("posix", errno.EAGAIN, True),
+    ("posix", errno.EACCES, False),
+])
+def test_try_lock_platform_errors(tmp_path, monkeypatch, platform, code, contended):
+    def fail(*args):
+        raise OSError(code, "lock failed")
+
+    monkeypatch.setattr(ownership_lock, "os", SimpleNamespace(name=platform))
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(locking=fail, LK_NBLCK=1))
+    monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(flock=fail, LOCK_EX=2, LOCK_NB=4))
+    with (tmp_path / "x.lock").open("w+b") as stream:
+        assert ownership_lock._try_lock(stream) is False
+        if contended:
+            assert ownership_lock._try_lock(stream, strict=True) is False
+        else:
+            with pytest.raises(OSError) as error:
+                ownership_lock._try_lock(stream, strict=True)
+            assert error.value.errno == code
 
 
 def _holder(path: Path, body: str = "    time.sleep(600)\n", *, stdin=None) -> subprocess.Popen:
