@@ -271,6 +271,7 @@ class _Child:
     files: list[str] = field(default_factory=list)
     # Of the current turn only: reset when the child opens again.
     answer: str = ""
+    finals: tuple[str, ...] = ()
     status: str = ""
     error: str = ""
     error_kind: str = ""
@@ -285,6 +286,10 @@ class _Child:
     told: bool = False
     # Across generations: it was cut and then reopened.
     restarted: bool = False
+
+    def observe_message(self, item: dict) -> None:
+        if item.get("type") == "agentMessage":
+            self.answer, self.finals = select_answer(item, self.answer, self.finals)
 
 
 def full_text_command(agent: str, path: str) -> str:
@@ -323,15 +328,16 @@ class SubAgentTracker:
         return self._children.setdefault(thread, _Child())
 
     def _open(self, child: _Child, turn_id: str) -> None:
-        if child.phase is not _Phase.RUNNING:
+        running = child.phase is _Phase.RUNNING
+        if not running:
             child.late = not self.main_running
             child.told = False
-            child.answer = child.status = child.error = child.error_kind = ""
             if child.phase is _Phase.CUT:
                 child.restarted = True
-        elif turn_id and child.turn_id and turn_id != child.turn_id:
-            # A newer turn on a thread whose older one never completed: its
-            # words are the newer turn's from here on.
+        # A new turn may supersede one that never completed. Learning the
+        # id of a turn opened by a spawn record keeps its messages.
+        if not running or (turn_id and child.turn_id and turn_id != child.turn_id):
+            child.finals = ()
             child.answer = child.status = child.error = child.error_kind = ""
         child.phase = _Phase.RUNNING
         child.turn_id = turn_id
@@ -376,9 +382,8 @@ class SubAgentTracker:
         if not (turn_id == child.turn_id or (running and not child.turn_id)):
             return
         for done_item in turn.get("items") or []:
-            if isinstance(done_item, dict) and done_item.get(
-                    "type") == "agentMessage" and text_of(done_item):
-                child.answer = text_of(done_item)
+            if isinstance(done_item, dict):
+                child.observe_message(done_item)
         child.status = str(turn.get("status") or "completed")
         error = turn.get("error")
         child.error_kind = error_kind(error)
@@ -394,9 +399,8 @@ class SubAgentTracker:
         declares it, "" when it does not): only its current turn's message
         is its answer; every edit counts."""
         child = self._child(thread)
-        if (item.get("type") == "agentMessage" and text_of(item)
-                and (not turn_id or not child.turn_id or turn_id == child.turn_id)):
-            child.answer = text_of(item)
+        if not turn_id or not child.turn_id or turn_id == child.turn_id:
+            child.observe_message(item)
         if item.get("type") == "fileChange":
             child.files += (changed_paths(item)
                             or ["(an edit the server named no file for)"])

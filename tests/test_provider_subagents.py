@@ -188,6 +188,48 @@ def test_child_summary_uses_kept_main_turn_finals(outcome):
         assert not proc.stdout._wait.sub_agents.reply
 
 
+@pytest.mark.parametrize("source", ["live", "replay", "both"])
+def test_late_child_finals_reach_prompt_and_failed_follow_up_summary(source):
+    server = Server("failed")
+    server.events.pop()
+    server.events.pop()
+    items = [message("child", "child-turn", text, phase="final_answer")
+             for text in ("late finding", "child checks", "late finding")]
+    items.append(message("child", "child-turn", "child progress", phase="commentary"))
+    if source != "replay":
+        server.events.extend(items)
+    replay = [] if source == "live" else [e["params"]["item"] for e in items]
+    server.events.append(turn("turn/completed", "child", "child-turn", items=replay))
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
+    prompt = server.calls[0]["params"]["input"][0]["text"]
+    assert proc.stdout._wait.sub_agents.late[0].answer == "late finding\n\nchild checks"
+    for text in (prompt, events[-2]["item"]["text"]):
+        assert text.index("late finding") < text.index("child checks")
+        assert text.count("late finding") == text.count("child checks") == 1
+        assert "child progress" not in text
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_child_finals_are_local_to_one_thread_and_turn(completed):
+    tracker = subagents.SubAgentTracker()
+    final = {"type": "agentMessage", "phase": "final_answer", "text": "old"}
+    tracker.on_turn_started("one", "old")
+    tracker.on_item("one", "old", final)
+    if completed:
+        tracker.on_turn_completed("one", {"id": "old"})
+    tracker.on_turn_started("one", "new")
+    tracker.on_turn_started("two", "other")
+    tracker.on_item("two", "other", dict(final, text="independent"))
+    tracker.on_item("one", "old", final)
+    tracker.on_item("one", "new", {"type": "agentMessage", "text": "draft"})
+    tracker.on_turn_completed("one", {"id": "new", "items": [
+        {"type": "agentMessage", "text": "replacement"},
+        {"type": "agentMessage", "text": "  "}]})
+    tracker.on_turn_completed("two", {"id": "other"})
+    assert [f.answer for f in tracker.fates()] == ["replacement", "independent"]
+
+
 def test_notes_disabled_still_uses_controllable_transport(monkeypatch, tmp_path):
     with isolated_run(monkeypatch, tmp_path):
         providers.set_live_messages(False)
