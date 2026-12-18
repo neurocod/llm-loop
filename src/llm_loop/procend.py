@@ -22,8 +22,11 @@ a worker's `WorkerJob`, a bridge's `ChildJob`) puts the child in both, and
 the outer job's limits are kill-on-close and breakaway-OK, neither of which
 refuses the nesting. CREATE_BREAKAWAY_FROM_JOB is therefore not asked for —
 it would take the child OUT of the outer job, whose closing must still end
-it. A job Windows will not make or join leaves the child unowned, started
-again plainly (it never ran: it was suspended).
+it. Unless ownership is required, failure to create the job, a confirmed
+JOB_LIST setup refusal (access denied or unsupported), or failure of legacy
+adoption allows a plain launch. Assignment errors reported only by
+CreateProcessW cannot be distinguished from executable failures and
+propagate without a retry.
 
 On POSIX a tree started with `start_tree` lives in a process group of its
 own, and the group is signalled only by a KEEPER: a `/bin/sh` that leads

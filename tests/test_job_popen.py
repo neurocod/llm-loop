@@ -237,7 +237,7 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
             _winapi.CloseHandle(handle)
 
 
-@pytest.mark.parametrize("code", [5, 50])
+@pytest.mark.parametrize("code", [5, 50, 87])
 @pytest.mark.parametrize("stage", ["job", "handles", "create"])
 @pytest.mark.parametrize("required", [True, False])
 def test_tree_retries_only_a_job_refusal(monkeypatch, stage, code, required):
@@ -270,7 +270,7 @@ def test_tree_retries_only_a_job_refusal(monkeypatch, stage, code, required):
             attempts.append(1)
             return iter([DIRECT_PYTHON, "-c", "print('started')"])
 
-    if stage == "job" and not required:
+    if stage == "job" and code in (5, 50) and not required:
         proc = procend.start_tree(Command(), stdout=subprocess.PIPE)
         assert not procend.owns(proc)
         assert proc.communicate(timeout=_START)[0].strip() == b"started"
