@@ -68,7 +68,7 @@ def _thousands(value: int) -> str:
 # to discover it as a truncated thread.
 CONTEXT_PRESSURE_SHARE = 0.6
 
-# `status` without `--all` lists only agents touched this recently, in days:
+# Days of recent activity shown alongside live turns by default:
 # a review thread older than this is one nobody resumes (see `cmd_status`).
 STATUS_RECENT_DAYS = 3
 
@@ -728,7 +728,8 @@ def _touched_at(record: AgentRecord) -> Optional[float]:
         return None
 
 
-def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace]) -> str:
+def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace], *,
+                      include_killed: bool = True) -> str:
     """The `status` suffix for an agent whose last turn has not ended.
 
     Running or killed is `_turn_liveness`'s verdict — the turn lock's, for a
@@ -750,7 +751,7 @@ def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace]) -> str:
     announced network wait (`service.NETWORK_WAIT_GAP_S`).
     """
     state = _turn_liveness(store, trace)
-    if not state:
+    if not state or (state == TURN_KILLED and not include_killed):
         return ""
     if trace is None or trace.ended:
         # The lock is held while the log shows no open turn: the wrapper is
@@ -828,6 +829,21 @@ def _touch(registry: Registry, record: AgentRecord) -> None:
     registry.put(record)
 
 
+def _may_still_run(store: AgentStore) -> bool:
+    """Cheap prefilter for old records. A released lock leaves its file
+    behind. For older bridges without one, inspect only logs updated in
+    the default window, even if --days is shorter than a turn timeout.
+    An unusually long silent legacy turn needs --all or a named lookup."""
+    if store.turn_running():
+        return True
+    if store.lock_path.exists():
+        return False
+    try:
+        return store.events_silent_s() <= STATUS_RECENT_DAYS * 86400
+    except FileNotFoundError:
+        return False
+
+
 def cmd_status(args: argparse.Namespace) -> int:
     """List live agents and those touched in the last `--days`.
 
@@ -856,14 +872,19 @@ def cmd_status(args: argparse.Namespace) -> int:
             continue
         store = AgentStore(name)
         touched = _touched_at(record)
-        # A turn can outlast the window. Probe its lock before skipping it
-        # so polling still avoids reading every historical event log.
-        if (cutoff is not None and touched is not None and touched < cutoff
-                and not store.turn_running()):
+        old = cutoff is not None and touched is not None and touched < cutoff
+        try:
+            if old and not _may_still_run(store):
+                hidden += 1
+                continue
+            trace = store.last_turn()
+            progress = _turn_in_progress(store, trace, include_killed=not old)
+        except OSError as exc:
+            sys.stdout.write(f"{name}: turn status unknown ({exc})\n")
+            continue
+        if old and not progress:
             hidden += 1
             continue
-        trace = store.last_turn()
-        progress = _turn_in_progress(store, trace)
         if args.running and not progress:
             # An orchestrator polling three workers read 25 lines per poll, 22
             # of them yesterday's reviewers inside the recent window (measured

@@ -2209,7 +2209,9 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
     """The turn lock is the OS's: a holder killed hard frees it, so the
     agent is not blocked until its log ages out (32-47 min by the silence
     rule), and `status` calls the open turn killed the same moment."""
-    _agent_w(tmp_path, monkeypatch)
+    record = _agent_w(tmp_path, monkeypatch)
+    record.touched = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 30 * 86400))
+    Registry().put(record)
     AgentStore("w").append_events([{"_meta": events.TURN_META, "name": "w",
                                      "at": "2026-12-01 10:00:00",
                                      "timeout": 1800.0, "owned": True}])
@@ -2226,6 +2228,7 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
     try:
         assert holder.stdout.readline().strip() == f"True {holder.pid}"
         assert AgentStore("w").turn_running()
+        assert "w: thread" in _cli(capsys, "status", "--running")
         assert "RUNNING since 2026-12-01 10:00:00" in _cli(capsys, "status", "w")
         with pytest.raises(SystemExit, match="holds"):
             _cli(capsys, "send", "w", "more")
@@ -2233,6 +2236,7 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
         holder.kill()
         holder.wait(30)
     assert not AgentStore("w").turn_running()
+    assert "1 agent(s) idle for over" in _cli(capsys, "status", "--running")
     assert "never ended" in _cli(capsys, "status", "w")
 
 
@@ -3627,6 +3631,55 @@ def test_status_keeps_live_turns_past_the_window(tmp_path, monkeypatch, capsys, 
             assert "(2 agent(s) idle for over" in output
     assert "(3 agent(s) idle for over" in _cli(capsys, "status", *window)
     assert not AgentStore("legacy").lock_path.exists()
+
+
+def test_status_reports_inaccessible_lock_and_keeps_listing(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    registry = Registry()
+    registry.put(AgentRecord(name="blocked", touched="2000-01-01 00:00:00"))
+    registry.put(AgentRecord(name="worker"))
+    blocked = AgentStore("blocked").lock_path
+    original = Path.open
+
+    def deny_lock(path, *args, **kwargs):
+        if path == blocked:
+            raise PermissionError("cannot open turn.lock")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_lock)
+    with AgentStore("worker").turn_lock() as held:
+        assert held
+        for flags in ([], ["--running"], ["--all"]):
+            output = _cli(capsys, "status", *flags)
+            assert "blocked: turn status unknown (cannot open turn.lock)" in output
+            assert "worker: thread" in output and "RUNNING" in output
+            assert "idle" not in output
+
+
+def test_status_checks_only_fresh_legacy_logs_past_window(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    old = "2000-01-01 00:00:00"
+    for name in ("busy", "done", "silent", "stale"):
+        Registry().put(AgentRecord(name=name, touched=old))
+        store = AgentStore(name)
+        store.append_events([{"_meta": events.TURN_META, "name": name, "at": old}])
+        if name == "done":
+            store.append_events([{"_meta": events.END_META, "name": name,
+                                  "status": "completed", "at": old}])
+        if name in ("silent", "stale"):
+            stamp = time.time() - (1 if name == "silent" else 30) * 86400
+            os.utime(store.events_path, (stamp, stamp))
+    last_turn = AgentStore.last_turn
+
+    def read_recent(store):
+        assert store.name != "stale"
+        return last_turn(store)
+
+    monkeypatch.setattr(AgentStore, "last_turn", read_recent)
+    for flags in ([], ["--running"]):
+        output = _cli(capsys, "status", *flags)
+        assert "busy: thread" in output and "RUNNING since" in output
+        assert "3 agent(s) idle for over" in output
 
 
 def test_status_counts_a_resumed_turn_as_activity_even_when_it_fails(
