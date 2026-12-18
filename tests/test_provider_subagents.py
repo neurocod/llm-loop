@@ -16,10 +16,10 @@ def turn(method, thread, turn_id, **fields):
         "threadId": thread, "turn": {"id": turn_id, **fields}}}
 
 
-def message(thread, turn_id, text):
+def message(thread, turn_id, text, **fields):
     return {"method": "item/completed", "params": {
         "threadId": thread, "turnId": turn_id,
-        "item": {"type": "agentMessage", "text": text}}}
+        "item": {"type": "agentMessage", "text": text, **fields}}}
 
 
 class Server:
@@ -30,6 +30,7 @@ class Server:
         self.returncode = 0
         self.outcome = outcome
         self.calls = []
+        self.follow_up = [message("root", "follow-up", "combined answer")]
         self.events = deque([
             turn("turn/started", "child", "child-turn"),
             message("root", "first", "initial answer"),
@@ -65,7 +66,8 @@ class Server:
             raise appserver.RpcError("turn/start", "rejected follow-up")
         # Events can precede the response to turn/start.
         on_other(turn("turn/started", "root", "follow-up"))
-        on_other(message("root", "follow-up", "combined answer"))
+        for event in self.follow_up:
+            on_other(event)
         if self.outcome == "failed":
             on_other(turn("turn/completed", "root", "follow-up", status="failed",
                           error={"message": "follow-up failed",
@@ -130,6 +132,49 @@ def test_runners_wait_for_children(monkeypatch, tmp_path, capsys,
             assert failure.kind == ("usageLimitExceeded" if outcome == "failed" else "")
             assert expected[outcome] in failure.message
             assert proc.stdout._wait.main_verdict() is None
+
+
+@pytest.mark.parametrize("outcome", [
+    "completed", "failed", "unphased", "empty", "automatic_failure"])
+def test_child_summary_uses_kept_main_turn_finals(outcome):
+    server = Server(outcome)
+    server.events[1] = message("root", "first", "initial answer", phase="final_answer")
+    server.events.insert(2, message("root", "first", "late note", phase="commentary"))
+    if outcome == "automatic_failure":
+        server.events.insert(4, turn("turn/started", "root", "automatic"))
+        server.events.insert(5, message("root", "automatic", "partial", phase="final_answer"))
+        server.events.insert(6, turn("turn/completed", "root", "automatic", status="failed"))
+    elif outcome == "empty":
+        server.follow_up.append(message("root", "follow-up", ""))
+    elif outcome == "unphased":
+        server.follow_up.insert(0, message("root", "follow-up", "draft"))
+    else:
+        server.follow_up = [
+            message("root", "follow-up", text, phase="final_answer")
+            for text in ("findings", "checks", "findings")]
+        server.follow_up.extend([
+            message("root", "first", "stale", phase="final_answer"),
+            message("root", "follow-up", "progress", phase="commentary")])
+
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    assert next(proc.stdout)["item"]["text"] == "initial answer"
+    assert next(proc.stdout)["item"]["text"] == "late note"
+    assert not server.calls
+    messages = [e["item"]["text"] for e in proc.stdout
+                if e.get("item", {}).get("type") == "agent_message"]
+    if outcome == "empty":
+        assert proc.stdout._wait.message() == ""
+        assert messages[-1] == proc.stdout._wait.sub_agents.block
+        return
+    expected = {"completed": "findings\n\nchecks", "unphased": "combined answer"}.get(
+        outcome, "initial answer")
+    assert proc.stdout._wait.message() == expected
+    assert messages[-1].startswith(expected + "\n\n")
+    if outcome == "completed":
+        assert messages[:-1] == ["findings", "checks", "findings", "progress"]
+    elif outcome != "unphased":
+        assert len(messages) == 1
+        assert proc.stdout._wait.sub_agents.failure
 
 
 def test_notes_disabled_still_uses_controllable_transport(monkeypatch, tmp_path):

@@ -73,6 +73,8 @@ class LoopWait:
         self.terminal = None
         self.terminal_kind = ""
         self.text = ""
+        self.text_turn = ""
+        self.finals = ()
         self.events = []
         self.settling = False
         self.stopped = False
@@ -179,7 +181,7 @@ class LoopWait:
         if item:
             self.subs.on_record(item)
             if item.get("type") == "agentMessage":
-                self.text = str(item.get("text") or "")
+                self._observe_text(item)
         event = wire.codex_app_event(message, self.stream.aggregate_usage())
         if method == wire.APP_TURN_COMPLETED:
             if str(turn.get("id") or "") == self.extra_turn_id:
@@ -190,6 +192,19 @@ class LoopWait:
             self.terminal_kind = error_kind(turn.get("error"))
         return event
 
+    def _observe_text(self, item):
+        text = str(item.get("text") or "")
+        # A follow-up can start before its RPC reply. Scope the summary to
+        # the accepted message's turn, keeping the answer through silent turns.
+        if self.text_turn != self.stream.turn_id:
+            self.text_turn = self.stream.turn_id
+            self.finals = ()
+        if item.get("phase") == "final_answer" and text.strip() and text not in self.finals:
+            self.finals += (text,)
+            self.text = "\n\n".join(self.finals)
+        elif not self.finals:
+            self.text = text
+
     def main_verdict(self):
         if self.terminal and wire.event_type(self.terminal) == wire.TURN_COMPLETED:
             return None
@@ -197,10 +212,12 @@ class LoopWait:
                            self.terminal_kind)
 
     def answer(self):
-        return self.terminal, self.terminal_kind, self.text, len(self.events)
+        return (self.terminal, self.terminal_kind, self.text, self.text_turn,
+                self.finals, len(self.events))
 
     def restore_answer(self, kept):
-        self.terminal, self.terminal_kind, self.text, count = kept
+        (self.terminal, self.terminal_kind, self.text, self.text_turn,
+         self.finals, count) = kept
         self.events[count:] = [event for event in self.events[count:]
                                if not (isinstance(event, dict) and
                                        wire.codex_item_type(wire.codex_item(event))
