@@ -3596,6 +3596,39 @@ def test_status_hides_agents_nobody_will_resume(tmp_path, monkeypatch, capsys):
     assert "ancient:" in printed and "fresh:" in printed and "idle" not in printed
 
 
+@pytest.mark.parametrize("age, window", [(30, []), (1, ["--days", "0.5"])])
+def test_status_keeps_live_turns_past_the_window(tmp_path, monkeypatch, capsys, age, window):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - age * 86400))
+    registry = Registry()
+    for name in ("busy", "done", "legacy"):
+        registry.put(AgentRecord(name=name, touched=old))
+
+    # A released lock leaves its file behind. Older agents may have none.
+    with AgentStore("done").turn_lock() as held:
+        assert held
+    last_turn = AgentStore.last_turn
+
+    def read_live_only(store):
+        assert store.name == "busy", "status scanned an old idle log"
+        return last_turn(store)
+
+    monkeypatch.setattr(AgentStore, "last_turn", read_live_only)
+    busy = AgentStore("busy")
+    with busy.turn_lock() as held:
+        assert held
+        if window:
+            busy.append_events([{"_meta": events.TURN_META, "name": "busy",
+                                 "prompt": "p", "at": old, "owned": True}])
+        for flags in ([], ["--running"]):
+            output = _cli(capsys, "status", *window, *flags)
+            assert "busy:" in output and "RUNNING" in output
+            assert "done:" not in output and "legacy:" not in output
+            assert "(2 agent(s) idle for over" in output
+    assert "(3 agent(s) idle for over" in _cli(capsys, "status", *window)
+    assert not AgentStore("legacy").lock_path.exists()
+
+
 def test_status_counts_a_resumed_turn_as_activity_even_when_it_fails(
         tmp_path, monkeypatch, capsys):
     """`last_turn` is stamped only by a COMPLETED turn, so an agent whose

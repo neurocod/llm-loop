@@ -829,7 +829,7 @@ def _touch(registry: Registry, record: AgentRecord) -> None:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    """List agents — by default only the ones touched in the last `--days`.
+    """List live agents and those touched in the last `--days`.
 
     The registry is append-only in practice (names are reused, never dropped),
     so after two weeks of reviews a bare `status` printed 116 lines, all but
@@ -854,11 +854,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         if record is None:
             sys.stdout.write(f"{name}: unknown\n")
             continue
+        store = AgentStore(name)
         touched = _touched_at(record)
-        if cutoff is not None and touched is not None and touched < cutoff:
+        # A turn can outlast the window. Probe its lock before skipping it
+        # so polling still avoids reading every historical event log.
+        if (cutoff is not None and touched is not None and touched < cutoff
+                and not store.turn_running()):
             hidden += 1
             continue
-        store = AgentStore(name)
         trace = store.last_turn()
         progress = _turn_in_progress(store, trace)
         if args.running and not progress:
@@ -1165,7 +1168,7 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("--all", action="store_true",
                         help="list every agent, not only the recently active")
     status.add_argument("--days", type=float, default=STATUS_RECENT_DAYS,
-                        help=f"how recent 'recently active' is "
+                        help=f"days of activity to show alongside live turns "
                              f"(default {STATUS_RECENT_DAYS}; 0 = no window)")
     status.add_argument("--running", action="store_true",
                         help="only agents with a turn in progress (or one "
