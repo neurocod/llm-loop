@@ -155,7 +155,7 @@ class _JobAPI:
         return info.process, info.thread, info.pid, info.tid
 
 
-class JobPopen(win_job._POpen):
+class JobPopen(win_job.NativePopen):
     def __init__(self, args, *, job, **options):
         self._api = _JobAPI(job)
         try:
@@ -168,7 +168,7 @@ class JobPopen(win_job._POpen):
                 if hasattr(self, "_handle"):
                     self._handle.closed = True
                 try:
-                    win_job._abort_start(process, 1)
+                    win_job.abort_start(process, 1)
                 finally:
                     try:
                         _close_handle(process)

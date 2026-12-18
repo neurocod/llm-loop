@@ -25,7 +25,9 @@ import subprocess
 import sys
 from typing import Optional, Sequence
 
-_POpen = subprocess.Popen
+# Keep the launcher identity check and the lazily imported JobPopen base
+# on the same class even when a caller patches subprocess.Popen.
+NativePopen = subprocess.Popen
 CREATE_SUSPENDED = 0x00000004
 KILL_ON_JOB_CLOSE = 0x00002000
 BREAKAWAY_OK = 0x00000800
@@ -169,7 +171,8 @@ def _assign(k32, job: int, process: int) -> None:
         raise _operation_error("AssignProcessToJobObject", ctypes.get_last_error())
 
 
-def _abort_start(process: int, code: int) -> None:
+def abort_start(process: int, code: int) -> None:
+    """Terminate and reap a failed launch. The caller still owns the handle."""
     # Independent of kernel32(): even binding the job APIs can fail.
     import _winapi
 
@@ -201,7 +204,7 @@ def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
             raise _operation_error("ResumeThread", ctypes.get_last_error())
     except BaseException as start_error:
         try:
-            _abort_start(process_handle, failure_code)
+            abort_start(process_handle, failure_code)
         except BaseException as cleanup_error:
             raise cleanup_error from start_error
         raise
@@ -239,7 +242,7 @@ def start(handle: int, argv: Sequence[str], popen=None, **options):
     up at the call, so a test patching it there sees the start."""
     options["creationflags"] = options.get("creationflags", 0) | CREATE_SUSPENDED
     launcher = popen or subprocess.Popen
-    if launcher is _POpen and sys.getwindowsversion().major >= 10:
+    if launcher is NativePopen and sys.getwindowsversion().major >= 10:
         from ._job_popen import JobPopen
 
         return JobPopen(argv, job=handle, **options)
