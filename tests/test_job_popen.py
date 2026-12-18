@@ -246,8 +246,13 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         with pytest.raises(KeyboardInterrupt):
             job.start([DIRECT_PYTHON, "-c", "import time; time.sleep(60)"])
         assert len(copies) == 2
+        process, thread = copies
+        # Cleanup must already have reaped the child. Windows can signal
+        # the primary thread slightly later, so wait only for that signal.
+        assert _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_OBJECT_0
+        assert _winapi.GetExitCodeProcess(process) == 1
+        assert _winapi.WaitForSingleObject(thread, _EXIT * 1000) == _winapi.WAIT_OBJECT_0
         for raw, handle in zip(originals, copies):
-            assert _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0
             assert not same(raw, handle)
         assert sorted(closes) == sorted(originals)
     finally:
