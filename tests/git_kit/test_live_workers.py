@@ -291,9 +291,7 @@ def test_a_descendant_that_outlives_its_parent_keeps_the_record_live(tmp_path):
     job still counts the Codex process it left, and the record stays live."""
     job = live_workers.WorkerJob.create()
     try:
-        parent = subprocess.Popen([sys.executable, "-c", PARENT], stdout=subprocess.PIPE,
-                                  text=True, creationflags=job.creationflags)
-        job.adopt(parent)
+        parent = job.start([sys.executable, "-c", PARENT], stdout=subprocess.PIPE, text=True)
         grandchild = int(parent.stdout.readline())
         parent.wait()
         write_record("w", [tmp_path], [(parent.pid, None)], job=job.name)
@@ -311,9 +309,7 @@ WRAPPER = textwrap.dedent(f"""
     from llm_agents.git import live_workers
     job = live_workers.WorkerJob.create()
     with live_workers.recorded("w", [Path(sys.argv[1])], job=job):
-        shim = subprocess.Popen([sys.executable, "-c", {PARENT!r}], stdout=subprocess.PIPE,
-                                text=True, creationflags=job.creationflags)
-        job.adopt(shim)
+        shim = job.start([sys.executable, "-c", {PARENT!r}], stdout=subprocess.PIPE, text=True)
         print(shim.stdout.readline().strip(), flush=True)
         time.sleep(120)
 """)

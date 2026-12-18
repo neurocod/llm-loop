@@ -212,10 +212,7 @@ class AppServer:
         proc = appserver.spawn(
             _server_argv(), cwd=str(cwd),
             env={**os.environ, **(env or {}), **getattr(approve, "environment", {})},
-            **({"creationflags": job.creationflags} if job is not None and job.creationflags
-               else {}))
-        if job is not None:
-            job.adopt(proc)
+            popen=job.start if job is not None else None)
         self._connection = appserver.Connection(proc, first_id=1)
 
     @property

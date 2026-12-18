@@ -244,5 +244,11 @@ def start(handle: int, argv: Sequence[str], popen=None, **options):
 
         return JobPopen(argv, job=handle, **options)
     child = launcher(argv, **options)
-    adopt(handle, child)
+    if getattr(child, "_handle", None) is None and popen is None:
+        return child  # a test double for subprocess.Popen has no process
+    try:
+        adopt(handle, child)
+    except OSError as error:
+        error.job_refused = True
+        raise
     return child

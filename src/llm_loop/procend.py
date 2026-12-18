@@ -371,28 +371,19 @@ def start_tree(argv, *, require_owned=False, **options):
         if require_owned:
             raise
         return subprocess.Popen(argv, **options)
-    suspended = dict(options, creationflags=options.get("creationflags", 0)
-                     | win_job.CREATE_SUSPENDED)
+    tree = _JobTree(handle)
     try:
-        proc = subprocess.Popen(argv, **suspended)
-    except BaseException:
-        win_job.kernel32().CloseHandle(handle)
-        raise
-    if getattr(proc, "_handle", None) is None:
-        win_job.kernel32().CloseHandle(handle)
+        proc = win_job.start(handle, argv, **options)
+        if getattr(proc, "_handle", None) is None:
+            tree.close()
+        else:
+            _own(proc, tree)
         return proc
-    try:
-        win_job.adopt(handle, proc)  # kills and reaps the child on a refusal
-    except OSError:
-        win_job.kernel32().CloseHandle(handle)
-        if require_owned:
+    except BaseException as error:
+        tree.close()
+        if require_owned or not getattr(error, "job_refused", False):
             raise
         return subprocess.Popen(argv, **options)
-    except BaseException:
-        win_job.kernel32().CloseHandle(handle)
-        raise
-    _own(proc, _JobTree(handle))
-    return proc
 
 
 def ask_agent_process_to_end(proc) -> None:

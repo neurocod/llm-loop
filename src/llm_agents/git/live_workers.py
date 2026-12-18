@@ -46,6 +46,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import subprocess
 import time
 import uuid
 from contextlib import contextmanager
@@ -283,7 +284,7 @@ def job_active_processes(name: str) -> Optional[int]:
 
 class WorkerJob:
     """A named kill-on-close job object WITHOUT breakaway holding a worker's
-    process tree (`adopt`): every descendant starts inside it and none may
+    process tree (`start`): every descendant starts inside it and none may
     leave, so closing the last handle -- `close`, or Windows when this
     process ends in any way -- ends the whole tree. Off Windows a no-op whose
     `name` is "" (`create` returns one either way)."""
@@ -300,6 +301,12 @@ class WorkerJob:
             return cls()
         name = f"Local\\llm-agents-worker-{os.getpid()}-{uuid.uuid4().hex[:12]}"
         return cls(name, win_job.create(name, win_job.KILL_ON_JOB_CLOSE))
+
+    def start(self, argv, **options):
+        """Launch the server inside the job from creation on Windows 10+."""
+        if self._handle:
+            return win_job.start(self._handle, argv, **options)
+        return subprocess.Popen(argv, **options)
 
     @property
     def creationflags(self) -> int:

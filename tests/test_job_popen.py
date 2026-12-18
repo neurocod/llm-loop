@@ -33,18 +33,26 @@ def before_resume(frame, event, arg):
         time.sleep(60)
         raise TimeoutError('test did not stop owner')
 
-job = ChildJob()
+if sys.argv[1] == 'tree':
+    from llm_loop import procend
+    start = procend.start_tree
+elif sys.argv[1] == 'worker':
+    from llm_agents.git.live_workers import WorkerJob
+    start = WorkerJob.create().start
+else:
+    start = ChildJob().start
 sys.setprofile(before_resume)
-job.start([sys.executable, '-c', 'pass'], stdout=sys.stdout)
+start([sys.executable, '-c', 'pass'], stdout=sys.stdout)
 """
 
 
-def test_owner_death_before_resume_closes_child_and_pipe(tmp_path):
+@pytest.mark.parametrize("route", ["child", "tree", "worker"])
+def test_owner_death_before_resume_closes_child_and_pipe(tmp_path, route):
     import _winapi
     import msvcrt
 
     source = str(Path(win_job.__file__).parents[1])
-    owner = subprocess.Popen([DIRECT_PYTHON, "-c", _OWNER], cwd=tmp_path,
+    owner = subprocess.Popen([DIRECT_PYTHON, "-c", _OWNER, route], cwd=tmp_path,
                              env=dict(os.environ, PYTHONPATH=source), stdout=subprocess.PIPE)
     process = None
     try:
@@ -158,6 +166,30 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         job.close()
         for handle in copies:
             _winapi.CloseHandle(handle)
+
+
+def test_tree_retries_only_a_job_refusal(monkeypatch):
+    import ctypes
+    from llm_loop import _job_popen, procend
+
+    def refused(*args):
+        ctypes.set_last_error(5)
+        return False
+
+    monkeypatch.setattr(_job_popen._kernel, "CreateProcessW", refused)
+    argv = [DIRECT_PYTHON, "-c", "pass"]
+    with pytest.raises(PermissionError):
+        procend.start_tree(argv, require_owned=True)
+    proc = procend.start_tree(argv)
+    assert not procend.owns(proc)
+    assert proc.wait(timeout=_START) == 0
+
+    def denied(*args, **kwargs):
+        raise ctypes.WinError(5)
+
+    monkeypatch.setattr(win_job, "start", denied)
+    with pytest.raises(PermissionError):
+        procend.start_tree(argv)
 
 
 def test_shell_and_launch_errors():

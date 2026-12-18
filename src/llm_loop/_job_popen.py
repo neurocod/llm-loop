@@ -144,7 +144,12 @@ class _JobAPI:
                     exe, c.create_unicode_buffer(command), None, None, inherit,
                     flags | _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT,
                     block, cwd, c.byref(startup), c.byref(info)):
-                raise c.WinError(c.get_last_error())
+                error = c.WinError(c.get_last_error())
+                # Job nesting can be denied or unsupported. Only an
+                # unsuccessful creation is safe for procend to retry.
+                if error.winerror in (5, 50):
+                    error.job_refused = True
+                raise error
         finally:
             _kernel.DeleteProcThreadAttributeList(storage)
         win_job.assign_and_resume(self.job, info.process, info.thread, already_assigned=True)

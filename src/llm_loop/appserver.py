@@ -86,7 +86,7 @@ class RpcError(RuntimeError):
 
 
 def spawn(argv: list, *, cwd: Optional[str] = None, env: Optional[dict] = None,
-          merge_stderr: bool = False, owned: bool = False,
+          merge_stderr: bool = False, owned: bool = False, popen=None,
           **options) -> subprocess.Popen:
     """Start an app-server child with UTF-8 text pipes on all three streams.
 
@@ -96,7 +96,7 @@ def spawn(argv: list, *, cwd: Optional[str] = None, env: Optional[dict] = None,
     `owned` starts it under a lifetime the OS owns (`procend.start_tree`), for
     a caller that puts it in no job of its own. `options` go to `Popen` as
     given (`creationflags`)."""
-    start = start_tree if owned else subprocess.Popen
+    start = start_tree if owned else (popen or subprocess.Popen)
     return start(
         argv, cwd=cwd, env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
