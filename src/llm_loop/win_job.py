@@ -11,10 +11,9 @@ spawned in the child's first instruction can begin outside the job. A
 spawned in it outlives the job. A child that cannot be put in the job is
 killed and reaped before the error is raised: it never runs uncontained.
 
-Suspension cannot protect a child if its owner dies before assignment.
-Popen's lpAttributeList only forwards handle_list. Raw CreateProcessW
-callers can supply PROC_THREAD_ATTRIBUTE_JOB_LIST at creation and pass
-already_assigned=True to assign_and_resume.
+On Windows 10+ the default launcher assigns at creation via JOB_LIST.
+Only injected launchers and older Windows need post-creation assignment,
+where owner death before assignment can strand a suspended child.
 
 Windows only: every function here needs `ctypes.wintypes`, imported inside
 them so that importing this module stays harmless elsewhere (before Python
@@ -23,8 +22,10 @@ them so that importing this module stays harmless elsewhere (before Python
 from __future__ import annotations
 
 import subprocess
+import sys
 from typing import Optional, Sequence
 
+_POpen = subprocess.Popen
 CREATE_SUSPENDED = 0x00000004
 KILL_ON_JOB_CLOSE = 0x00002000
 BREAKAWAY_OK = 0x00000800
@@ -237,6 +238,11 @@ def start(handle: int, argv: Sequence[str], popen=None, **options):
     start itself or from `adopt`. `popen` None: `subprocess.Popen`, looked
     up at the call, so a test patching it there sees the start."""
     options["creationflags"] = options.get("creationflags", 0) | CREATE_SUSPENDED
-    child = (popen or subprocess.Popen)(argv, **options)
+    launcher = popen or subprocess.Popen
+    if launcher is _POpen and sys.getwindowsversion().major >= 10:
+        from ._job_popen import JobPopen
+
+        return JobPopen(argv, job=handle, **options)
+    child = launcher(argv, **options)
     adopt(handle, child)
     return child
