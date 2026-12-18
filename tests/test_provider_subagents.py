@@ -29,6 +29,7 @@ class Server:
         self.input_closed = False
         self.returncode = 0
         self.outcome = outcome
+        self.expected_child_text = "late finding"
         self.calls = []
         self.follow_up = [message("root", "follow-up", "combined answer")]
         self.events = deque([
@@ -61,7 +62,7 @@ class Server:
         self.calls.append(body)
         assert body["method"] == "turn/start"
         prompt = body["params"]["input"][0]["text"]
-        assert "late finding" in prompt or "interrupted" in prompt
+        assert self.expected_child_text in prompt or "interrupted" in prompt
         if self.outcome == "rejected":
             raise appserver.RpcError("turn/start", "rejected follow-up")
         # Events can precede the response to turn/start.
@@ -188,7 +189,7 @@ def test_child_summary_uses_kept_main_turn_finals(outcome):
         assert not proc.stdout._wait.sub_agents.reply
 
 
-@pytest.mark.parametrize("source", ["live", "replay", "both"])
+@pytest.mark.parametrize("source", ["live", "replay", "both", "overlap"])
 def test_late_child_finals_reach_prompt_and_failed_follow_up_summary(source):
     server = Server("failed")
     server.events.pop()
@@ -196,18 +197,55 @@ def test_late_child_finals_reach_prompt_and_failed_follow_up_summary(source):
     items = [message("child", "child-turn", text, phase="final_answer")
              for text in ("late finding", "child checks", "late finding")]
     items.append(message("child", "child-turn", "child progress", phase="commentary"))
-    if source != "replay":
+    if source == "overlap":
+        server.events.append(items[1])
+        server.events.append(message("child", "child-turn", "live only", phase="final_answer"))
+    elif source != "replay":
         server.events.extend(items)
     replay = [] if source == "live" else [e["params"]["item"] for e in items]
     server.events.append(turn("turn/completed", "child", "child-turn", items=replay))
     proc = providers._CodexAppProcess(server, [], "root", "first")
     events = list(proc.stdout)
     prompt = server.calls[0]["params"]["input"][0]["text"]
-    assert proc.stdout._wait.sub_agents.late[0].answer == "late finding\n\nchild checks"
+    expected = "late finding\n\nchild checks"
+    if source == "overlap":
+        expected += "\n\nlive only"
+    assert proc.stdout._wait.sub_agents.late[0].answer == expected
     for text in (prompt, events[-2]["item"]["text"]):
         assert text.index("late finding") < text.index("child checks")
         assert text.count("late finding") == text.count("child checks") == 1
         assert "child progress" not in text
+
+
+@pytest.mark.parametrize("status", ["completed", "failed", "interrupted"])
+def test_child_commentary_is_only_a_partial_message(status):
+    server = Server("failed")
+    if status == "completed":
+        server.expected_child_text = "(no message)"
+    server.events.pop()
+    server.events.pop()
+    for text in ("earlier note", "late finding in progress", "  "):
+        server.events.append(message("child", "child-turn", text, phase="commentary"))
+    server.events.append(turn("turn/completed", "child", "child-turn", status=status))
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
+    prompt = server.calls[0]["params"]["input"][0]["text"]
+    for text in (prompt, events[-2]["item"]["text"]):
+        assert "earlier note" not in text
+        assert ("late finding in progress" in text) == (status != "completed")
+        assert ("PARTIAL" in text) == (status != "completed")
+
+
+@pytest.mark.parametrize("started", ["old", "new"])
+def test_spawned_child_binds_tagged_answer_before_turn_start(started):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record({"type": "subAgentActivity", "kind": "started",
+                       "agentThreadId": "one"})
+    tracker.on_item("one", "old", {"type": "agentMessage", "phase": "final_answer",
+                                   "text": "old answer"})
+    tracker.on_turn_started("one", started)
+    tracker.on_turn_completed("one", {"id": started})
+    assert tracker.fates()[0].answer == ("old answer" if started == "old" else "")
 
 
 @pytest.mark.parametrize("completed", [True, False])
@@ -317,6 +355,7 @@ def test_progress_is_immediate_in_row_output_and_log(monkeypatch, tmp_path, caps
 
 def test_stop_during_wait_cuts_children_without_follow_up(monkeypatch):
     server = Server("timeout")
+    server.events.insert(1, message("child", "child-turn", "cut notes", phase="commentary"))
     proc = providers._CodexAppProcess(server, [], "root", "first")
     stopped = False
     def progress(event):
@@ -329,6 +368,8 @@ def test_stop_during_wait_cuts_children_without_follow_up(monkeypatch):
     assert proc.stdout._wait.sub_agents.cut
     assert events[-1]["type"] == "turn.completed"
     assert "initial answer" in events[-2]["item"]["text"]
+    assert "PARTIAL" in events[-2]["item"]["text"]
+    assert "cut notes" in events[-2]["item"]["text"]
 
 
 @pytest.mark.parametrize("outcome", ["failed", "rejected", "request_timeout"])
@@ -387,6 +428,7 @@ def test_idle_deadline_cuts_child_with_fake_clock(monkeypatch):
     monkeypatch.setattr(appserver.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(subagents, "SUB_AGENT_GRACE_S", 2)
     server = Server("timeout")
+    server.events.insert(1, message("child", "child-turn", "cut notes", phase="commentary"))
     original = server.take
     deadlines = []
     def take(deadline, what):
@@ -401,6 +443,8 @@ def test_idle_deadline_cuts_child_with_fake_clock(monkeypatch):
     assert deadlines and max(deadlines) == 3.0
     assert proc.stdout._wait.sub_agents.cut
     assert proc.stdout._wait.sub_agents.wait_s == 2.0
+    prompt = server.calls[-1]["params"]["input"][0]["text"]
+    assert "PARTIAL" in prompt and "cut notes" in prompt
 
 
 @pytest.mark.parametrize("accepted", [True, False])

@@ -257,9 +257,9 @@ def child_edit(thread, path):
             {"path": path, "kind": {"type": "update"}}]}})
 
 
-def child_says(thread, text):
+def child_says(thread, text, phase="final_answer"):
     note("item/completed", {"threadId": thread, "item": {
-        "type": "agentMessage", "phase": "final_answer", "text": text}})
+        "type": "agentMessage", "phase": phase, "text": text}})
 
 
 def child_done(thread, turn_id, text="", status="completed", error=None,
@@ -372,6 +372,7 @@ def live_child_turn():
         spawn("th-fake", "th-kid", "/root/kid", "t-kid")
         child_edit("th-kid", "kid.py")
     if SCENARIO == "sub-agent-stuck":
+        child_says("th-kid", "unfinished notes", phase="commentary")
         spawn("th-kid", "th-grand", "/root/kid/grand", "t-grand")
         child_edit("th-grand", "grand.py")
     if SCENARIO == "sub-agent-late-root":
@@ -399,7 +400,8 @@ def live_child_turn():
         root_turn("t-main2")
         fail(DROP_MESSAGE, "other", reconnect=True)
     elif SCENARIO == "sub-agent-child-fail":
-        child_done("th-kid", "t-kid", "half-done notes", status="failed",
+        child_says("th-kid", "half-done notes", phase="commentary")
+        child_done("th-kid", "t-kid", status="failed",
                    error="child broke")
     elif SCENARIO == "sub-agent-gap":
         child_turn("th-kid", "t-kid")

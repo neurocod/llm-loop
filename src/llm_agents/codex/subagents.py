@@ -272,6 +272,7 @@ class _Child:
     # Of the current turn only: reset when the child opens again.
     answer: str = ""
     finals: tuple[str, ...] = ()
+    commentary: str = ""
     status: str = ""
     error: str = ""
     error_kind: str = ""
@@ -289,7 +290,36 @@ class _Child:
 
     def observe_message(self, item: dict) -> None:
         if item.get("type") == "agentMessage":
+            if item.get("phase") == "commentary":
+                text = text_of(item)
+                if text.strip():
+                    self.commentary = text
+                return
             self.answer, self.finals = select_answer(item, self.answer, self.finals)
+
+    def replay(self, items: list) -> None:
+        # Completion can fill gaps before an already streamed final. Use
+        # shared messages as anchors and retain live-only messages in order.
+        live = self.finals
+        self.finals = ()
+        for item in items:
+            if isinstance(item, dict):
+                self.observe_message(item)
+        if live:
+            merged = list(live)
+            before = len(merged)
+            for text in reversed(self.finals):
+                if text in live:
+                    before = merged.index(text)
+                else:
+                    merged.insert(before, text)
+            self.finals = tuple(merged)
+            self.answer = "\n\n".join(merged)
+
+    def report_text(self) -> str:
+        if self.phase is _Phase.CUT or self.status in ("failed", "interrupted"):
+            return self.answer or self.commentary
+        return self.answer
 
 
 def full_text_command(agent: str, path: str) -> str:
@@ -338,6 +368,7 @@ class SubAgentTracker:
         # id of a turn opened by a spawn record keeps its messages.
         if not running or (turn_id and child.turn_id and turn_id != child.turn_id):
             child.finals = ()
+            child.commentary = ""
             child.answer = child.status = child.error = child.error_kind = ""
         child.phase = _Phase.RUNNING
         child.turn_id = turn_id
@@ -381,9 +412,7 @@ class SubAgentTracker:
         running = child.phase is _Phase.RUNNING
         if not (turn_id == child.turn_id or (running and not child.turn_id)):
             return
-        for done_item in turn.get("items") or []:
-            if isinstance(done_item, dict):
-                child.observe_message(done_item)
+        child.replay(turn.get("items") or [])
         child.status = str(turn.get("status") or "completed")
         error = turn.get("error")
         child.error_kind = error_kind(error)
@@ -399,6 +428,9 @@ class SubAgentTracker:
         declares it, "" when it does not): only its current turn's message
         is its answer; every edit counts."""
         child = self._child(thread)
+        if (child.phase is _Phase.RUNNING and not child.turn_id and turn_id
+                and turn_id not in child.ended and item.get("type") == "agentMessage"):
+            child.turn_id = turn_id
         if not turn_id or not child.turn_id or turn_id == child.turn_id:
             child.observe_message(item)
         if item.get("type") == "fileChange":
@@ -467,7 +499,8 @@ class SubAgentTracker:
                 verdict = "" if child.phase is _Phase.CUT else _verdict(child)
                 head = (f"### {state}{verdict}: {child.path}\n"
                         f"Files it changed: {files}\n")
-                if not child.answer.strip():
+                message = child.report_text()
+                if not message.strip():
                     answer = "(no message)"
                 elif room <= 0 and agent is not None:
                     answer = (f"(omitted: the quoted messages reached "
@@ -475,7 +508,7 @@ class SubAgentTracker:
                               f"{full_text_command(agent, child.path)} "
                               f"prints it)")
                 else:
-                    answer = _capped(child.answer, min(ANSWER_CHARS, room),
+                    answer = _capped(message, min(ANSWER_CHARS, room),
                                      agent, child.path)
                     room -= len(answer)
                 label = ("Its last message:" if child.status == "completed"
@@ -504,7 +537,7 @@ class SubAgentTracker:
                              state=("cut" if child.phase is _Phase.CUT
                                     else "finished"),
                              files=list(child.files), told=child.told,
-                             answer="" if child.told else child.answer,
+                             answer="" if child.told else child.report_text(),
                              status=child.status, error=child.error,
                              error_kind=child.error_kind,
                              restarted=child.restarted)
@@ -531,6 +564,8 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                          f"still running{touched}. Its edits are in the tree, "
                          f"and no answer of the main thread accounts for "
                          f"them.")
+            if fate.answer.strip():
+                lines.append("  Its last message (PARTIAL):")
         elif fate.told:
             lines.append(f"- {fate.path}: finished after the main answer; its "
                          f"result was passed to the main thread{touched}.")
@@ -545,6 +580,7 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                          + (" Its answer" + (" (PARTIAL)" if verdict else "")
                             + ":" if fate.answer.strip()
                             else " It left no message."))
+        if not fate.told and fate.answer.strip():
             lines += ["  > " + line for line in
                       _capped(fate.answer, ANSWER_CHARS, agent,
                               fate.path).splitlines()]

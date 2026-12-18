@@ -1235,6 +1235,7 @@ def test_a_cut_child_and_grandchild_are_named_and_the_main_thread_asked_to_resta
     asked = _asked(starts[1])
     for told in ("restart it", "/root/kid/grand", "kid.py", "grand.py"):
         assert told in asked and told in outcome.message_text
+    assert "PARTIAL" in asked and "unfinished notes" in asked
     assert outcome.sub_agents.turn == subagents.RESTART_TURN
     assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], True),
                                ("/root/kid/grand", "cut", ["grand.py"], True)]
