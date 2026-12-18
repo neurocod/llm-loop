@@ -354,60 +354,66 @@ PROBE_S = 1.0
 _SIDES = ("worker", "pool")
 
 
-_NO_HARD_LINKS = frozenset(code for code in (
-    getattr(errno, name, None) for name in ("EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV"))
-    if code is not None)
+def _lock_info(fd: int, path: Path) -> os.stat_result:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise OSError(errno.EINVAL, "expected a single-link regular lock file", path)
+    return info
 
 
 def _create_in_place(path: Path, mode: int) -> None:
-    # Without hard links another user may briefly see umask-restricted
-    # permissions. Never replace or unlink a visible lock, even on failure.
+    # A crash can leave umask-restricted permissions but never a second
+    # link. Never replace or unlink a visible lock, even on failure.
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
     except FileExistsError:
         return
     try:
+        _lock_info(fd, path)
         os.fchmod(fd, mode)
     finally:
         os.close(fd)
 
 
-def _publish_posix(path: Path, mode: int) -> None:
-    """Attempt publication. The caller opens the winner in every case."""
-    private = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}")
-    fd = os.open(private, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+def _reopen_read_only(path: Path, mode: int, flags: int) -> int:
+    # Keep the inode pinned until the reopened descriptor passes validation.
+    reader = os.open(path, os.O_RDONLY | flags)
+    fd = None
     try:
         try:
-            os.fchmod(fd, mode)
+            before = _lock_info(reader, path)
+            os.fchmod(reader, stat.S_IMODE(before.st_mode) | mode)
+            fd = os.open(path, os.O_RDWR | flags)
+            if not os.path.samestat(before, _lock_info(fd, path)):
+                raise OSError(errno.EINVAL, "lock file changed during reopen", path)
+            return fd
         finally:
+            os.close(reader)
+    except BaseException:
+        if fd is not None:
             os.close(fd)
-        try:
-            os.link(private, path)
-        except FileExistsError:
-            pass
-        except OSError as error:
-            if error.errno not in _NO_HARD_LINKS:
-                raise
-            _create_in_place(path, mode)
-    finally:
-        private.unlink()
+        raise
 
 
-def _open_winner(path: Path, mode: Optional[int]) -> int:
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
+def _open_or_create(path: Path, mode: int, flags: int) -> int:
     try:
-        fd = os.open(path, flags)
+        return os.open(path, os.O_RDWR | flags)
     except FileNotFoundError:
-        if mode is None:
-            raise
-        _publish_posix(path, mode)
-        fd = os.open(path, flags)
+        _create_in_place(path, mode)
+        return os.open(path, os.O_RDWR | flags)
+
+
+def _open_winner(path: Path, mode: int, *, widen: bool = True) -> int:
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY
     try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise OSError(errno.EINVAL, "expected a single-link regular lock file", path)
-        current = stat.S_IMODE(info.st_mode)
-        if mode is not None and mode & ~current:
+        fd = _open_or_create(path, mode, flags)
+    except PermissionError:
+        if not widen:
+            raise
+        return _reopen_read_only(path, mode, flags)
+    try:
+        current = stat.S_IMODE(_lock_info(fd, path).st_mode)
+        if widen and mode & ~current:
             try:
                 os.fchmod(fd, current | mode)
             except PermissionError:
@@ -418,24 +424,42 @@ def _open_winner(path: Path, mode: Optional[int]) -> int:
         raise
 
 
-def _open_shared_posix(path: Path, mode: int) -> int:
+def _guard_directory(directory: int) -> None:
     import fcntl
 
-    # Serialize publication (including the transient second link) and the
-    # permission read/modify/write across threads and processes. Never take
-    # or convert the holder's flock here. As with the lock itself, the
-    # directory must be trusted against entry replacement.
+    deadline = time.monotonic() + PROBE_S
+    while True:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError as error:
+            remaining = deadline - time.monotonic()
+            if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK) or remaining <= 0:
+                raise
+            time.sleep(min(0.01, remaining))
+
+
+def _open_shared_posix(path: Path, mode: int) -> int:
+    # Serialize publication and permission updates independently of the
+    # holder's flock. The directory must be trusted against entry replacement.
     try:
         directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except PermissionError:
-        # Search-only directory access can suffice for an existing lock.
-        # Without the directory flock we cannot safely widen it.
-        return _open_winner(path, None)
+        # Search access permits use and possibly exclusive creation, but
+        # without the guard we cannot safely widen an existing file.
+        return _open_winner(path, mode, widen=False)
+    fd = None
     try:
-        fcntl.flock(directory, fcntl.LOCK_EX)
-        return _open_winner(path, mode)
-    finally:
-        os.close(directory)
+        try:
+            _guard_directory(directory)
+            fd = _open_winner(path, mode)
+        finally:
+            os.close(directory)
+    except BaseException:
+        if fd is not None:
+            os.close(fd)
+        raise
+    return fd
 
 
 class _FileLock:

@@ -70,18 +70,8 @@ def test_record_failure_is_reported_but_clear_is_best_effort(tmp_path, monkeypat
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permissions")
-@pytest.mark.parametrize("fallback", [False, True])
-def test_shared_mode_overrides_umask_and_only_adds_permissions(tmp_path, monkeypatch, fallback):
+def test_shared_mode_overrides_umask_and_only_adds_permissions(tmp_path):
     path = tmp_path / "lock"
-    link = os.link
-
-    def publish(source, target):
-        assert source.stat().st_mode & 0o777 == 0o660
-        if fallback:
-            raise OSError(errno.EPERM, "no hard links")
-        link(source, target)
-
-    monkeypatch.setattr(os, "link", publish)
     previous = os.umask(0o077)
     try:
         _FileLock(path, mode=0o660).close()
@@ -117,27 +107,29 @@ def test_another_owners_accessible_lock_can_still_be_used(tmp_path, monkeypatch)
     assert path.read_bytes() == b"existing"
 
 
-@pytest.mark.parametrize("fallback", [False, True])
-def test_concurrent_publication_keeps_the_winner(tmp_path, monkeypatch, fallback):
+def _posix_flags(monkeypatch):
+    if os.name == "nt":
+        for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY", "O_DIRECTORY"):
+            monkeypatch.setattr(os, flag, 0, raising=False)
+
+
+def test_concurrent_publication_keeps_the_winner(tmp_path, monkeypatch):
+    _posix_flags(monkeypatch)
     path = tmp_path / "lock"
-    link = os.link
+    original = os.open
     winner = []
     changes = []
 
-    def race(source, target):
-        target.write_bytes(b"winner")
-        if os.name != "nt":
-            target.chmod(0o604)
-        winner.append(target.stat().st_ino)
-        if fallback:
-            raise OSError(errno.EPERM, "no hard links")
-        link(source, target)
+    def race(target, flags, *args):
+        if flags & os.O_EXCL:
+            target.write_bytes(b"winner")
+            if os.name != "nt":
+                target.chmod(0o604)
+            winner.append(target.stat().st_ino)
+        return original(target, flags, *args)
 
-    monkeypatch.setattr(os, "link", race)
+    monkeypatch.setattr(os, "open", race)
     if os.name == "nt":
-        # Exercise both losing paths with real files and simulated POSIX modes.
-        for flag in ("O_NOFOLLOW", "O_NONBLOCK", "O_NOCTTY"):
-            monkeypatch.setattr(os, flag, 0, raising=False)
         fstat = os.fstat
 
         def change(fd, mode):
@@ -220,10 +212,12 @@ def test_shared_lock_refuses_unsafe_files(tmp_path, kind):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory access")
-def test_search_only_directory_still_allows_existing_lock(tmp_path, monkeypatch):
+@pytest.mark.parametrize("existing", [False, True])
+def test_search_only_directory_still_allows_existing_lock(tmp_path, monkeypatch, existing):
     path = tmp_path / "lock"
-    path.touch()
-    path.chmod(0o600)
+    if existing:
+        path.touch()
+        path.chmod(0o600)
     original = os.open
 
     def restricted(name, flags, *args):
@@ -234,7 +228,7 @@ def test_search_only_directory_still_allows_existing_lock(tmp_path, monkeypatch)
     monkeypatch.setattr(os, "open", restricted)
     with closing(_FileLock(path, mode=0o660)) as holder:
         assert holder.try_lock(exclusive=True)
-    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.stat().st_mode & 0o777 == (0o600 if existing else 0o660)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX descriptor permissions")
@@ -259,12 +253,8 @@ def test_mode_failure_closes_descriptors_and_keeps_visible_inode(tmp_path, monke
             raise OSError(errno.EIO, "mode failure")
         fchmod(fd, mode)
 
-    def unsupported(*args):
-        raise OSError(errno.EPERM, "no hard links")
-
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", track)
-        patch.setattr(os, "link", unsupported)
         patch.setattr(os, "fchmod", fail_visible)
         with pytest.raises(OSError, match="mode failure"):
             _FileLock(path, mode=0o660)
@@ -275,14 +265,124 @@ def test_mode_failure_closes_descriptors_and_keeps_visible_inode(tmp_path, monke
         assert error.value.errno == errno.EBADF
 
 
-@pytest.mark.parametrize("failure", ["fchmod", "link"])
-def test_publication_failure_cleans_up_private_file(tmp_path, monkeypatch, failure):
-    def fail(*args):
+def test_interrupted_creation_leaves_one_visible_link(tmp_path, monkeypatch):
+    path = tmp_path / "lock"
+
+    def interrupted(fd, mode):
+        assert os.fstat(fd).st_nlink == 1
+        assert path.exists()
         raise OSError(errno.EIO, "publication failed")
 
-    if failure == "link":
-        monkeypatch.setattr(os, "fchmod", lambda fd, mode: None, raising=False)
-    monkeypatch.setattr(os, failure, fail, raising=False)
+    monkeypatch.setattr(os, "fchmod", interrupted, raising=False)
     with pytest.raises(OSError, match="publication failed"):
-        live_workers._publish_posix(tmp_path / "lock", 0o660)
-    assert not list(tmp_path.iterdir())
+        live_workers._create_in_place(path, 0o660)
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.stat().st_nlink == 1
+
+
+def test_read_only_hardlink_is_rejected_before_chmod(tmp_path, monkeypatch):
+    _posix_flags(monkeypatch)
+    path = tmp_path / "lock"
+    path.touch()
+    os.link(path, tmp_path / "alias")
+    original = os.open
+
+    def restricted(name, flags, *args):
+        if flags & os.O_RDWR:
+            raise PermissionError
+        return original(name, flags, *args)
+
+    monkeypatch.setattr(os, "open", restricted)
+    monkeypatch.setattr(os, "fchmod", lambda *args: pytest.fail("changed hardlink"), raising=False)
+    with pytest.raises(OSError, match="single-link"):
+        live_workers._open_winner(path, 0o660)
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_read_only_owner_reopens_same_inode(tmp_path, monkeypatch, replace):
+    _posix_flags(monkeypatch)
+    path = tmp_path / "lock"
+    other = tmp_path / "other"
+    path.write_bytes(b"record")
+    other.touch()
+    if os.name != "nt":
+        path.chmod(0o400)
+    original = os.open
+    changed = []
+    chmod = getattr(os, "fchmod", None)
+
+    def restricted(name, flags, *args):
+        if flags & os.O_RDWR:
+            if not changed:
+                raise PermissionError
+            if replace:
+                name = other
+        return original(name, flags, *args)
+
+    def widen(fd, mode):
+        assert os.fstat(fd).st_ino == path.stat().st_ino
+        changed.append(mode)
+        if os.name != "nt":
+            chmod(fd, mode)
+
+    monkeypatch.setattr(os, "open", restricted)
+    monkeypatch.setattr(os, "fchmod", widen, raising=False)
+    if replace:
+        with pytest.raises(OSError, match="changed during reopen"):
+            live_workers._open_winner(path, 0o660)
+    else:
+        os.close(live_workers._open_winner(path, 0o660))
+    if os.name != "nt":
+        assert changed == [0o660]
+        assert path.stat().st_mode & 0o777 == 0o660
+    assert path.read_bytes() == b"record"
+
+
+@pytest.mark.parametrize("result", ["busy", "retry", "close_error"])
+def test_directory_guard_is_bounded_and_closes_descriptors(tmp_path, monkeypatch, result):
+    import sys
+
+    _posix_flags(monkeypatch)
+    path = tmp_path / "lock"
+    path.touch()
+    if os.name != "nt":
+        path.chmod(0o600)
+    directory = os.open(path, os.O_RDONLY)
+    original = os.open
+    close = os.close
+    opened = []
+    attempts = []
+
+    def track(name, flags, *args):
+        fd = directory if name == tmp_path else original(name, flags, *args)
+        opened.append(fd)
+        return fd
+
+    def release(fd):
+        close(fd)
+        if fd == directory and result == "close_error":
+            raise OSError(errno.EIO, "directory close")
+
+    def flock(fd, flags):
+        assert fd == directory and flags == 3
+        attempts.append(fd)
+        if result == "busy" or len(attempts) == 1:
+            raise BlockingIOError(errno.EAGAIN, "busy")
+
+    ticks = iter([0, live_workers.PROBE_S / 2, live_workers.PROBE_S])
+    with monkeypatch.context() as patch:
+        patch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, LOCK_NB=2, flock=flock))
+        patch.setattr(live_workers, "time", SimpleNamespace(
+            monotonic=lambda: next(ticks), sleep=lambda delay: None))
+        patch.setattr(os, "open", track)
+        patch.setattr(os, "close", release)
+        if result == "retry":
+            os.close(live_workers._open_shared_posix(path, 0o600))
+        else:
+            with pytest.raises(OSError, match="busy" if result == "busy" else "directory close"):
+                live_workers._open_shared_posix(path, 0o600)
+    assert len(attempts) == 2
+    for fd in opened:
+        with pytest.raises(OSError) as error:
+            os.fstat(fd)
+        assert error.value.errno == errno.EBADF
