@@ -911,6 +911,44 @@ def test_explicit_finals_share_one_durable_answer(tmp_path, monkeypatch, capsys)
     assert capsys.readouterr().out.rstrip() == answer
 
 
+def test_stale_final_cannot_supply_coverage_before_start_reply(tmp_path, monkeypatch):
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "early-final",
+                                 expect=r"^## Coverage")
+    assert outcome.expect_met is False and outcome.follow_ups == 1
+    assert outcome.message_text == outcome.text == "current answer"
+    assert AgentStore("w").read_answer() == "current answer"
+
+
+@pytest.mark.parametrize("source", ["reply", "notification"])
+def test_turn_identity_and_late_events(source):
+    runner = TurnRunner()
+
+    def final(turn_id, text):
+        runner.on_event({"method": "item/completed", "params": {
+            "turnId": turn_id, "item": {"type": "agentMessage",
+                                       "phase": "final_answer", "text": text}}})
+
+    def boundary(method, turn_id):
+        runner.on_event({"method": method, "params": {"turn": {"id": turn_id}}})
+
+    final("new", "first")
+    if source == "reply":
+        runner.turn_start_answered("new")
+    else:
+        boundary("turn/started", "new")
+    boundary("turn/completed", "old")
+    assert not runner.done and runner.active_turn == "new"
+    final("new", "second")
+    boundary("turn/completed", "new")
+    assert runner.done
+    final("new", "late")
+    assert runner.message() == "first\n\nsecond"
+    boundary("turn/started", "")
+    final("", "continuation")
+    boundary("turn/completed", "")
+    assert runner.done and runner.message() == "continuation"
+
+
 def test_message_phases_across_main_turns():
     runner = turn.TurnRunner()
 

@@ -275,6 +275,7 @@ class TurnRunner:
         # `steer` note is sent into (`steer.SteeringServer`).
         self.active_turn = ""
         self._answer_turn = ""
+        self._early_messages: list[tuple[str, dict]] = []
         self._finals: dict[str, str] = {}
         self._week_used = week_used or (earlier._week_used if earlier else None)
         # Each thread's own cumulative `tokenUsage.total` (in, cached, out):
@@ -358,10 +359,11 @@ class TurnRunner:
             # turn is not over.
             self.subs.main_started()
             self.done = False
-            self.active_turn = turn_id_of(params)
-            if self.active_turn and self.active_turn != self._answer_turn:
+            started = turn_id_of(params)
+            if started and self.active_turn and started != self.active_turn:
                 self._finals.clear()
-                self._answer_turn = self.active_turn
+            self.active_turn = started or self.active_turn
+            self._resolve_messages(self.active_turn)
         elif item is not None:
             self._on_item(item, str(params.get("turnId") or ""))
         elif method == N_TOKEN_USAGE:
@@ -377,6 +379,10 @@ class TurnRunner:
             self.outcome.error = self.outcome.error or str(detail)
             self.outcome.error_kind = self.outcome.error_kind or error_kind(error)
         elif method == N_TURN_COMPLETED:
+            completed = turn_id_of(params) or str(params.get("turnId") or "")
+            if self.active_turn and completed and completed != self.active_turn:
+                return
+            self._resolve_messages(completed or self._answer_turn)
             turn = params.get("turn") or {}
             self.outcome.status = str(turn.get("status") or "completed")
             if self.outcome.status != "completed":
@@ -413,6 +419,16 @@ class TurnRunner:
         or missing `turn/started`."""
         if not self.done and not self.active_turn:
             self.active_turn = turn_id
+            self._resolve_messages(turn_id)
+
+    def _resolve_messages(self, turn_id: str) -> None:
+        if not turn_id:
+            return
+        self._answer_turn = turn_id
+        for source, item in self._early_messages:
+            if not source or source == turn_id:
+                self._on_message(item)
+        self._early_messages.clear()
 
     def log_network_wait(self) -> None:
         self.outcome.network_wait_s = self.network.seconds(time.monotonic())
@@ -453,21 +469,26 @@ class TurnRunner:
         self.outcome.items.append(kind)
         self.subs.on_record(item)
         if kind == "agentMessage" and not self.done:
-            current = self.active_turn or self._answer_turn
-            if current and turn_id and current != turn_id:
-                return
-            self._answer_turn = current or turn_id
-            text = text_of(item)
-            phase = item.get("phase")
-            if phase == "final_answer" and text.strip():
-                self._finals.setdefault(text.strip(), text)
-                self.outcome.text = self.outcome.message_text = "\n\n".join(
-                    self._finals.values())
-            elif phase is None and text and not self._finals:
-                # Older servers leave the phase unset. Only the last such
-                # message counts, and an explicit final takes precedence.
-                self.outcome.text = self.outcome.message_text = text
+            # Tagged messages can race the start reply. Keep their order
+            # with later untagged messages until the server identifies the turn.
+            if not self.active_turn and (turn_id or self._early_messages):
+                self._answer_turn = self._answer_turn or turn_id
+                self._early_messages.append((turn_id, item))
+            elif not turn_id or turn_id == self.active_turn:
+                self._on_message(item)
         self._count_work(item)
+
+    def _on_message(self, item: dict) -> None:
+        text = text_of(item)
+        phase = item.get("phase")
+        if phase == "final_answer" and text.strip():
+            self._finals.setdefault(text.strip(), text)
+            self.outcome.text = self.outcome.message_text = "\n\n".join(
+                self._finals.values())
+        elif phase is None and text and not self._finals:
+            # Older servers leave the phase unset. Only the last such
+            # message counts, and an explicit final takes precedence.
+            self.outcome.text = self.outcome.message_text = text
 
     def _count_work(self, item: dict) -> None:
         # What counts as a command or an edit is `events.item_work`'s to say,

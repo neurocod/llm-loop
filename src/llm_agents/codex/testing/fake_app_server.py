@@ -37,7 +37,13 @@ def read():
         return msg
 
 
+main_turn_id = "t1"
+
+
 def note(method, params=None):
+    global main_turn_id
+    if method == "turn/started" and params.get("threadId") == "th-fake":
+        main_turn_id = params["turn"]["id"]
     out({"jsonrpc": "2.0", "method": method, "params": params or {}})
 
 
@@ -107,9 +113,9 @@ def fail(message, info, reconnect=False):
     error = {"message": message, "codexErrorInfo": info,
              "additionalDetails": None, "misalignment": None}
     note("error", {"error": error, "willRetry": False,
-                   "threadId": "th-fake", "turnId": "t1"})
+                   "threadId": "th-fake", "turnId": main_turn_id})
     note("turn/completed", {"threadId": "th-fake", "turn": {
-        "id": "t1", "items": [], "itemsView": "notLoaded", "status": "failed",
+        "id": main_turn_id, "items": [], "itemsView": "notLoaded", "status": "failed",
         "error": error, "durationMs": 179014}})
 
 
@@ -624,6 +630,7 @@ def run_turn():
             sub_agent_turn("## Findings\n1. server half",
                            drop=SCENARIO == "sub-agent-retry")
             return
+        root_turn("t-main2")
         note("thread/tokenUsage/updated", {
             "threadId": "th-fake", "turnId": "t-main2", "tokenUsage": {
                 "total": {"inputTokens": 560000, "cachedInputTokens": 480000,
@@ -926,6 +933,15 @@ def main():
                 root_turn("t1")
                 root_says("done before the reply")
                 root_done("t1")
+                continue
+            if SCENARIO == "early-final":
+                note("item/completed", {"threadId": "th-fake", "turnId": "old",
+                     "item": {"type": "agentMessage", "phase": "final_answer",
+                              "text": "## Coverage\nstale"}})
+                out({"jsonrpc": "2.0", "id": request_id,
+                     "result": {"turn": {"id": "new"}}})
+                root_says("current answer")
+                root_done("new")
                 continue
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"turn": {"id": "t1", "status": "inProgress"}}})
