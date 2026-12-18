@@ -241,6 +241,20 @@ class _Phase(enum.Enum):
     CUT = "cut"
 
 
+def select_answer(item: dict, previous: str, finals: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """Prefer distinct finals from this turn, falling back to its last
+    unphased answer. Keep the previous answer until real text arrives."""
+    phase = item.get("phase")
+    text = text_of(item)
+    if text.strip():
+        if phase == "final_answer" and text not in finals:
+            finals += (text,)
+            return "\n\n".join(finals), finals
+        if not phase and not finals:
+            return text, finals
+    return previous, finals
+
+
 @dataclass
 class _Child:
     path: str = "?"

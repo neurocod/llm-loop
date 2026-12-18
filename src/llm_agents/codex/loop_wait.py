@@ -193,17 +193,12 @@ class LoopWait:
         return event
 
     def _observe_text(self, item):
-        text = str(item.get("text") or "")
         # A follow-up can start before its RPC reply. Scope the summary to
         # the accepted message's turn, keeping the answer through silent turns.
         if self.text_turn != self.stream.turn_id:
             self.text_turn = self.stream.turn_id
             self.finals = ()
-        if item.get("phase") == "final_answer" and text.strip() and text not in self.finals:
-            self.finals += (text,)
-            self.text = "\n\n".join(self.finals)
-        elif not self.finals:
-            self.text = text
+        self.text, self.finals = subagents.select_answer(item, self.text, self.finals)
 
     def main_verdict(self):
         if self.terminal and wire.event_type(self.terminal) == wire.TURN_COMPLETED:

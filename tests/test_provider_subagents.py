@@ -134,16 +134,28 @@ def test_runners_wait_for_children(monkeypatch, tmp_path, capsys,
             assert proc.stdout._wait.main_verdict() is None
 
 
+def initial_finals(server):
+    server.events[1] = message("root", "first", "initial answer", phase="final_answer")
+    server.events.insert(2, message("root", "first", "details", phase="final_answer"))
+    server.events.insert(3, message("root", "first", "late note", phase="commentary"))
+
+
 @pytest.mark.parametrize("outcome", [
-    "completed", "failed", "unphased", "empty", "automatic_failure"])
+    "completed", "failed", "unphased", "empty", "automatic_failure",
+    "silent", "commentary", "blank"])
 def test_child_summary_uses_kept_main_turn_finals(outcome):
     server = Server(outcome)
-    server.events[1] = message("root", "first", "initial answer", phase="final_answer")
-    server.events.insert(2, message("root", "first", "late note", phase="commentary"))
+    initial_finals(server)
     if outcome == "automatic_failure":
-        server.events.insert(4, turn("turn/started", "root", "automatic"))
-        server.events.insert(5, message("root", "automatic", "partial", phase="final_answer"))
-        server.events.insert(6, turn("turn/completed", "root", "automatic", status="failed"))
+        server.events.insert(5, turn("turn/started", "root", "automatic"))
+        server.events.insert(6, message("root", "automatic", "partial", phase="final_answer"))
+        server.events.insert(7, turn("turn/completed", "root", "automatic", status="failed"))
+    elif outcome == "silent":
+        server.follow_up = []
+    elif outcome == "commentary":
+        server.follow_up = [message("root", "follow-up", "progress", phase="commentary")]
+    elif outcome == "blank":
+        server.follow_up = [message("root", "follow-up", " \t")]
     elif outcome == "empty":
         server.follow_up.append(message("root", "follow-up", ""))
     elif outcome == "unphased":
@@ -158,23 +170,22 @@ def test_child_summary_uses_kept_main_turn_finals(outcome):
 
     proc = providers._CodexAppProcess(server, [], "root", "first")
     assert next(proc.stdout)["item"]["text"] == "initial answer"
+    assert next(proc.stdout)["item"]["text"] == "details"
     assert next(proc.stdout)["item"]["text"] == "late note"
     assert not server.calls
     messages = [e["item"]["text"] for e in proc.stdout
                 if e.get("item", {}).get("type") == "agent_message"]
-    if outcome == "empty":
-        assert proc.stdout._wait.message() == ""
-        assert messages[-1] == proc.stdout._wait.sub_agents.block
-        return
-    expected = {"completed": "findings\n\nchecks", "unphased": "combined answer"}.get(
-        outcome, "initial answer")
+    expected = {"completed": "findings\n\nchecks", "unphased": "combined answer",
+                "empty": "combined answer"}.get(outcome, "initial answer\n\ndetails")
     assert proc.stdout._wait.message() == expected
     assert messages[-1].startswith(expected + "\n\n")
     if outcome == "completed":
         assert messages[:-1] == ["findings", "checks", "findings", "progress"]
-    elif outcome != "unphased":
+    elif outcome in ("failed", "automatic_failure"):
         assert len(messages) == 1
         assert proc.stdout._wait.sub_agents.failure
+    elif outcome in ("silent", "blank", "commentary"):
+        assert not proc.stdout._wait.sub_agents.reply
 
 
 def test_notes_disabled_still_uses_controllable_transport(monkeypatch, tmp_path):
@@ -484,6 +495,7 @@ def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, conti
         server.events.insert(3, turn("turn/started", "root", "continuation"))
         server.events.insert(4, message("root", "continuation", "automatic continuation"))
         server.events.insert(5, turn("turn/completed", "root", "continuation", status="completed"))
+    initial_finals(server)
     stopped = [False]
     pending = {}
     requested = [False]
@@ -556,7 +568,7 @@ def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, conti
     assert "partial follow-up" not in str(events)
     assert proc.stdout._wait.sub_agents.failure.kind == ""
     assert proc.stdout._wait.main_verdict() is None
-    assert events[-2]["item"]["text"].startswith("initial answer\n")
+    assert events[-2]["item"]["text"].startswith("initial answer\n\ndetails\n\n")
     assert events[-1]["type"] == "turn.completed"
     assert clock[0] <= 3.0
     assert not pending
