@@ -161,7 +161,7 @@ class JobPopen(win_job.NativePopen):
         try:
             super().__init__(args, **options)
             self._handle.closed = False
-        except BaseException:
+        except BaseException as start_error:
             self._child_created = False
             process = self._api.info.process
             if process:
@@ -169,6 +169,11 @@ class JobPopen(win_job.NativePopen):
                     self._handle.closed = True
                 try:
                     win_job.abort_start(process, 1)
+                except OSError as cleanup_error:
+                    # assign_and_resume may already have attempted cleanup.
+                    # A retry must not replace its first failure or an interrupt.
+                    if isinstance(start_error, OSError) and not isinstance(start_error, win_job.StartCleanupError):
+                        raise win_job.StartCleanupError(start_error, cleanup_error) from start_error
                 finally:
                     try:
                         _close_handle(process)

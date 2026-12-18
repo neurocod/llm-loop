@@ -256,6 +256,54 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
             _winapi.CloseHandle(handle)
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_persistent_cleanup_failure_preserves_launch_error(monkeypatch, interrupted):
+    import ctypes
+    import _winapi
+    from llm_loop import _job_popen
+
+    job = ChildJob()
+    kernel = win_job.kernel32()
+    attempts, closed, threads = [], [], []
+    interrupt = KeyboardInterrupt()
+
+    def refuse_resume(thread):
+        threads.append(thread)
+        if interrupted:
+            raise interrupt
+        ctypes.set_last_error(6)
+        return 0xFFFFFFFF
+
+    def refuse_cleanup(process, code):
+        error = ctypes.WinError(5, "TerminateProcess failed")
+        attempts.append((process, error))
+        raise error
+
+    def close(handle):
+        _winapi.CloseHandle(handle)
+        closed.append(handle)
+
+    monkeypatch.setattr(kernel, "ResumeThread", refuse_resume)
+    monkeypatch.setattr(win_job, "kernel32", lambda: kernel)
+    monkeypatch.setattr(win_job, "abort_start", refuse_cleanup)
+    monkeypatch.setattr(_job_popen, "_close_handle", close)
+    try:
+        with pytest.raises(KeyboardInterrupt if interrupted else win_job.StartCleanupError) as caught:
+            job.start([DIRECT_PYTHON, "-c", "pass"])
+        process, first = attempts[0]
+        assert [handle for handle, _ in attempts] == [process, process]
+        assert sorted(closed) == sorted([process, *threads])
+        if interrupted:
+            assert caught.value is interrupt
+            assert caught.value.__cause__ is first
+        else:
+            assert caught.value.cleanup_error is first
+            assert caught.value.start_error.winerror == 6
+            assert "ResumeThread" in str(caught.value.start_error)
+    finally:
+        job.close()  # KILL_ON_JOB_CLOSE ends the suspended child.
+
+
 @pytest.mark.parametrize("code", [5, 50, 87])
 @pytest.mark.parametrize("stage", ["job", "handles", "create"])
 @pytest.mark.parametrize("required", [True, False])
