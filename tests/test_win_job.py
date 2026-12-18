@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from _job_wait import observe_abort_waits
 from llm_agents import cores
 from llm_agents.child_job import ChildJob
 from llm_agents.git import live_workers
@@ -145,6 +146,7 @@ def test_raw_handles_are_borrowed_and_failures_reaped(monkeypatch, fault, preass
                                           already_assigned=preassigned, failure_code=83)
 
             if fault:
+                reaped = observe_abort_waits(monkeypatch)
                 if fault == "kernel":
                     with pytest.raises(KeyboardInterrupt):
                         begin()
@@ -155,6 +157,7 @@ def test_raw_handles_are_borrowed_and_failures_reaped(monkeypatch, fault, preass
                     assert ctypes.FormatError(6).strip() in str(caught.value)
                 assert _winapi.WaitForSingleObject(process, 0) == 0
                 assert _winapi.GetExitCodeProcess(process) == 83
+                assert process in reaped
             else:
                 begin()
                 assert _winapi.WaitForSingleObject(process, _EXIT_TIMEOUT_MS) == 0

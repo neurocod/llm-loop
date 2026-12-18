@@ -7,6 +7,7 @@ import time
 
 import pytest
 
+from _job_wait import observe_abort_waits
 from _runfixtures import DIRECT_PYTHON
 from llm_agents.child_job import ChildJob
 from llm_loop import win_job
@@ -199,6 +200,7 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
 
     job = ChildJob()
     originals, copies, closes = [], [], []
+    reaped = observe_abort_waits(monkeypatch)
     same = ctypes.WinDLL("kernelbase").CompareObjectHandles
     same.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     original = _job_popen._kernel.CreateProcessW
@@ -251,6 +253,7 @@ def test_interrupted_start_reaps_before_job_close(monkeypatch, stage):
         # the primary thread slightly later, so wait only for that signal.
         assert _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_OBJECT_0
         assert _winapi.GetExitCodeProcess(process) == 1
+        assert originals[0] in reaped
         assert _winapi.WaitForSingleObject(thread, _EXIT * 1000) == _winapi.WAIT_OBJECT_0
         for raw, handle in zip(originals, copies):
             assert not same(raw, handle)
