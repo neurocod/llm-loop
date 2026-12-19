@@ -698,7 +698,7 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 
 // The lease, on the wire:
 //   -> {"op":"lease","want":8,"min":2,"label":"npm test","wait_s":300}
-//   <- {"op":"queued","ahead":1,"free":1,"total":16}   only when it must wait
+//   <- {"op":"queued","ahead":1,"ahead_ms":90000,"free":1,"total":16}   only when it must wait
 //   <- {"op":"grant","cores":8,"total":16,"free":11,"foreign":2.5,
 //       "forced":false,"waited_s":0.0,"measured":true,"reserve":false}
 // `want` is required, `min` defaults to 1, `wait_s` to kDefaultWaitS; both
@@ -817,11 +817,19 @@ void Registry::handleLease(QLocalSocket* socket, const QJsonObject& obj) {
 	m_broker.request(request);
 	const int free = m_broker.freeCores();
 	settleLeases();
+	// Patience runs concurrently from enqueue, even behind the FIFO head.
+	// Clamp elapsed time at zero if the wall clock moved backwards.
+	qint64 aheadMs = 0;
 	for (qsizetype i = 0; i < m_broker.queue().size(); ++i) {
-		if (m_broker.queue()[i].id != request.id)
+		const auto& earlier = m_broker.queue()[i];
+		if (earlier.id != request.id) {
+			const auto elapsed = std::max<qint64>(0, earlier.asked.msecsTo(request.asked));
+			aheadMs = std::max(aheadMs, earlier.waitMs - elapsed);
 			continue;
+		}
 		QJsonObject queued{{QStringLiteral("op"), QStringLiteral("queued")},
 		                   {QStringLiteral("ahead"), static_cast<int>(i)},
+		                   {QStringLiteral("ahead_ms"), aheadMs},
 		                   {QStringLiteral("free"), free},
 		                   {QStringLiteral("total"), m_broker.total()}};
 		if (reserve)

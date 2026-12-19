@@ -89,7 +89,7 @@ LEASE_ENV = "LLM_CORES"
 DEFAULT_WAIT_S = 300.0
 
 # The broker answers a lease within its own tick (1 s) once it may grant; the
-# client gives up on an answer only past the patience it asked for plus this,
+# client gives up only past the longest FIFO patience plus this,
 # so a hung counter costs a run this much and then the no-broker fallback —
 # never a wait for ever.
 ANSWER_SLACK_S = 15.0
@@ -362,7 +362,8 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
     counter ANSWERED that it gives none: a `try_only` request it could not
     serve at once, or a counter that predates the `reserve`/`try` asked for.
     A "queued" notice is said at once — the run is about to sit silent for
-    up to `wait_s`. `job`: the name of the job object the child will run in
+    up to the longer of `wait_s` and the remaining patience ahead of it.
+    `job`: the name of the job object the child will run in
     (`Job`).
 
     `reserve`: the lease takes cores but is not counted as burning them
@@ -397,15 +398,17 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
     if now:
         request["now"] = True
     transport.send(request)
-    deadline = clock() + wait_s + ANSWER_SLACK_S
+    started = clock()
+    budget_s = wait_s
+    queued = False
     while True:
         try:
             message = transport.poll()
         except Closed:
             return None, "the counter closed the connection without a grant (a build without leases?)"
-        if message is None:
-            if clock() >= deadline:
-                return None, f"no grant within {wait_s + ANSWER_SLACK_S:.0f} s"
+        if message is None or (queued and message.get("op") == "queued"):
+            if clock() >= started + budget_s + ANSWER_SLACK_S:
+                return None, f"no grant within {budget_s + ANSWER_SLACK_S:.0f} s"
             sleep(POLL_S)
             continue
         op = message.get("op")
@@ -431,8 +434,14 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
                        f"{message.get('free')} of {message.get('total')}, "
                        f"{message.get('ahead')} waiting); a try is never queued")
         if op == "queued":
+            queued = True
+            # A single enqueue snapshot, optional on older counters. Reject
+            # values outside Registry.cpp's kMaxWaitS before converting to float.
+            ahead_ms = message.get("ahead_ms")
+            if not try_only and type(ahead_ms) is int and 0 <= ahead_ms <= 24 * 3600 * 1000:
+                budget_s = max(wait_s, ahead_ms / 1000)
             say(f"waiting for {minimum} core(s) for {label} (free {message.get('free')} of "
-                f"{message.get('total')}, {message.get('ahead')} ahead), up to {wait_s:.0f} s")
+                f"{message.get('total')}, {message.get('ahead')} ahead), up to {budget_s:.0f} s")
             continue
         if op == "error":
             got = f", {message['got']}" if "got" in message else ""
@@ -1078,7 +1087,8 @@ def _parser() -> argparse.ArgumentParser:
                     help="fewer than this is not worth running with: wait for it (default 1)")
     go.add_argument("--label", default="", help="the name the badge's status shows (default: the command's executable name, never its arguments)")
     go.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, dest="wait_s",
-                    help=f"seconds to wait for --min before running with it anyway (default {DEFAULT_WAIT_S:.0f})")
+                    help=f"seconds before forcing --min at the FIFO head (default {DEFAULT_WAIT_S:.0f}, "
+                         "earlier requests may delay the grant)")
     go.add_argument("--keep-descendants", action="store_true",
                     help="a build: what the command leaves running once it has exited "
                          "(MSBuild nodes, mspdbsrv) is kept, not killed with the job")
@@ -1097,7 +1107,8 @@ def _parser() -> argparse.ArgumentParser:
                       help="fewer than this is not worth running with: wait for it (default 1)")
     keep.add_argument("--label", default="hold", help="the name the badge's status shows")
     keep.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, dest="wait_s",
-                      help=f"seconds to wait for --min before holding it anyway (default {DEFAULT_WAIT_S:.0f})")
+                      help=f"seconds before forcing --min at the FIFO head (default {DEFAULT_WAIT_S:.0f}, "
+                           "earlier requests may delay the grant)")
     keep.add_argument("--run", default=None, help=f"the run this lease belongs to (default: {RUN_ENV})")
     keep.add_argument("--reserve", action="store_true",
                       help="a reservation: the cores are kept from other leases, but what runs in "

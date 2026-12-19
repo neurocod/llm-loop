@@ -300,6 +300,34 @@ def test_a_queued_lease_says_it_waits_then_takes_the_grant(wire):
     assert len(wire["lines"]) == 2
 
 
+def test_short_waiter_stays_connected_for_the_fifo_head():
+    counter = FakeCounter({"op": "queued", "ahead": 1, "ahead_ms": 90_000}, None,
+                          _grant(1, forced=True, waited_s=90))
+    lines = []
+    ticks = iter([0, 89])
+    granted, line = cores.negotiate(counter, 2, 1, "tail", 30, say=lines.append,
+                                    clock=lambda: next(ticks), sleep=lambda s: None)
+    assert granted == 1 and line.startswith("waited 90 s")
+    assert counter.sent[0]["wait_s"] == 30
+    assert lines[0].endswith("1 ahead), up to 90 s")
+
+
+@pytest.mark.parametrize("ahead_ms, budget", [
+    (90_000, 90), (10_000, 30), (None, 30), ("90000", 30), (True, 30),
+    (-1, 30), (float("inf"), 30), (float("nan"), 30), (86_400_001, 30), (10 ** 400, 30),
+])
+def test_queue_notice_bounds_a_hung_counter_once(ahead_ms, budget):
+    counter = FakeCounter({"op": "queued", "ahead": 1, "ahead_ms": ahead_ms},
+                          None, {"op": "queued", "ahead": 1, "ahead_ms": 120_000})
+    limit = budget + cores.ANSWER_SLACK_S
+    ticks = iter([0, limit - 1, limit])
+    lines = []
+    result = cores.negotiate(counter, 2, 1, "tail", 30, say=lines.append,
+                             clock=lambda: next(ticks), sleep=lambda s: None)
+    assert result == (None, f"no grant within {limit:.0f} s")
+    assert len(lines) == 1 and lines[0].endswith(f"up to {budget} s")
+
+
 @windows_only
 def test_a_forced_grant_says_it_runs_over_the_free_cores(wire):
     """Over the FREE cores, not "the machine": 2 forced beside 1 free on 8 is

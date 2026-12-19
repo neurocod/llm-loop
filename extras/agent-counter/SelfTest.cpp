@@ -412,6 +412,24 @@ void selfTestLeases(const QString& base) {
 	          && answer.value(QStringLiteral("ahead")).toInt() == 0
 	          && answer.value(QStringLiteral("free")).toInt() == 2,
 	      "below its min it is told it waits, and why");
+	check(answer.value(QStringLiteral("ahead_ms")).toInteger(-1) == 0,
+	      "the head has no earlier deadline to wait for");
+
+	{
+		QByteArray middleLines, tailLines;
+		auto middle = connectClient(name);
+		say(middle.get(), R"({"op":"lease","want":3,"min":3,"wait_s":30})");
+		readLine(middle.get(), middleLines, "the middle waiter is answered");
+		auto tail = connectClient(name);
+		say(tail.get(), R"({"op":"lease","want":1,"wait_s":0})");
+		answer = readLine(tail.get(), tailLines, "the short waiter is answered");
+		const auto& queue = registry.m_broker.queue();
+		check(queue.size() == 3 && answer.value(QStringLiteral("ahead")).toInt() == 2
+		          && answer.value(QStringLiteral("ahead_ms")).toInteger(-1)
+		                 == 60'000 - queue.first().asked.msecsTo(queue.last().asked),
+		      "a fitting follower waits for the longest remaining patience, counted once");
+	}
+	check(waitFor([&] { return registry.m_broker.queue().size() == 1; }), "both followers left");
 
 	first->abort();
 	answer = readLine(second.get(), secondLines, "the waiter hears again");
