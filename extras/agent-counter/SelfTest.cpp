@@ -415,21 +415,28 @@ void selfTestLeases(const QString& base) {
 	check(answer.value(QStringLiteral("ahead_ms")).toInteger(-1) == 0,
 	      "the head has no earlier deadline to wait for");
 
-	{
+	for (int middleSeconds : {30, 90}) {
 		QByteArray middleLines, tailLines;
 		auto middle = connectClient(name);
-		say(middle.get(), R"({"op":"lease","want":3,"min":3,"wait_s":30})");
+		say(middle.get(), R"({"op":"lease","want":3,"min":3,"wait_s":)"
+		                      + QByteArray::number(middleSeconds) + '}');
 		readLine(middle.get(), middleLines, "the middle waiter is answered");
 		auto tail = connectClient(name);
 		say(tail.get(), R"({"op":"lease","want":1,"wait_s":0})");
 		answer = readLine(tail.get(), tailLines, "the short waiter is answered");
 		const auto& queue = registry.m_broker.queue();
+		// The 60 s head wins against 30 s, the middle waiter wins with 90 s.
+		const int longest = middleSeconds > 60 ? 1 : 0;
 		check(queue.size() == 3 && answer.value(QStringLiteral("ahead")).toInt() == 2
 		          && answer.value(QStringLiteral("ahead_ms")).toInteger(-1)
-		                 == 60'000 - queue.first().asked.msecsTo(queue.last().asked),
-		      "a fitting follower waits for the longest remaining patience, counted once");
+		                 == qMax(60, middleSeconds) * 1000
+		                        - qMax<qint64>(0, queue[longest].asked.msecsTo(queue.last().asked)),
+		      longest == 0 ? "the head has the longest remaining wait"
+		                   : "the middle waiter has the longest remaining wait");
+		tail->abort();
+		middle->abort();
+		check(waitFor([&] { return queue.size() == 1; }), "both followers left");
 	}
-	check(waitFor([&] { return registry.m_broker.queue().size() == 1; }), "both followers left");
 
 	first->abort();
 	answer = readLine(second.get(), secondLines, "the waiter hears again");

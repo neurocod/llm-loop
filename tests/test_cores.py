@@ -306,6 +306,7 @@ def test_short_waiter_stays_connected_for_the_fifo_head():
     lines = []
     ticks = iter([0, 89])
     granted, line = cores.negotiate(counter, 2, 1, "tail", 30, say=lines.append,
+                                    slot="", run="",
                                     clock=lambda: next(ticks), sleep=lambda s: None)
     assert granted == 1 and line.startswith("waited 90 s")
     assert counter.sent[0]["wait_s"] == 30
@@ -323,6 +324,7 @@ def test_queue_notice_bounds_a_hung_counter_once(ahead_ms, budget):
     ticks = iter([0, limit - 1, limit])
     lines = []
     result = cores.negotiate(counter, 2, 1, "tail", 30, say=lines.append,
+                             slot="", run="",
                              clock=lambda: next(ticks), sleep=lambda s: None)
     assert result == (None, f"no grant within {limit:.0f} s")
     assert len(lines) == 1 and lines[0].endswith(f"up to {budget} s")
