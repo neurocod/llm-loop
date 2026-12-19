@@ -356,6 +356,21 @@ def main() -> int:
         print(f"try_patch: {exc}", file=sys.stderr)
         return 2
 
+    # Leave no unprotected setup between mutation and the restore scope.
+    status = 1
+    started = False
+    restored = True
+    markers: dict[str, Path] = {}
+    offsets: dict[Path, int] = {}
+    voided = ""
+    preparing = True
+    void_file = None
+    keys = (VOID_FILE_ENV, VOID_ERROR_ENV)
+
+    def inherited_paths() -> dict[str, Path]:
+        return {key: Path(inherited_void) for key in keys
+                if (inherited_void := os.environ.get(key))}
+
     # Claim, then scan (RunJournal.claim says why), and both before any original
     # is snapshotted: a killed run's mutation recovered AFTER this run read the
     # file would become this run's "original".
@@ -445,20 +460,6 @@ def main() -> int:
         # mutated: the `finally` below only covers the command.
         journal.finish(remove=restore(touched))
         raise
-
-    status = 1
-    started = False
-    restored = True
-    markers: dict[str, Path] = {}
-    offsets: dict[Path, int] = {}
-    voided = ""
-    preparing = True
-    void_file = None
-    keys = (VOID_FILE_ENV, VOID_ERROR_ENV)
-
-    def inherited_paths() -> dict[str, Path]:
-        return {key: Path(inherited_void) for key in keys
-                if (inherited_void := os.environ.get(key))}
 
     try:
         # Allocation can fail after mutation, so it belongs to the restore
@@ -1124,6 +1125,8 @@ def _case_deleted_void_file_refuses_proof(work: Path) -> None:
 
 
 def _case_missing_inherited_marker(work: Path) -> None:
+    # Before offsets exist, the fallback writes to the first inherited path.
+    _check_nested_marker_loss(work, "early_interrupt", VOID_ERROR_ENV)
     for key in (VOID_FILE_ENV, VOID_ERROR_ENV):
         for failure in ("missing", "stat", "interrupt"):
             _check_nested_marker_loss(work, failure, key)
@@ -1146,17 +1149,18 @@ def _case_nested_void_read_denied(work: Path) -> None:
 
 def _case_mixed_marker_ownership(work: Path) -> None:
     # The middle run alone owns the file that receives the deepest refusal.
-    _check_nested_marker_loss(work, "stat", primary_only=True)
+    for key in (VOID_FILE_ENV, VOID_ERROR_ENV):
+        _check_nested_marker_loss(work, "stat", key, mixed=True)
 
 
 def _check_nested_marker_loss(work: Path, failure: str, key: str = VOID_FILE_ENV,
-                              *, primary_only: bool = False) -> None:
+                              *, mixed: bool = False) -> None:
     victim = _victim(work)
     other = work / "other.cpp"
     other.write_bytes(GUARDS)
     script = str(Path(__file__).resolve())
     command = CMD_FAIL
-    setup_failure = failure in ("missing", "stat", "interrupt")
+    setup_failure = failure in ("missing", "stat", "interrupt", "early_interrupt")
     if setup_failure:
         command = ["--", sys.executable, "-c", "from pathlib import Path; Path('ran').touch()"]
     elif failure == "delete":
@@ -1173,6 +1177,13 @@ def _check_nested_marker_loss(work: Path, failure: str, key: str = VOID_FILE_ENV
         f"failure = {failure!r}\n"
         f"target = Path(os.environ[{key!r}])\n"
         "peer = errors if target == marker else marker\n"
+        "absolute = Path.absolute\n"
+        "def interrupt_once(path):\n"
+        "    if path == target:\n"
+        "        Path.absolute = absolute\n"
+        "        raise KeyboardInterrupt\n"
+        "    return absolute(path)\n"
+        "if failure == 'early_interrupt': Path.absolute = interrupt_once\n"
         "stat = Path.stat\n"
         "def deny_stat(path, *args, **kwargs):\n"
         "    if path == target and failure == 'interrupt': raise KeyboardInterrupt\n"
@@ -1194,7 +1205,8 @@ def _check_nested_marker_loss(work: Path, failure: str, key: str = VOID_FILE_ENV
         "print('markers remain', target.exists(), peer.exists())\n"
         "print('peer received refusal', 'cannot prepare verdict marker' in peer.read_text(encoding='utf-8'))\n"
         "raise SystemExit(1)\n")
-    if primary_only:
+    if mixed:
+        local_key = VOID_ERROR_ENV if key == VOID_FILE_ENV else VOID_FILE_ENV
         middle = work / "middle.cpp"
         middle.write_bytes(GUARDS)
         args = [sys.executable, script, "--expect-fail", "--file", str(middle),
@@ -1202,15 +1214,15 @@ def _check_nested_marker_loss(work: Path, failure: str, key: str = VOID_FILE_ENV
                 "--", sys.executable, "-c", runner]
         runner = (
             "import os, subprocess\n"
-            f"del os.environ[{VOID_ERROR_ENV!r}]\n"
+            f"del os.environ[{local_key!r}]\n"
             f"print('middle exit', subprocess.call({args!r}))\n"
             "raise SystemExit(1)\n")
     result = _run(work, "--expect-fail", *_flip("guardA"), "--", sys.executable, "-c", runner)
     shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
     inner_exit = 127 if setup_failure else EXIT_GATE_REFUSED
-    if failure == "interrupt":
+    if failure in ("interrupt", "early_interrupt"):
         inner_exit = 130
-    if primary_only:
+    if mixed:
         _expect_bytes(middle, GUARDS, result)
         _expect(f"middle exit {EXIT_GATE_REFUSED}" in result.stdout, f"middle counted -- {shown}")
         _expect(result.stderr.count("injected stat denial") == 3, f"lost reason -- {shown}")
