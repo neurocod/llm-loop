@@ -535,14 +535,15 @@ def main(host: Optional[CommitHost] = None) -> int:
         remove_committed_message_file(
             message_file, message_bytes, message_identity)
 
+    # run_indexing already printed Git's summary of our commit. A fresh
+    # `git log -1` could report another agent's commit instead.
     # Read-only, but not harmless: `status` runs the clean filter a
-    # `.gitattributes` names and `log --stat` diffs. Under the broker both go
-    # to the bound repository (`gitlib.pin`), whose configuration — where a
+    # `.gitattributes` names. Under the broker it goes to the bound
+    # repository (`gitlib.pin`), whose configuration — where a
     # filter's program is named — the worker cannot write. The binding stops
     # at a submodule: status asks each checked-out one through a git of its
     # own that DISCOVERS `<sub>/.git` (the worker's to point at a repository
     # with a filter of its own), hence `SKIP_SUBMODULES`.
-    git(["log", "-1", "--oneline", "--stat", "--no-ext-diff", "--no-textconv"])
     status = git(["status", "--short", SKIP_SUBMODULES], capture_output=True)
     if status.stdout.strip():
         print("\nleft uncommitted (as intended):")

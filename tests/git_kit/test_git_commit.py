@@ -35,6 +35,24 @@ def test_file_message_is_removed_and_reported_after_success(tmp_path):
     assert _git(repo, "log", "-1", "--format=%s").stdout.strip() == "Commit the work"
 
 
+def test_summary_stays_with_our_commit_when_head_advances(tmp_path):
+    repo = _repo(tmp_path)
+    (repo / "work.txt").write_text("first\n", encoding="utf-8")
+    # Advance HEAD before git commit returns, without racing another process.
+    hook = repo / ".git" / "hooks" / "post-commit"
+    hook.write_bytes(
+        b"#!/bin/sh\n"
+        b'next=$(git commit-tree HEAD^{tree} -p HEAD -m "Other agent") && git update-ref HEAD "$next"\n')
+    hook.chmod(0o755)
+
+    result = run_kit("commit", "-m", "Our work", "work.txt", cwd=repo)
+
+    assert result.returncode == 0, result.stderr
+    assert _git(repo, "log", "-1", "--format=%s").stdout.strip() == "Other agent"
+    assert "Our work" in result.stdout
+    assert "Other agent" not in result.stdout
+
+
 def test_the_bare_script_says_it_runs_without_host_rules(tmp_path):
     repo = _repo(tmp_path)
     (repo / "work.txt").write_text("first\n", encoding="utf-8")
