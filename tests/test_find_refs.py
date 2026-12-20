@@ -64,6 +64,35 @@ def test_missing_exclusion_file_does_not_judge_a_rename(repo):
     assert not done.stdout
 
 
+def test_moving_a_call_between_batches_keeps_its_latest_location(repo, capsys, monkeypatch):
+    popen = subprocess.Popen
+    calls = []
+
+    def move_call(cmd, **kwargs):
+        if "grep" in cmd:
+            calls.append(cmd)
+            if len(calls) == 3:
+                (repo / "live.txt").write_bytes(b'header\ninvoke("staleName")\n')
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", move_call)
+    status = find_refs.run(["staleName"], False, False, [], gate=True, repo=str(repo),
+                           excludes=["copies/**", *(f"old files/{i:04d}" for i in range(1200)),
+                                     "notes/**"])
+    out = capsys.readouterr().out
+    assert len(calls) >= 4
+    assert all(len(subprocess.list2cmdline(cmd).encode("utf-16-le")) <= 48000 for cmd in calls)
+    assert status == 1 and 'live.txt:2:invoke("staleName")' in out
+    assert "1 live hit(s)" in out
+
+
+def test_records_use_git_delimiters_even_for_unusual_paths_and_text():
+    body = "staleName\u2028file:1:staleName\rmore".encode("utf-8")
+    output = b"dir:1:file\nname\x007\x00" + body + b"\r\nother\x003\x00hello\n"
+    assert list(find_refs._records(output)) == [
+        (b"dir:1:file\nname", b"7:" + body), (b"other", b"3:hello")]
+
+
 def test_failed_late_pass_cannot_report_clean(repo, capsys, monkeypatch):
     popen = subprocess.Popen
 

@@ -157,6 +157,23 @@ def _batches(excludes: Sequence[str], budget: int):
     yield batch
 
 
+def _records(data: bytes):
+    # git grep -n --null emits PATH NUL NUMBER NUL TEXT LF. A filename
+    # may itself contain LF or colons. Universal newline decoding would
+    # also turn embedded CRs into apparent record boundaries.
+    start = 0
+    while start < len(data):
+        path_end = data.index(b"\0", start)
+        number_end = data.index(b"\0", path_end + 1)
+        end = data.index(b"\n", number_end + 1)
+        number = data[path_end + 1:number_end]
+        if not number.isdigit() or path_end == start:
+            raise ValueError("missing path or line number")
+        text = data[number_end + 1:end].removesuffix(b"\r")
+        yield data[start:path_end], number + b":" + text
+        start = end + 1
+
+
 def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         repo: str | None = None, asides: Sequence[tuple[str, str]] = (),
         excludes: Sequence[str] = ()) -> int:
@@ -183,14 +200,19 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     scopes = ("--untracked", "--recurse-submodules")
 
     def command(scope_flag: str):
-        return ["git", "grep", "-n", "-I", scope_flag, *word, *pattern_args, *paths]
+        return ["git", "grep", "-n", "-I", "--null", "--no-color", "--no-column",
+                "--no-heading", scope_flag, *word, *pattern_args, *paths]
 
     def grep(scope_flag: str, batch: list[str]) -> subprocess.Popen:
         return subprocess.Popen(
-            [*command(scope_flag), *batch], cwd=root, text=True, encoding="utf-8",
-            errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            [*command(scope_flag), *batch], cwd=root,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     base = len(subprocess.list2cmdline(command(scopes[1])).encode("utf-16-le", "surrogatepass")) // 2
+    budget = 24000 - base
+    if budget <= 0 and os.name == "nt":
+        print("git grep names and globs alone exceed the command-line budget", file=sys.stderr)
+        return 2
 
     # Both passes are started before either is read. Each is a tree walk git
     # already spreads over threads, so side by side they mostly contend for
@@ -202,7 +224,7 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     # returned, never swallowed: a partial answer that reads like a whole one is
     # the exact defect the two-pass shape exists to remove. Every pass is
     # waited for even after a failure, so no grep is left running unread.
-    for batch in _batches(excludes, 24000 - base):
+    for batch in _batches(excludes, budget if budget > 0 else 24000):
         passes = []
         try:
             for flag in scopes:
@@ -216,22 +238,26 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         seen = {}
         for proc, (stdout, stderr) in zip(passes, outputs):
             if proc.returncode not in (0, 1):
-                sys.stderr.write(stderr)
+                sys.stderr.write(stderr.decode("utf-8", "replace"))
                 return proc.returncode if proc.returncode > 1 else 2
-            seen.update(dict.fromkeys(stdout.splitlines()))
-        # An exclusion in ANY batch vetoes the hit. Keep first-pass order
-        # and finish every batch even after the intersection becomes empty.
-        matched = seen if matched is None else {line: None for line in matched if line in seen}
+            try:
+                for path, record in _records(stdout):
+                    seen.setdefault(path, {})[record] = None
+            except ValueError as exc:
+                print(f"malformed git grep output: {exc}", file=sys.stderr)
+                return 2
+        # Exclusions apply to paths. A concurrent edit can move the same
+        # dangling reference between lines. Keep its latest location.
+        matched = seen if matched is None else {path: seen[path] for path in matched if path in seen}
 
     live = []
     aside_hits: dict = {aside: [] for aside in asides}
-    for line in matched:
-        for aside in asides:
-            if line.startswith(aside[0]):
-                aside_hits[aside].append(line)
-                break
-        else:
-            live.append(line)
+    for path, records in matched.items():
+        name = path.decode("utf-8", "replace")
+        target = next((aside_hits[a] for a in asides if name.startswith(a[0])), live)
+        for record in records:
+            line = name + ":" + record.decode("utf-8", "replace")
+            target.append(line.replace("\n", r"\n").replace("\r", r"\r"))
 
     for line in live:
         print(line)
