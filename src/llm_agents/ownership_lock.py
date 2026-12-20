@@ -99,13 +99,18 @@ def _try_lock(stream: BinaryIO, *, strict: bool = False) -> bool:
     """Lock byte 0 of `stream` without waiting; False when another handle
     holds it. Released by the OS when the process dies."""
     stream.seek(0)
+    return _try_lock_fd(stream.fileno(), strict=strict)
+
+
+def _try_lock_fd(fd: int, *, strict: bool = False) -> bool:
+    """Lock an open descriptor at its current offset (whole inode on POSIX)."""
     try:
         if os.name == "nt":
             import msvcrt
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
         else:
             import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError as exc:
         # msvcrt reports contention as EACCES. Nonblocking flock uses
         # EWOULDBLOCK (usually EAGAIN). Ownership always fails closed.

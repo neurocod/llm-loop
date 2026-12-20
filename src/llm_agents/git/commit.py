@@ -50,7 +50,7 @@ from typing import Callable, Optional
 from . import check_gitlinks
 from .commit_identity import approved_invocation
 from ..gitlib import SKIP_SUBMODULES, git
-from ..ownership_lock import _try_lock
+from ..ownership_lock import _try_lock_fd
 
 git = partial(git, check=False, capture_output=False)
 
@@ -142,7 +142,9 @@ def run_indexing(args: list[str], identity: Optional[dict] = None,
                   f"(not escalated / sandboxed?). Run it outside the sandbox.",
                   file=sys.stderr)
             break
-        blocked = (proc.returncode != 0 and ".lock" in stderr
+        # A ref lock can fail after hooks ran. Never replay them.
+        blocked = (proc.returncode != 0 and "index.lock" in stderr
+                   and "cannot lock ref" not in stderr
                    and any(sig in stderr for sig in LOCK_SIGNATURES))
         if not blocked:
             break
@@ -425,18 +427,26 @@ def _serialize_commits(stack: ExitStack, expected: Optional[dict]) -> bool:
             sys.stderr.write(result.stderr)
             return False
         admin = Path(result.stdout.rstrip("\r\n"))
-    path = admin / "llm-commit.lock"
+    # Only other commit helpers participate. On POSIX flock the directory
+    # itself: a lock file created under a private umask would exclude other
+    # writers in a group-shared repository even after our process exited.
+    path = admin / "llm-commit.lock" if os.name == "nt" else admin
     try:
-        stream = stack.enter_context(path.open("a+b", buffering=0))
-        while not _try_lock(stream, strict=True):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT if os.name == "nt" else os.O_RDONLY)
+        stack.callback(os.close, fd)
+        while not _try_lock_fd(fd, strict=True):
             if time.monotonic() >= _LOCK_DEADLINE:
-                print(f"error: another commit helper held {path} until the "
-                      "lock deadline. Nothing was staged or committed. "
+                print(f"error: another commit helper held {path} at the end "
+                      f"of the {LOCK_WAIT_S:.0f}s invocation lock budget. "
+                      "Nothing was staged or committed. "
                       "Retry this command.", file=sys.stderr)
                 return False
             time.sleep(random.uniform(0.1, 0.3))
     except OSError as exc:
         print(f"error: cannot lock {path}: {exc}", file=sys.stderr)
+        if isinstance(exc, PermissionError):
+            print("Access denied, not contention (not escalated / sandboxed?). "
+                  "Run it outside the sandbox.", file=sys.stderr)
         return False
     return True
 
@@ -495,14 +505,6 @@ def main(host: Optional[CommitHost] = None) -> int:
         print(f"error: commit message file is covered by the commit pathspecs: "
               f"{message_file}", file=sys.stderr)
         return 1
-    tracked = message_file and tracked_message_file(message_file)
-    if tracked:
-        print(f"error: commit message file {tracked} is tracked by git, and this "
-              f"helper deletes its -F file after the commit; write the message "
-              f"to a scratch file instead. Nothing was committed or staged.",
-              file=sys.stderr)
-        return 1
-
     blocked = [p for p in options.paths if Path(p).name in host.blocked_names]
     if blocked:
         print(f"error: refusing to commit sentinel file(s): {', '.join(blocked)}",
@@ -512,13 +514,24 @@ def main(host: Optional[CommitHost] = None) -> int:
     with ExitStack() as stack:
         if not _serialize_commits(stack, expected):
             return 1
+        tracked = message_file and tracked_message_file(message_file)
+        if tracked:
+            print(f"error: commit message file {tracked} is tracked by git, and this "
+                  f"helper deletes its -F file after the commit; write the message "
+                  f"to a scratch file instead. Nothing was committed or staged.",
+                  file=sys.stderr)
+            return 1
         result = _stage_and_commit(host, options, expected, message)
         if result:
             return result
 
-    if message_file:
-        remove_committed_message_file(
-            message_file, message_bytes, message_identity)
+        if message_file:
+            if tracked_message_file(message_file):
+                print(f"warning: commit succeeded but {message_file} is now tracked. "
+                      "Keeping the message file.", file=sys.stderr)
+            else:
+                remove_committed_message_file(
+                    message_file, message_bytes, message_identity)
     _show_remaining()
     return 0
 

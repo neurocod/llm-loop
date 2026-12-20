@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
@@ -9,7 +10,6 @@ import pytest
 from kit_support import git as _git, kit_env, repo as _repo, run_kit
 from llm_agents.git import commit
 from llm_agents.git.commit_identity import ENV
-from llm_agents.ownership_lock import is_held, owned
 
 
 @pytest.fixture(autouse=True)
@@ -223,6 +223,15 @@ def test_a_denied_index_lock_is_reported_at_once(monkeypatch, capsys):
     assert "not escalated / sandboxed?" in capsys.readouterr().err
 
 
+def test_a_failed_ref_lock_does_not_replay_hooks(monkeypatch):
+    failure = subprocess.CompletedProcess(
+        ["git", "commit"], 128, "",
+        "fatal: cannot lock ref 'HEAD': Unable to create 'refs/heads/index.lock': File exists.\n")
+    monkeypatch.setattr(commit, "git", lambda *args, **kwargs: failure)
+    monkeypatch.setattr(commit.time, "sleep", lambda _: pytest.fail("replayed hooks"))
+    assert commit.run_indexing(["commit", "--", "work"]) is failure
+
+
 def test_a_held_index_lock_is_waited_out(monkeypatch, capsys):
     held = subprocess.CompletedProcess(
         ["git", "add"], 128, "",
@@ -329,7 +338,7 @@ def _main(monkeypatch, tmp_path, host, *argv):
 
 def test_concurrent_helper_waits_before_staging_and_keeps_other_paths(tmp_path, monkeypatch):
     repo = _repo(tmp_path)
-    lock = repo / ".git" / "llm-commit.lock"
+    identity = {"admin": str(repo / ".git")}
     for path in ("first", "second", "unrelated"):
         (repo / path).write_text(path, encoding="utf-8")
     _git(repo, "add", "first", "unrelated")
@@ -337,7 +346,9 @@ def test_concurrent_helper_waits_before_staging_and_keeps_other_paths(tmp_path, 
     run = commit.run_indexing
 
     def observe(args, *rest, **kwargs):
-        assert is_held(lock)
+        with ExitStack() as probe, monkeypatch.context() as patch:
+            patch.setattr(commit, "_LOCK_DEADLINE", 0)
+            assert not commit._serialize_commits(probe, identity)
         calls.append(args[0])
         return run(args, *rest, **kwargs)
 
@@ -352,11 +363,12 @@ def test_concurrent_helper_waits_before_staging_and_keeps_other_paths(tmp_path, 
     monkeypatch.setattr(commit, "run_indexing", observe)
     monkeypatch.setattr(commit.time, "sleep", finish_first)
     monkeypatch.setattr(commit, "_LOCK_DEADLINE", commit.time.monotonic() + commit.LOCK_WAIT_S)
-    with lock.open("a+b") as holder:
-        assert commit._try_lock(holder, strict=True)
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, identity)
         assert _main(monkeypatch, tmp_path, commit.EMPTY, "-C", str(repo), "-m", "Second", "second") == 0
     assert calls == ["advance", "add", "commit"]
-    assert not is_held(lock)
+    with ExitStack() as probe:
+        assert commit._serialize_commits(probe, identity)
     assert _git(repo, "log", "--format=%s").stdout.splitlines() == ["Second", "First"]
     assert _git(repo, "diff", "--cached", "--name-only").stdout.strip() == "unrelated"
 
@@ -367,8 +379,8 @@ def test_checkout_lock_expires_before_staging_and_does_not_block_a_slot(tmp_path
     slot = tmp_path / "slot"
     _git(repo, "worktree", "add", "--detach", str(slot))
     monkeypatch.setattr(commit, "_LOCK_DEADLINE", 0)
-    with owned(repo / ".git" / "llm-commit.lock") as held:
-        assert held
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, {"admin": str(repo / ".git")})
         for tree, expected in [(repo, 1), (slot, 0)]:
             (tree / "work").write_text("work", encoding="utf-8")
             assert _main(monkeypatch, tmp_path, commit.EMPTY, "-C", str(tree), "-m", "New", "work") == expected
@@ -385,11 +397,42 @@ def test_checkout_lock_permission_error_is_not_contention(tmp_path, monkeypatch,
         assert strict
         raise PermissionError("denied by host")
 
-    monkeypatch.setattr(commit, "_try_lock", denied)
+    monkeypatch.setattr(commit, "_try_lock_fd", denied)
     monkeypatch.setattr(commit.time, "sleep", lambda _: pytest.fail("waited"))
     assert _main(monkeypatch, tmp_path, commit.EMPTY, "-C", str(repo), "-m", "New", "work") == 1
     assert "denied by host" in capsys.readouterr().err
     assert not _git(repo, "diff", "--cached", "--name-only").stdout
+
+
+def test_message_becoming_tracked_while_waiting_is_refused(tmp_path, monkeypatch):
+    repo = _repo(tmp_path)
+    message = repo / "message"
+    message.write_text("Keep me", encoding="utf-8")
+    (repo / "work").write_text("work", encoding="utf-8")
+
+    def track(_delay):
+        _git(repo, "add", "message")
+        holder.close()
+
+    monkeypatch.setattr(commit.time, "sleep", track)
+    monkeypatch.setattr(commit, "_LOCK_DEADLINE", commit.time.monotonic() + commit.LOCK_WAIT_S)
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, {"admin": str(repo / ".git")})
+        assert _main(monkeypatch, tmp_path, commit.EMPTY, "-C", str(repo), "-F", str(message), "work") == 1
+    assert message.read_text(encoding="utf-8") == "Keep me"
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.splitlines() == ["message"]
+
+
+def test_message_staged_by_post_commit_hook_is_preserved(tmp_path):
+    repo = _repo(tmp_path)
+    message = repo / "message"
+    message.write_text("Keep me", encoding="utf-8")
+    (repo / "work.txt").write_text("work", encoding="utf-8")
+    _install_hook(repo, "post-commit", "git add message\n")
+    result = _run_commit(repo, message)
+    assert result.returncode == 0, result.stderr
+    assert "now tracked" in result.stderr
+    assert message.read_text(encoding="utf-8") == "Keep me"
 
 
 def test_a_host_blocks_its_names_and_the_empty_host_none(tmp_path, monkeypatch, capsys):
