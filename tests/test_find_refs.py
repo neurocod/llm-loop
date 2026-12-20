@@ -1,9 +1,10 @@
 """agent-tools/find_refs.py and rename_gate.py on a throwaway repository."""
 
+import io
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -47,7 +48,7 @@ def test_an_excluded_glob_is_never_a_hit(repo, capsys):
 def test_common_identifiers_share_one_lookahead(repo, monkeypatch, capsys, substring):
     # Many lines contain a candidate for just one of the patterns. Pin the
     # command shape instead of relying on elapsed time on shared CI runners.
-    data = b"valid page\n" * 1000 + b"id2 id\nage\nother_id\n"
+    data = b"valid page\n" * 1000 + b"id2\nid\nage\nother_id\n"
     (repo / "items.json").write_bytes(data)
     subprocess.run(["git", "add", "items.json"], cwd=repo, check=True)
     (repo / "asset.svg").write_bytes(b'<g id="age"/>\n')
@@ -65,9 +66,10 @@ def test_common_identifiers_share_one_lookahead(repo, monkeypatch, capsys, subst
     out = capsys.readouterr().out
     assert status == 1 and len(calls) == 2
     assert all(cmd.count("-e") == 1 for cmd in calls)
-    assert "items.json:1001:id2 id" in out and "items.json:1002:age" in out
+    assert "items.json:1001:id2" in out and "items.json:1002:id" in out
+    assert "items.json:1003:age" in out
     assert 'asset.svg:1:<g id="age"/>' in out
-    assert ("1004 live hit(s)" if substring else "3 live hit(s)") in out
+    assert ("1005 live hit(s)" if substring else "4 live hit(s)") in out
 
 
 def test_multiple_patterns_still_honor_the_configured_dialect(repo):
@@ -129,18 +131,23 @@ def test_late_oversized_glob_prevents_even_the_first_grep(monkeypatch, tmp_path,
 def test_posix_keeps_a_command_larger_than_the_windows_budget(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(find_refs, "_WINDOWS", False)
     monkeypatch.setattr(find_refs, "repo_top", lambda path: path)
-    popen = Mock()
-    popen.return_value.returncode = 1
-    popen.return_value.communicate.return_value = (b"", b"")
+    def no_matches(*args, **kwargs):
+        proc = MagicMock(stdout=io.BytesIO())
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = 1
+        return proc
+
+    popen = Mock(side_effect=no_matches)
     monkeypatch.setattr(subprocess, "Popen", popen)
     name = "x" * 24000
-    status = find_refs.run([name], False, False, [], gate=True, repo=str(tmp_path),
+    status = find_refs.run([name, "other"], False, False, [], gate=True, repo=str(tmp_path),
                            excludes=["first", "last"])
     assert status == 0 and "clean:" in capsys.readouterr().out
     assert popen.call_count == 2
     for invocation, flag in zip(popen.call_args_list, ("--untracked", "--recurse-submodules")):
         cmd = invocation.args[0]
-        assert flag in cmd and name in cmd
+        assert flag in cmd and name in cmd and "other" in cmd
+        assert cmd.count("-e") == 2
         assert cmd[-2:] == [":(exclude,glob)first", ":(exclude,glob)last"]
 
 
@@ -185,8 +192,33 @@ def test_moving_a_call_between_batches_keeps_its_latest_location(
 def test_records_use_git_delimiters_even_for_unusual_paths_and_text():
     body = "staleName\u2028file:1:staleName\rmore".encode("utf-8")
     output = b"dir:1:file\nname\x007\x00" + body + b"\r\nother\x003\x00hello\n"
-    assert list(find_refs._records(output)) == [
+    assert list(find_refs._records(io.BytesIO(output))) == [
         (b"dir:1:file\nname", b"7:" + body), (b"other", b"3:hello")]
+
+
+def test_large_hit_lists_index_files_and_keep_distinct_concurrent_edits():
+    first = b"data\0%d\0id\n"
+    many = b"".join(first % i for i in range(1, 10001))
+    second = many.replace(first % 17, b"data\x0017\x00age\n")
+    spools = [io.BytesIO(), io.BytesIO()]
+    indexes = [find_refs._collect(io.BytesIO(data), spool)
+               for data, spool in zip((many, second), spools)]
+    assert indexes == [{b"data": (0, 10000)}] * 2
+    hits = list(find_refs._union(b"data", indexes, spools))
+    assert hits[16:18] == [b"17:id", b"17:age"]
+    assert len(hits) == 10001 and hits[-1] == b"10000:id"
+
+
+@pytest.mark.parametrize("list_all", [False, True])
+def test_aside_counts_are_exact_even_when_only_three_hits_are_printed(repo, capsys, list_all):
+    (repo / "notes" / "past.md").write_bytes(b"id\n" * 20)
+    subprocess.run(["git", "add", "notes"], cwd=repo, check=True)
+    status = find_refs.run(["id"], False, list_all, [], gate=True, repo=str(repo),
+                           asides=[("notes/", "notes")])
+    out = capsys.readouterr().out
+    assert status == 0 and "20 hit(s)" in out
+    assert out.count("notes/past.md:") == (20 if list_all else 3)
+    assert ("17 more" in out) == (not list_all)
 
 
 def test_failed_late_pass_cannot_report_clean(repo, capsys, monkeypatch):
@@ -202,6 +234,20 @@ def test_failed_late_pass_cannot_report_clean(repo, capsys, monkeypatch):
                            excludes=[*(f"fixtures/{i:04d}" for i in range(1200)), "last"])
     out, err = capsys.readouterr()
     assert status == 2 and not out and "cannot launch late pass" in err
+
+
+def test_a_spool_write_error_cannot_look_clean(repo, capsys, monkeypatch):
+    class Full(io.BytesIO):
+        def write(self, data):
+            raise OSError("disk full")
+
+    temporary = find_refs.tempfile.TemporaryFile
+    files = iter([Full(), Full()])
+    monkeypatch.setattr(find_refs.tempfile, "TemporaryFile",
+                        lambda: next(files, None) or temporary())
+    status = find_refs.run(["staleName"], False, False, [], gate=True, repo=str(repo))
+    out, err = capsys.readouterr()
+    assert status == 2 and not out and "disk full" in err
 
 
 def test_an_aside_hit_is_listed_but_never_blocks(repo, capsys):

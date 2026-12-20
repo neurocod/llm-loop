@@ -47,10 +47,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import heapq
 import os
 import re
 import subprocess
 import sys
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from itertools import groupby, islice
 from pathlib import Path
 from typing import Sequence
 
@@ -164,21 +169,88 @@ def _batches(excludes: Sequence[str], budget: int):
     yield batch
 
 
-def _records(data: bytes):
+def _records(stream):
     # git grep -n --null emits PATH NUL NUMBER NUL TEXT LF. A filename
     # may itself contain LF or colons. Universal newline decoding would
     # also turn embedded CRs into apparent record boundaries.
-    start = 0
-    while start < len(data):
-        path_end = data.index(b"\0", start)
-        number_end = data.index(b"\0", path_end + 1)
-        end = data.index(b"\n", number_end + 1)
-        number = data[path_end + 1:number_end]
-        if not number.isdigit() or path_end == start:
+    for data in stream:
+        if b"\0" not in data:
+            parts = [data]
+            for part in stream:
+                parts.append(part)
+                if b"\0" in part:
+                    break
+            data = b"".join(parts)
+        if not data.endswith(b"\n"):
+            raise ValueError("unterminated record")
+        path, number, text = data.split(b"\0", 2)
+        if not number.isdigit() or not path:
             raise ValueError("missing path or line number")
-        text = data[number_end + 1:end].removesuffix(b"\r")
-        yield data[start:path_end], number + b":" + text
-        start = end + 1
+        yield path, number + b":" + text.removesuffix(b"\n").removesuffix(b"\r")
+
+
+def _collect(stream, spool):
+    # git grep emits a file's matches together, in line order. Store only
+    # offsets and counts in RAM. Earlier exclusion batches need paths alone.
+    index = {}
+    offset = 0
+    with stream:
+        for path, hits in groupby(_records(stream), key=lambda hit: hit[0]):
+            if path in index:
+                raise ValueError("non-contiguous file matches")
+            start = offset
+            count = 0
+            for _, record in hits:
+                if spool is not None:
+                    offset += spool.write(record + b"\n")
+                count += 1
+            index[path] = start, count
+    if spool is not None:
+        spool.flush()
+    return index
+
+
+def _union(path, indexes, spools):
+    sources = []
+    for index, spool in zip(indexes, spools):
+        if path in index:
+            offset, count = index[path]
+            spool.seek(offset)
+            sources.append(islice(spool, count))
+    # Both passes normally agree. Keep distinct texts even at the same
+    # line number when a file changes during the two walks.
+    previous = None
+    for record in heapq.merge(*sources, key=lambda r: int(r[:r.index(b":")])):
+        if record != previous:
+            yield record[:-1]
+            previous = record
+
+
+def _batch(commands, root, spools):
+    # Drain both pipes while git walks. Writing through Python makes a
+    # full scratch volume an explicit failure even if git exits successfully.
+    with ExitStack() as stack:
+        errors = [stack.enter_context(tempfile.TemporaryFile()) for _ in commands]
+        passes = []
+        with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+            for cmd, error, spool in zip(commands, errors, spools):
+                proc = stack.enter_context(subprocess.Popen(
+                    cmd, cwd=root, stdout=subprocess.PIPE, stderr=error))
+                passes.append((proc, pool.submit(_collect, proc.stdout, spool)))
+        indexes = []
+        for (proc, result), error in zip(passes, errors):
+            status = proc.wait()
+            # A spool failure can close the pipe early. Report the cause
+            # even if git subsequently failed while writing that pipe.
+            if isinstance(result.exception(), OSError):
+                raise result.exception()
+            if status not in (0, 1):
+                error.seek(0)
+                for line in error:
+                    sys.stderr.write(line.decode("utf-8", "replace"))
+                return (status if status > 1 else 2), []
+            indexes.append(result.result())
+        return 0, indexes
 
 
 def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
@@ -199,7 +271,7 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
 
     # With separate -e patterns, git grep's lookahead can search the entire
     # remaining file for every absent name again at each candidate line.
-    # Plain identifiers admit a single POSIX alternation: a shorter prefix
+    # POSIX -E is leftmost-longest. With plain identifiers a shorter prefix
     # of a longer match could never satisfy -w at that position anyway.
     # Leave arbitrary patterns in the user's configured grep dialect.
     # Keep large POSIX invocations split across argv entries: a single
@@ -219,11 +291,6 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         return ["git", "grep", "-n", "-I", "--null", "--no-color", "--no-column",
                 "--no-heading", scope_flag, *word, *pattern_args, *paths]
 
-    def grep(scope_flag: str, batch: list[str]) -> subprocess.Popen:
-        return subprocess.Popen(
-            [*command(scope_flag), *batch], cwd=root,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
     base = len(subprocess.list2cmdline(command(scopes[1])).encode("utf-16-le", "surrogatepass")) // 2
     budget = 24000 - base
     if budget < 0 and _WINDOWS:
@@ -237,63 +304,59 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         print(exc, file=sys.stderr)
         return 2
 
-    # Both passes are started before either is read. Each is a tree walk git
-    # already spreads over threads, so side by side they mostly contend for
-    # the same cores and disk: measured 2026-09-07, 394 ms + 242 ms alone,
-    # 704 ms in sequence, 589 ms overlapped -- a sixth off, not a half.
-    # The union below does not care which pass answered first.
-    matched = None
-    # git grep: 0 = matched, 1 = no match, >1 = real failure. A failed pass is
-    # returned, never swallowed: a partial answer that reads like a whole one is
-    # the exact defect the two-pass shape exists to remove. Every pass is
-    # waited for even after a failure, so no grep is left running unread.
-    for batch in batches:
-        passes = []
-        try:
-            for flag in scopes:
-                passes.append(grep(flag, batch))
-        except OSError as exc:
-            for proc in passes:
-                proc.communicate()
-            print(f"cannot start git grep: {exc}", file=sys.stderr)
-            return 2
-        outputs = [proc.communicate() for proc in passes]
-        seen = {}
-        for proc, (stdout, stderr) in zip(passes, outputs):
-            if proc.returncode not in (0, 1):
-                sys.stderr.write(stderr.decode("utf-8", "replace"))
-                return proc.returncode if proc.returncode > 1 else 2
-            try:
-                for path, record in _records(stdout):
-                    seen.setdefault(path, {})[record] = None
-            except ValueError as exc:
-                print(f"malformed git grep output: {exc}", file=sys.stderr)
-                return 2
-        # Exclusions apply to paths. A concurrent edit can move the same
-        # dangling reference between lines. Keep all locations seen by
-        # either concurrent search in the last batch.
-        matched = seen if matched is None else {path: seen[path] for path in matched if path in seen}
+    try:
+        with ExitStack() as stack:
+            spools = [stack.enter_context(tempfile.TemporaryFile()) for _ in scopes]
+            matched = None
+            for i, batch in enumerate(batches):
+                commands = [[*command(flag), *batch] for flag in scopes]
+                status, indexes = _batch(commands, root, spools if i == len(batches) - 1
+                                         else [None] * len(scopes))
+                if status:
+                    return status
+                seen = {path: None for index in indexes for path in index}
+                matched = seen if matched is None else {p: None for p in matched if p in seen}
+            return _report(matched, indexes, spools, asides, list_all, globs, gate)
+    except ValueError as exc:
+        print(f"malformed git grep output: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"git grep search failed: {exc}", file=sys.stderr)
+        return 2
 
+
+def _report(matched, indexes, spools, asides, list_all, globs, gate):
     live = []
-    aside_hits: dict = {aside: [] for aside in asides}
-    for path, records in matched.items():
+    aside_hits = {aside: [] for aside in asides}
+    for path in matched:
         name = path.decode("utf-8", "replace")
         target = next((aside_hits[a] for a in asides if name.startswith(a[0])), live)
-        for record in records:
-            line = name + ":" + record.decode("utf-8", "replace")
-            target.append(line.replace("\n", r"\n").replace("\r", r"\r"))
+        target.append((path, name))
 
-    for line in live:
-        print(line)
+    def hits(files):
+        for path, name in files:
+            for record in _union(path, indexes, spools):
+                yield name, record
 
-    for (prefix, what), lines in aside_hits.items():
-        if not lines:
+    def display(name, record, indent=""):
+        line = indent + name + ":" + record.decode("utf-8", "replace")
+        print(line.replace("\n", r"\n").replace("\r", r"\r"))
+
+    total = 0
+    for name, record in hits(live):
+        display(name, record)
+        total += 1
+    for (prefix, what), files in aside_hits.items():
+        if not files:
             continue
-        print(f"\n{len(lines)} hit(s) in {prefix} ({what}) -- not blocking:")
-        for line in lines if list_all else lines[:3]:
-            print(f"  {line}")
-        if not list_all and len(lines) > 3:
-            print(f"  ... and {len(lines) - 3} more (--all to list)")
+        rows = hits(files)
+        sample = list(islice(rows, 3))
+        count = len(sample) + sum(1 for _ in rows)
+        print(f"\n{count} hit(s) in {prefix} ({what}) -- not blocking:")
+        for name, record in hits(files) if list_all else sample:
+            display(name, record, "  ")
+        if not list_all and count > 3:
+            print(f"  ... and {count - 3} more (--all to list)")
 
     scope = f" within {' '.join(globs)}" if globs else ""
     if not live:
@@ -306,9 +369,9 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     if not gate:
         # Search mode: report, do not judge. Exit 0 so a successful search
         # does not read as a failed command in a shell chain or a tool runner.
-        print(f"\n{len(live)} hit(s){scope}")
+        print(f"\n{total} hit(s){scope}")
         return 0
-    print(f"\n{len(live)} live hit(s) -- check each is intentional before committing")
+    print(f"\n{total} live hit(s) -- check each is intentional before committing")
     return 1
 
 
