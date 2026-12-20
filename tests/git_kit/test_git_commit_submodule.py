@@ -14,7 +14,9 @@ from llm_agents.git.commit_identity import ENV, write_approval
 @pytest.fixture
 def checkout(tmp_path, monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
-    return checkout_with_submodule(tmp_path, "lib/sub")
+    slot, sub, source = checkout_with_submodule(tmp_path, "lib/sub")
+    git(sub, "config", "--local", "commit.gpgsign", "false")
+    return slot, sub, source
 
 
 def run_commit(slot, sub, message, *paths, env=None):

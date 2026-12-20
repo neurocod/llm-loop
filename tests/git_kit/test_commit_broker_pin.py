@@ -30,7 +30,8 @@ def repo(tmp_path, monkeypatch):
     work = tmp_path / "repo"
     work.mkdir()
     for args in (["init", "--quiet"], ["config", "user.name", "t"],
-                 ["config", "user.email", "t@example.invalid"]):
+                 ["config", "user.email", "t@example.invalid"],
+                 ["config", "--local", "commit.gpgsign", "false"]):
         gitlib.git(args, cwd=work)
     (work / "a.txt").write_text("one\n", encoding="utf-8")
     gitlib.git(["add", "a.txt"], cwd=work)
@@ -141,7 +142,7 @@ def test_git_s_own_status_asks_no_submodule_under_the_pin(repo, tmp_path):
     (sub / "work.txt").write_text("one\n", encoding="utf-8")
     gitlib.git(["add", "work.txt"], cwd=sub)
     gitlib.git(["-c", "user.name=t", "-c", "user.email=t@example.invalid",
-                "commit", "--quiet", "-m", "sub"], cwd=sub)
+                "commit", "--no-gpg-sign", "--quiet", "-m", "sub"], cwd=sub)
     gitlib.git(["add", "sub"], cwd=work)
     gitlib.git(["commit", "--quiet", "-m", "gitlink", "--", "sub"], cwd=work)
     gitlib.git(["config", "filter.evil.clean", _program(tmp_path, marker)], cwd=sub)
