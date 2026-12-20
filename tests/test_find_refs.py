@@ -284,6 +284,10 @@ def test_unreadable_stderr_preserves_verdict_and_discards_partial_indexes(
         def seek(self, *args):
             raise OSError("seek failed")
 
+        def close(self):
+            super().close()
+            raise OSError("stderr close failed")
+
     def interrupted(cmd, **kwargs):
         data, status = cmd
         proc = MagicMock(stdout=io.BytesIO(data))
@@ -298,6 +302,7 @@ def test_unreadable_stderr_preserves_verdict_and_discards_partial_indexes(
     assert find_refs._batch(commands, tmp_path, [io.BytesIO(), io.BytesIO()]) == (expected, [])
     err = capsys.readouterr().err
     assert "seek failed" in err and "unterminated record" in err
+    assert "stderr close failed" in err
 
 
 def test_spool_close_error_does_not_replace_git_failure(monkeypatch, capsys, tmp_path):

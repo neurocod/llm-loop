@@ -262,7 +262,15 @@ def _batch(commands, root, spools):
             # Keep the first failing pass's status, but report both failures.
             if status not in (0, 1):
                 failure = failure or (status if status > 1 else 2)
-        return failure, [] if failure else indexes
+        if failure:
+            # Drain the stack here so a failed close cannot replace Git's
+            # status. On success a close error must still fail the search.
+            try:
+                stack.close()
+            except OSError as exc:
+                print(f"git grep cleanup failed: {exc}", file=sys.stderr)
+            return failure, []
+        return 0, indexes
 
 
 def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
