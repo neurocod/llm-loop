@@ -358,7 +358,10 @@ def test_a_spool_write_error_cannot_look_clean(repo, capsys, monkeypatch):
                         lambda: next(files, None) or temporary())
     status = find_refs.run(["staleName"], False, False, [], gate=True, repo=str(repo))
     out, err = capsys.readouterr()
-    assert status == 2 and not out and "disk full" in err
+    # Closing the read end on a failed write can also interrupt Git.
+    # Git for Windows reported 141 in CI when it lost that race.
+    assert not out and "disk full" in err
+    assert status == 2 or (status > 1 and f"git grep failed (status {status})" in err)
 
 
 def test_an_aside_hit_is_listed_but_never_blocks(repo, capsys):
