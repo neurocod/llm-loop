@@ -21,6 +21,16 @@ def _run_commit(repo: Path, message_file: Path, *paths: str) -> subprocess.Compl
     return run_kit("commit", "-F", str(message_file), *(paths or ("work.txt",)), cwd=repo)
 
 
+def _install_hook(repo: Path, name: str, script: str) -> None:
+    # Ignore inherited core.hooksPath and any hooks copied by git init.
+    hooks = repo / ".git" / "test-hooks"
+    hooks.mkdir()
+    _git(repo, "config", "core.hooksPath", hooks.as_posix())
+    hook = hooks / name
+    hook.write_bytes(("#!/bin/sh\n" + script).encode("utf-8"))
+    hook.chmod(0o755)
+
+
 def test_file_message_is_removed_and_reported_after_success(tmp_path):
     repo = _repo(tmp_path)
     (repo / "work.txt").write_text("first\n", encoding="utf-8")
@@ -39,11 +49,8 @@ def test_summary_stays_with_our_commit_when_head_advances(tmp_path):
     repo = _repo(tmp_path)
     (repo / "work.txt").write_text("first\n", encoding="utf-8")
     # Advance HEAD before git commit returns, without racing another process.
-    hook = repo / ".git" / "hooks" / "post-commit"
-    hook.write_bytes(
-        b"#!/bin/sh\n"
-        b'next=$(git commit-tree HEAD^{tree} -p HEAD -m "Other agent") && git update-ref HEAD "$next"\n')
-    hook.chmod(0o755)
+    _install_hook(repo, "post-commit",
+                  'next=$(git commit-tree HEAD^{tree} -p HEAD -m "Other agent") && git update-ref HEAD "$next"\n')
 
     result = run_kit("commit", "-m", "Our work", "work.txt", cwd=repo)
 
@@ -81,14 +88,7 @@ def test_replaced_message_file_is_preserved_after_success(tmp_path):
     (repo / "work.txt").write_text("first\n", encoding="utf-8")
     message_file = repo / "message.txt"
     message_file.write_text("First agent\n", encoding="utf-8")
-    hook = repo / ".git" / "hooks" / "pre-commit"
-    hook.write_text(
-        "#!/bin/sh\n"
-        "rm -f message.txt\n"
-        "printf 'Second agent\\n' > message.txt\n",
-        encoding="utf-8",
-    )
-    hook.chmod(0o755)
+    _install_hook(repo, "pre-commit", "rm -f message.txt\nprintf 'Second agent\\n' > message.txt\n")
 
     result = _run_commit(repo, message_file)
 
@@ -274,9 +274,7 @@ def test_invalid_utf8_replacement_is_preserved_after_success(tmp_path):
     (repo / "work.txt").write_text("first\n", encoding="utf-8")
     message_file = repo / "message.txt"
     message_file.write_text("First agent\n", encoding="utf-8")
-    hook = repo / ".git" / "hooks" / "pre-commit"
-    hook.write_text("#!/bin/sh\nprintf '\\377' > message.txt\n", encoding="utf-8")
-    hook.chmod(0o755)
+    _install_hook(repo, "pre-commit", "printf '\\377' > message.txt\n")
 
     result = _run_commit(repo, message_file)
 
