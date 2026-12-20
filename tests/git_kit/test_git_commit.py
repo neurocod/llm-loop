@@ -414,6 +414,33 @@ def test_host_refusal_precedes_checkout_wait(tmp_path, monkeypatch, capsys):
     assert not _git(repo, "diff", "--cached", "--name-only").stdout
 
 
+def test_host_eligibility_changes_while_waiting(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    work = repo / "work"
+    work.write_text("original", encoding="utf-8")
+    _git(repo, "add", "work")
+    seen = []
+
+    def check(paths):
+        seen.append(work.read_text(encoding="utf-8"))
+        return ["temporary mutation"] if seen[-1] == "temporary" else []
+
+    def mutate(_delay):
+        assert seen == ["original"]
+        work.write_text("temporary", encoding="utf-8")
+        holder.close()
+
+    host = commit.CommitHost(checks=(check,))
+    monkeypatch.setattr(commit.time, "sleep", mutate)
+    monkeypatch.setattr(commit, "_LOCK_DEADLINE", commit.time.monotonic() + commit.LOCK_WAIT_S)
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, {"admin": str(repo / ".git")})
+        assert _main(monkeypatch, tmp_path, host, "-C", str(repo), "-m", "New", "work") == 1
+    assert seen == ["original", "temporary"]
+    assert "temporary mutation" in capsys.readouterr().err
+    assert _git(repo, "show", ":work").stdout == "original"
+
+
 def test_checkout_lock_permission_error_is_not_contention(tmp_path, monkeypatch, capsys):
     repo = _repo(tmp_path)
     (repo / "work").write_text("work", encoding="utf-8")

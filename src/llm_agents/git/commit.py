@@ -422,7 +422,8 @@ def _utf8_streams() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
-def _serialize_commits(stack: ExitStack, expected: Optional[dict]) -> bool:
+def _serialize_commits(stack: ExitStack, expected: Optional[dict], *,
+                       before_wait: Optional[Callable[[], bool]] = None) -> bool:
     """Serialize cooperating writers before Git reads HEAD for a pathspec commit.
 
     index.lock only protects index updates. Two commits can read the same
@@ -448,6 +449,10 @@ def _serialize_commits(stack: ExitStack, expected: Optional[dict]) -> bool:
         fd = os.open(path, os.O_RDWR | os.O_CREAT if os.name == "nt" else os.O_RDONLY)
         stack.callback(os.close, fd)
         while not _try_lock_fd(fd, strict=True):
+            if before_wait:
+                if not before_wait():
+                    return False
+                before_wait = None
             if time.monotonic() >= _LOCK_DEADLINE:
                 print(f"error: another commit helper held {path} at the end "
                       f"of the {LOCK_WAIT_S:.0f}s invocation lock budget. "
@@ -524,15 +529,14 @@ def main(host: Optional[CommitHost] = None) -> int:
               file=sys.stderr)
         return 1
 
-    # The host can hold shared admission through the ref update. Ask it
-    # before queuing behind a writer: an already waiting exclusive operation
-    # must be able to turn new commits away immediately.
-    if refused(host_problems(host, options.paths),
-               "nothing was committed or staged."):
-        return 1
+    def admitted() -> bool:
+        return not refused(host_problems(host, options.paths),
+                           "nothing was committed or staged.")
 
     with ExitStack() as stack:
-        if not _serialize_commits(stack, expected):
+        # Give the host a chance to turn new writers away before they
+        # queue. The pre-stage check must still see changes during a wait.
+        if not _serialize_commits(stack, expected, before_wait=admitted):
             return 1
         tracked = message_file and tracked_message_file(message_file)
         if tracked:
@@ -540,6 +544,10 @@ def main(host: Optional[CommitHost] = None) -> int:
                   f"helper deletes its -F file after the commit; write the message "
                   f"to a scratch file instead. Nothing was committed or staged.",
                   file=sys.stderr)
+            return 1
+        if refused(approved_identity_problems(expected), "nothing was staged."):
+            return 1
+        if not admitted():
             return 1
         result = _stage_and_commit(host, options, expected, message)
         if result:
@@ -563,8 +571,6 @@ def main(host: Optional[CommitHost] = None) -> int:
 
 
 def _stage_and_commit(host, options, expected, message) -> int:
-    if refused(approved_identity_problems(expected), "nothing was staged."):
-        return 1
     # Stage only the given paths (also stages deletions of tracked files);
     # a typo'd path fails right here instead of after a half-made commit.
     # Paths already removed with `git rm` are skipped: their deletion is
