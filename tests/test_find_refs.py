@@ -43,6 +43,41 @@ def test_an_excluded_glob_is_never_a_hit(repo, capsys):
     assert "entry.json" not in out
 
 
+@pytest.mark.parametrize("substring", [False, True])
+def test_common_identifiers_share_one_lookahead(repo, monkeypatch, capsys, substring):
+    # Many lines contain a candidate for just one of the patterns. Pin the
+    # command shape instead of relying on elapsed time on shared CI runners.
+    data = b"valid page\n" * 1000 + b"id2 id\nage\nother_id\n"
+    (repo / "items.json").write_bytes(data)
+    subprocess.run(["git", "add", "items.json"], cwd=repo, check=True)
+    (repo / "asset.svg").write_bytes(b'<g id="age"/>\n')
+    popen = subprocess.Popen
+    calls = []
+
+    def record(cmd, **kwargs):
+        if "grep" in cmd:
+            calls.append(cmd)
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    status = find_refs.run(["id", "id2", "age", "absent"], substring, False, [],
+                           gate=True, repo=str(repo))
+    out = capsys.readouterr().out
+    assert status == 1 and len(calls) == 2
+    assert all(cmd.count("-e") == 1 for cmd in calls)
+    assert "items.json:1001:id2 id" in out and "items.json:1002:age" in out
+    assert 'asset.svg:1:<g id="age"/>' in out
+    assert ("1004 live hit(s)" if substring else "3 live hit(s)") in out
+
+
+def test_multiple_patterns_still_honor_the_configured_dialect(repo):
+    subprocess.run(["git", "config", "grep.patternType", "fixed"], cwd=repo, check=True)
+    (repo / "pattern").write_bytes(b"id.\nid2\nidX\nage\n")
+    done = _gate("id.", "age", cwd=repo)
+    assert done.returncode == 1 and "2 live hit(s)" in done.stdout, done.stderr
+    assert "pattern:1:id." in done.stdout and "pattern:4:age" in done.stdout
+
+
 def test_long_exclusions_leave_only_the_dangling_name(repo, tmp_path):
     (repo / "copies" / "nearby.json").write_text('invoke("staleName")\n', encoding="utf-8")
     subprocess.run(["git", "add", "copies"], cwd=repo, check=True)

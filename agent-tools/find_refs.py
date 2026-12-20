@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -196,9 +197,18 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     if root is None:
         return NO_REPO_EXIT
 
-    pattern_args = []
-    for name in names:
-        pattern_args += ["-e", name]
+    # With separate -e patterns, git grep's lookahead can search the entire
+    # remaining file for every absent name again at each candidate line.
+    # Plain identifiers admit a single POSIX alternation: a shorter prefix
+    # of a longer match could never satisfy -w at that position anyway.
+    # Leave arbitrary patterns in the user's configured grep dialect.
+    # Keep large POSIX invocations split across argv entries: a single
+    # argument or a compiled regex may hit its own size limit.
+    if (len(names) > 1 and sum(map(len, names)) <= 4096
+            and all(re.fullmatch(r"[A-Za-z0-9_]+", n) for n in names)):
+        pattern_args = ["-E", "-e", "|".join(names)]
+    else:
+        pattern_args = [arg for name in names for arg in ("-e", name)]
     word = [] if substring else ["-w"]
     # Pathspecs go after the `--` separator, so a name and a path can never be
     # confused for one another.
