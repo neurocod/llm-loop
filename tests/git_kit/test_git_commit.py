@@ -12,12 +12,16 @@ from llm_agents.git.commit_identity import ENV
 
 
 @pytest.fixture(autouse=True)
-def temporary_repository_environment(monkeypatch):
+def temporary_repository_environment(monkeypatch, tmp_path):
     """These isolated repositories do not belong to the invoking worker."""
     monkeypatch.delenv(ENV, raising=False)
     # Inherited command-line config outranks the test repository's hooksPath.
     monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
     monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    # Real helper invocations must not request the developer's signing key.
+    config = tmp_path / "test.gitconfig"
+    config.write_text("[commit]\n\tgpgSign = false\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
 
 
 def _run_commit(repo: Path, message_file: Path, *paths: str) -> subprocess.CompletedProcess:
