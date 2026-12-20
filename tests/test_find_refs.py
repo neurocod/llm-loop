@@ -250,6 +250,27 @@ def test_malformed_output_survives_a_secondary_git_failure(
         assert f"status {status}" in err and "write failed" in err
 
 
+def test_both_passes_report_stream_and_git_failures(monkeypatch, capsys, tmp_path):
+    class Full(io.BytesIO):
+        def write(self, data):
+            raise OSError("disk full")
+
+    def interrupted(cmd, **kwargs):
+        data, status = cmd
+        proc = MagicMock(stdout=io.BytesIO(data))
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = status
+        kwargs["stderr"].write(f"failure {status}\n".encode())
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", interrupted)
+    commands = [(b"a\x001\x00id\n", 128), (b"b\x001\x00partial", -13)]
+    assert find_refs._batch(commands, tmp_path, [Full(), io.BytesIO()]) == (128, [])
+    err = capsys.readouterr().err
+    assert "failure 128" in err and "disk full" in err
+    assert "failure -13" in err and "unterminated record" in err
+
+
 @pytest.mark.parametrize("list_all", [False, True])
 def test_aside_counts_are_exact_even_when_only_three_hits_are_printed(repo, capsys, list_all):
     (repo / "notes" / "past.md").write_bytes(b"id\n" * 20)

@@ -238,6 +238,7 @@ def _batch(commands, root, spools):
                     cmd, cwd=root, stdout=subprocess.PIPE, stderr=error))
                 passes.append((proc, pool.submit(_collect, proc.stdout, spool)))
         indexes = []
+        failure = 0
         for (proc, result), error in zip(passes, errors):
             status = proc.wait()
             if status not in (0, 1):
@@ -249,12 +250,15 @@ def _batch(commands, root, spools):
             # that cause even when git also failed (e.g. SIGPIPE).
             try:
                 indexes.append(result.result())
-            except ValueError as exc:
-                print(f"malformed git grep output: {exc}", file=sys.stderr)
-                return (status if status > 1 else 2), []
+            except (ValueError, OSError) as exc:
+                label = "malformed git grep output" if isinstance(exc, ValueError) else "grep stream failed"
+                print(f"{label}: {exc}", file=sys.stderr)
+                if status in (0, 1):
+                    status = 2
+            # Keep the first failing pass's status, but report both failures.
             if status not in (0, 1):
-                return (status if status > 1 else 2), []
-        return 0, indexes
+                failure = failure or (status if status > 1 else 2)
+        return failure, [] if failure else indexes
 
 
 def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
