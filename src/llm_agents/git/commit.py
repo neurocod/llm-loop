@@ -41,6 +41,7 @@ import random
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
@@ -49,6 +50,7 @@ from typing import Callable, Optional
 from . import check_gitlinks
 from .commit_identity import approved_invocation
 from ..gitlib import SKIP_SUBMODULES, git
+from ..ownership_lock import _try_lock
 
 git = partial(git, check=False, capture_output=False)
 
@@ -407,6 +409,38 @@ def _utf8_streams() -> None:
             stream.reconfigure(encoding="utf-8", errors="replace")
 
 
+def _serialize_commits(stack: ExitStack, expected: Optional[dict]) -> bool:
+    """Serialize cooperating writers before Git reads HEAD for a pathspec commit.
+
+    index.lock only protects index updates. Two commits can read the same
+    parent, run their hooks and then lose one HEAD update. Retrying that
+    failure would run hooks twice. Keep a stable inode in the worktree's
+    own admin directory, including when the broker pins that directory.
+    """
+    if expected is not None:
+        admin = Path(expected["admin"])
+    else:
+        result = git(["rev-parse", "--absolute-git-dir"], capture_output=True)
+        if result.returncode:
+            sys.stderr.write(result.stderr)
+            return False
+        admin = Path(result.stdout.rstrip("\r\n"))
+    path = admin / "llm-commit.lock"
+    try:
+        stream = stack.enter_context(path.open("a+b", buffering=0))
+        while not _try_lock(stream, strict=True):
+            if time.monotonic() >= _LOCK_DEADLINE:
+                print(f"error: another commit helper held {path} until the "
+                      "lock deadline. Nothing was staged or committed. "
+                      "Retry this command.", file=sys.stderr)
+                return False
+            time.sleep(random.uniform(0.1, 0.3))
+    except OSError as exc:
+        print(f"error: cannot lock {path}: {exc}", file=sys.stderr)
+        return False
+    return True
+
+
 def main(host: Optional[CommitHost] = None) -> int:
     host = HOST if host is None else host
     _utf8_streams()
@@ -475,6 +509,23 @@ def main(host: Optional[CommitHost] = None) -> int:
               file=sys.stderr)
         return 1
 
+    with ExitStack() as stack:
+        if not _serialize_commits(stack, expected):
+            return 1
+        result = _stage_and_commit(host, options, expected, message)
+        if result:
+            return result
+
+    if message_file:
+        remove_committed_message_file(
+            message_file, message_bytes, message_identity)
+    _show_remaining()
+    return 0
+
+
+def _stage_and_commit(host, options, expected, message) -> int:
+    if refused(approved_identity_problems(expected), "nothing was staged."):
+        return 1
     if refused(host_problems(host, options.paths),
                "nothing was committed or staged."):
         return 1
@@ -528,13 +579,10 @@ def main(host: Optional[CommitHost] = None) -> int:
     commit = run_indexing(["commit", "-F", "-",
                            *(["--allow-empty"] if expected is not None else []),
                            "--", *options.paths], expected, input=message)
-    if commit.returncode != 0:
-        return commit.returncode
+    return commit.returncode
 
-    if message_file:
-        remove_committed_message_file(
-            message_file, message_bytes, message_identity)
 
+def _show_remaining() -> None:
     # run_indexing already printed Git's summary of our commit. A fresh
     # `git log -1` could report another agent's commit instead.
     # Read-only, but not harmless: `status` runs the clean filter a
@@ -548,7 +596,6 @@ def main(host: Optional[CommitHost] = None) -> int:
     if status.stdout.strip():
         print("\nleft uncommitted (as intended):")
         print(status.stdout.rstrip())
-    return 0
 
 
 if __name__ == "__main__":
