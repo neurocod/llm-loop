@@ -524,6 +524,13 @@ def main(host: Optional[CommitHost] = None) -> int:
               file=sys.stderr)
         return 1
 
+    # The host can hold shared admission through the ref update. Ask it
+    # before queuing behind a writer: an already waiting exclusive operation
+    # must be able to turn new commits away immediately.
+    if refused(host_problems(host, options.paths),
+               "nothing was committed or staged."):
+        return 1
+
     with ExitStack() as stack:
         if not _serialize_commits(stack, expected):
             return 1
@@ -558,10 +565,6 @@ def main(host: Optional[CommitHost] = None) -> int:
 def _stage_and_commit(host, options, expected, message) -> int:
     if refused(approved_identity_problems(expected), "nothing was staged."):
         return 1
-    if refused(host_problems(host, options.paths),
-               "nothing was committed or staged."):
-        return 1
-
     # Stage only the given paths (also stages deletions of tracked files);
     # a typo'd path fails right here instead of after a half-made commit.
     # Paths already removed with `git rm` are skipped: their deletion is

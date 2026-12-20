@@ -402,6 +402,18 @@ def test_admin_directory_itself_is_locked(tmp_path):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def test_host_refusal_precedes_checkout_wait(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    (repo / "work").write_text("work", encoding="utf-8")
+    host = commit.CommitHost(checks=(lambda paths: ["exclusive operation pending"],))
+    monkeypatch.setattr(commit, "_LOCK_DEADLINE", 0)
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, {"admin": str(repo / ".git")})
+        assert _main(monkeypatch, tmp_path, host, "-C", str(repo), "-m", "New", "work") == 1
+    assert "exclusive operation pending" in capsys.readouterr().err
+    assert not _git(repo, "diff", "--cached", "--name-only").stdout
+
+
 def test_checkout_lock_permission_error_is_not_contention(tmp_path, monkeypatch, capsys):
     repo = _repo(tmp_path)
     (repo / "work").write_text("work", encoding="utf-8")
