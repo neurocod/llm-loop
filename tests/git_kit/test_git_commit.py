@@ -393,10 +393,12 @@ def test_checkout_lock_expires_before_staging_and_does_not_block_a_slot(tmp_path
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory flock")
 def test_admin_directory_itself_is_locked(tmp_path):
     import fcntl
+    admin = tmp_path / "admin"
+    admin.mkdir()
     with ExitStack() as holder:
-        assert commit._serialize_commits(holder, {"admin": str(tmp_path)})
-        assert not list(tmp_path.iterdir())
-        fd = os.open(tmp_path, os.O_RDONLY)
+        assert commit._serialize_commits(holder, {"admin": str(admin)})
+        assert not list(admin.iterdir())
+        fd = os.open(admin, os.O_RDONLY)
         holder.callback(os.close, fd)
         with pytest.raises(BlockingIOError):
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -411,6 +413,24 @@ def test_host_refusal_precedes_checkout_wait(tmp_path, monkeypatch, capsys):
         assert commit._serialize_commits(holder, {"admin": str(repo / ".git")})
         assert _main(monkeypatch, tmp_path, host, "-C", str(repo), "-m", "New", "work") == 1
     assert "exclusive operation pending" in capsys.readouterr().err
+    assert not _git(repo, "diff", "--cached", "--name-only").stdout
+
+
+def test_host_read_error_during_admission_is_not_a_lock_error(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    (repo / "work").write_text("work", encoding="utf-8")
+
+    def broken_check(paths):
+        raise PermissionError("cannot read host journal")
+
+    host = commit.CommitHost(checks=(broken_check,))
+    monkeypatch.setattr(commit, "_LOCK_DEADLINE", 0)
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, {"admin": str(repo / ".git")})
+        assert _main(monkeypatch, tmp_path, host, "-C", str(repo), "-m", "New", "work") == 1
+    err = capsys.readouterr().err
+    assert "host check failed: cannot read host journal" in err
+    assert "cannot lock" not in err
     assert not _git(repo, "diff", "--cached", "--name-only").stdout
 
 

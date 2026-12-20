@@ -285,7 +285,11 @@ def host_problems(host: CommitHost, paths: list[str]) -> list[str]:
     """What the host's checks say against committing `paths` now."""
     problems: list[str] = []
     for check in host.checks:
-        problems += check(paths)
+        try:
+            problems += check(paths)
+        except OSError as exc:
+            problems.append(f"host check failed: {exc}")
+            break
     return problems
 
 
