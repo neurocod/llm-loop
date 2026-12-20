@@ -49,7 +49,7 @@ from typing import Callable, Optional
 
 from . import check_gitlinks
 from .commit_identity import approved_invocation
-from ..gitlib import SKIP_SUBMODULES, git
+from ..gitlib import Fail, SKIP_SUBMODULES, git
 from ..ownership_lock import _try_lock_fd
 
 git = partial(git, check=False, capture_output=False)
@@ -250,7 +250,7 @@ def message_matches_pathspecs(message_file: Path, paths: list[str]) -> bool:
                for name in matched.stdout.split("\0") if name)
 
 
-def tracked_message_file(message_file: Path) -> Optional[Path]:
+def tracked_message_file(message_file: Path, *, cleanup: bool = False) -> Optional[Path]:
     """The spelling of the ``-F`` source that a git repository tracks, or None.
 
     This helper DELETES the message file after a successful commit, so a tracked
@@ -267,6 +267,17 @@ def tracked_message_file(message_file: Path) -> Optional[Path]:
                      cwd=candidate.parent, capture_output=True)
         if listed.returncode == 0 and listed.stdout.strip("\0"):
             return candidate
+        if cleanup and listed.returncode:
+            # An external scratch directory has no index to query. Inside
+            # a checkout even a broken .git file must prevent deletion.
+            if os.environ.get("GIT_DIR") or listed.returncode != 128:
+                raise OSError(listed.stderr.strip() or "git ls-files failed")
+            for parent in candidate.parents:
+                try:
+                    (parent / ".git").lstat()
+                except FileNotFoundError:
+                    continue
+                raise OSError(listed.stderr.strip() or "git ls-files failed")
     return None
 
 
@@ -430,6 +441,8 @@ def _serialize_commits(stack: ExitStack, expected: Optional[dict]) -> bool:
     # Only other commit helpers participate. On POSIX flock the directory
     # itself: a lock file created under a private umask would exclude other
     # writers in a group-shared repository even after our process exited.
+    # Requires local directory flock semantics. On filesystems without
+    # them (e.g. some NFS mounts) fail closed rather than mix lock types.
     path = admin / "llm-commit.lock" if os.name == "nt" else admin
     try:
         fd = os.open(path, os.O_RDWR | os.O_CREAT if os.name == "nt" else os.O_RDONLY)
@@ -526,12 +539,18 @@ def main(host: Optional[CommitHost] = None) -> int:
             return result
 
         if message_file:
-            if tracked_message_file(message_file):
-                print(f"warning: commit succeeded but {message_file} is now tracked. "
-                      "Keeping the message file.", file=sys.stderr)
+            try:
+                tracked = tracked_message_file(message_file, cleanup=True)
+            except (Fail, OSError, RuntimeError) as exc:
+                print(f"warning: commit succeeded but could not check tracking "
+                      f"for {message_file}: {exc}. Skipping cleanup.", file=sys.stderr)
             else:
-                remove_committed_message_file(
-                    message_file, message_bytes, message_identity)
+                if tracked:
+                    print(f"warning: commit succeeded but {message_file} is now tracked. "
+                          "Keeping the message file.", file=sys.stderr)
+                else:
+                    remove_committed_message_file(
+                        message_file, message_bytes, message_identity)
     _show_remaining()
     return 0
 

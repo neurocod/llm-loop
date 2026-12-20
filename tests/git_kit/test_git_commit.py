@@ -1,5 +1,6 @@
 """The git kit's explicit-path commit helper, run as `python -m llm_agents.git.commit`."""
 
+import os
 import subprocess
 import sys
 from contextlib import ExitStack
@@ -389,6 +390,18 @@ def test_checkout_lock_expires_before_staging_and_does_not_block_a_slot(tmp_path
     assert _git(slot, "log", "-1", "--format=%s").stdout.strip() == "New"
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory flock")
+def test_admin_directory_itself_is_locked(tmp_path):
+    import fcntl
+    with ExitStack() as holder:
+        assert commit._serialize_commits(holder, {"admin": str(tmp_path)})
+        assert not list(tmp_path.iterdir())
+        fd = os.open(tmp_path, os.O_RDONLY)
+        holder.callback(os.close, fd)
+        with pytest.raises(BlockingIOError):
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 def test_checkout_lock_permission_error_is_not_contention(tmp_path, monkeypatch, capsys):
     repo = _repo(tmp_path)
     (repo / "work").write_text("work", encoding="utf-8")
@@ -400,7 +413,9 @@ def test_checkout_lock_permission_error_is_not_contention(tmp_path, monkeypatch,
     monkeypatch.setattr(commit, "_try_lock_fd", denied)
     monkeypatch.setattr(commit.time, "sleep", lambda _: pytest.fail("waited"))
     assert _main(monkeypatch, tmp_path, commit.EMPTY, "-C", str(repo), "-m", "New", "work") == 1
-    assert "denied by host" in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert "denied by host" in error
+    assert "not escalated / sandboxed?" in error
     assert not _git(repo, "diff", "--cached", "--name-only").stdout
 
 
@@ -433,6 +448,44 @@ def test_message_staged_by_post_commit_hook_is_preserved(tmp_path):
     assert result.returncode == 0, result.stderr
     assert "now tracked" in result.stderr
     assert message.read_text(encoding="utf-8") == "Keep me"
+
+
+def test_post_commit_hook_moves_message_directory(tmp_path):
+    repo = _repo(tmp_path)
+    message = repo / "scratch" / "message"
+    message.parent.mkdir()
+    message.write_text("Keep me", encoding="utf-8")
+    (repo / "work.txt").write_text("work", encoding="utf-8")
+    _install_hook(repo, "post-commit", "mv scratch moved\n")
+    result = _run_commit(repo, message)
+    assert result.returncode == 0, result.stderr
+    assert "Skipping cleanup" in result.stderr
+    assert (repo / "moved" / "message").read_text(encoding="utf-8") == "Keep me"
+
+
+def test_indeterminate_tracking_after_commit_skips_cleanup(tmp_path, monkeypatch, capsys):
+    repo = _repo(tmp_path)
+    message = repo / "message"
+    message.write_text("Keep me", encoding="utf-8")
+    (repo / "work").write_text("work", encoding="utf-8")
+    _install_hook(repo, "post-commit", "git add message\n")
+    git = commit.git
+    committed = False
+
+    def broken_index(args, **kwargs):
+        nonlocal committed
+        if committed and args[0] == "ls-files":
+            return subprocess.CompletedProcess(args, 128, "", "bad index")
+        result = git(args, **kwargs)
+        if args[0] == "commit":
+            committed = True
+        return result
+
+    monkeypatch.setattr(commit, "git", broken_index)
+    assert _main(monkeypatch, tmp_path, commit.EMPTY, "-C", str(repo), "-F", str(message), "work") == 0
+    assert "bad index" in capsys.readouterr().err
+    assert message.read_text(encoding="utf-8") == "Keep me"
+    assert _git(repo, "diff", "--cached", "--name-only").stdout.strip() == "message"
 
 
 def test_a_host_blocks_its_names_and_the_empty_host_none(tmp_path, monkeypatch, capsys):
