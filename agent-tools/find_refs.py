@@ -243,15 +243,19 @@ def _batch(commands, root, spools):
             status = proc.wait()
             if status not in (0, 1):
                 print(f"git grep failed (status {status})", file=sys.stderr)
-                error.seek(0)
-                for line in error:
-                    sys.stderr.write(line.decode("utf-8", "replace"))
+                try:
+                    error.seek(0)
+                    for line in error:
+                        sys.stderr.write(line.decode("utf-8", "replace"))
+                except OSError as exc:
+                    print(f"failed to replay git grep stderr: {exc}", file=sys.stderr)
             # Parsing or writing the spool can close the pipe early. Report
             # that cause even when git also failed (e.g. SIGPIPE).
             try:
                 indexes.append(result.result())
             except (ValueError, OSError) as exc:
-                label = "malformed git grep output" if isinstance(exc, ValueError) else "grep stream failed"
+                label = ("malformed git grep output" if isinstance(exc, ValueError)
+                         else "failed to read or spool git grep output")
                 print(f"{label}: {exc}", file=sys.stderr)
                 if status in (0, 1):
                     status = 2
@@ -312,6 +316,7 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         print(exc, file=sys.stderr)
         return 2
 
+    status = 0
     try:
         with ExitStack() as stack:
             spools = [stack.enter_context(tempfile.TemporaryFile()) for _ in scopes]
@@ -327,7 +332,8 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
             return _report(matched, indexes, spools, asides, list_all, globs, gate)
     except (OSError, ValueError) as exc:
         print(f"git grep search failed: {exc}", file=sys.stderr)
-        return 2
+        # Closing a spool may retry a failed flush during the return above.
+        return status or 2
 
 
 def _report(matched, indexes, spools, asides, list_all, globs, gate):

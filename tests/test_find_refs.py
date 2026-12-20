@@ -250,7 +250,9 @@ def test_malformed_output_survives_a_secondary_git_failure(
         assert f"status {status}" in err and "write failed" in err
 
 
-def test_both_passes_report_stream_and_git_failures(monkeypatch, capsys, tmp_path):
+@pytest.mark.parametrize("reverse, expected", [(False, 128), (True, 2)])
+def test_both_passes_report_stream_and_git_failures(
+        monkeypatch, capsys, tmp_path, reverse, expected):
     class Full(io.BytesIO):
         def write(self, data):
             raise OSError("disk full")
@@ -265,10 +267,52 @@ def test_both_passes_report_stream_and_git_failures(monkeypatch, capsys, tmp_pat
 
     monkeypatch.setattr(subprocess, "Popen", interrupted)
     commands = [(b"a\x001\x00id\n", 128), (b"b\x001\x00partial", -13)]
-    assert find_refs._batch(commands, tmp_path, [Full(), io.BytesIO()]) == (128, [])
+    spools = [Full(), io.BytesIO()]
+    if reverse:
+        commands.reverse()
+        spools.reverse()
+    assert find_refs._batch(commands, tmp_path, spools) == (expected, [])
     err = capsys.readouterr().err
-    assert "failure 128" in err and "disk full" in err
+    assert "failure 128" in err and "failed to read or spool git grep output: disk full" in err
     assert "failure -13" in err and "unterminated record" in err
+
+
+@pytest.mark.parametrize("first_status, expected", [(0, 2), (128, 128)])
+def test_unreadable_stderr_preserves_verdict_and_discards_partial_indexes(
+        monkeypatch, capsys, tmp_path, first_status, expected):
+    class Unreadable(io.BytesIO):
+        def seek(self, *args):
+            raise OSError("seek failed")
+
+    def interrupted(cmd, **kwargs):
+        data, status = cmd
+        proc = MagicMock(stdout=io.BytesIO(data))
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = status
+        return proc
+
+    errors = iter([io.BytesIO(), Unreadable()])
+    monkeypatch.setattr(find_refs.tempfile, "TemporaryFile", lambda: next(errors))
+    monkeypatch.setattr(subprocess, "Popen", interrupted)
+    commands = [(b"a\x001\x00id\n", first_status), (b"b\x001\x00partial", -13)]
+    assert find_refs._batch(commands, tmp_path, [io.BytesIO(), io.BytesIO()]) == (expected, [])
+    err = capsys.readouterr().err
+    assert "seek failed" in err and "unterminated record" in err
+
+
+def test_spool_close_error_does_not_replace_git_failure(monkeypatch, capsys, tmp_path):
+    class BrokenClose(io.BytesIO):
+        def close(self):
+            super().close()
+            raise OSError("flush on close failed")
+
+    files = iter([BrokenClose(), io.BytesIO()])
+    monkeypatch.setattr(find_refs.tempfile, "TemporaryFile", lambda: next(files))
+    monkeypatch.setattr(find_refs, "repo_top", lambda path: path)
+    monkeypatch.setattr(find_refs, "_batch", lambda *args: (128, []))
+    status = find_refs.run(["id"], False, False, [], gate=True, repo=str(tmp_path))
+    out, err = capsys.readouterr()
+    assert status == 128 and not out and "flush on close failed" in err
 
 
 @pytest.mark.parametrize("list_all", [False, True])
