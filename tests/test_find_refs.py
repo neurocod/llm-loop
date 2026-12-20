@@ -3,6 +3,7 @@
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -64,20 +65,48 @@ def test_missing_exclusion_file_does_not_judge_a_rename(repo):
     assert not done.stdout
 
 
-def test_one_glob_at_and_beyond_the_remaining_windows_budget(monkeypatch, repo, capsys):
+def test_one_glob_at_and_beyond_the_remaining_windows_budget(monkeypatch):
     glob = "a quoted 😀"
     arg = f":(exclude,glob){glob}"
-    cost = len(subprocess.list2cmdline([arg]).encode("utf-16-le")) // 2 + 1
+    # 15 pathspec units + 9 ASCII + 2 for the emoji + 2 quotes + 1 separator.
+    cost = 29
     monkeypatch.setattr(find_refs, "_WINDOWS", True)
     assert list(find_refs._batches([glob], cost)) == [[arg]]
     with pytest.raises(ValueError, match="one --exclude glob"):
-        list(find_refs._batches(["a", glob], cost - 1))
-    status = find_refs.run(["absent"], False, False, [], gate=True, repo=str(repo),
-                           excludes=["x" * 24000])
+        list(find_refs._batches(["a", glob], 28))
+    monkeypatch.setattr(find_refs, "_WINDOWS", False)
+    assert list(find_refs._batches([glob], 28)) == [[arg]]
+
+
+def test_late_oversized_glob_prevents_even_the_first_grep(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(find_refs, "_WINDOWS", True)
+    monkeypatch.setattr(find_refs, "repo_top", lambda path: path)
+    popen = Mock(side_effect=AssertionError("unexpected process launch"))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    padding = [f"fixtures/{i:04d}" for i in range(1200)]
+    status = find_refs.run(["absent"], False, False, [], gate=True, repo=str(tmp_path),
+                           excludes=[*padding, "x" * 24000])
+    popen.assert_not_called()
     out, err = capsys.readouterr()
     assert status == 2 and not out and "one --exclude glob" in err
+
+
+def test_posix_keeps_a_command_larger_than_the_windows_budget(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(find_refs, "_WINDOWS", False)
-    assert list(find_refs._batches([glob], cost - 1)) == [[arg]]
+    monkeypatch.setattr(find_refs, "repo_top", lambda path: path)
+    popen = Mock()
+    popen.return_value.returncode = 1
+    popen.return_value.communicate.return_value = (b"", b"")
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    name = "x" * 24000
+    status = find_refs.run([name], False, False, [], gate=True, repo=str(tmp_path),
+                           excludes=["first", "last"])
+    assert status == 0 and "clean:" in capsys.readouterr().out
+    assert popen.call_count == 2
+    for invocation, flag in zip(popen.call_args_list, ("--untracked", "--recurse-submodules")):
+        cmd = invocation.args[0]
+        assert flag in cmd and name in cmd
+        assert cmd[-2:] == [":(exclude,glob)first", ":(exclude,glob)last"]
 
 
 @pytest.mark.parametrize("nested", [False, True], ids=["untracked", "tracked-submodule"])
