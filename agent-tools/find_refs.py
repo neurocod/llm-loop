@@ -240,16 +240,20 @@ def _batch(commands, root, spools):
         indexes = []
         for (proc, result), error in zip(passes, errors):
             status = proc.wait()
-            # A spool failure can close the pipe early. Report the cause
-            # even if git subsequently failed while writing that pipe.
-            if isinstance(result.exception(), OSError):
-                raise result.exception()
             if status not in (0, 1):
+                print(f"git grep failed (status {status})", file=sys.stderr)
                 error.seek(0)
                 for line in error:
                     sys.stderr.write(line.decode("utf-8", "replace"))
+            # Parsing or writing the spool can close the pipe early. Report
+            # that cause even when git also failed (e.g. SIGPIPE).
+            try:
+                indexes.append(result.result())
+            except ValueError as exc:
+                print(f"malformed git grep output: {exc}", file=sys.stderr)
                 return (status if status > 1 else 2), []
-            indexes.append(result.result())
+            if status not in (0, 1):
+                return (status if status > 1 else 2), []
         return 0, indexes
 
 
@@ -317,10 +321,7 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
                 seen = {path: None for index in indexes for path in index}
                 matched = seen if matched is None else {p: None for p in matched if p in seen}
             return _report(matched, indexes, spools, asides, list_all, globs, gate)
-    except ValueError as exc:
-        print(f"malformed git grep output: {exc}", file=sys.stderr)
-        return 2
-    except OSError as exc:
+    except (OSError, ValueError) as exc:
         print(f"git grep search failed: {exc}", file=sys.stderr)
         return 2
 

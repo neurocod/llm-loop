@@ -131,6 +131,7 @@ def test_late_oversized_glob_prevents_even_the_first_grep(monkeypatch, tmp_path,
 def test_posix_keeps_a_command_larger_than_the_windows_budget(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(find_refs, "_WINDOWS", False)
     monkeypatch.setattr(find_refs, "repo_top", lambda path: path)
+
     def no_matches(*args, **kwargs):
         proc = MagicMock(stdout=io.BytesIO())
         proc.__enter__.return_value = proc
@@ -207,6 +208,46 @@ def test_large_hit_lists_index_files_and_keep_distinct_concurrent_edits():
     hits = list(find_refs._union(b"data", indexes, spools))
     assert hits[16:18] == [b"17:id", b"17:age"]
     assert len(hits) == 10001 and hits[-1] == b"10000:id"
+
+
+def test_first_hit_is_spooled_before_reading_the_rest_of_the_file():
+    spool = io.BytesIO()
+
+    class Guarded(io.BytesIO):
+        def __iter__(self):
+            yield b"data\x001\x00id\n"
+            assert spool.getvalue() == b"1:id\n"
+            yield b"data\x002\x00age\n"
+
+    assert find_refs._collect(Guarded(), spool) == {b"data": (0, 2)}
+
+
+def test_interleaved_files_cannot_overwrite_a_previous_range():
+    data = b"a\x001\x00id\nb\x001\x00id\na\x002\x00age\n"
+    with pytest.raises(ValueError, match="non-contiguous file matches"):
+        find_refs._collect(io.BytesIO(data), io.BytesIO())
+
+
+@pytest.mark.parametrize("status, expected", [(0, 2), (-13, 2), (128, 128)])
+def test_malformed_output_survives_a_secondary_git_failure(
+        monkeypatch, tmp_path, capsys, status, expected):
+    monkeypatch.setattr(find_refs, "repo_top", lambda path: path)
+
+    def interrupted(cmd, **kwargs):
+        proc = MagicMock(stdout=io.BytesIO(b"file\x001\x00truncated"))
+        proc.__enter__.return_value = proc
+        proc.wait.return_value = status
+        if status:
+            kwargs["stderr"].write(b"write failed\n")
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", interrupted)
+    result = find_refs.run(["id"], False, False, [], gate=True, repo=str(tmp_path))
+    out, err = capsys.readouterr()
+    assert result == expected and not out
+    assert "malformed git grep output: unterminated record" in err
+    if status:
+        assert f"status {status}" in err and "write failed" in err
 
 
 @pytest.mark.parametrize("list_all", [False, True])
