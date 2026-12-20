@@ -15,6 +15,9 @@ from llm_agents.git.commit_identity import ENV
 def temporary_repository_environment(monkeypatch):
     """These isolated repositories do not belong to the invoking worker."""
     monkeypatch.delenv(ENV, raising=False)
+    # Inherited command-line config outranks the test repository's hooksPath.
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
 
 
 def _run_commit(repo: Path, message_file: Path, *paths: str) -> subprocess.CompletedProcess:
