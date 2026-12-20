@@ -64,7 +64,39 @@ def test_missing_exclusion_file_does_not_judge_a_rename(repo):
     assert not done.stdout
 
 
-def test_moving_a_call_between_batches_keeps_its_latest_location(repo, capsys, monkeypatch):
+def test_one_glob_at_and_beyond_the_remaining_windows_budget(monkeypatch, repo, capsys):
+    glob = "a quoted 😀"
+    arg = f":(exclude,glob){glob}"
+    cost = len(subprocess.list2cmdline([arg]).encode("utf-16-le")) // 2 + 1
+    monkeypatch.setattr(find_refs, "_WINDOWS", True)
+    assert list(find_refs._batches([glob], cost)) == [[arg]]
+    with pytest.raises(ValueError, match="one --exclude glob"):
+        list(find_refs._batches(["a", glob], cost - 1))
+    status = find_refs.run(["absent"], False, False, [], gate=True, repo=str(repo),
+                           excludes=["x" * 24000])
+    out, err = capsys.readouterr()
+    assert status == 2 and not out and "one --exclude glob" in err
+    monkeypatch.setattr(find_refs, "_WINDOWS", False)
+    assert list(find_refs._batches([glob], cost - 1)) == [[arg]]
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=["untracked", "tracked-submodule"])
+def test_moving_a_call_between_batches_keeps_its_latest_location(
+        repo, tmp_path, capsys, monkeypatch, nested):
+    relative = "live.txt"
+    if nested:
+        source = tmp_path / "source"
+        subprocess.run(["git", "init", "--quiet", str(source)], check=True)
+        (source / "live.txt").write_text("staleName\n", encoding="utf-8")
+        subprocess.run(["git", "add", "live.txt"], cwd=source, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "-c", "commit.gpgsign=false", "commit", "-qm", "Tracked reference"],
+                       cwd=source, check=True)
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add",
+                        "--quiet", str(source), "nested"], cwd=repo, check=True)
+        (repo / "live.txt").write_text("fresh\n", encoding="utf-8")
+        relative = "nested/live.txt"
+
     popen = subprocess.Popen
     calls = []
 
@@ -72,7 +104,7 @@ def test_moving_a_call_between_batches_keeps_its_latest_location(repo, capsys, m
         if "grep" in cmd:
             calls.append(cmd)
             if len(calls) == 3:
-                (repo / "live.txt").write_bytes(b'header\ninvoke("staleName")\n')
+                (repo / relative).write_bytes(b'header\ninvoke("staleName")\n')
         return popen(cmd, **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", move_call)
@@ -82,7 +114,7 @@ def test_moving_a_call_between_batches_keeps_its_latest_location(repo, capsys, m
     out = capsys.readouterr().out
     assert len(calls) >= 4
     assert all(len(subprocess.list2cmdline(cmd).encode("utf-16-le")) <= 48000 for cmd in calls)
-    assert status == 1 and 'live.txt:2:invoke("staleName")' in out
+    assert status == 1 and f'{relative}:2:invoke("staleName")' in out
     assert "1 live hit(s)" in out
 
 

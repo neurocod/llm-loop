@@ -56,6 +56,7 @@ from typing import Sequence
 # Exit code of a search that could not run at all (no git, no repository):
 # inside the docstring's ">1 = the search failed" range, never a finding's 1.
 NO_REPO_EXIT = 2
+_WINDOWS = os.name == "nt"
 
 
 def _aside(text: str) -> tuple[str, str]:
@@ -148,6 +149,11 @@ def _batches(excludes: Sequence[str], budget: int):
     for glob in excludes:
         arg = f":(exclude,glob){glob}"
         cost = len(subprocess.list2cmdline([arg]).encode("utf-16-le", "surrogatepass")) // 2 + 1
+        # A glob cannot be split. On POSIX the Windows budget is only a
+        # batching hint, so let the OS handle a longer single argument.
+        if _WINDOWS and cost > budget:
+            raise ValueError(f"one --exclude glob needs {cost} UTF-16 units, "
+                             f"but only {budget} remain in the git grep command-line budget")
         if batch and used + cost > budget:
             yield batch
             batch = []
@@ -210,8 +216,15 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
 
     base = len(subprocess.list2cmdline(command(scopes[1])).encode("utf-16-le", "surrogatepass")) // 2
     budget = 24000 - base
-    if budget <= 0 and os.name == "nt":
+    if budget < 0 and _WINDOWS:
         print("git grep names and globs alone exceed the command-line budget", file=sys.stderr)
+        return 2
+    if budget <= 0 and not _WINDOWS:
+        budget = 24000
+    try:
+        batches = list(_batches(excludes, budget))
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
         return 2
 
     # Both passes are started before either is read. Each is a tree walk git
@@ -224,7 +237,7 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     # returned, never swallowed: a partial answer that reads like a whole one is
     # the exact defect the two-pass shape exists to remove. Every pass is
     # waited for even after a failure, so no grep is left running unread.
-    for batch in _batches(excludes, budget if budget > 0 else 24000):
+    for batch in batches:
         passes = []
         try:
             for flag in scopes:
@@ -247,7 +260,8 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
                 print(f"malformed git grep output: {exc}", file=sys.stderr)
                 return 2
         # Exclusions apply to paths. A concurrent edit can move the same
-        # dangling reference between lines. Keep its latest location.
+        # dangling reference between lines. Keep all locations seen by
+        # either concurrent search in the last batch.
         matched = seen if matched is None else {path: seen[path] for path in matched if path in seen}
 
     live = []
