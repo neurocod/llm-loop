@@ -50,6 +50,7 @@ import argparse
 import os
 import subprocess
 import sys
+from pathlib import Path
 from typing import Sequence
 
 # Exit code of a search that could not run at all (no git, no repository):
@@ -62,6 +63,16 @@ def _aside(text: str) -> tuple[str, str]:
     if not sep or not prefix or not what:
         raise argparse.ArgumentTypeError(f"expected PREFIX=WHAT, got {text!r}")
     return prefix, what
+
+
+def _exclusion_file(path: str) -> list[str]:
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if "\0" in text:
+        raise argparse.ArgumentTypeError(f"{path}: unexpected NUL in exclusion list")
+    return [line for line in text.split("\n") if line]
 
 
 def build_parser(description: str, with_glob: bool) -> argparse.ArgumentParser:
@@ -90,6 +101,11 @@ def build_parser(description: str, with_glob: bool) -> argparse.ArgumentParser:
     parser.add_argument(
         "--exclude", action="append", default=[], metavar="GLOB",
         help="repeatable: a git glob pathspec left out of the search",
+    )
+    parser.add_argument(
+        "--exclude-from", action="extend", dest="exclude", type=_exclusion_file, metavar="FILE",
+        help="read additional --exclude globs from a UTF-8 file, one per line; "
+             "empty lines ignored, spaces and # are literal (use for long command lines)",
     )
     if with_glob:
         parser.add_argument(
@@ -123,6 +139,24 @@ def repo_top(start: str | None) -> str | None:
     return out.stdout.strip()
 
 
+def _batches(excludes: Sequence[str], budget: int):
+    """Git grep has no --pathspec-from-file. Leave room in CreateProcess's
+    32767 UTF-16 units for Git's own submodule commands. Count the quoting
+    Python adds and one separating space per extra argument."""
+    batch = []
+    used = 0
+    for glob in excludes:
+        arg = f":(exclude,glob){glob}"
+        cost = len(subprocess.list2cmdline([arg]).encode("utf-16-le", "surrogatepass")) // 2 + 1
+        if batch and used + cost > budget:
+            yield batch
+            batch = []
+            used = 0
+        batch.append(arg)
+        used += cost
+    yield batch
+
+
 def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         repo: str | None = None, asides: Sequence[tuple[str, str]] = (),
         excludes: Sequence[str] = ()) -> int:
@@ -145,38 +179,49 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     word = [] if substring else ["-w"]
     # Pathspecs go after the `--` separator, so a name and a path can never be
     # confused for one another.
-    paths = ["--", *globs, *(f":(exclude,glob){glob}" for glob in excludes)]
+    paths = ["--", *globs]
+    scopes = ("--untracked", "--recurse-submodules")
 
-    def grep(scope_flag: str) -> subprocess.Popen:
+    def command(scope_flag: str):
+        return ["git", "grep", "-n", "-I", scope_flag, *word, *pattern_args, *paths]
+
+    def grep(scope_flag: str, batch: list[str]) -> subprocess.Popen:
         return subprocess.Popen(
-            ["git", "grep", "-n", "-I", scope_flag, *word, *pattern_args, *paths],
-            cwd=root,
-            text=True, encoding="utf-8", errors="replace",
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        )
+            [*command(scope_flag), *batch], cwd=root, text=True, encoding="utf-8",
+            errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    base = len(subprocess.list2cmdline(command(scopes[1])).encode("utf-16-le", "surrogatepass")) // 2
 
     # Both passes are started before either is read. Each is a tree walk git
     # already spreads over threads, so side by side they mostly contend for
     # the same cores and disk: measured 2026-09-07, 394 ms + 242 ms alone,
     # 704 ms in sequence, 589 ms overlapped -- a sixth off, not a half.
     # The union below does not care which pass answered first.
-    passes = [grep(flag) for flag in ("--untracked", "--recurse-submodules")]
-    matched = []
-    seen = set()
+    matched = None
     # git grep: 0 = matched, 1 = no match, >1 = real failure. A failed pass is
     # returned, never swallowed: a partial answer that reads like a whole one is
     # the exact defect the two-pass shape exists to remove. Every pass is
     # waited for even after a failure, so no grep is left running unread.
-    outputs = [proc.communicate() for proc in passes]
-    for proc, (stdout, stderr) in zip(passes, outputs):
-        if proc.returncode > 1:
-            sys.stderr.write(stderr)
-            return proc.returncode
-    for stdout, _ in outputs:
-        for line in stdout.splitlines():
-            if line not in seen:
-                seen.add(line)
-                matched.append(line)
+    for batch in _batches(excludes, 24000 - base):
+        passes = []
+        try:
+            for flag in scopes:
+                passes.append(grep(flag, batch))
+        except OSError as exc:
+            for proc in passes:
+                proc.communicate()
+            print(f"cannot start git grep: {exc}", file=sys.stderr)
+            return 2
+        outputs = [proc.communicate() for proc in passes]
+        seen = {}
+        for proc, (stdout, stderr) in zip(passes, outputs):
+            if proc.returncode not in (0, 1):
+                sys.stderr.write(stderr)
+                return proc.returncode if proc.returncode > 1 else 2
+            seen.update(dict.fromkeys(stdout.splitlines()))
+        # An exclusion in ANY batch vetoes the hit. Keep first-pass order
+        # and finish every batch even after the intersection becomes empty.
+        matched = seen if matched is None else {line: None for line in matched if line in seen}
 
     live = []
     aside_hits: dict = {aside: [] for aside in asides}

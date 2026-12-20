@@ -42,6 +42,43 @@ def test_an_excluded_glob_is_never_a_hit(repo, capsys):
     assert "entry.json" not in out
 
 
+def test_long_exclusions_leave_only_the_dangling_name(repo, tmp_path):
+    (repo / "copies" / "nearby.json").write_text('invoke("staleName")\n', encoding="utf-8")
+    subprocess.run(["git", "add", "copies"], cwd=repo, check=True)
+    globs = tmp_path / "skips.txt"
+    padding = [f"old generated artifacts/{i:04d}.json" for i in range(1200)]
+    globs.write_text("\n".join(["copies/entry.json", "", *padding, "notes/*.md"]),
+                     encoding="utf-8-sig")
+    args = ["--exclude", "live.txt", "--exclude-from", str(globs), "staleName"]
+    done = _gate(*args, cwd=repo)
+    assert done.returncode == 1, done.stderr
+    assert done.stdout.splitlines()[0] == 'copies/nearby.json:1:invoke("staleName")'
+    assert "1 live hit(s)" in done.stdout
+    done = _gate("--exclude", "copies/nearby.json", *args, cwd=repo)
+    assert done.returncode == 0 and "clean:" in done.stdout, done.stderr + done.stdout
+
+
+def test_missing_exclusion_file_does_not_judge_a_rename(repo):
+    done = _gate("--exclude-from", "missing.txt", "staleName", cwd=repo)
+    assert done.returncode == 2 and "missing.txt" in done.stderr
+    assert not done.stdout
+
+
+def test_failed_late_pass_cannot_report_clean(repo, capsys, monkeypatch):
+    popen = subprocess.Popen
+
+    def fail_late(cmd, **kwargs):
+        if "--recurse-submodules" in cmd and ":(exclude,glob)last" in cmd:
+            raise OSError("cannot launch late pass")
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", fail_late)
+    status = find_refs.run(["absent"], False, False, [], gate=True, repo=str(repo),
+                           excludes=[*(f"fixtures/{i:04d}" for i in range(1200)), "last"])
+    out, err = capsys.readouterr()
+    assert status == 2 and not out and "cannot launch late pass" in err
+
+
 def test_an_aside_hit_is_listed_but_never_blocks(repo, capsys):
     (repo / "live.txt").write_text("fresh\n", encoding="utf-8")
     status = find_refs.run(["staleName"], substring=False, list_all=False, globs=[],
