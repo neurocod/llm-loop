@@ -525,8 +525,12 @@ def main() -> int:
     except (OSError, subprocess.TimeoutExpired) as exc:
         print(f"error: CPU query failed: {exc}", file=sys.stderr)
         return 1
-    if proc.returncode != 0 or not proc.stdout.strip():
-        print(f"error: CPU query failed:\n{proc.stderr.strip()}", file=sys.stderr)
+    empty = not proc.stdout.strip()
+    if proc.returncode != 0 or empty:
+        detail = ", empty stdout" if empty else ""
+        print(f"error: CPU query failed: PowerShell exit code {proc.returncode}{detail}", file=sys.stderr)
+        if said := proc.stderr.strip():
+            print(said, file=sys.stderr)
         return 1
     try:
         load, procs, span, extra = answer(json.loads(proc.stdout), args)

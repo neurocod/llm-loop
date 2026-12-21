@@ -327,6 +327,9 @@ def test_query_failure_is_stderr(monkeypatch, capsys, error):
 
 @pytest.mark.parametrize("data,stderr,code,reason", [
     ("", "CIM refused", 1, "CIM refused"),
+    ("", "", 37, "PowerShell exit code 37, empty stdout"),
+    (" \r\n", "", 0, "PowerShell exit code 0, empty stdout"),
+    ("partial", "CIM refused", 4, "PowerShell exit code 4\nCIM refused"),
     ("invalid", "", 0, "invalid JSON"),
     ('{"cpus": 4, "first": [{"Name": "node", "IDProcess": 1}], "second": [{"Name": "node", "IDProcess": 1}]}',
      "", 0, "invalid JSON"),
