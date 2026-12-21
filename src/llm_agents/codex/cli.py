@@ -25,7 +25,7 @@ from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
-    TurnTrace, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
+    TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
     item_work, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
@@ -585,6 +585,10 @@ def cmd_logs(args: argparse.Namespace) -> int:
                                 "unreachable — not resent"))
             continue
         main = codex_app_learn_main_thread(message, main)
+        note = capacity_retry_note(message)
+        if note and not codex_app_from_sub_agent(message, main):
+            lines.append(f"--- {note}")
+            continue
         item = completed_item(message)
         if item is None:
             continue
@@ -768,6 +772,8 @@ def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace], *,
         work += f", {retried_note(trace.retries)}"
     if trace.reconnecting_since:
         work += f", {reconnecting_note(trace.reconnecting_since, trace.reconnecting_tries)}"
+    if trace.capacity_retry:
+        work += f", {trace.capacity_retry}"
     if trace.follow_ups:
         work += f", {trace.follow_ups} follow-up"
     if trace.gate_follow_ups:

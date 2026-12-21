@@ -1795,6 +1795,35 @@ def test_a_sub_agent_wait_stays_running_across_main_turns(
     assert "(1 idle agent(s) not listed" in _cli(capsys, "status", "--running")
 
 
+def test_server_capacity_retry_is_visible_until_main_thread_resumes(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="busy", thread_id="main", sandbox="read-only"))
+    store = AgentStore("busy")
+    error = {"willRetry": True, "error": {"codexErrorInfo": "serverOverloaded",
+             "message": "private message", "additionalDetails": "private details"}}
+    retry = _event(protocol.N_ERROR, {**error, "threadId": "main"})
+    store.append_events([
+        {"_meta": events.TURN_META, "prompt": "p", "timeout": 600.0},
+        _event(protocol.N_TURN_STARTED, {"threadId": "main", "turn": {"id": "t"}}),
+        _event(protocol.N_ERROR, {**error, "threadId": "child"}),
+        _event(protocol.N_ERROR, {**error, "threadId": "main", "willRetry": False}),
+    ])
+    assert "serverOverloaded" not in _cli(capsys, "status", "--running")
+    store.append_events([retry, _event(protocol.N_RATE_LIMITS, {}),
+                         _event(protocol.N_ITEM_STARTED, {"threadId": "child"})])
+    for output in (_cli(capsys, "status", "--running"),
+                   _cli(capsys, "logs", "busy", "--tail", "3")):
+        assert output.count("serverOverloaded") == 1 and "retrying" in output
+        assert "private" not in output
+    trace = store.last_turn()
+    assert not trace.retries and not trace.reconnecting_since and not trace.ended
+    store.append_events([_event(protocol.N_ITEM_STARTED, {"threadId": "main"})])
+    assert "serverOverloaded" not in _cli(capsys, "status", "--running")
+    store.append_events([retry, {"_meta": events.END_META, "status": "completed"}])
+    assert not store.last_turn().capacity_retry and store.last_turn().ended
+
+
 def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(
         tmp_path, monkeypatch, capsys):
     """The log readers make the same call as the live turn. `status` on a log

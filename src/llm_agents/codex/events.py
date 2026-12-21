@@ -16,7 +16,8 @@ from typing import Optional
 
 from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread
 
-from .protocol import N_ITEM_COMPLETED, N_TURN_COMPLETED
+from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED, N_TURN_STARTED
+from .service import error_kind
 
 # The bookkeeping lines `turn.run_turn` writes into `events.jsonl` around the
 # server's own traffic, keyed by `_meta`. `TURN_META` opens a turn (prompt,
@@ -172,6 +173,16 @@ def changed_paths(item: dict) -> list[str]:
             if isinstance(change, dict) and change.get("path")]
 
 
+def capacity_retry_note(message: dict) -> str:
+    """The server's own retry, independent of wrapper retries and network grace."""
+    if message.get("method") == N_ERROR:
+        params = message.get("params") or {}
+        if (params.get("willRetry") is True
+                and error_kind(params.get("error")) == "serverOverloaded"):
+            return "model at capacity (serverOverloaded), server retrying"
+    return ""
+
+
 @dataclass
 class TurnTrace:
     """What the log says about an agent's LAST turn — enough for `status` to
@@ -191,6 +202,7 @@ class TurnTrace:
     retries: int = 0
     reconnecting_since: str = ""
     reconnecting_tries: int = 0
+    capacity_retry: str = ""
     # Follow-up turns sent because the answer lacked what `--expect` named —
     # the same count as `TurnOutcome.follow_ups`.
     follow_ups: int = 0
@@ -353,6 +365,15 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         main = codex_app_learn_main_thread(message, main)
         if trace is None:
             continue
+        method = message.get("method")
+        if meta in (END_META, RETRY_META, FOLLOWUP_META, NETWORK_WAIT_META):
+            trace.capacity_retry = ""
+        elif method == N_ERROR or trace.capacity_retry:
+            if not codex_app_from_sub_agent(message, main):
+                if method == N_ERROR:
+                    trace.capacity_retry = capacity_retry_note(message)
+                elif method in (N_TURN_STARTED, N_TURN_COMPLETED) or str(method).startswith("item/"):
+                    trace.capacity_retry = ""
         if meta == NETWORK_WAIT_META:
             trace.reconnecting_since = (str(message.get("since") or "")
                                         if message.get("active") else "")
