@@ -25,7 +25,8 @@ from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
-    TurnTrace, completed_item, edit_decision, follow_up_kind, item_work, text_of,
+    TurnTrace, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
+    item_work, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
@@ -876,8 +877,14 @@ def cmd_status(args: argparse.Namespace) -> int:
             if old and not _may_still_run(store):
                 hidden += 1
                 continue
-            trace = store.last_turn()
-            progress = _turn_in_progress(store, trace, include_killed=not old)
+            # A held wrapper can still be opening the next turn. Keep the
+            # full trace then, including any cut children shown by status.
+            if (args.running and ends_with_turn_close(store.events_path)
+                    and not store.turn_running(strict=True)):
+                trace, progress = None, ""
+            else:
+                trace = store.last_turn()
+                progress = _turn_in_progress(store, trace, include_killed=not old)
         except OSError as exc:
             sys.stdout.write(f"{name}: turn status unknown ({exc})\n")
             continue

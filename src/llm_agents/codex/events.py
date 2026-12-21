@@ -301,6 +301,31 @@ def _is_turn_line(line: bytes) -> bool:
         return False
 
 
+def ends_with_turn_close(path: Path) -> bool:
+    """Recognize a complete final END_META without replaying the turn.
+
+    One page covers ordinary closing records. A longer line, torn write or
+    legacy stream leaves the verdict to last_turn_trace.
+    """
+    try:
+        with path.open("rb") as handle:
+            start = max(0, handle.seek(0, 2) - 4096)
+            handle.seek(start)
+            tail = handle.read()
+    except FileNotFoundError:
+        return False
+    if not tail.endswith(b"\n"):
+        return False
+    _, separator, line = tail[:-1].rpartition(b"\n")
+    if start and not separator:
+        return False
+    try:
+        message = json.loads(line.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return isinstance(message, dict) and message.get("_meta") == END_META
+
+
 def last_turn_trace(path: Path) -> Optional[TurnTrace]:
     """The trace of the last turn in `path`, or None without a log or a turn.
 

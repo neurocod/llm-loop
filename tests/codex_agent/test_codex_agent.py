@@ -3889,6 +3889,49 @@ def test_status_running_lists_only_turns_in_progress(tmp_path, monkeypatch, caps
     assert "idle agent(s) not listed" not in printed
 
 
+def test_turn_close_requires_a_complete_final_record(tmp_path):
+    path = tmp_path / "events.jsonl"
+    end = b'{"_meta": "end"}'
+    path.write_bytes(end + b"\r\n")
+    assert events.ends_with_turn_close(path)
+    for tail in (end, b'{"_meta": "turn"', b'{"_meta": "turn"}\n',
+                 b"\xff\n", b"x" * 8192 + end + b"\n"):
+        path.write_bytes(end + b"\n" + tail)
+        assert not events.ends_with_turn_close(path)
+
+
+def test_running_skips_only_closed_unlocked_logs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    registry = Registry()
+    for name in ("done", "held", "killed", "legacy"):
+        registry.put(AgentRecord(name=name))
+        store = AgentStore(name)
+        store.append_events([{"_meta": events.TURN_META, "owned": True},
+                             {"payload": "x" * 8192},
+                             {"_meta": events.END_META, "status": "failed"}])
+        if name in ("killed", "legacy"):
+            store.append_events([{"_meta": events.TURN_META, "at": "today",
+                                  "owned": name == "killed"}])
+    parsed = []
+    original = AgentStore.last_turn
+
+    def track(store):
+        parsed.append(store.name)
+        return original(store)
+
+    monkeypatch.setattr(AgentStore, "last_turn", track)
+    with AgentStore("held").turn_lock() as acquired:
+        assert acquired
+        printed = _cli(capsys, "status", "--running")
+    assert "held: " in printed and "wrapper holds the turn" in printed
+    assert "killed: " in printed and "never ended" in printed
+    assert "legacy: " in printed and "RUNNING since today" in printed
+    assert "(1 idle agent(s)" in printed
+    assert "done" not in parsed
+    assert "done: " in _cli(capsys, "status")
+    assert "done" in parsed
+
+
 def test_status_allows_a_pending_thread_open_its_own_bound(
         tmp_path, monkeypatch, capsys):
     """`thread/start` and `thread/resume` may wait for required MCP servers up
