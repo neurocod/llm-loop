@@ -1824,6 +1824,35 @@ def test_server_capacity_retry_is_visible_until_main_thread_resumes(
     assert not store.last_turn().capacity_retry and store.last_turn().ended
 
 
+def test_capacity_retry_survives_network_bookkeeping_until_main_progress(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="busy", thread_id="main", sandbox="read-only"))
+    store = AgentStore("busy")
+    retry = _event(protocol.N_ERROR, {"threadId": "main", "willRetry": True,
+                                      "error": {"codexErrorInfo": "serverOverloaded"}})
+    waiting = {"_meta": events.NETWORK_WAIT_META, "active": True, "since": "12:00"}
+    resumed = {"_meta": events.NETWORK_WAIT_META, "active": False}
+    store.append_events([
+        {"_meta": events.TURN_META, "prompt": "p", "timeout": 600.0},
+        _event(protocol.N_TURN_STARTED, {"threadId": "main", "turn": {"id": "t"}}),
+        waiting, retry, resumed,
+    ])
+    assert "serverOverloaded" in _cli(capsys, "status", "busy")
+    store.append_events([
+        _event(protocol.N_ERROR, {"threadId": "child", "willRetry": True}),
+        waiting, _event("turn/plan/updated", {"threadId": "child"}), resumed,
+    ])
+    assert "serverOverloaded" in _cli(capsys, "status", "busy")
+    store.append_events([_event("turn/plan/updated", {"threadId": "main"})])
+    assert "serverOverloaded" not in _cli(capsys, "status", "busy")
+    store.append_events([retry])
+    stamp = time.time() - 86400
+    os.utime(store.events_path, (stamp, stamp))
+    status = _cli(capsys, "status", "busy")
+    assert "killed" in status and "server retrying" not in status
+
+
 def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(
         tmp_path, monkeypatch, capsys):
     """The log readers make the same call as the live turn. `status` on a log

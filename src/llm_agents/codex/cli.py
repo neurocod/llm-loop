@@ -772,7 +772,7 @@ def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace], *,
         work += f", {retried_note(trace.retries)}"
     if trace.reconnecting_since:
         work += f", {reconnecting_note(trace.reconnecting_since, trace.reconnecting_tries)}"
-    if trace.capacity_retry:
+    if trace.capacity_retry and state != TURN_KILLED:
         work += f", {trace.capacity_retry}"
     if trace.follow_ups:
         work += f", {trace.follow_ups} follow-up"
