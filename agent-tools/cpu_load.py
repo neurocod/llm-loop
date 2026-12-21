@@ -474,11 +474,15 @@ def stream(args: argparse.Namespace) -> int:
             proc.kill()
         finally:
             try:
-                proc.wait()
+                status = proc.wait()
             finally:
                 drain.join(STDERR_JOIN_S)
     said = "\n".join(list(tail)).strip()
-    print(f"error: CPU query failed:\n{said}", file=sys.stderr)
+    # Cleanup may have killed a process that only closed stdout.
+    print(f"error: CPU query failed: unexpected PowerShell stdout EOF (exit code after cleanup: {status})",
+          file=sys.stderr)
+    if said:
+        print(said, file=sys.stderr)
     return 1
 
 

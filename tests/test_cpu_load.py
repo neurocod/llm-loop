@@ -341,9 +341,10 @@ def test_bad_query_output(monkeypatch, capsys, data, stderr, code, reason):
 class FakeStreamQuery:
     """The `--stream` PowerShell: `lines` on stdout, then EOF."""
 
-    def __init__(self, lines, stderr=""):
+    def __init__(self, lines, stderr="", status=0):
         self.stdout = iter(lines)
         self.stderr = io.StringIO(stderr)
+        self.status = status
         self.killed = False
         self.reaped = False
 
@@ -353,7 +354,7 @@ class FakeStreamQuery:
     def wait(self):
         assert self.killed
         self.reaped = True
-        return 0
+        return self.status
 
 
 def snapshot_line(ts, procs, self_pid=999):
@@ -498,8 +499,18 @@ def test_stream_drains_powershells_stderr_and_reports_its_tail(monkeypatch, caps
         pytest.fail("--stream blocked: PowerShell's stderr was not drained")
     output = capsys.readouterr()
     assert result == [1] and len(output.out.splitlines()) == 1
-    said = output.err.split("CPU query failed:\n", 1)[1].splitlines()
+    header, *said = output.err.splitlines()
+    assert "CPU query failed: unexpected PowerShell stdout EOF" in header
     assert said == [f"Get-CimInstance : Access denied {i}" for i in range(20_000 - cpu_load.STDERR_TAIL_LINES, 20_000)]
+
+
+@pytest.mark.parametrize("status", [0, 37])
+def test_stream_reports_eof_even_without_powershell_stderr(monkeypatch, capsys, status):
+    query = FakeStreamQuery([], status=status)
+    code, output, _ = run_stream(monkeypatch, capsys, ["--json", "--stream"], query)
+    assert code == 1 and not output.out
+    assert output.err == (
+        f"error: CPU query failed: unexpected PowerShell stdout EOF (exit code after cleanup: {status})\n")
 
 
 @pytest.mark.parametrize("exit_path", ["broken-pipe", "invalid-json", "invalid-pair", "eof"])
