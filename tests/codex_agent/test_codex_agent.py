@@ -3908,6 +3908,9 @@ def test_running_skips_only_closed_unlocked_logs(tmp_path, monkeypatch, capsys):
         store = AgentStore(name)
         store.append_events([{"_meta": events.TURN_META, "owned": True},
                              {"payload": "x" * 8192},
+                             {"_meta": events.SUB_AGENTS_META,
+                              "phase": events.SUB_AGENTS_END,
+                              "cut": [{"path": "/root/" + name + "/child"}]},
                              {"_meta": events.END_META, "status": "failed"}])
         if name in ("killed", "legacy"):
             store.append_events([{"_meta": events.TURN_META, "at": "today",
@@ -3924,6 +3927,8 @@ def test_running_skips_only_closed_unlocked_logs(tmp_path, monkeypatch, capsys):
         assert acquired
         printed = _cli(capsys, "status", "--running")
     assert "held: " in printed and "wrapper holds the turn" in printed
+    assert "held" in parsed
+    assert "last turn cut 1 sub-agent(s): /root/held/child" in printed
     assert "killed: " in printed and "never ended" in printed
     assert "legacy: " in printed and "RUNNING since today" in printed
     assert "(1 idle agent(s)" in printed
