@@ -1,5 +1,6 @@
 """Review-only Bash PreToolUse hook. Leave approvals to Claude and the host gate."""
 import json
+import re
 import shlex
 import sys
 
@@ -26,7 +27,11 @@ def reminder(command: str) -> str:
     try:
         words = shlex.split(command)
         if _split_with_operators(command, ";&|<>") != words:
-            if words[:1] == ["git"] and _split_with_operators(command, "|<>") != words:
+            # For advice only, treat logical OR like AND. Preserve escapes
+            # first so a literal bar followed by a pipe stays a pipe.
+            hint_input = re.sub(r"(\\.)|\|\|", lambda m: m[1] or "&&", command)
+            if (words[:1] == ["git"]
+                    and _split_with_operators(hint_input, "|<>") != shlex.split(hint_input)):
                 return usage + " " + SNAPSHOT_READS
             return usage
     except ValueError:

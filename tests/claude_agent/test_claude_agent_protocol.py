@@ -567,6 +567,9 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     ("git log --grep=';'", ""),
     ("git grep -F '&&' HEAD && git status", "read-only"),
     ("git show HEAD|more", "read-only"),
+    ("git grep -E 'a|b' HEAD | head", "git blame --no-textconv -L 10,20 HASH -- path"),
+    (r"git grep -F \||head", "git blame --no-textconv -L 10,20 HASH -- path"),
+    ("git status || git log | head", "git blame --no-textconv -L 10,20 HASH -- path"),
     ("git show HEAD:src/file.py | sed -n '10,20p'", "git blame --no-textconv -L 10,20 HASH -- path"),
     ("git -C sub/module show HEAD:src/file.py 2>NUL", "git cat-file blob HASH:path"),
     ("git -C 'a b' show HEAD --stat", ""),
@@ -608,9 +611,14 @@ def test_review_bash_hook_only_denies_with_advice(review_host, command, advice):
     assert advice in output["permissionDecisionReason"]
 
 
-@pytest.mark.parametrize("pattern", ["'foo|bar'", r"foo\|bar", "'a<b>'"])
-def test_review_chain_with_literal_operators_does_not_suggest_snapshot_reads(pattern):
-    advice = review_git.reminder(f"git grep -E {pattern} HEAD && git status")
+@pytest.mark.parametrize("command", [
+    "git grep -E 'foo|bar' HEAD && git status",
+    r"git grep -E foo\|bar HEAD && git status",
+    "git grep -E 'a<b>' HEAD && git status",
+    "git status || git log",
+])
+def test_review_chain_with_literal_operators_does_not_suggest_snapshot_reads(command):
+    advice = review_git.reminder(command)
     assert "read-only" in advice
     assert review_git.SNAPSHOT_READS not in advice
 
