@@ -11,7 +11,7 @@ import uuid
 import pytest
 
 from llm_agents import host_policy
-from llm_agents.claude import cli, denials, follow_up, protocol
+from llm_agents.claude import cli, denials, follow_up, protocol, review_git
 from llm_loop import procend
 from _runfixtures import DIRECT_PYTHON
 
@@ -606,6 +606,13 @@ def test_review_bash_hook_only_denies_with_advice(review_host, command, advice):
     assert output["hookEventName"] == "PreToolUse"
     assert output["permissionDecision"] == "deny"
     assert advice in output["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("pattern", ["'foo|bar'", r"foo\|bar", "'a<b>'"])
+def test_review_chain_with_literal_operators_does_not_suggest_snapshot_reads(pattern):
+    advice = review_git.reminder(f"git grep -E {pattern} HEAD && git status")
+    assert "read-only" in advice
+    assert review_git.SNAPSHOT_READS not in advice
 
 
 def test_review_refuses_to_start_without_compiled_gate(monkeypatch, review_host):

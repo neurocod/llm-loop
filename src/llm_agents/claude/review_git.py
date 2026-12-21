@@ -9,20 +9,24 @@ SNAPSHOT_READS = (
 )
 
 
+def _split_with_operators(command: str, operators: str) -> list[str]:
+    # Treating operators as whitespace changes the split only outside quotes and escapes.
+    lexer = shlex.shlex(command, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    lexer.whitespace += operators
+    return list(lexer)
+
+
 def reminder(command: str) -> str:
     # Prefer a short denylist over a growing allowlist. Remind cooperative
     # reviewers how to follow the workflow (e.g. how changes land on master).
     # Deliberate attempts to bypass these reminders are outside their scope.
     usage = "Use one read-only Git command per call, or use Read, Glob or Grep."
-    # Treating operators as whitespace changes the split only outside quotes and escapes.
-    lexer = shlex.shlex(command, posix=True)
-    lexer.whitespace_split = True
-    lexer.commenters = ""
-    lexer.whitespace += ";&|<>"
     try:
         words = shlex.split(command)
-        if list(lexer) != words:
-            if words[:1] == ["git"] and any(op in command for op in "|<>"):
+        if _split_with_operators(command, ";&|<>") != words:
+            if words[:1] == ["git"] and _split_with_operators(command, "|<>") != words:
                 return usage + " " + SNAPSHOT_READS
             return usage
     except ValueError:
