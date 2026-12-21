@@ -1859,6 +1859,9 @@ def test_logs_label_powershell_command_status(tmp_path, monkeypatch, capsys):
     cases = [
         (r'"C:\Windows\powershell.exe" -Command "run test"', 1, "  -> shell exit 1"),
         ("pwsh -NoProfile -c run", 75, "  -> shell exit 75"),
+        (r"C:\Windows\PowerShell.exe -Command run", 1, "  -> shell exit 1"),
+        ("mypwsh.exe -c run", 1, "  -> exit 1"),
+        (r'"C:\Tools\mypowershell.exe" -Command run', 1, "  -> exit 1"),
         ("powershell -Command run", 0, ""),
         ("cmd /c run", 1, "  -> exit 1"),
         ("run test", 1, "  -> exit 1"),

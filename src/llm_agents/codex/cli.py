@@ -21,7 +21,7 @@ from llm_loop.wire import (
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
 
-from .command_shell import split_shell
+from .command_shell import powershell_command_for_log
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
@@ -604,7 +604,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
             suffix = ""
             if code not in (0, None):
                 # PowerShell -Command can collapse a native nonzero exit to 1.
-                source = "shell " if split_shell(raw)[0] == "powershell" else ""
+                source = "shell " if powershell_command_for_log(raw) else ""
                 suffix = f"  -> {source}exit {code}"
             lines.append(f"{mark}$ {command[:160]}{suffix}")
         elif kind == "fileChange":

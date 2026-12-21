@@ -56,6 +56,23 @@ def _without_preamble(script: str) -> str:
     return script.strip()
 
 
+def powershell_command_for_log(command: str) -> bool:
+    """Require an exact executable name even in the legacy wrapper fallback."""
+    try:
+        wrapped = _shell_argv(shlex.split(command, posix=True))
+    except ValueError:
+        wrapped = None
+    if wrapped is not None:
+        return wrapped[0] == "powershell"
+    # An unquoted Windows path loses its separators in POSIX parsing.
+    # The sandbox fallback also accepts suffixes such as mypwsh.exe.
+    match = _SHELL_WRAPPER.match(command)
+    if not match or match["shell"].lower() == "cmd":
+        return False
+    prefix = command[:match.start("shell")].lstrip().removeprefix('"')
+    return not prefix or prefix.endswith(("/", "\\"))
+
+
 def split_shell(command: str) -> tuple[str, str]:
     """The shell Codex wrapped the command in, and the command itself.
 
