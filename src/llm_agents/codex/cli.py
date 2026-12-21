@@ -21,6 +21,7 @@ from llm_loop.wire import (
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
 
+from .command_shell import split_shell
 from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
@@ -598,9 +599,14 @@ def cmd_logs(args: argparse.Namespace) -> int:
         kind = item.get("type")
         if kind == "commandExecution":
             code = item.get("exitCode")
-            command = " ".join(str(item.get("command") or "").split())
-            lines.append(f"{mark}$ {command[:160]}"
-                         + (f"  -> exit {code}" if code not in (0, None) else ""))
+            raw = str(item.get("command") or "")
+            command = " ".join(raw.split())
+            suffix = ""
+            if code not in (0, None):
+                # PowerShell -Command can collapse a native nonzero exit to 1.
+                source = "shell " if split_shell(raw)[0] == "powershell" else ""
+                suffix = f"  -> {source}exit {code}"
+            lines.append(f"{mark}$ {command[:160]}{suffix}")
         elif kind == "fileChange":
             changes = item.get("changes") or []
             # A declined or failed edit wrote nothing, and says so.

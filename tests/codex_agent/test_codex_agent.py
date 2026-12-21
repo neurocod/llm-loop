@@ -1854,6 +1854,24 @@ def test_capacity_retry_survives_network_bookkeeping_until_main_progress(
     assert "RECONNECTING" not in status
 
 
+def test_logs_label_powershell_command_status(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    cases = [
+        (r'"C:\Windows\powershell.exe" -Command "run test"', 1, "  -> shell exit 1"),
+        ("pwsh -NoProfile -c run", 75, "  -> shell exit 75"),
+        ("powershell -Command run", 0, ""),
+        ("cmd /c run", 1, "  -> exit 1"),
+        ("run test", 1, "  -> exit 1"),
+    ]
+    AgentStore("codes").append_events([
+        _event(protocol.N_ITEM_COMPLETED, {"threadId": "main", "item": {
+            "type": "commandExecution", "command": command, "exitCode": code,
+            "aggregatedOutput": "child reports exit 75"}})
+        for command, code, _ in cases])
+    lines = _cli(capsys, "logs", "codes", "--tail", "0").splitlines()
+    assert lines == [f"$ {command}{suffix}" for command, _, suffix in cases]
+
+
 def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(
         tmp_path, monkeypatch, capsys):
     """The log readers make the same call as the live turn. `status` on a log
