@@ -567,6 +567,8 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     ("git log --grep=';'", ""),
     ("git grep -F '&&' HEAD && git status", "read-only"),
     ("git show HEAD|more", "read-only"),
+    ("git show HEAD:src/file.py | sed -n '10,20p'", "git blame --no-textconv -L 10,20 HASH -- path"),
+    ("git -C sub/module show HEAD:src/file.py 2>NUL", "git cat-file blob HASH:path"),
     ("git -C 'a b' show HEAD --stat", ""),
     ("git diff A B -- --output", ""),
     ("git diff A B -- --textconv", ""),

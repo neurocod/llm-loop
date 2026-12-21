@@ -22,6 +22,8 @@ def reminder(command: str) -> str:
     try:
         words = shlex.split(command)
         if list(lexer) != words:
+            if words[:1] == ["git"] and any(op in command for op in "|<>"):
+                return usage + " " + SNAPSHOT_READS
             return usage
     except ValueError:
         return usage
