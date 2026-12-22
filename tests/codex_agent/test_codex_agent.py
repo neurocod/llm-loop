@@ -1824,6 +1824,38 @@ def test_server_capacity_retry_is_visible_until_main_thread_resumes(
     assert not store.last_turn().capacity_retry and store.last_turn().ended
 
 
+def test_capacity_retry_shows_latest_counter_and_local_event_time(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="busy", thread_id="main", sandbox="read-only"))
+    store = AgentStore("busy")
+    store.append_events([
+        {"_meta": events.TURN_META, "prompt": "p", "timeout": 600.0},
+        _event(protocol.N_TURN_STARTED, {"threadId": "main", "turn": {"id": "t"}}),
+    ])
+    notices = []
+    for attempt, stamp in [(1, 1797909841444), (2, 1797909961999)]:
+        retry = _event(protocol.N_ERROR, {"threadId": "main", "willRetry": True,
+                       "error": {"codexErrorInfo": "serverOverloaded",
+                                 "message": f"Reconnecting... {attempt}/5"}})
+        store.append_events([{**retry, "emittedAtMs": stamp}])
+        local = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp // 1000))
+        notices.append(f"server retrying {attempt}/5 (reported {local})")
+        assert notices[-1] in _cli(capsys, "status", "busy")
+    assert notices[0] not in _cli(capsys, "status", "busy")
+    log = _cli(capsys, "logs", "busy", "--tail", "2")
+    assert all(note in log for note in notices)
+
+
+@pytest.mark.parametrize("stamp", [None, "invalid", True, -1, 10**100])
+def test_capacity_retry_ignores_invalid_stamp_and_nonstandard_text(stamp):
+    retry = _event(protocol.N_ERROR, {"willRetry": True,
+                   "error": {"codexErrorInfo": "serverOverloaded",
+                             "message": "Reconnecting... 1/5 private"}})
+    assert events.capacity_retry_note({**retry, "emittedAtMs": stamp}) == (
+        "model at capacity (serverOverloaded), server retrying")
+
+
 def test_capacity_retry_survives_network_bookkeeping_until_main_progress(
         tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))

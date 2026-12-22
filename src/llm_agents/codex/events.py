@@ -10,7 +10,9 @@ appended to (`iter_log`, `last_turn_trace`) — one module so that the writer
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
@@ -179,7 +181,24 @@ def capacity_retry_note(message: dict) -> str:
         params = message.get("params") or {}
         if (params.get("willRetry") is True
                 and error_kind(params.get("error")) == "serverOverloaded"):
-            return "model at capacity (serverOverloaded), server retrying"
+            note = "model at capacity (serverOverloaded), server retrying"
+            # Only echo the protocol counter, never arbitrary service text.
+            detail = params["error"].get("message")
+            if isinstance(detail, str):
+                attempt = re.fullmatch(r"Reconnecting\.\.\. ([0-9]+/[0-9]+)", detail)
+                if attempt:
+                    note += f" {attempt[1]}"
+            # Use the event time rather than the start of this turn. The
+            # server may stop sending updates after its first retry notice.
+            stamp = message.get("emittedAtMs")
+            if type(stamp) is int and stamp > 0:
+                try:
+                    at = datetime.fromtimestamp(stamp // 1000)
+                except (OSError, OverflowError, ValueError):
+                    pass
+                else:
+                    note += f" (reported {at:%Y-%m-%d %H:%M:%S})"
+            return note
     return ""
 
 
