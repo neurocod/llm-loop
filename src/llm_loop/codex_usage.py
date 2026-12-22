@@ -151,8 +151,8 @@ class _QuotaServer:
     def next_id(self) -> int:
         return self.connection.next_id
 
-    def send(self, message: dict) -> None:
-        self.connection.send(message)
+    def send(self, message: dict, deadline: float) -> None:
+        self.connection.send(message, deadline)
 
     def request(self, body: dict, deadline: float) -> dict:
         """Send `body` (numbered by the connection) and return its result."""
@@ -282,7 +282,7 @@ class CodexUsageSource:
             self._server = server
             try:
                 self._request(server, wire.codex_app_initialize(None), deadline)
-                server.send(wire.codex_app_initialized())
+                server.send(wire.codex_app_initialized(), deadline)
             except BaseException:
                 self._drop_server()
                 raise

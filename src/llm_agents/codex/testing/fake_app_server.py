@@ -1115,6 +1115,9 @@ def main():
                  "result": {"thread": {"id": "th-fake"}}})
         elif method == "thread/name/set":
             out({"jsonrpc": "2.0", "id": request_id, "result": {}})
+            if SCENARIO == "deaf":
+                time.sleep(60)  # alive, and reads nothing more
+                sys.exit(1)
         elif method == "turn/start":
             # Whether each extra writable root exists AT THIS MOMENT — the
             # agent starts writing right after this reply, so a root created

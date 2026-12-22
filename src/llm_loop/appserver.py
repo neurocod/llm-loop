@@ -16,7 +16,9 @@ Reading happens on a pump thread feeding a queue, so every wait can carry a
 deadline: a blocking `readline()` cannot, and a server that dies mid-turn or a
 model that stalls would hang the caller with no way to say which of the two it
 was. The pump also keeps the child's stdout drained, so the child never blocks
-writing into a pipe nobody reads.
+writing into a pipe nobody reads. Writing happens on a thread of its own for the
+same reason (`Connection.send`): a server that stopped reading blocks the write
+for good once the pipe is full.
 """
 
 from __future__ import annotations
@@ -28,8 +30,8 @@ import threading
 import time
 from typing import Callable, Optional, Union
 
-from . import wire
-from .procend import end_unless_exited, start_tree
+from . import stopclock, wire
+from .procend import REAP_GRACE_S, end_unless_exited, start_tree
 
 # The bound on each startup request that starts nothing of its own: the
 # handshake (`initialize`, timed from the spawn, so the CLI's own start through
@@ -57,6 +59,14 @@ STARTUP_TIMEOUT_S = 60.0
 # needs more than that has an MCP server to fix, not a client to wait.
 THREAD_OPEN_TIMEOUT_S = 600.0
 
+# How long the server may leave one message unread before it is taken for hung
+# and ended. A healthy one drains its stdin whatever the turn is doing: 1 MB
+# into a child that reads took 2.0 ms, 10 MB 19 ms (5 runs each, 2026-12-22).
+# How long a live Codex can stop reading is not measured, so the bound errs
+# long; it stays under `STARTUP_TIMEOUT_S`, so that a request that starts a
+# turn hears of a hung server as such and not as of a slow answer.
+WRITE_TIMEOUT_S = 30.0
+
 # How often a wait without a deadline wakes: a blocking `Queue.get()` on
 # Windows does not return to the interpreter for a Ctrl+C until it is fed.
 _IDLE_WAKE_S = 0.5
@@ -74,6 +84,14 @@ class Closed(RuntimeError):
 
 class InputClosed(OSError):
     """A write after `close_input`: nothing more can reach the server."""
+
+
+class InputStalled(OSError):
+    """The server left a message unread for `WRITE_TIMEOUT_S` and was ended:
+    the connection is dead."""
+
+    def __init__(self) -> None:
+        super().__init__("codex app-server stopped reading its input and was ended")
 
 
 class RpcError(RuntimeError):
@@ -194,6 +212,15 @@ class Pending:
         return wire.codex_rpc_result(self._response or {})
 
 
+class _Write:
+    """One line on its way to the server, settled by the writer thread."""
+
+    def __init__(self, line: str) -> None:
+        self.line = line
+        self.done = threading.Event()
+        self.error: Optional[Exception] = None
+
+
 class Connection:
     """One app-server child, spoken to over line-delimited JSON-RPC.
 
@@ -202,7 +229,9 @@ class Connection:
     (`take`), stderr — when it is a pipe of its own — into `stderr_lines`.
     Request ids count up from `first_id`; a response settles the `Pending` of
     its id (`resolve`), whichever thread reads it. Writes are serialized, so a
-    second thread may send while the first one reads.
+    second thread may send while the first one reads; every one is made by the
+    writer thread, which owns stdin from the first `send` on, and waited for by
+    its sender with a bound.
     """
 
     def __init__(self, proc, *, first_id: int = 0) -> None:
@@ -210,10 +239,16 @@ class Connection:
         self.stderr_lines: list[str] = []
         self.finished = False  # the child's stdout reached EOF
         self.input_closed = False
+        self.stalled = False  # ended for leaving its input unread
         self._next_id = first_id
         self._pending: dict[int, Pending] = {}
         self._pending_lock = threading.Lock()
+        # Guards the writer's start and the order of its queue, never a write.
         self._write_lock = threading.Lock()
+        self._writer: Optional[threading.Thread] = None
+        self._outbox: "queue.Queue[Optional[_Write]]" = queue.Queue()
+        self._writing_since: Optional[float] = None
+        self._stdin_closed = threading.Event()
         self._inbox: "queue.Queue[object]" = queue.Queue()
         threading.Thread(target=self._pump_stdout, name="app-server-stdout",
                          daemon=True).start()
@@ -274,7 +309,8 @@ class Connection:
             self.finished = True
             self._inbox.put(_EOF)
             tail = "; ".join(self.stderr_lines[-3:])
-            raise Closed(f"codex app-server closed the connection during {what}"
+            raise Closed((f"{InputStalled()} during {what}" if self.stalled else
+                          f"codex app-server closed the connection during {what}")
                          + (f" (stderr: {tail})" if tail else ""))
         return item  # type: ignore[return-value]
 
@@ -293,13 +329,69 @@ class Connection:
 
     # -- writing
 
-    def send(self, body: dict) -> None:
-        """Write one message; `InputClosed` after `close_input`."""
+    def _pump_stdin(self) -> None:
+        while True:
+            write = self._outbox.get()
+            if write is None:
+                break
+            self._writing_since = time.monotonic()
+            try:
+                self.proc.stdin.write(write.line)
+                self.proc.stdin.flush()
+            except Exception as exc:  # noqa: BLE001 - the sender raises it
+                write.error = exc
+            finally:
+                self._writing_since = None
+                write.done.set()
+        self._close_stdin()
+
+    def _close_stdin(self) -> None:
+        try:
+            self.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        self._stdin_closed.set()
+
+    def send(self, body: dict, deadline: Optional[float] = None) -> None:
+        """Write one message; `InputClosed` after `close_input`.
+
+        Two bounds, because they mean different things. A message the server
+        has left unread for `WRITE_TIMEOUT_S`, this one or one before it, is a
+        hung server: it is ended, which also frees the blocked write, and
+        `InputStalled` raised. `deadline` is the caller's own and may be a
+        millisecond away, which says nothing of the server: past it
+        `TimeoutError`, and the message may still be read later, as a request
+        whose answer did not come in time may still be answered."""
+        write = _Write(encode(body))
         with self._write_lock:
             if self.input_closed:
                 raise InputClosed("the server's input is closed")
-            self.proc.stdin.write(encode(body))
-            self.proc.stdin.flush()
+            if self.stalled:
+                raise InputStalled()
+            if self._writer is None:
+                writer = threading.Thread(target=self._pump_stdin,
+                                          name="app-server-stdin", daemon=True)
+                writer.start()
+                self._writer = writer
+            self._outbox.put(write)
+        while True:
+            now = time.monotonic()
+            since = self._writing_since
+            limit = (now if since is None else since) + WRITE_TIMEOUT_S
+            if deadline is not None:
+                limit = min(limit, deadline)
+            if write.done.wait(min(max(0.0, limit - now), _IDLE_WAKE_S)):
+                break
+            now, since = time.monotonic(), self._writing_since
+            if since is not None and now - since >= WRITE_TIMEOUT_S:
+                self.stalled = True
+                end_unless_exited(self.proc)
+                raise InputStalled()
+            if deadline is not None and now >= deadline:
+                raise TimeoutError("codex app-server did not answer "
+                                   f"{body.get('method') or 'a reply'} in time")
+        if write.error is not None:
+            raise write.error
 
     @property
     def next_id(self) -> int:
@@ -322,14 +414,14 @@ class Connection:
         self.send(numbered)
         return numbered["id"]
 
-    def start_request(self, body: dict) -> Pending:
-        """Send a request and return what its response will settle."""
+    def start_request(self, body: dict, deadline: Optional[float] = None) -> Pending:
+        """Send a request (`send`) and return what its response will settle."""
         numbered = self._number(body)
         pending = Pending(numbered["id"], str(body.get("method") or ""))
         with self._pending_lock:
             self._pending[pending.id] = pending
         try:
-            self.send(numbered)
+            self.send(numbered, deadline)
         except BaseException:
             self.forget(pending)
             raise
@@ -343,14 +435,15 @@ class Connection:
     def request(self, body: dict, timeout: float = STARTUP_TIMEOUT_S,
                 on_other: Optional[Callable[[Item], None]] = None,
                 on_poll: Optional[Callable[[], None]] = None) -> dict:
-        """Send a request, read until its response, and return the result.
+        """Send a request, read until its response, and return the result, all
+        within `timeout`.
 
         Everything read meanwhile goes to `on_other`, in order, rather than
         being discarded: the server BLOCKS on a request of its own until it is
         answered, and a notification read here is one the caller would
         otherwise never see."""
-        pending = self.start_request(body)
         deadline = time.monotonic() + timeout
+        pending = self.start_request(body, deadline)
         try:
             while not pending.done:
                 if time.monotonic() >= deadline:
@@ -380,15 +473,26 @@ class Connection:
     # -- ending
 
     def close_input(self) -> None:
-        """Close the server's stdin — its signal to exit. Idempotent."""
+        """Close the server's stdin — its signal to exit. Idempotent.
+
+        Closed by the writer, after what was sent before; waited for no longer
+        than `REAP_GRACE_S`, so a write the server does not take cannot hold up
+        the ending that frees it."""
         with self._write_lock:
             if self.input_closed:
                 return
+            if self._writer is None:
+                self._close_stdin()  # nothing was written: it cannot block
+            else:
+                self._outbox.put(None)
             self.input_closed = True
-            try:
-                self.proc.stdin.close()
-            except (OSError, ValueError):
-                pass
+        if self.stalled:
+            return
+        deadline = time.monotonic() + stopclock.within(REAP_GRACE_S)
+        while not self._stdin_closed.wait(
+                min(max(0.0, deadline - time.monotonic()), _IDLE_WAKE_S)):
+            if time.monotonic() >= deadline:
+                return
 
     def close(self) -> None:
         """Close stdin, then end the child's tree unless it has exited.

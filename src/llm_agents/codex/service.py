@@ -13,6 +13,9 @@ those are bounded by the turn's own timeout and read by the loop that runs it.
 
 from __future__ import annotations
 
+import http.client
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -354,8 +357,9 @@ def network_wait_note(seconds: float) -> str:
 # named: the machine's own link is down, so the attempt is not worth making.
 API_PROBE_URL = "https://chatgpt.com/backend-api/codex/responses"
 
-# Long enough that a slow-but-alive endpoint is not called dead, short beside
-# the pause it follows (`turn.SERVICE_RETRY_PAUSES_S`, 60 s at the shortest).
+# The bound on the whole probe. Long enough that a slow-but-alive endpoint is not
+# called dead, short beside the pause it follows (`turn.SERVICE_RETRY_PAUSES_S`,
+# 60 s at the shortest).
 API_PROBE_TIMEOUT_S = 10.0
 
 
@@ -365,9 +369,27 @@ def api_reachable(url: str = API_PROBE_URL,
 
     A 5xx is the one HTTP answer that counts as unreachable: it is the service
     saying it cannot serve, which is what the caller is waiting out. Everything
-    below the HTTP layer (DNS, TLS, a refused connection, the timeout) is a
-    plain "no".
+    below the HTTP layer (DNS, TLS, a refused connection, a reply that is not
+    HTTP) is a plain "no", and so is no answer within `timeout`.
+
+    That bound is kept here, by a thread the caller stops waiting for:
+    `urlopen`'s own restarts at every socket operation and every address, and
+    does not cover the name lookup. A probe given up on ends on those limits,
+    unread, or with the process.
     """
+    answers: list[bool] = []
+    probe = threading.Thread(target=lambda: answers.append(_answers(url, timeout)),
+                             name="api-probe", daemon=True)
+    deadline = time.monotonic() + timeout
+    probe.start()
+    while probe.is_alive() and time.monotonic() < deadline:
+        # In slices: a join does not return for a Ctrl+C on Windows.
+        probe.join(min(0.5, max(0.0, deadline - time.monotonic())))
+    return bool(answers and answers[0])
+
+
+def _answers(url: str, timeout: float) -> bool:
+    """`api_reachable`'s request, each socket operation bounded by `timeout`."""
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(url, method="GET"), timeout=timeout) as reply:
@@ -376,5 +398,5 @@ def api_reachable(url: str = API_PROBE_URL,
         # A subclass of URLError, so it must be caught first: an HTTP status IS
         # an answer, and an unauthenticated probe expects one in the 400s.
         return answered.code < 500
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError):
         return False

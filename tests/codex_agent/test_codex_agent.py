@@ -23,12 +23,14 @@ a coincidence, not the rule.
 
 import dataclasses
 import errno
+import http.client
 import json
 import math
 import multiprocessing as mp
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -2143,6 +2145,23 @@ def servers(monkeypatch):
             "not closed exactly once, or still running after its close"
 
 
+def test_a_server_that_stops_reading_fails_the_turn_in_bounded_time(
+        tmp_path, monkeypatch, servers):
+    """`turn/start` with a text longer than the pipe's buffer: the wrapper
+    hung in the write, past every deadline it had."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 0.5)
+    wire.install_fake_server(monkeypatch, tmp_path, "deaf")
+    began = time.monotonic()
+    outcome = turn.run_turn(
+        record=AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only"),
+        prompt="x" * 1_000_000, resume=False, timeout=5.0)
+    # The stand-in lives for 60 s; 0.7 s measured 2026-12-22.
+    assert time.monotonic() - began < 30
+    assert outcome.status == "failed" and "stopped reading its input" in outcome.error
+    assert len(servers) == 1
+
+
 def test_a_server_whose_pid_cannot_be_recorded_is_stopped(
         tmp_path, monkeypatch, servers):
     """The record failed before the block that stops the server was entered.
@@ -4242,9 +4261,43 @@ def test_the_reachability_probe_believes_any_http_answer(monkeypatch):
         urllib.error.HTTPError(service.API_PROBE_URL, 502, "no", {}, None)))
     assert service.api_reachable() is False
     for broken in (urllib.error.URLError("name resolution failed"),
-                   TimeoutError("timed out"), OSError("connection refused")):
+                   TimeoutError("timed out"), OSError("connection refused"),
+                   http.client.BadStatusLine("not HTTP")):
         monkeypatch.setattr(service.urllib.request, "urlopen", refusing(broken))
         assert service.api_reachable() is False
+
+
+def test_the_reachability_probe_is_bounded_as_a_whole(monkeypatch):
+    """A server that drips a header answers every read in time, so a timeout
+    per socket operation never passes."""
+    monkeypatch.setenv("no_proxy", "*")
+    stop = threading.Event()
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def drip():
+        client, _ = listener.accept()
+        with client:
+            try:
+                client.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
+                for _ in range(200):  # 20 s
+                    client.sendall(b"x")
+                    if stop.wait(0.1):
+                        return
+                client.sendall(b"\r\nContent-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+
+    server = threading.Thread(target=drip, daemon=True)
+    server.start()
+    try:
+        began = time.monotonic()
+        url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
+        assert service.api_reachable(url, timeout=0.5) is False
+        assert time.monotonic() - began < 10
+    finally:
+        stop.set()
+        listener.close()
+        server.join(10)
 
 
 # --- registry -------------------------------------------------------------

@@ -89,6 +89,9 @@ from .service import (
 # (`subagent_wait.ready_for_resend`), re-arms `timeout`, each time, and may
 # leave children to one more drain — which Codex does not do by default
 # (`subagents.SUB_AGENT_GRACE_S`).
+# A server that stops reading its input holds the write it does not take, and
+# with it every deadline here, for `appserver.WRITE_TIMEOUT_S`; it is then ended,
+# so that is once per server.
 DEFAULT_TURN_TIMEOUT_S = 1800.0
 
 # How long a turn may be silent BEFORE its own timeout starts counting.

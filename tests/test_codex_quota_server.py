@@ -25,9 +25,9 @@ def sent(monkeypatch):
     messages = []
     real_send = appserver.Connection.send
 
-    def recording_send(self, message):
+    def recording_send(self, message, *args):
         messages.append(message)
-        real_send(self, message)
+        real_send(self, message, *args)
 
     monkeypatch.setattr(appserver.Connection, "send", recording_send)
     return messages

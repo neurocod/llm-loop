@@ -440,7 +440,7 @@ def test_continuous_notifications_cannot_extend_request_deadline(monkeypatch):
         clock[0] += 1
         assert clock[0] < 20, "request ignored its monotonic deadline"
         return {"method": "notification"}
-    connection = SimpleNamespace(start_request=lambda body: pending,
+    connection = SimpleNamespace(start_request=lambda body, deadline: pending,
                                  take=take, resolve=lambda item: False,
                                  forget=forgotten.append)
     with pytest.raises(TimeoutError):
@@ -480,7 +480,7 @@ def test_note_typed_during_wait_is_acknowledged(monkeypatch, accepted):
     proc = providers._CodexAppProcess(server, [], "root", "first")
     pending = appserver.Pending(90, "turn/steer")
     sent = []
-    def start_request(body):
+    def start_request(body, deadline=None):
         sent.append(body)
         response = {"result": {}} if accepted else {"error": {"message": "no active turn"}}
         server.events.appendleft({"id": 90, **response})
@@ -617,7 +617,7 @@ def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, conti
         return {"method": "item/completed", "params": {
             "threadId": "root", "turnId": "follow-up", "item": {"type": kind, **fields}}}
 
-    def start_request(body):
+    def start_request(body, deadline=None):
         server.calls.append(body)
         requested[0] = True
         reply = appserver.Pending(99, body["method"])

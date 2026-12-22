@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Optional
 
+from llm_loop.appserver import WRITE_TIMEOUT_S
 from llm_loop.wire import (
     codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
 )
@@ -1087,7 +1088,9 @@ def build_parser() -> argparse.ArgumentParser:
                               "sub-agents that outlive the answer add up to "
                               f"{SUB_AGENT_GRACE_S:.0f}s of waiting, one more "
                               "of this for the turn sent about them, and "
-                              f"2x{SUB_AGENT_INTERRUPT_S:.0f}s of interrupts")
+                              f"2x{SUB_AGENT_INTERRUPT_S:.0f}s of interrupts; "
+                              "a server that stops reading its input is ended "
+                              f"after {WRITE_TIMEOUT_S:.0f}s, once per server")
         # User decision (2026-11-07): default to medium; the orchestrator
         # assigns heavy tasks to Opus instead of raising Codex's default.
         # Effort is per turn, not persisted in AgentRecord: send without the

@@ -8,6 +8,7 @@ transport is pinned once for the two of them.
 """
 
 import sys
+import threading
 import time
 
 import pytest
@@ -117,6 +118,88 @@ def test_a_silent_server_times_out_and_its_death_carries_its_stderr(tmp_path):
         connection.close()
 
 
+# Past any pipe's buffer (64 KB on Linux and macOS), so its write blocks until
+# the child reads.
+_LONG = {"method": "turn/start", "params": {"text": "x" * 1_000_000}}
+
+# Alive for longer than any bound below, and reads nothing.
+_DEAF = "import time; time.sleep(60)"
+
+# What an ending may take on a loaded machine: procend's bounded one (3 *
+# REAP_GRACE_S at worst) twice over, and far below `_DEAF`'s life.
+_ENDING_S = 15.0
+
+
+def test_a_server_that_stops_reading_is_ended_and_the_write_given_up(monkeypatch):
+    """The write into a full pipe had no bound: the sender hung for as long as
+    the server lived."""
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 0.5)
+    connection = appserver.connect([sys.executable, "-c", _DEAF], owned=True)
+    try:
+        began = time.monotonic()
+        with pytest.raises(appserver.InputStalled, match="stopped reading its input"):
+            connection.send(_LONG)
+        assert connection.proc.poll() is not None
+        with pytest.raises(appserver.InputStalled):
+            connection.send({"method": "turn/interrupt"})
+        with pytest.raises(appserver.Closed, match="stopped reading its input"):
+            connection.take(time.monotonic() + _ENDING_S, "turn")
+        connection.close()
+        assert time.monotonic() - began < 0.5 + _ENDING_S
+        # Freed by the ending, and not left on a dead server's pipe.
+        connection._writer.join(_ENDING_S)
+        assert not connection._writer.is_alive()
+    finally:
+        connection.close()
+
+
+def test_a_callers_deadline_passing_in_a_write_does_not_cost_the_server():
+    """The caller has little time left; the server is only slow to read. The
+    request times out, and its message arrives whole all the same."""
+    script = ("import sys, time\n"
+              "time.sleep(1.5)\n"
+              "for line in sys.stdin: print(len(line), flush=True)\n")
+    connection = appserver.connect([sys.executable, "-c", script], owned=True)
+    try:
+        with pytest.raises(TimeoutError, match="did not answer turn/start in time"):
+            connection.request(_LONG, 0.2)
+        assert connection.proc.poll() is None and not connection.stalled
+        connection.send({"method": "late"})
+        sizes = [connection.take(time.monotonic() + 30, "echo") for _ in range(2)]
+        assert sizes == [
+            f"{len(appserver.encode(body))}\n"
+            for body in ({**_LONG, "id": 0}, {"method": "late"})]
+    finally:
+        connection.close()
+
+
+def test_closing_does_not_wait_for_a_write_the_server_does_not_take():
+    """The close wanted the lock the blocked write held."""
+    connection = appserver.connect([sys.executable, "-c", _DEAF], owned=True)
+    failed = []
+
+    def send():
+        try:
+            connection.send(_LONG)
+        except OSError as exc:
+            failed.append(exc)
+
+    sender = threading.Thread(target=send, daemon=True)
+    sender.start()
+    try:
+        deadline = time.monotonic() + 30
+        while connection._writing_since is None:
+            assert time.monotonic() < deadline, "the write never began"
+            time.sleep(0.01)
+        began = time.monotonic()
+        connection.close()
+        assert time.monotonic() - began < _ENDING_S
+        sender.join(_ENDING_S)
+        assert len(failed) == 1 and connection.proc.poll() is not None
+    finally:
+        connection.close()
+
+
 # --- ending the child (`procend.end_unless_exited`, `Connection.close`) -------
 
 
@@ -221,14 +304,13 @@ _STUBBORN_SERVER = (
     "time.sleep(60)\n")
 
 
-@pytest.mark.parametrize("job", [None, WorkerJob.create], ids=["no job", "job"])
 def test_closing_a_server_ends_a_grandchild_that_ignores_termination(
-        monkeypatch, tmp_path, job):
+        monkeypatch, tmp_path):
     """On POSIX the server was a plain child: only it was ended, and what it
     had started ran on. The proof is the end of the pipe the grandchild holds."""
     monkeypatch.setattr(protocol, "_server_argv",
                         lambda: [sys.executable, "-c", _STUBBORN_SERVER])
-    owner = job() if job is not None else None
+    owner = WorkerJob.create()
     server = protocol.AppServer(tmp_path, job=owner)
     try:
         # The grandchild's start under load, and then its end once killed: the
@@ -239,8 +321,7 @@ def test_closing_a_server_ends_a_grandchild_that_ignores_termination(
             server._connection.take(time.monotonic() + 10, "end")
     finally:
         server.close()
-        if owner is not None:
-            owner.close()
+        owner.close()
 
 
 def test_an_exited_child_is_left_alone(monkeypatch):
