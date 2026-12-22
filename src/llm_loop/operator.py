@@ -137,12 +137,16 @@ class AgentChannel:
     `_lock` guards the state alone, never a delivery: `close` runs on the
     thread that reads the provider's output, and with it the acknowledgement a
     delivery may be waiting for.
+
+    Refusing notes and closing the stream are two states: a failed delivery
+    ends the first alone, and the stream is still `close`'s to close.
     """
 
     def __init__(self, stream, mailbox: Optional["Mailbox"] = None):
         self._stream = stream
         self._lock = threading.Lock()
-        self._closed = False
+        self._refusing = False       # no further note is taken
+        self._close_asked = False    # `close` came: the stream is closed, or will be
         self._write_order = threading.Lock()  # one line at a time on a plain pipe
         self._writing = False
         self._mailbox = mailbox
@@ -152,7 +156,7 @@ class AgentChannel:
     @property
     def closed(self) -> bool:
         with self._lock:
-            return self._closed
+            return self._refusing
 
     def send(self, text: str) -> None:
         """Write one user message. Raises ChannelError if it did not go out."""
@@ -165,7 +169,7 @@ class AgentChannel:
             # ValueError: the file object was closed under us. Both mean the
             # same thing to the caller - the note did not reach the agent.
             with self._lock:
-                self._closed = True
+                self._refusing = True
             raise ChannelError(str(exc)) from exc
 
     def _write(self, text: str) -> None:
@@ -173,7 +177,7 @@ class AgentChannel:
         `close` came meanwhile."""
         with self._write_order:
             with self._lock:
-                if self._closed:
+                if self._refusing:
                     raise OSError("the turn is over")
                 self._writing = True
             try:
@@ -182,8 +186,8 @@ class AgentChannel:
             finally:
                 with self._lock:
                     self._writing = False
-                    closed = self._closed
-                if closed:
+                    close_asked = self._close_asked
+                if close_asked:
                     self._close_stream()
 
     def close(self) -> None:
@@ -203,9 +207,9 @@ class AgentChannel:
         if mailbox is not None:
             mailbox.detach()
         with self._lock:
-            if self._closed:
+            if self._close_asked:
                 return
-            self._closed = True
+            self._refusing = self._close_asked = True
             if self._writing:
                 return
         self._close_stream()
@@ -273,6 +277,8 @@ class Mailbox:
         self._awaiting: List[Tuple[str, str, object]] = []
         # Registered at the first locked step of a live submit, before framing,
         # so the closing report cannot pass through a pre-write gap and miss it.
+        # The replay echo takes the entry out: a submit that finds its own gone
+        # was received, whatever became of its acknowledgement.
         self._sending: Dict[object, str] = {}
         # Tokens captured by the closing report while their write was blocked.
         # A later ChannelError must not queue the same already-reported note.
@@ -393,8 +399,12 @@ class Mailbox:
             with self._lock:
                 if pair in self._awaiting:
                     self._awaiting.remove(pair)
-                self._sending.pop(token, None)
+                received = self._sending.pop(token, None) is None
                 self._evicted_sends.discard(token)
+                if received:
+                    # The turn ended between the echo and the acknowledgement:
+                    # queued, the note would reach the agent a second time.
+                    return Delivery(live=True, queued=0)
                 reported = token in self._reported_sends
                 self._reported_sends.discard(token)
                 if not reported:

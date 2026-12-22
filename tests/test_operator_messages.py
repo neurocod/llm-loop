@@ -365,6 +365,63 @@ def test_a_turn_ends_while_its_last_note_waits_for_an_answer(monkeypatch):
     assert raw.stdin.closed
 
 
+def test_a_note_the_agent_echoed_is_not_queued_when_its_turn_ends_first():
+    """Echo, completion, and the acknowledgement last: the turn's end fails the
+    request, but the agent has the note, and queued it would come twice."""
+    steered = threading.Event()
+    requests = []
+
+    class Mute(_Sink):
+        def write(self, value):
+            super().write(value)
+            requests.append(json.loads(value))
+            steered.set()
+
+    raw = _RawAppServer()
+    raw.stdin = Mute()
+    proc = providers._CodexAppProcess(
+        appserver.Connection(raw), [], thread_id="thread-1", turn_id="turn-1")
+    mailbox = operator.Mailbox()
+    delivered = []
+    with providers.note_channel(proc, "codex", mailbox) as channel:
+        sender = threading.Thread(
+            target=lambda: delivered.append(mailbox.submit("one more thing")), daemon=True)
+        sender.start()
+        assert steered.wait(10)
+        request, = requests
+        raw.stdout.put({"method": "item/completed", "params": {
+            "item": {"id": "note-1", "type": "userMessage",
+                     "content": request["params"]["input"]},
+            "threadId": "thread-1", "turnId": "turn-1", "completedAtMs": 1}})
+        raw.stdout.put({"method": "turn/completed", "params": {
+            "threadId": "thread-1",
+            "turn": {"id": "turn-1", "items": [], "status": "completed"}}})
+        for event in proc.stdout:
+            if wire.event_type(event) == wire.TURN_COMPLETED:
+                channel.close()
+                sender.join(10)
+                raw.stdout.put({"id": request["id"], "result": {"turnId": "turn-1"}})
+                raw.stdout.finish()
+            streamrender._render_codex_event(event, mailbox)
+    assert delivered == [operator.Delivery(live=True, queued=0)]
+    assert mailbox.take_pending() == ([], [], 0)
+
+
+def test_a_failed_write_leaves_the_pipe_for_close_to_close():
+    """The failure refuses further notes; a CLI that is still alive ends only
+    once its stdin is closed."""
+    class Failing(_Sink):
+        def write(self, value):
+            raise OSError("no")
+
+    sink, mailbox = Failing(), operator.Mailbox()
+    channel = operator.AgentChannel(sink, mailbox)
+    assert not mailbox.submit("one").live
+    assert channel.closed and not sink.closed
+    channel.close()
+    assert sink.closed
+
+
 def test_closing_a_plain_pipe_leaves_a_note_in_the_middle_of_its_write_whole():
     """The close does not wait for the write, nor cut it; the note behind it is
     refused, not written into its middle."""
