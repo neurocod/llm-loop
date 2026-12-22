@@ -33,16 +33,18 @@ TREE_END_S = 10.0
 START_S = 30.0
 
 # A child that ignores SIGTERM, starts a grandchild that ignores it too and
-# shares its stdout, writes both pids to argv[1], and then sleeps — or, with
-# argv[2] == "exit", exits at once, leaving the grandchild behind.
+# shares its stdout, and then sleeps — or, with argv[2] == "exit", exits at
+# once, leaving the grandchild behind. The GRANDCHILD writes both pids to
+# argv[1], once it ignores SIGTERM: from the marker on, no member can be ended
+# by an early one.
 _STUBBORN_TREE = (
     "import os, signal, subprocess, sys, time\n"
     "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
-    "g = subprocess.Popen([sys.executable, '-c', 'import signal, time;"
-    " signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],"
-    " stdout=sys.stdout)\n"
-    "open(sys.argv[1] + '.tmp', 'w').write(f'{os.getpid()} {g.pid}')\n"
-    "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import os, signal, sys, time;"
+    " signal.signal(signal.SIGTERM, signal.SIG_IGN); marker, parent = sys.argv[1:];"
+    " open(marker + \".tmp\", \"w\").write(parent + \" \" + str(os.getpid()));"
+    " os.replace(marker + \".tmp\", marker); time.sleep(60)',"
+    " sys.argv[1], str(os.getpid())], stdout=sys.stdout)\n"
     "if sys.argv[2] != 'exit':\n"
     "    time.sleep(60)\n")
 
