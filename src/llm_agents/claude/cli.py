@@ -388,8 +388,14 @@ def _run(args) -> int:
                 value["status"] = "interrupt_requested"
             emit(value, args.json)
         elif args.action in {"result", "wait", "logs"}:
-            result = (wait_result(store, args.name, args.turn, args.timeout)
-                      if args.action == "wait" else turn_result(store, args.name, args.turn))
+            try:
+                result = (wait_result(store, args.name, args.turn, args.timeout)
+                          if args.action == "wait" else turn_result(store, args.name, args.turn))
+            except KeyError as exc:
+                raise ValueError(
+                    f"{exc.args[0]} in {store.root}. For another checkout, pass "
+                    "--state-dir <absolute path to the spawn registry> before the command."
+                ) from exc
             if args.action != "logs":
                 return emit_result(store, result, args.json, waiting=args.action == "wait")
             directory = store.root / result["name"] / f"turn-{result['turn']:04d}"

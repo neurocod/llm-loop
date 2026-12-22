@@ -31,7 +31,7 @@ from .events import (
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
-from .paths import agent_name, entered, invocation_root, scratch_dir
+from .paths import agent_name, entered, invocation_root, scratch_dir, state_dir
 from .registry import AgentRecord, Registry, RegistryError
 from . import steer
 from .store import AgentStore, free_archive_stamp
@@ -491,10 +491,17 @@ def cmd_steer(args: argparse.Namespace) -> int:
     return 1
 
 
+def _missing_artifact(what: str, name: str) -> SystemExit:
+    return SystemExit(
+        f"no {what} for {name!r} in {state_dir().absolute()}. "
+        "For another checkout, use the absolute path of the Codex entry point "
+        "used at spawn or set CODEX_AGENTS_DIR to its registry.")
+
+
 def cmd_result(args: argparse.Namespace) -> int:
     answer = AgentStore(args.name).read_answer()
     if answer is None:
-        raise SystemExit(f"no recorded answer for {args.name!r}")
+        raise _missing_artifact("recorded answer", args.name)
     sys.stdout.write(answer)
     return 0
 
@@ -509,7 +516,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
     """
     store = AgentStore(args.name)
     if not store.has_events():
-        raise SystemExit(f"no log for {args.name!r}")
+        raise _missing_artifact("log", args.name)
     if args.child:
         return _child_messages(store, args.child)
     lines: list[str] = []

@@ -1,6 +1,7 @@
 """Agent utilities accept documented option names, never implicit prefixes."""
 
 import importlib
+import json
 import sys
 
 import pytest
@@ -8,6 +9,30 @@ import pytest
 from llm_agents.claude import cli as claude
 from llm_agents.codex import cli as codex
 from llm_agents.git import commit, worktree
+
+
+@pytest.mark.parametrize("command", ["result", "logs"])
+def test_missing_codex_artifact_names_the_selected_registry(command, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CODEX_AGENTS_DIR", raising=False)
+    root = tmp_path / "coordinator"
+    with pytest.raises(SystemExit) as error:
+        codex.main([command, "missing"], root=root)
+    message = str(error.value)
+    assert str(root / ".codex-agents") in message
+    assert "CODEX_AGENTS_DIR" in message
+
+
+@pytest.mark.parametrize("command", ["result", "logs", "wait_agent"])
+def test_missing_claude_agent_names_explicit_registry(command, tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    registry = tmp_path / "coordinator" / ".claude-agents"
+    args = claude.build_parser().parse_args(
+        ["--state-dir", str(registry), command, "missing", "--json"])
+    assert claude._run(args) == 1
+    message = json.loads(capsys.readouterr().out)["error"]
+    assert str(registry.resolve()) in message
+    assert "--state-dir" in message
 
 
 @pytest.mark.parametrize("command", ["spawn", "send"])
