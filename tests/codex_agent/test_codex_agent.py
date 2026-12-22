@@ -2949,7 +2949,8 @@ def test_a_dropped_turn_keeps_its_server_and_child_for_the_resend(
     assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
     assert outcome.file_changes == 1
     assert outcome.sub_agents.turn == ""
-    assert outcome.sub_agents.wait_s >= pauses[0]
+    # Differences of clock readings round in the last digits.
+    assert outcome.sub_agents.wait_s >= pauses[0] - 1e-6
     assert ("- /root/kid: finished after a main turn had ended; its result was "
             "passed to the main thread; touched kid.py.") in outcome.text
     lines = _sub_agent_lines()
@@ -3680,7 +3681,7 @@ def test_a_held_server_that_dies_leaves_the_resend_to_a_fresh_one(
     slept = []
     outcome = held_turn("held-die", pauses=(60.0, 180.0), sleep=slept.append)
     assert outcome.status == "completed" and outcome.service_retries == 1
-    assert len(slept) == 1 and 0 < slept[0] <= 60.0
+    assert len(slept) == 1 and 0 < slept[0] <= 60.0 + 1e-6
     assert len(held_turn.servers) == 2
     resumed = _sent(tmp_path, "thread/resume")
     assert [message["params"]["threadId"] for message in resumed] == ["th-fake"]
