@@ -248,6 +248,14 @@ def _signal_leader(proc, kill: bool) -> None:
         pass  # it died between the poll and here
 
 
+class LaunchEnded(OSError):
+    """The owner ended the launch (`Launch.end`) before its start was over:
+    whatever the start had made has been ended."""
+
+    def __init__(self) -> None:
+        super().__init__("the launch was ended by its owner")
+
+
 class Launch:
     """One `start_tree`, held by its caller from before the process exists.
 
@@ -258,17 +266,50 @@ class Launch:
     traceback of that Ctrl+C and a thread reading the process keep it.
 
     A keeper interrupted before its tree is here leads an empty group: no
-    child was launched, and it ends with this process at the latest."""
+    child was launched, and it ends with this process at the latest.
+
+    An end is for good, and may come from another thread or from a signal
+    handler inside the start. The start uses the tree's handle (or its
+    keeper's pid) until the child is in it, so an end never touches the tree
+    meanwhile: it leaves its mark, and the start ends what it made and raises
+    `LaunchEnded`."""
 
     def __init__(self) -> None:
         self.tree = None
         self.proc = None
+        self._ended = False
+        # Held by the starting thread for the whole start.
+        self._starting = threading.RLock()
+
+    def refuse_ended(self) -> None:
+        if self._ended:
+            raise LaunchEnded()
+
+    def cancel(self, timeout: float = 0.0) -> bool:
+        """Mark the launch ended, without ending anything. True when no start
+        is under way, waiting up to `timeout` for one: nothing will be started
+        from then on. False from inside the start itself."""
+        self._ended = True
+        if self._starting._is_owned():  # as `threading.Condition` asks it
+            return False
+        settled = False
+        try:
+            settled = self._starting.acquire(timeout=timeout)
+        finally:
+            if settled:
+                self._starting.release()
+        return settled
 
     def end(self) -> bool:
         """End what was launched, on `end_unless_exited`'s bounds. True once
         its leader has exited, or when there is nothing to end; False also for
-        a start cut short before it had the leader: its tree is closed, but no
-        handle is left to confirm the exit by. Idempotent."""
+        a start cut short before it had the leader (its tree is closed, but no
+        handle is left to confirm the exit by) and for one still under way
+        after `REAP_GRACE_S`, which will end what it makes. Idempotent."""
+        return self.cancel(stopclock.within(REAP_GRACE_S)) and self._end_started()
+
+    def _end_started(self) -> bool:
+        """`end` for the start itself, and once no start is under way."""
         if self.proc is None:
             if self.tree is None:
                 return True
@@ -282,22 +323,28 @@ class Launch:
         except OSError:
             return True  # a handle the OS has already reclaimed
 
-    def close(self) -> None:
-        """Close the tree, ending whatever is left in it."""
+    def close(self) -> bool:
+        """Close the tree, ending whatever is left in it. False when a start
+        is still under way, which will end what it makes."""
+        if not self.cancel(stopclock.within(REAP_GRACE_S)):
+            return False
         if self.tree is not None:
             self.tree.close()
+        return True
 
 
 def _unwind(launch, error) -> None:
     """End a start that failed. A plain failure of `Popen` itself has left no
     child, so nothing remains to be ended or confirmed; an interrupted one may
-    have, and stays in `launch`."""
-    launch.end()
+    have, and stays in `launch`. Not `Launch.end`, which would forbid the
+    unowned start that may follow."""
+    launch._end_started()
     if launch.proc is None and isinstance(error, Exception):
         launch.tree = None
 
 
 def _start_unowned(argv, options, launch):
+    launch.refuse_ended()
     launch.proc = subprocess.Popen(argv, **options)
     return launch.proc
 
@@ -325,6 +372,7 @@ def _start_group(argv, options, require_owned, launch):
         return _start_unowned(argv, options, launch)
     tree = launch.tree = _GroupTree(keeper)
     try:
+        launch.refuse_ended()
         if POSIX_GROUPS:
             launch.proc = subprocess.Popen(argv, **dict(options, process_group=keeper.pid))
         else:
@@ -350,14 +398,12 @@ def _start_group(argv, options, require_owned, launch):
 def _require_executable(command, options) -> None:
     """Raise what `Popen` raises for a program that is not there. Behind the
     launcher of `_start_group` only the launcher could tell, too late: callers
-    say "not found" from this error."""
+    say "not found" from this error. The launcher searches from the child's
+    `cwd`, so relative and empty PATH entries are resolved there too."""
     name = os.fsdecode(command[0])
-    if os.path.dirname(name):
-        found = os.path.exists(os.path.join(options.get("cwd") or "", name))
-    else:
-        found = any(os.path.exists(os.path.join(folder, name))
-                    for folder in os.get_exec_path(options.get("env")))
-    if not found:
+    cwd = os.fsdecode(options.get("cwd") or "")
+    folders = [""] if os.path.dirname(name) else os.get_exec_path(options.get("env"))
+    if not any(os.path.exists(os.path.join(cwd, folder, name)) for folder in folders):
         raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
 
 
@@ -440,10 +486,27 @@ def start_tree(argv, *, require_owned=False, launch=None, outer_job=0, **options
 
     `launch`: the caller's `Launch`, for one that must be able to end the
     process whatever interrupts this call. `outer_job` (Windows): a job of the
-    caller's own that holds the tree's job, for an owner of several trees."""
+    caller's own that holds the tree's job, for an owner of several trees.
+    `LaunchEnded` when the `launch` was ended before the start was over."""
     launch = launch or Launch()
-    if os.name != "nt":
-        return _start_group(argv, options, require_owned, launch)
+    try:
+        with launch._starting:
+            launch.refuse_ended()
+            if os.name != "nt":
+                proc = _start_group(argv, options, require_owned, launch)
+            else:
+                proc = _start_in_job(argv, options, require_owned, launch, outer_job)
+    finally:
+        # Outside the lock, so that an end coming after this look is no longer
+        # one "inside the start" and does its own ending.
+        if launch._ended:
+            launch.end()
+    launch.refuse_ended()
+    return proc
+
+
+def _start_in_job(argv, options, require_owned, launch, outer_job):
+    """`start_tree`'s Windows half."""
     try:
         handle = win_job.create(None, win_job.KILL_ON_JOB_CLOSE)
     except OSError:
@@ -452,6 +515,7 @@ def start_tree(argv, *, require_owned=False, launch=None, outer_job=0, **options
         return _start_unowned(argv, options, launch)
     tree = launch.tree = _JobTree(handle)
     try:
+        launch.refuse_ended()
         launch.proc = win_job.start(handle, argv, outer=outer_job, **options)
         if getattr(launch.proc, "_handle", None) is None:
             tree.close()

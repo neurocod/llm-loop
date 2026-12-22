@@ -8,9 +8,11 @@ transport is pinned once for the two of them.
 """
 
 import subprocess
+import os
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 from _fakeproc import JsonLinesProcess
@@ -170,20 +172,58 @@ def test_a_write_its_sender_gave_up_on_is_still_timed(monkeypatch):
         connection.close()
 
 
-def test_a_write_that_was_taken_is_timed_no_longer(monkeypatch):
-    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 1.0)
-    connection = appserver.connect(
-        [sys.executable, "-c", "import sys\nfor line in sys.stdin: print(1, flush=True)"],
-        owned=True)
-    try:
+@pytest.fixture
+def staged_connection(monkeypatch):
+    """A connection to a stand-in, and the list of what its watchdog ended."""
+    ended = []
+    monkeypatch.setattr(appserver, "end_unless_exited", ended.append)
+    connection = appserver.Connection(_Lines())
+    yield connection, ended
+    connection.close_input()
+
+
+def test_a_write_that_was_taken_is_timed_no_longer(monkeypatch, staged_connection):
+    """The write ends first, its bound passes next, and only then does the
+    watchdog look: the clock is the test's, and the watchdog is seen to look."""
+    connection, ended = staged_connection
+    now, idle = [0.0], threading.Event()
+    monkeypatch.setattr(appserver, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    condition = connection._write_state
+    real_wait = condition.wait
+
+    def wait(timeout=None):
+        if timeout is None:
+            idle.set()  # the watchdog has no write to time
+        return real_wait(timeout)
+
+    monkeypatch.setattr(condition, "wait", wait)
+    connection.send({"method": "first"})
+    with condition:
+        idle.clear()
+        now[0] += 10 * appserver.WRITE_TIMEOUT_S
+        condition.notify_all()
+    assert idle.wait(30), "the watchdog still times the write"
+    assert not connection.stalled and ended == []
+    connection.send({"method": "second"})
+    assert [body["method"] for body in connection.proc.sent()] == ["first", "second"]
+
+
+def test_a_write_that_ends_after_the_verdict_is_still_a_stall(
+        monkeypatch, staged_connection):
+    """The other order: the server takes the message once it was found hung.
+    It is being ended, so the sender must not count the message as sent."""
+    connection, ended = staged_connection
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 0.05)
+
+    def flush():
+        deadline = time.monotonic() + 30
+        while not connection.stalled and time.monotonic() < deadline:
+            time.sleep(0.005)
+
+    monkeypatch.setattr(connection.proc.stdin, "flush", flush)
+    with pytest.raises(appserver.InputStalled):
         connection.send({"method": "first"})
-        assert connection.take(time.monotonic() + 30, "echo") == "1\n"
-        time.sleep(1.5)  # past the bound the write had
-        assert connection.proc.poll() is None and not connection.stalled
-        connection.send({"method": "second"})
-        assert connection.take(time.monotonic() + 30, "echo") == "1\n"
-    finally:
-        connection.close()
+    assert connection._stall_over.wait(30) and ended == [connection.proc]
 
 
 def test_a_callers_deadline_passing_in_a_write_does_not_cost_the_server(tmp_path):
@@ -384,6 +424,27 @@ def test_an_owned_server_that_cannot_be_owned_is_not_started(monkeypatch):
                         lambda *a, **k: pytest.fail("unowned launch"))
     with pytest.raises(OSError, match="ownership unavailable"):
         appserver.connect([sys.executable, "-c", _DEAF], owned=True)
+
+
+@pytest.mark.parametrize("path", ["bin", "no-such-folder" + os.pathsep],
+                         ids=["relative entry", "empty entry"])
+def test_a_program_is_looked_for_from_the_child_s_directory(
+        monkeypatch, tmp_path, path):
+    """The launcher of an owned process on Python 3.9 and 3.10 off Windows
+    searches after the change to `cwd`; the check in front of it searched from
+    the caller's directory. The real launch: test_procend_group.py."""
+    here, there = tmp_path / "here", tmp_path / "there"
+    for name, folder in (("mine", here), ("child-s", there)):
+        (folder / "bin").mkdir(parents=True)
+        (folder / name).touch()
+        (folder / "bin" / name).touch()
+    monkeypatch.chdir(here)
+    options = {"cwd": there, "env": {"PATH": path}}
+    procend._require_executable(["child-s"], options)
+    procend._require_executable([os.path.join("bin", "child-s")], options)
+    for name in ("mine", os.path.join("bin", "mine")):
+        with pytest.raises(FileNotFoundError, match="mine"):
+            procend._require_executable([name], options)
 
 
 @pytest.fixture

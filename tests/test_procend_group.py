@@ -173,6 +173,26 @@ def test_a_missing_program_is_named_whoever_would_start_it(tmp_path, monkeypatch
             procend.start_tree([name], require_owned=True, cwd=tmp_path)
 
 
+def test_a_program_is_looked_for_where_the_child_starts(tmp_path, monkeypatch):
+    """Relative and empty PATH entries name folders under the child's `cwd`,
+    where the launcher searches, not under the caller's."""
+    monkeypatch.setattr(procend, "POSIX_GROUPS", False)
+    here, there = tmp_path / "here", tmp_path / "there"
+    for name, folder in (("mine", here), ("child-s", there)):
+        for place in (folder, folder / "bin"):
+            place.mkdir(parents=True, exist_ok=True)
+            program = place / name
+            program.write_text("#!/bin/sh\nexit 7\n")
+            program.chmod(0o755)
+    monkeypatch.chdir(here)
+    for path in ("bin", "/no-such-folder:"):
+        env = dict(os.environ, PATH=path)
+        found = procend.start_tree(["child-s"], require_owned=True, cwd=there, env=env)
+        assert found.wait(timeout=START_S) == 7
+        with pytest.raises(FileNotFoundError, match="mine"):
+            procend.start_tree(["mine"], require_owned=True, cwd=there, env=env)
+
+
 @owned
 def test_a_leader_reaped_by_another_waiter_still_takes_its_group(tmp_path,
                                                                 no_group_numbers):

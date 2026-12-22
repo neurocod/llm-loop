@@ -173,7 +173,7 @@ def create(name: Optional[str], flags: int) -> int:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         set_limits(handle, flags)
-    except OSError:
+    except BaseException:  # a Ctrl+C too: nobody else knows of the handle
         k32.CloseHandle(handle)
         raise
     return handle

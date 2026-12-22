@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from llm_agents.git import live_workers
-from llm_loop import procend
+from llm_loop import procend, stopclock
 
 from _runfixtures import DIRECT_PYTHON
 from kit_support import kit_env
@@ -354,6 +354,105 @@ def test_a_start_that_was_interrupted_is_still_the_jobs_to_end(monkeypatch, make
         if started[0].poll() is None:
             started[0].kill()
             started[0].wait()
+
+
+# Where a launch is paused, by platform: before its tree is known, and with the
+# tree known and its handle (or its keeper's pid) about to be used.
+if sys.platform == "win32":
+    PAUSES = {"before the tree": (procend.win_job, "create"),
+              "before the child": (procend.win_job, "start")}
+else:
+    PAUSES = {"before the tree": (procend, "_Popen"),
+              "before the child": (procend.subprocess, "Popen")}
+
+
+@pytest.mark.parametrize("make", [live_workers.WorkerJob.create, live_workers.WorkerJob],
+                         ids=["platform job", "no job object"])
+@pytest.mark.parametrize("pause", PAUSES)
+@pytest.mark.parametrize("ending", ["end", "close"])
+def test_an_end_during_a_start_is_not_forgotten(monkeypatch, make, pause, ending):
+    """`end` said True while the launch could still make a process, or closed
+    the job handle Windows was about to use. Now it does not confirm, and the
+    start ends what it makes."""
+    job, target = make(), PAUSES[pause]
+    reached, go, made, outcome = threading.Event(), threading.Event(), [], []
+    real = getattr(*target)
+
+    def paused(*args, **kwargs):
+        reached.set()
+        go.wait(60)
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    def start():
+        try:
+            outcome.append(job.start([DIRECT_PYTHON, "-c", GRANDCHILD]))
+        except BaseException as error:  # noqa: BLE001 - compared below
+            outcome.append(error)
+
+    children = made
+    if pause == "before the tree":
+        def launched(*args, **kwargs):
+            children.append(launch_child(*args, **kwargs))
+            return children[-1]
+
+        children, launch_child = [], getattr(*PAUSES["before the child"])
+        monkeypatch.setattr(*PAUSES["before the child"], launched)
+    monkeypatch.setattr(*target, paused)
+    starter = threading.Thread(target=start, daemon=True)
+    starter.start()
+    try:
+        assert reached.wait(30)
+        with stopclock.ending(time.monotonic() + 0.2):  # the paused start is not waited out
+            if ending == "end":
+                assert job.end(0.2) is False
+            else:
+                job.close()
+        go.set()
+        starter.join(30)
+        monkeypatch.setattr(*target, real)
+        assert isinstance(outcome[0], procend.LaunchEnded), outcome
+        # Once the tree is in use its handle stays good: a child is made, and
+        # ended. Before that none is made at all.
+        assert len(made) == 1 and len(children) == (pause == "before the child")
+        for child in children:
+            assert child.wait(timeout=10) is not None
+        assert job.end(10.0)
+        with pytest.raises(procend.LaunchEnded):  # an ended job starts nothing
+            job.start([DIRECT_PYTHON, "-c", GRANDCHILD])
+    finally:
+        go.set()
+        starter.join(30)
+        job.close()
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def test_an_end_from_inside_the_start_is_left_to_the_start(monkeypatch):
+    """A signal handler runs on the starting thread: it cannot wait for the
+    start, and must not take the tree from under it."""
+    target = PAUSES["before the child"]
+    real, launch, made, confirmed = getattr(*target), procend.Launch(), [], []
+
+    def interrupted(*args, **kwargs):
+        confirmed.append(launch.end())
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(*target, interrupted)
+    try:
+        with pytest.raises(procend.LaunchEnded):
+            procend.start_tree([DIRECT_PYTHON, "-c", GRANDCHILD],
+                               require_owned=True, launch=launch)
+        assert confirmed == [False] and made[0].wait(timeout=10) is not None
+        assert launch.end()
+    finally:
+        for child in made:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
 
 
 def test_an_interrupted_start_without_a_handle_is_not_confirmed(monkeypatch):

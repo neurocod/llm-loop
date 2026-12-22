@@ -24,6 +24,18 @@ from llm_loop import win_job
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="job objects are Windows'")
 
 
+def test_an_interrupt_while_a_job_is_made_leaves_no_handle(monkeypatch):
+    """The name is free again: nothing holds the job."""
+    def interrupted(handle, flags):
+        raise KeyboardInterrupt
+
+    name = f"Local\\llm-loop-test-{os.getpid()}-interrupted"
+    monkeypatch.setattr(win_job, "set_limits", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        win_job.create(name, win_job.KILL_ON_JOB_CLOSE)
+    assert not win_job.kernel32().OpenJobObjectW(0x0004, False, name)  # JOB_OBJECT_QUERY
+
+
 def test_assign_current_and_verify_membership():
     # A process cannot leave the job afterwards, so use a disposable one.
     script = """

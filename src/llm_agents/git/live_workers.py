@@ -303,6 +303,7 @@ class WorkerJob:
         # Every `start`, entered here before it begins: whatever interrupts
         # one, its process can be ended from this list.
         self._launches: list[procend.Launch] = []
+        self._over = False  # ended or closed: nothing is started any more
 
     @classmethod
     def create(cls) -> "WorkerJob":
@@ -315,9 +316,14 @@ class WorkerJob:
 
     def start(self, argv, **options):
         """Launch the server inside the job from creation on Windows 10+, in a
-        kept process group elsewhere; OSError when it cannot be owned."""
+        kept process group elsewhere; OSError when it cannot be owned, or
+        when the job was ended before the start was over."""
         launch = procend.Launch()
         self._launches.append(launch)
+        # `end` sets the mark and then reads the list; the reverse order here
+        # leaves no start that neither side has seen.
+        if self._over:
+            launch.cancel()
         return procend.start_tree(argv, require_owned=True, launch=launch,
                                   outer_job=self._handle, **options)
 
@@ -340,27 +346,38 @@ class WorkerJob:
     def end(self, wait_s: float, sleep: Callable[[float], None] = time.sleep) -> bool:
         """Terminate every process in the job and wait up to `wait_s` for the
         count to reach 0; True once it has. Termination is asynchronous: a
-        process ends after its pending I/O is cancelled.
+        process ends after its pending I/O is cancelled. A start under way on
+        another thread is not confirmed as ended; it ends what it makes.
 
         Without a job object: end each tree started (`procend.Launch.end`, on
         its own bounds); True once every one is confirmed."""
+        self._over = True
+        launches = list(self._launches)
         if not self._handle:
-            return all([launch.end() for launch in self._launches])
+            return all([launch.end() for launch in launches])
+        for launch in launches:
+            launch.cancel()
         _kernel32().TerminateJobObject(self._handle, 1)
         deadline = time.monotonic() + wait_s
         while True:
-            if self.active() == 0:
+            # In this order: a start under way may still add a process.
+            if all([launch.cancel() for launch in launches]) and self.active() == 0:
                 return True
             if time.monotonic() >= deadline:
                 return False
             sleep(0.05)
 
     def close(self) -> None:
+        self._over = True
+        if not all([launch.close() for launch in self._launches]):
+            # A start under way still uses the handle: Windows closes it with
+            # this process, or a later `close` does.
+            if self._handle:
+                _kernel32().TerminateJobObject(self._handle, 1)
+            return
         if self._handle:
             _kernel32().CloseHandle(self._handle)
             self._handle = 0
-        for launch in self._launches:
-            launch.close()
         self._launches.clear()
 
 
