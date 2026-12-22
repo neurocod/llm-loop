@@ -2193,20 +2193,28 @@ def test_a_server_whose_pid_cannot_be_recorded_is_stopped(
 
 
 @pytest.mark.parametrize("job_object", [True, False])
+@pytest.mark.parametrize("noted", [False, True])
 def test_an_interrupt_before_the_wrapper_holds_the_server_leaves_no_process(
-        tmp_path, monkeypatch, job_object):
+        tmp_path, monkeypatch, job_object, noted):
     """Ctrl+C once the process exists and before `spawn` returned it: only the
     turn's `WorkerJob` knows of it. Without a job object (what `create` gives
-    off Windows) it kept nothing, and the server ran on."""
+    off Windows) it kept nothing, and the server ran on; then it kept the
+    process only once the launch had returned (`noted`)."""
     from llm_agents.git import live_workers
+    from llm_loop import procend
 
-    started, real = [], live_workers.WorkerJob.start
+    owner, name = ((live_workers.WorkerJob, "start") if noted
+                   else (procend, "start_tree"))
+    started, real = [], getattr(owner, name)
 
-    def start(job, *args, **kwargs):
-        started.append(real(job, *args, **kwargs))
+    def start(*args, **kwargs):
+        child = real(*args, **kwargs)
+        if protocol._server_argv() not in args:
+            return child  # git, asked about the worktree
+        started.append(child)
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(live_workers.WorkerJob, "start", start)
+    monkeypatch.setattr(owner, name, start)
     if not job_object:
         monkeypatch.setattr(live_workers.WorkerJob, "create", live_workers.WorkerJob)
     try:

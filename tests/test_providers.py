@@ -175,7 +175,8 @@ def test_codex_usage_source_uses_app_server_and_caches(monkeypatch):
     assert source.get_usage().week_all.percent == 16
     assert len(created) == 1
     argv, proc = created[0]
-    assert argv == ["codex.CMD", "app-server"]
+    # Before Python 3.11 off Windows a launcher stands in front (`procend`).
+    assert argv[-2:] == ["codex.CMD", "app-server"]
     methods = [message["method"] for message in proc.sent()]
     assert methods == ["initialize", "initialized", "account/rateLimits/read"]
 

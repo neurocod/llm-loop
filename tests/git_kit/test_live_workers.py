@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from llm_agents.git import live_workers
+from llm_loop import procend
 
 from _runfixtures import DIRECT_PYTHON
 from kit_support import kit_env
@@ -316,6 +317,90 @@ def test_without_a_job_object_the_job_ends_what_it_started():
         if child.poll() is None:
             child.kill()
             child.wait()
+
+
+@pytest.mark.parametrize("make", [live_workers.WorkerJob.create, live_workers.WorkerJob],
+                         ids=["platform job", "no job object"])
+@pytest.mark.parametrize("window", ["inside the start", "on its return"])
+def test_a_start_that_was_interrupted_is_still_the_jobs_to_end(monkeypatch, make, window):
+    """Ctrl+C between the process's creation and the job's noting it: `end`
+    said True and the slot was let go, with the server running for as long as
+    anything held its Popen: the exception's traceback, here `started`."""
+    started = []
+    job = make()
+
+    if window == "inside the start":
+        def own(proc, tree):
+            started.append(proc)
+            if len(started) == 1:
+                raise KeyboardInterrupt
+            real(proc, tree)
+        real = procend._own
+        monkeypatch.setattr(procend, "_own", own)
+    else:
+        def start_tree(*args, **kwargs):
+            started.append(real(*args, **kwargs))
+            raise KeyboardInterrupt
+        real = procend.start_tree
+        monkeypatch.setattr(procend, "start_tree", start_tree)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            job.start([DIRECT_PYTHON, "-c", GRANDCHILD])
+        assert job.end(10.0)
+        # The job counts no process a moment before the exit code is there.
+        assert started[0].wait(timeout=10) is not None
+    finally:
+        job.close()
+        if started[0].poll() is None:
+            started[0].kill()
+            started[0].wait()
+
+
+def test_an_interrupted_start_without_a_handle_is_not_confirmed(monkeypatch):
+    """Popen's constructor was cut short: there may be a process, and no way
+    to see it exit. A start that failed outright left none."""
+    def refuse(error):
+        def popen(*args, **kwargs):
+            raise error
+        return popen
+
+    if sys.platform == "win32":
+        target = (procend.win_job, "start")
+    else:
+        target = (procend.subprocess, "Popen")
+    for error, ended in ((FileNotFoundError("no such file"), True), (KeyboardInterrupt(), False)):
+        job = live_workers.WorkerJob()
+        monkeypatch.setattr(*target, refuse(error))
+        with pytest.raises(type(error)):
+            job.start([DIRECT_PYTHON, "-c", "pass"])
+        assert job.end(10.0) is ended
+        job.close()
+
+
+@pytest.mark.parametrize("make", [live_workers.WorkerJob.create, live_workers.WorkerJob],
+                         ids=["platform job", "no job object"])
+def test_one_server_of_a_job_is_ended_with_its_tree_and_the_others_run_on(monkeypatch, make):
+    """The end of the pipe is the proof: the grandchild holds it too. The tree
+    is ended by its own job, not by a `taskkill` that may run out of time."""
+    def slow(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(procend.subprocess, "run", slow)
+    job = make()
+    try:
+        ended, other = (job.start([sys.executable, "-c", PARENT + "import time; time.sleep(120)"],
+                                  stdout=subprocess.PIPE, text=True) for _ in range(2))
+        for server in (ended, other):
+            assert int(server.stdout.readline())
+        procend.end_process_tree(ended)
+        reader = threading.Thread(target=ended.stdout.read, daemon=True)
+        reader.start()
+        reader.join(10)  # as `TREE_END_S` in test_procend_tree.py
+        assert not reader.is_alive(), "the grandchild outlived its server"
+        assert other.poll() is None
+        assert job.end(10.0)
+    finally:
+        job.close()
 
 
 WRAPPER = textwrap.dedent(f"""

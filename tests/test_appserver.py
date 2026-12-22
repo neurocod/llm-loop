@@ -7,6 +7,7 @@ The wire tests drive BOTH clients against the same stand-in server
 transport is pinned once for the two of them.
 """
 
+import subprocess
 import sys
 import threading
 import time
@@ -14,7 +15,7 @@ import time
 import pytest
 from _fakeproc import JsonLinesProcess
 
-from llm_loop import appserver, procend, providers
+from llm_loop import appserver, codex_usage, procend, providers
 from llm_loop.agentwork import AgentCommand
 from llm_agents.codex import protocol
 from llm_agents.git.live_workers import WorkerJob
@@ -346,7 +347,13 @@ _STUBBORN_SERVER = (
 def test_closing_a_server_ends_a_grandchild_that_ignores_termination(
         monkeypatch, tmp_path):
     """On POSIX the server was a plain child: only it was ended, and what it
-    had started ran on. The proof is the end of the pipe the grandchild holds."""
+    had started ran on. On Windows its tree was `taskkill`'s, which on a loaded
+    machine ran out of its bound and left the grandchild too. The proof is the
+    end of the pipe the grandchild holds."""
+    def slow(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(procend.subprocess, "run", slow)
     monkeypatch.setattr(protocol, "_server_argv",
                         lambda: [sys.executable, "-c", _STUBBORN_SERVER])
     owner = WorkerJob.create()
@@ -361,6 +368,68 @@ def test_closing_a_server_ends_a_grandchild_that_ignores_termination(
     finally:
         server.close()
         owner.close()
+
+
+def test_an_owned_server_that_cannot_be_owned_is_not_started(monkeypatch):
+    """`owned` fell back to a plain process, on Python 3.9 and 3.10 off
+    Windows always."""
+    def refused(*args, **kwargs):
+        raise OSError("ownership unavailable")
+
+    if sys.platform == "win32":
+        monkeypatch.setattr(procend.win_job, "create", refused)
+    else:
+        monkeypatch.setattr(procend, "_Popen", refused)
+    monkeypatch.setattr(procend.subprocess, "Popen",
+                        lambda *a, **k: pytest.fail("unowned launch"))
+    with pytest.raises(OSError, match="ownership unavailable"):
+        appserver.connect([sys.executable, "-c", _DEAF], owned=True)
+
+
+@pytest.fixture
+def interrupted_connect(monkeypatch):
+    """A Ctrl+C on the way out of `appserver.connect`: the server runs, its
+    readers hold it, and the caller has no connection. Yields the connections;
+    each process must have been ended by then."""
+    made, real = [], appserver.connect
+
+    def connect(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(appserver, "connect", connect)
+    yield made
+    try:
+        assert len(made) == 1 and made[0].proc.poll() is not None
+    finally:
+        for connection in made:
+            connection.close()
+
+
+def test_an_interrupt_before_the_loop_holds_its_server_ends_it(
+        interrupted_connect, monkeypatch, tmp_path):
+    monkeypatch.setattr(providers, "runtime_argv",
+                        lambda *_: [sys.executable, "-c", _DEAF])
+    with pytest.raises(KeyboardInterrupt):
+        providers.start_agent_process(["codex"], "codex", "p", str(tmp_path))
+
+
+def test_an_interrupt_before_the_quota_source_holds_its_server_ends_it(
+        interrupted_connect):
+    source = codex_usage.CodexUsageSource(argv=lambda: [sys.executable, "-c", _DEAF])
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            source.get_usage()
+        assert source._server is None
+    finally:
+        source.close()
+
+
+def test_an_interrupt_before_a_client_without_a_job_holds_its_server_ends_it(
+        interrupted_connect, monkeypatch, tmp_path):
+    monkeypatch.setattr(protocol, "_server_argv", lambda: [sys.executable, "-c", _DEAF])
+    with pytest.raises(KeyboardInterrupt):
+        protocol.AppServer(tmp_path)
 
 
 def test_an_exited_child_is_left_alone(monkeypatch):

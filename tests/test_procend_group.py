@@ -164,6 +164,15 @@ def test_before_python_3_11_a_tree_is_left_unowned(tmp_path):
         _cleanup(proc, pids)
 
 
+def test_a_missing_program_is_named_whoever_would_start_it(tmp_path, monkeypatch):
+    """Before 3.11 an owned tree starts behind a launcher, which would find
+    out only after the start had succeeded."""
+    monkeypatch.setattr(procend, "POSIX_GROUPS", False)
+    for name in ("no-such-program", "./no-such-program"):
+        with pytest.raises(FileNotFoundError, match="no-such-program"):
+            procend.start_tree([name], require_owned=True, cwd=tmp_path)
+
+
 @owned
 def test_a_leader_reaped_by_another_waiter_still_takes_its_group(tmp_path,
                                                                 no_group_numbers):

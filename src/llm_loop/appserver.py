@@ -31,7 +31,7 @@ import time
 from typing import Callable, Optional, Union
 
 from . import stopclock, wire
-from .procend import REAP_GRACE_S, end_unless_exited, start_tree
+from .procend import REAP_GRACE_S, Launch, end_unless_exited, start_tree
 
 # The bound on each startup request that starts nothing of its own: the
 # handshake (`initialize`, timed from the spawn, so the CLI's own start through
@@ -105,42 +105,48 @@ class RpcError(RuntimeError):
 
 def spawn(argv: list, *, cwd: Optional[str] = None, env: Optional[dict] = None,
           merge_stderr: bool = False, owned: bool = False, popen=None,
-          **options) -> subprocess.Popen:
+          launch: Optional[Launch] = None, **options) -> subprocess.Popen:
     """Start an app-server child with UTF-8 text pipes on all three streams.
 
     `merge_stderr` folds stderr into stdout, where it reaches the reader as raw
     lines (the loop's renderer shows them); otherwise `Connection` drains it
     into `stderr_lines` for the error that reports the server's death.
     `owned` starts it under a lifetime the OS owns (`procend.start_tree`), for
-    a caller that puts it in no job of its own. `options` go to `Popen` as
-    given (`creationflags`)."""
-    start = start_tree if owned else (popen or subprocess.Popen)
-    return start(
-        argv, cwd=cwd, env=env,
-        stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    a caller that puts it in no job of its own; OSError when there can be none.
+    `launch` is `connect`'s. `options` go to `Popen` as given
+    (`creationflags`)."""
+    launch = launch or Launch()
+    options.update(
+        cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace", bufsize=1, **options)
+        text=True, encoding="utf-8", errors="replace", bufsize=1)
+    if owned:
+        return start_tree(argv, require_owned=True, launch=launch, **options)
+    launch.proc = (popen or subprocess.Popen)(argv, **options)
+    return launch.proc
 
 
-def connect(argv: list, *, first_id: int = 0, **options) -> "Connection":
+def connect(argv: list, *, first_id: int = 0, launch: Optional[Launch] = None,
+            **options) -> "Connection":
     """`spawn` a server and connect to it; `options` are `spawn`'s.
 
     A connection that cannot be made (no thread to read with, a Ctrl+C) ends
-    the process before the exception leaves: the caller has no handle to end
-    it by. What strikes before `spawn` has returned leaves no handle here
-    either, so the process also needs an owner from its start: `owned`, or a
-    `popen` that keeps what it starts (`live_workers.WorkerJob.start`)."""
-    proc = None
+    the process before the exception leaves. A Ctrl+C on the way out of here
+    leaves the caller without the connection, and the process alive: the
+    threads reading it keep it from the collector. So a caller passes a
+    `launch` of its own and ends that until it has stored the connection,
+    unless its `popen` keeps what it starts (`live_workers.WorkerJob.start`)."""
+    launch = launch or Launch()
     try:
-        proc = spawn(argv, **options)
-        return Connection(proc, first_id=first_id)
+        return Connection(spawn(argv, launch=launch, **options), first_id=first_id)
     except BaseException:
-        if proc is not None:
-            try:
-                proc.stdin.close()
-            except (OSError, ValueError):
-                pass
-            end_unless_exited(proc)
+        try:
+            if launch.proc is not None:
+                launch.proc.stdin.close()
+        except (OSError, ValueError):
+            pass
+        finally:
+            launch.end()
         raise
 
 

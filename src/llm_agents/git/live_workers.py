@@ -50,7 +50,6 @@ import hashlib
 import json
 import os
 import stat
-import subprocess
 import time
 import uuid
 from contextlib import contextmanager
@@ -289,7 +288,9 @@ class WorkerJob:
     On Windows a named kill-on-close job object WITHOUT breakaway: every
     descendant starts inside it and none may leave, so closing the last handle
     -- `close`, or Windows when this process ends in any way -- ends the whole
-    tree. Elsewhere `name` is "" and each `start` gets a kept process group
+    tree. Each process has a job of its own nested in it, so that one server
+    is ended with everything it started while the others run on. Elsewhere
+    `name` is "" and each `start` gets a kept process group
     (`procend.start_tree`), killed on the same two occasions. A descendant that
     leaves the group is out of reach there, and Codex's own shell tool puts
     each command in a session of its own (`detach_from_tty`, codex-rs
@@ -299,9 +300,9 @@ class WorkerJob:
     def __init__(self, name: str = "", handle: int = 0) -> None:
         self.name = name
         self._handle = handle
-        # What `start` started without a job object: this list, not the
-        # caller, is what a start interrupted before it returned leaves.
-        self._started: list[subprocess.Popen] = []
+        # Every `start`, entered here before it begins: whatever interrupts
+        # one, its process can be ended from this list.
+        self._launches: list[procend.Launch] = []
 
     @classmethod
     def create(cls) -> "WorkerJob":
@@ -315,11 +316,10 @@ class WorkerJob:
     def start(self, argv, **options):
         """Launch the server inside the job from creation on Windows 10+, in a
         kept process group elsewhere; OSError when it cannot be owned."""
-        if self._handle:
-            return win_job.start(self._handle, argv, **options)
-        child = procend.start_tree(argv, require_owned=True, **options)
-        self._started.append(child)
-        return child
+        launch = procend.Launch()
+        self._launches.append(launch)
+        return procend.start_tree(argv, require_owned=True, launch=launch,
+                                  outer_job=self._handle, **options)
 
     @property
     def creationflags(self) -> int:
@@ -342,13 +342,10 @@ class WorkerJob:
         count to reach 0; True once it has. Termination is asynchronous: a
         process ends after its pending I/O is cancelled.
 
-        Without a job object: end each tree started
-        (`procend.end_unless_exited`, on its own bounds); True once every
-        leader has exited."""
+        Without a job object: end each tree started (`procend.Launch.end`, on
+        its own bounds); True once every one is confirmed."""
         if not self._handle:
-            for child in self._started:
-                procend.end_unless_exited(child)
-            return all(child.poll() is not None for child in self._started)
+            return all([launch.end() for launch in self._launches])
         _kernel32().TerminateJobObject(self._handle, 1)
         deadline = time.monotonic() + wait_s
         while True:
@@ -362,8 +359,9 @@ class WorkerJob:
         if self._handle:
             _kernel32().CloseHandle(self._handle)
             self._handle = 0
-        while self._started:
-            procend.release_exited(self._started.pop())
+        for launch in self._launches:
+            launch.close()
+        self._launches.clear()
 
 
 # ---------------------------------------------------------------------- locks

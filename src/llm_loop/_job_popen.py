@@ -86,8 +86,9 @@ class _JobAPI:
     STARTF_USESHOWWINDOW = _winapi.STARTF_USESHOWWINDOW
     SW_HIDE = _winapi.SW_HIDE
 
-    def __init__(self, job):
+    def __init__(self, job, outer):
         self.job = job
+        self.jobs = [outer, job] if outer else [job]  # assigned in this order
         # CreateProcessW fills this even if Ctrl+C interrupts its return.
         # Keep ownership across attribute cleanup and Popen's pipe cleanup.
         self.info = _ProcessInfo()
@@ -121,7 +122,7 @@ class _JobAPI:
                                  wShowWindow=si.wShowWindow, hStdInput=si.hStdInput,
                                  hStdOutput=si.hStdOutput, hStdError=si.hStdError)
         # UpdateProcThreadAttribute borrows both arrays until deletion.
-        attributes = [(_JOB_LIST, (w.HANDLE * 1)(self.job))]
+        attributes = [(_JOB_LIST, (w.HANDLE * len(self.jobs))(*self.jobs))]
         handles = (si.lpAttributeList or {}).get("handle_list")
         if handles:
             attributes.append((_HANDLE_LIST, (w.HANDLE * len(handles))(*handles)))
@@ -168,8 +169,8 @@ def _report_cleanup_failure(start_error: BaseException, cleanup_error: OSError) 
 
 
 class JobPopen(win_job.NativePopen):
-    def __init__(self, args, *, job, **options):
-        self._api = _JobAPI(job)
+    def __init__(self, args, *, job, outer=0, **options):
+        self._api = _JobAPI(job, outer)
         try:
             super().__init__(args, **options)
             self._handle.closed = False

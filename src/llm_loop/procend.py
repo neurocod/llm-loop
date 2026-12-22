@@ -70,6 +70,7 @@ An unowned child — a job Windows will not make, a keeper POSIX cannot start,
 a stand-in `Popen` — gets the pid-based sequence of `end_process_tree`.
 """
 
+import errno
 import os
 import select
 import subprocess
@@ -247,7 +248,61 @@ def _signal_leader(proc, kill: bool) -> None:
         pass  # it died between the poll and here
 
 
-def _start_group(argv, options, require_owned=False):
+class Launch:
+    """One `start_tree`, held by its caller from before the process exists.
+
+    `start_tree` puts the tree here before it launches the child into it, and
+    the child as soon as it has it. A Ctrl+C at any point, the return
+    included, so leaves the caller something to `end`. Without it the process
+    is ended only when the collector takes its Popen (`_own`), and both the
+    traceback of that Ctrl+C and a thread reading the process keep it.
+
+    A keeper interrupted before its tree is here leads an empty group: no
+    child was launched, and it ends with this process at the latest."""
+
+    def __init__(self) -> None:
+        self.tree = None
+        self.proc = None
+
+    def end(self) -> bool:
+        """End what was launched, on `end_unless_exited`'s bounds. True once
+        its leader has exited, or when there is nothing to end; False also for
+        a start cut short before it had the leader: its tree is closed, but no
+        handle is left to confirm the exit by. Idempotent."""
+        if self.proc is None:
+            if self.tree is None:
+                return True
+            self.tree.close()
+            return False
+        if self.tree is not None and not owns(self.proc):
+            _own(self.proc, self.tree)  # interrupted before `start_tree` did
+        end_unless_exited(self.proc)
+        try:
+            return self.proc.poll() is not None
+        except OSError:
+            return True  # a handle the OS has already reclaimed
+
+    def close(self) -> None:
+        """Close the tree, ending whatever is left in it."""
+        if self.tree is not None:
+            self.tree.close()
+
+
+def _unwind(launch, error) -> None:
+    """End a start that failed. A plain failure of `Popen` itself has left no
+    child, so nothing remains to be ended or confirmed; an interrupted one may
+    have, and stays in `launch`."""
+    launch.end()
+    if launch.proc is None and isinstance(error, Exception):
+        launch.tree = None
+
+
+def _start_unowned(argv, options, launch):
+    launch.proc = subprocess.Popen(argv, **options)
+    return launch.proc
+
+
+def _start_group(argv, options, require_owned, launch):
     """`start_tree`'s POSIX half: the keeper first, then the child in its
     group. A caller's own group or session options leave the child
     unowned, as does a Python before 3.11 (`POSIX_GROUPS`) or a keeper
@@ -256,7 +311,7 @@ def _start_group(argv, options, require_owned=False):
             or options.get("start_new_session")):
         if require_owned:
             raise OSError("an owned process group is required")
-        return subprocess.Popen(argv, **options)
+        return _start_unowned(argv, options, launch)
     try:
         if POSIX_GROUPS:
             keeper = _Popen(["/bin/sh", "-c", _KEEPER], stdin=subprocess.PIPE,
@@ -267,27 +322,43 @@ def _start_group(argv, options, require_owned=False):
     except (OSError, subprocess.SubprocessError):
         if require_owned:
             raise
-        return subprocess.Popen(argv, **options)
-    tree = _GroupTree(keeper)
+        return _start_unowned(argv, options, launch)
+    tree = launch.tree = _GroupTree(keeper)
     try:
         if POSIX_GROUPS:
-            proc = subprocess.Popen(argv, **dict(options, process_group=keeper.pid))
+            launch.proc = subprocess.Popen(argv, **dict(options, process_group=keeper.pid))
         else:
             # Python 3.9/3.10 have no Popen(process_group=). A fresh interpreter
             # can join the keeper safely and exec with the same PID and pipes.
             join = ("import os,sys; os.setpgid(0,int(sys.argv[1])); "
                     "os.execvpe(sys.argv[2],sys.argv[2:],os.environ)")
-            command = [argv] if isinstance(argv, (str, bytes)) else argv
-            proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", join,
-                                     str(keeper.pid), *command], **options)
-    except BaseException:
-        tree.close()
+            command = [argv] if isinstance(argv, (str, bytes)) else list(argv)
+            _require_executable(command, options)
+            launch.proc = subprocess.Popen([sys.executable, "-I", "-S", "-c", join,
+                                            str(keeper.pid), *command], **options)
+        if isinstance(launch.proc, _Popen):
+            _own(launch.proc, tree)
+        else:
+            tree.close()
+            launch.tree = None
+        return launch.proc
+    except BaseException as error:
+        _unwind(launch, error)
         raise
-    if not isinstance(proc, _Popen):
-        tree.close()
-        return proc
-    _own(proc, tree)
-    return proc
+
+
+def _require_executable(command, options) -> None:
+    """Raise what `Popen` raises for a program that is not there. Behind the
+    launcher of `_start_group` only the launcher could tell, too late: callers
+    say "not found" from this error."""
+    name = os.fsdecode(command[0])
+    if os.path.dirname(name):
+        found = os.path.exists(os.path.join(options.get("cwd") or "", name))
+    else:
+        found = any(os.path.exists(os.path.join(folder, name))
+                    for folder in os.get_exec_path(options.get("env")))
+    if not found:
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), name)
 
 
 def _compat_keeper():
@@ -357,7 +428,7 @@ def release_exited(proc) -> None:
         tree.close()
 
 
-def start_tree(argv, *, require_owned=False, **options):
+def start_tree(argv, *, require_owned=False, launch=None, outer_job=0, **options):
     """`subprocess.Popen(argv, **options)`, on Windows in a job of its own,
     on POSIX in a kept process group of its own (see the module docstring);
     the caller's own `creationflags` are kept.
@@ -365,28 +436,34 @@ def start_tree(argv, *, require_owned=False, **options):
     require_owned refuses launch if ownership cannot be established, instead
     of falling back to a plain process whose descendants may escape a timeout.
     A stand-in `Popen` (a test's) without an OS process behind it is
-    returned unowned."""
+    returned unowned.
+
+    `launch`: the caller's `Launch`, for one that must be able to end the
+    process whatever interrupts this call. `outer_job` (Windows): a job of the
+    caller's own that holds the tree's job, for an owner of several trees."""
+    launch = launch or Launch()
     if os.name != "nt":
-        return _start_group(argv, options, require_owned)
+        return _start_group(argv, options, require_owned, launch)
     try:
         handle = win_job.create(None, win_job.KILL_ON_JOB_CLOSE)
     except OSError:
         if require_owned:
             raise
-        return subprocess.Popen(argv, **options)
-    tree = _JobTree(handle)
+        return _start_unowned(argv, options, launch)
+    tree = launch.tree = _JobTree(handle)
     try:
-        proc = win_job.start(handle, argv, **options)
-        if getattr(proc, "_handle", None) is None:
+        launch.proc = win_job.start(handle, argv, outer=outer_job, **options)
+        if getattr(launch.proc, "_handle", None) is None:
             tree.close()
+            launch.tree = None
         else:
-            _own(proc, tree)
-        return proc
+            _own(launch.proc, tree)
+        return launch.proc
     except BaseException as error:
-        tree.close()
+        _unwind(launch, error)
         if require_owned or not getattr(error, "job_refused", False):
             raise
-        return subprocess.Popen(argv, **options)
+        return _start_unowned(argv, options, launch)
 
 
 def ask_agent_process_to_end(proc) -> None:

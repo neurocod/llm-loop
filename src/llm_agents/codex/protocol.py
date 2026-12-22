@@ -20,7 +20,7 @@ from typing import Callable, Optional
 
 from llm_loop import appserver
 from llm_loop.appserver import STARTUP_TIMEOUT_S, THREAD_OPEN_TIMEOUT_S
-from llm_loop.procend import REAP_GRACE_S
+from llm_loop.procend import REAP_GRACE_S, Launch
 
 # --- protocol names -------------------------------------------------------
 # Spelled out rather than inlined because a typo in any of them shows up as a
@@ -211,13 +211,18 @@ class AppServer:
         # One entry per fileChange approval answered, as logged — the turn
         # summary reads the declined ones (`turn._run_turn_logged`).
         self.file_decisions: list[dict] = []
+        launch = Launch()  # until `_connection` holds it (`appserver.connect`)
         try:
             self._connection = appserver.connect(
                 _server_argv(), first_id=1, cwd=str(cwd),
                 env={**os.environ, **(env or {}), **getattr(approve, "environment", {})},
-                owned=job is None, popen=job.start if job is not None else None)
+                owned=job is None, popen=job.start if job is not None else None,
+                launch=launch)
         except BaseException:
-            self._close_judge()
+            try:
+                launch.end()
+            finally:
+                self._close_judge()
             raise
 
     @property

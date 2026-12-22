@@ -246,18 +246,19 @@ def assign_and_resume(job: int, process_handle: int, thread_handle: int, *,
         raise
 
 
-def adopt(handle: int, child) -> None:
+def adopt(handle: int, child, *, outer: int = 0) -> None:
     """Assign a `Popen` started with CREATE_SUSPENDED to the job and resume
     it. ANY way out before the resume succeeded — a refusal, a Ctrl+C, any
     BaseException — kills and reaps the child, then re-raises: the caller
     has no Popen yet to clean up (`start` has not returned), and a suspended
     child left behind, one in its own process group least of all, would
-    outlive everyone."""
+    outlive everyone. `outer` is `start`'s."""
     import ctypes
 
     try:
         process = int(child._handle)
-        _assign(kernel32(), handle, process)
+        for job in (outer, handle) if outer else (handle,):
+            _assign(kernel32(), job, process)
         # NtResumeProcess: the one call that resumes a whole process from its
         # handle (Popen keeps no thread handle to ResumeThread).
         if ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(process)) != 0:
@@ -271,22 +272,23 @@ def adopt(handle: int, child) -> None:
         raise
 
 
-def start(handle: int, argv: Sequence[str], popen=None, **options):
+def start(handle: int, argv: Sequence[str], popen=None, *, outer: int = 0, **options):
     """`popen(argv, **options)` started suspended, in the job, then resumed
     (`adopt`); the caller's own `creationflags` are kept. OSError from the
     start itself or from `adopt`. `popen` None: `subprocess.Popen`, looked
-    up at the call, so a test patching it there sees the start."""
+    up at the call, so a test patching it there sees the start. `outer`: a job
+    the child enters first, so that `handle`, still empty, nests in it."""
     options["creationflags"] = options.get("creationflags", 0) | CREATE_SUSPENDED
     launcher = popen or subprocess.Popen
     if launcher is NativePopen and sys.getwindowsversion().major >= 10:
         from ._job_popen import JobPopen
 
-        return JobPopen(argv, job=handle, **options)
+        return JobPopen(argv, job=handle, outer=outer, **options)
     child = launcher(argv, **options)
     if getattr(child, "_handle", None) is None and popen is None:
         return child  # a test double for subprocess.Popen has no process
     try:
-        adopt(handle, child)
+        adopt(handle, child, outer=outer)
     except OSError as error:
         error.job_refused = True
         raise

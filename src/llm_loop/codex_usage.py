@@ -19,7 +19,7 @@ from typing import Callable, List, Optional
 
 from . import appserver, stopclock, wire
 from .console import print_line
-from .procend import REAP_GRACE_S, end_process_tree, release_exited
+from .procend import REAP_GRACE_S, Launch, end_process_tree, release_exited
 from .usage import EMPTY_READING, EMPTY_USAGE, Usage, UsageReading, summary_line
 
 # The bound on one request — the handshake of a fresh server included. A wait
@@ -141,9 +141,10 @@ class _QuotaServer:
     the status line has always printed.
     """
 
-    def __init__(self, argv: List[str], first_id: int):
+    def __init__(self, argv: List[str], first_id: int,
+                 launch: Optional[Launch] = None):
         self.connection = appserver.connect(
-            argv, first_id=first_id, merge_stderr=True, owned=True)
+            argv, first_id=first_id, merge_stderr=True, owned=True, launch=launch)
         self.proc = self.connection.proc
         self.started = time.monotonic()
 
@@ -278,13 +279,17 @@ class CodexUsageSource:
             self._drop_server()
             server = None
         if server is None:
-            server = _QuotaServer(self._argv(), first_id=self._next_id)
-            self._server = server
+            launch = Launch()  # until `_server` holds it (`appserver.connect`)
             try:
+                server = _QuotaServer(self._argv(), self._next_id, launch)
+                self._server = server
                 self._request(server, wire.codex_app_initialize(None), deadline)
                 server.send(wire.codex_app_initialized(), deadline)
             except BaseException:
-                self._drop_server()
+                try:
+                    self._drop_server()
+                finally:
+                    launch.end()
                 raise
         return server
 

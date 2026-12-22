@@ -27,7 +27,7 @@ from typing import Iterator, Optional, Protocol
 from . import appserver, ctrlc, operator, wire
 from .codex_usage import CodexUsageSource
 from .operator import user_message_line
-from .procend import (ask_agent_process_to_end, end_after_grace,
+from .procend import (Launch, ask_agent_process_to_end, end_after_grace,
                       end_unless_exited, share_tree, start_tree)
 from .usage import UsageSource
 
@@ -325,6 +325,7 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
     options = argv if isinstance(argv, _CodexArgv) else None
     app_argv = [argv[0], "app-server", "--stdio"]
     connection = None
+    launch = Launch()  # until `connection` holds it (`appserver.connect`)
     buffered = []
 
     def opener(body: dict, timeout: Optional[float] = None) -> dict:
@@ -335,7 +336,7 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
     try:
         connection = appserver.connect(
             runtime_argv(app_argv, "codex"), cwd=project_dir,
-            merge_stderr=True, owned=True, **_console_isolation())
+            merge_stderr=True, owned=True, launch=launch, **_console_isolation())
         opener(wire.codex_app_initialize(None))
         connection.send(wire.codex_app_initialized())
         thread = opener(wire.codex_app_thread_start(
@@ -356,11 +357,12 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
     except BaseException:
         # Not `reap_agent_process`: it closes stdout first, and with the pump
         # inside `readline` that close blocks (`appserver._pump_stdout`).
-        try:
-            if connection is not None:
-                connection.close()
-        except KeyboardInterrupt:
-            pass
+        for end in (connection.close if connection is not None else None, launch.end):
+            try:
+                if end is not None:
+                    end()
+            except KeyboardInterrupt:
+                pass
         raise
 
 
