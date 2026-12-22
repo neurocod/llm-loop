@@ -745,7 +745,7 @@ def _sub_agents_lines(message: dict) -> list[str]:
                     else labels[state, bool(child.get("told"))])
             if not child.get("late", True):
                 what = what.replace("finished after a main turn had ended",
-                                    "ended inside a main turn that gave no answer")
+                                    "ended inside an earlier main turn")
             if child.get("told_part") and state == "finished":
                 what = what.replace("result passed", "the start of its result passed")
             lines.append(f"--- sub-agent {child.get('path', '?')}{restarted} "

@@ -3428,7 +3428,7 @@ def test_a_result_left_out_of_a_full_prompt_is_the_callers(cut):
     block = subagents.render_block(tracker.fates(), "", "w")
     assert block.count("  > result ") == omitted
     assert block.count("which the main thread was not sent:" if cut else
-                       "ended inside a main turn that gave no answer, UNREAD"
+                       "ended inside an earlier main turn, UNREAD"
                        ) == omitted
     assert tracker.turn_prompt("", "w").kind == subagents.DONE_TURN
 

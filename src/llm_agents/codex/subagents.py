@@ -388,9 +388,10 @@ class _Result:
         prompt answered          told: what it said        the same
         child reopened inside    settled: nothing is owed  the same for a cut;
         a main turn that answers   unless it completes       else unaffected
-        ended inside a main      a cut stays owed; one     `maybe_read`: quoted
-        turn that answers          that completed there      to the caller,
-                                   is as on the right        not sent back
+        ended inside a main      stays owed                the same for a cut; a
+        turn that answers                                    finished one is
+                                                             `maybe_read`: not
+                                                             sent back
 
     A cut that names no turn is dropped when the child's first turn starts: it
     was written off before that start arrived, and this is that turn."""
@@ -404,7 +405,8 @@ class _Result:
     late: bool
     # The main turn it ended inside, by number; None with the main thread idle.
     main_turn: Optional[int]
-    # Which end this was, over all children: prompts quote in this order.
+    # Which end (or write-off) this was, over all children: prompts quote in
+    # this order.
     order: int
     # The turn's own verdict; "" when it was written off without one.
     status: str = ""
@@ -870,7 +872,7 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                       if fate.told_part else
                       "its result was passed to the main thread")
             ended = ("finished after a main turn had ended" if fate.late
-                     else "ended inside a main turn that gave no answer")
+                     else "ended inside an earlier main turn")
             lines.append(f"- {fate.path}: {ended}; {passed}{touched}.")
         else:
             how = (("restarted by the main thread after its cut, "
@@ -878,7 +880,7 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                    + ("ended inside a later main turn, which may have read its "
                       "result" if fate.maybe_read else
                       ("finished after a main turn had ended" if fate.late else
-                       "ended inside a main turn that gave no answer")
+                       "ended inside an earlier main turn")
                       + ", UNREAD by the main thread"))
             verdict = _verdict(fate)
             if verdict and verdicts is not None:
