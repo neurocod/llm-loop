@@ -142,8 +142,8 @@ class _QuotaServer:
     """
 
     def __init__(self, argv: List[str], first_id: int):
-        self.connection = appserver.Connection(
-            appserver.spawn(argv, merge_stderr=True, owned=True), first_id=first_id)
+        self.connection = appserver.connect(
+            argv, first_id=first_id, merge_stderr=True, owned=True)
         self.proc = self.connection.proc
         self.started = time.monotonic()
 

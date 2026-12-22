@@ -303,6 +303,21 @@ def test_a_descendant_that_outlives_its_parent_keeps_the_record_live(tmp_path):
         job.close()
 
 
+def test_without_a_job_object_the_job_ends_what_it_started():
+    """What `create` gives off Windows. It used to start a plain child and
+    keep nothing: `end` said True with the child running."""
+    job = live_workers.WorkerJob()
+    child = job.start([DIRECT_PYTHON, "-c", GRANDCHILD])
+    try:
+        assert child.poll() is None
+        assert job.end(10.0) and child.poll() is not None
+        job.close()
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+
+
 WRAPPER = textwrap.dedent(f"""
     import subprocess, sys, time
     from pathlib import Path

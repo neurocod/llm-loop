@@ -33,9 +33,9 @@ sandbox unless that same call asked for it (`--escalate`,
 `--gates-from-prompt`).
 
 While a turn runs, the bridge holds the worker's side of the worktree pool's
-exclusion (`llm_agents.git.live_workers`): a guard on its roots, a job
-object its servers run in, and a record; a turn is refused while a pool
-command acts on its tree.
+exclusion (`llm_agents.git.live_workers`): a guard on its roots, the owner
+of its servers' process trees (`WorkerJob`), and a record; a turn is refused
+while a pool command acts on its tree.
 
 ## A second opinion from the other model
 

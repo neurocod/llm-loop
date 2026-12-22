@@ -104,6 +104,28 @@ def spawn(argv: list, *, cwd: Optional[str] = None, env: Optional[dict] = None,
         text=True, encoding="utf-8", errors="replace", bufsize=1, **options)
 
 
+def connect(argv: list, *, first_id: int = 0, **options) -> "Connection":
+    """`spawn` a server and connect to it; `options` are `spawn`'s.
+
+    A connection that cannot be made (no thread to read with, a Ctrl+C) ends
+    the process before the exception leaves: the caller has no handle to end
+    it by. What strikes before `spawn` has returned leaves no handle here
+    either, so the process also needs an owner from its start: `owned`, or a
+    `popen` that keeps what it starts (`live_workers.WorkerJob.start`)."""
+    proc = None
+    try:
+        proc = spawn(argv, **options)
+        return Connection(proc, first_id=first_id)
+    except BaseException:
+        if proc is not None:
+            try:
+                proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+            end_unless_exited(proc)
+        raise
+
+
 def encode(message: dict) -> str:
     """One message as the line the server reads."""
     return json.dumps(message, separators=(",", ":")) + "\n"

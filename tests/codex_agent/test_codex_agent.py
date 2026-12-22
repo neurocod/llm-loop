@@ -2158,6 +2158,35 @@ def test_a_server_whose_pid_cannot_be_recorded_is_stopped(
     assert (outcome.status, outcome.error) == ("failed", "no space left on device")
 
 
+@pytest.mark.parametrize("job_object", [True, False])
+def test_an_interrupt_before_the_wrapper_holds_the_server_leaves_no_process(
+        tmp_path, monkeypatch, job_object):
+    """Ctrl+C once the process exists and before `spawn` returned it: only the
+    turn's `WorkerJob` knows of it. Without a job object (what `create` gives
+    off Windows) it kept nothing, and the server ran on."""
+    from llm_agents.git import live_workers
+
+    started, real = [], live_workers.WorkerJob.start
+
+    def start(job, *args, **kwargs):
+        started.append(real(job, *args, **kwargs))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(live_workers.WorkerJob, "start", start)
+    if not job_object:
+        monkeypatch.setattr(live_workers.WorkerJob, "create", live_workers.WorkerJob)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            wire.run_fake_turn(tmp_path, monkeypatch, "ok")
+        assert len(started) == 1 and started[0].poll() is not None
+        assert AgentStore("w").last_turn().ended
+    finally:
+        for child in started:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
 def test_a_failed_log_write_at_the_end_of_an_attempt_still_stops_the_server(
         tmp_path, monkeypatch, servers):
     """The attempt's last act before stopping the server is a log line about
@@ -3690,6 +3719,58 @@ def test_a_held_server_that_dies_leaves_the_resend_to_a_fresh_one(
     assert _interrupts(tmp_path) == []
     assert _fates(outcome) == [("/root/a", "finished", ["a.py"], True),
                                ("/root/b", "cut", ["b.py"], True)]
+
+
+def _second_start_fails(monkeypatch, error):
+    """From here on only the first app-server can be started."""
+    real, starts = appserver.spawn, []
+
+    def spawn(*args, **kwargs):
+        starts.append(1)
+        if len(starts) > 1:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(appserver, "spawn", spawn)
+
+
+@pytest.mark.parametrize("error", [
+    OSError("no more processes"), SystemExit("codex CLI not found on PATH")])
+def test_a_resend_whose_server_does_not_start_still_hands_over_the_children(
+        tmp_path, monkeypatch, held_turn, error):
+    """The exception left the whole call: the caller got no result at all, and
+    what the children had found was gone."""
+    _second_start_fails(monkeypatch, error)
+    outcome = held_turn("held-die")
+    assert outcome.status == "failed" and str(error) in outcome.error
+    assert outcome.thread_id == "th-fake" and len(held_turn.servers) == 1
+    assert _fates(outcome) == [("/root/a", "finished", ["a.py"], False),
+                               ("/root/b", "cut", ["b.py"], False)]
+    # The main thread never answered, so the account is not under an answer.
+    assert "> A's result" in outcome.sub_agents.block and outcome.text == ""
+    assert outcome.file_changes == 2
+    trace = AgentStore("w").last_turn()
+    assert trace.ended and trace.status == "failed"
+    assert trace.cut_sub_agents == ("/root/b",)
+
+
+def test_a_follow_up_whose_server_does_not_start_keeps_the_first_answer(
+        tmp_path, monkeypatch, servers):
+    _second_start_fails(monkeypatch, OSError("no more processes"))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "partial",
+                                 expect="^## Coverage")
+    assert "no more processes" in outcome.error
+    assert "## Findings\n1. one thing" in outcome.text
+
+
+def test_a_first_server_that_does_not_start_is_raised(tmp_path, monkeypatch):
+    """No earlier attempt, nothing to hand over: the caller hears the cause."""
+    def refuse(*args, **kwargs):
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(appserver, "spawn", refuse)
+    with pytest.raises(OSError, match="no more processes"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "ok")
 
 
 @pytest.mark.parametrize("scenario", ["held-refuse", "held-exit", "held-silent"])

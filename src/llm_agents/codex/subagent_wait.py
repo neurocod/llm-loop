@@ -545,27 +545,33 @@ def settle_sub_agents(server: Server, attempt: Attempt,
     verdict is final: main-thread events are dropped), then record the
     attempt's account of them and the `SUB_AGENTS_END` line. Runs from
     `finally` and never raises an OSError."""
-    account = attempt.sub_agents
     try:
         _cut_open(server, attempt, wait)
     finally:
-        # Still counting when a held server is given up without a resend.
-        wait.account_time(account)
-        fates = account.late = attempt.subs.fates()
+        record_sub_agents(attempt, wait)
 
-        def listed(state: str) -> list[dict]:
-            return [{"path": fate.path, "thread": fate.thread_id,
-                     "files": fate.files, "told": fate.told,
-                     "told_part": fate.told_part, "late": fate.late,
-                     "maybe_read": fate.maybe_read,
-                     "status": fate.status, "restarted": fate.restarted}
-                    for fate in fates if fate.state == state]
 
-        if fates:
-            try:
-                wait.log_line(SUB_AGENTS_END, cut=listed("cut"),
-                              finished=listed("finished"),
-                              waited_s=round(account.wait_s, 1),
-                              turn=account.turn, note=account.note)
-            except OSError:
-                pass
+def record_sub_agents(attempt: Attempt, wait: SubAgentWait) -> None:
+    """The attempt's account of its children and the `SUB_AGENTS_END` line; on
+    its own for an attempt that got no server to settle them on."""
+    account = attempt.sub_agents
+    # Still counting when a held server is given up without a resend.
+    wait.account_time(account)
+    fates = account.late = attempt.subs.fates()
+
+    def listed(state: str) -> list[dict]:
+        return [{"path": fate.path, "thread": fate.thread_id,
+                 "files": fate.files, "told": fate.told,
+                 "told_part": fate.told_part, "late": fate.late,
+                 "maybe_read": fate.maybe_read,
+                 "status": fate.status, "restarted": fate.restarted}
+                for fate in fates if fate.state == state]
+
+    if fates:
+        try:
+            wait.log_line(SUB_AGENTS_END, cut=listed("cut"),
+                          finished=listed("finished"),
+                          waited_s=round(account.wait_s, 1),
+                          turn=account.turn, note=account.note)
+        except OSError:
+            pass

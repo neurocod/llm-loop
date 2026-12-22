@@ -17,10 +17,12 @@ Three parts, all in `live_dir()`:
   turn cannot register between the pool's check and its git or install,
   because the check IS the lock the pool keeps holding. An OS lock dies with
   its process, so a killed wrapper never leaves one behind.
-- **A job** (`WorkerJob`, Windows): every server the bridge starts runs in a
+- **A job** (`WorkerJob`): on Windows every server the bridge starts runs in a
   kill-on-close job object without breakaway, so the worker's whole process
   tree ends with the wrapper however the wrapper ends -- a `taskkill /F`
   included -- and the pool can ask the job whether anything in it still runs.
+  Elsewhere each server leads a kept process group that ends with the wrapper
+  the same way, except for a descendant that left the group.
 - **Records** (`recorded`): what the guard and the job cannot show -- who
   holds a slot (`status`), and a tree whose wrapper is gone while its job
   still has processes (termination was not confirmed). A record file is never
@@ -56,7 +58,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Optional
 
-from llm_loop import win_job
+from llm_loop import procend, win_job
 
 LIVE_DIR_ENV = "LLM_AGENTS_LIVE_DIR"
 RECORD_SUFFIX = ".live.json"
@@ -281,15 +283,25 @@ def job_active_processes(name: str) -> Optional[int]:
 
 
 class WorkerJob:
-    """A named kill-on-close job object WITHOUT breakaway holding a worker's
-    process tree (`start`): every descendant starts inside it and none may
-    leave, so closing the last handle -- `close`, or Windows when this
-    process ends in any way -- ends the whole tree. Off Windows a no-op whose
-    `name` is "" (`create` returns one either way)."""
+    """The owner of a worker's process tree (`start`), from the moment each
+    process exists until `end` or `close`.
+
+    On Windows a named kill-on-close job object WITHOUT breakaway: every
+    descendant starts inside it and none may leave, so closing the last handle
+    -- `close`, or Windows when this process ends in any way -- ends the whole
+    tree. Elsewhere `name` is "" and each `start` gets a kept process group
+    (`procend.start_tree`), killed on the same two occasions. A descendant that
+    leaves the group is out of reach there, and Codex's own shell tool puts
+    each command in a session of its own (`detach_from_tty`, codex-rs
+    core/src/spawn.rs): on Linux those get a SIGTERM when the server dies, on
+    macOS nothing."""
 
     def __init__(self, name: str = "", handle: int = 0) -> None:
         self.name = name
         self._handle = handle
+        # What `start` started without a job object: this list, not the
+        # caller, is what a start interrupted before it returned leaves.
+        self._started: list[subprocess.Popen] = []
 
     @classmethod
     def create(cls) -> "WorkerJob":
@@ -301,10 +313,13 @@ class WorkerJob:
         return cls(name, win_job.create(name, win_job.KILL_ON_JOB_CLOSE))
 
     def start(self, argv, **options):
-        """Launch the server inside the job from creation on Windows 10+."""
+        """Launch the server inside the job from creation on Windows 10+, in a
+        kept process group elsewhere; OSError when it cannot be owned."""
         if self._handle:
             return win_job.start(self._handle, argv, **options)
-        return subprocess.Popen(argv, **options)
+        child = procend.start_tree(argv, require_owned=True, **options)
+        self._started.append(child)
+        return child
 
     @property
     def creationflags(self) -> int:
@@ -325,9 +340,15 @@ class WorkerJob:
     def end(self, wait_s: float, sleep: Callable[[float], None] = time.sleep) -> bool:
         """Terminate every process in the job and wait up to `wait_s` for the
         count to reach 0; True once it has. Termination is asynchronous: a
-        process ends after its pending I/O is cancelled."""
+        process ends after its pending I/O is cancelled.
+
+        Without a job object: end each tree started
+        (`procend.end_unless_exited`, on its own bounds); True once every
+        leader has exited."""
         if not self._handle:
-            return True
+            for child in self._started:
+                procend.end_unless_exited(child)
+            return all(child.poll() is not None for child in self._started)
         _kernel32().TerminateJobObject(self._handle, 1)
         deadline = time.monotonic() + wait_s
         while True:
@@ -341,6 +362,8 @@ class WorkerJob:
         if self._handle:
             _kernel32().CloseHandle(self._handle)
             self._handle = 0
+        while self._started:
+            procend.release_exited(self._started.pop())
 
 
 # ---------------------------------------------------------------------- locks
@@ -834,8 +857,8 @@ class LiveRecord:
 
     def add_process(self, pid: int) -> None:
         """Count `pid` (a server the wrapper started) as the worker's too, in
-        a file of its own: off Windows there is no job to hold the server's
-        tree, and a wrapper killed alone leaves it running."""
+        a file of its own: off Windows there is no job to ask what still runs
+        after a wrapper killed alone."""
         self._write(pid)
 
     def remove(self) -> None:

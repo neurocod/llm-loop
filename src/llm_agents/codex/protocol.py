@@ -192,9 +192,11 @@ class AppServer:
                  approve: Optional[Callable[[dict], bool]] = None,
                  approve_files: Optional[Callable[[list[str]], bool]] = None,
                  job=None, env: Optional[dict[str, str]] = None):
-        """`job`: a `live_workers.WorkerJob` the server and every process it
-        starts run in, so none outlives the wrapper. `env`: variables over
-        the bridge's own (`sandbox.temp_environment`)."""
+        """`job`: the `live_workers.WorkerJob` that starts the server and owns
+        it from then on; without one the server owns its tree itself
+        (`procend.start_tree`). A constructor that fails leaves neither the
+        server nor the judge's folders behind. `env`: variables over the
+        bridge's own (`sandbox.temp_environment`)."""
         self._log = log or (lambda _msg: None)
         # The exceptions to "refuse everything": a judge for command
         # approvals, given the request's params, saying whether THIS command
@@ -209,11 +211,14 @@ class AppServer:
         # One entry per fileChange approval answered, as logged — the turn
         # summary reads the declined ones (`turn._run_turn_logged`).
         self.file_decisions: list[dict] = []
-        proc = appserver.spawn(
-            _server_argv(), cwd=str(cwd),
-            env={**os.environ, **(env or {}), **getattr(approve, "environment", {})},
-            popen=job.start if job is not None else None)
-        self._connection = appserver.Connection(proc, first_id=1)
+        try:
+            self._connection = appserver.connect(
+                _server_argv(), first_id=1, cwd=str(cwd),
+                env={**os.environ, **(env or {}), **getattr(approve, "environment", {})},
+                owned=job is None, popen=job.start if job is not None else None)
+        except BaseException:
+            self._close_judge()
+            raise
 
     @property
     def pid(self) -> int:
@@ -384,6 +389,9 @@ class AppServer:
 
     def close(self) -> None:
         self._connection.close()
+        self._close_judge()
+
+    def _close_judge(self) -> None:
         cleanup = getattr(self._approve, "close", None)
         if cleanup is not None:
             cleanup()

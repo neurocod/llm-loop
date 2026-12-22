@@ -16,6 +16,7 @@ from _fakeproc import JsonLinesProcess
 from llm_loop import appserver, procend, providers
 from llm_loop.agentwork import AgentCommand
 from llm_agents.codex import protocol
+from llm_agents.git.live_workers import WorkerJob
 from llm_agents.codex.testing import wire as fake
 from llm_agents.codex.testing.fixtures import no_badge  # noqa: F401
 
@@ -166,6 +167,80 @@ def test_close_ends_a_live_child_through_procend(monkeypatch):
         if child.poll() is None:
             child.kill()
             child.wait()
+
+
+@pytest.mark.parametrize("job", [None, WorkerJob.create, WorkerJob],
+                         ids=["no job", "platform job", "no job object"])
+@pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
+def test_a_connection_that_cannot_be_made_ends_its_process(
+        monkeypatch, tmp_path, job, failure):
+    """The process was started, and nobody was handed it: it ran on until the
+    worker's job closed, or for good where there was none. The judge's own
+    cleanup was lost with it. `WorkerJob()` is what `create` gives off
+    Windows."""
+    started, closed = [], []
+    real = appserver.spawn
+
+    def spawn(*args, **kwargs):
+        started.append(real(*args, **kwargs))
+        return started[-1]
+
+    def refuse(connection, proc, **kwargs):
+        raise failure("can't start new thread")
+
+    def judge(params):
+        return False
+
+    judge.close = lambda: closed.append(True)
+    monkeypatch.setattr(protocol, "_server_argv", lambda: [
+        sys.executable, "-c", "import time; time.sleep(60)"])
+    monkeypatch.setattr(appserver, "spawn", spawn)
+    monkeypatch.setattr(appserver.Connection, "__init__", refuse)
+    owner = job() if job is not None else None
+    try:
+        with pytest.raises(failure):
+            protocol.AppServer(tmp_path, approve=judge, job=owner)
+        assert len(started) == 1 and started[0].poll() is not None
+        assert closed == [True]
+    finally:
+        if owner is not None:
+            owner.close()
+        for child in started:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+# A server that outlives its stdin, with a grandchild that ignores SIGTERM and
+# holds the server's stdout.
+_STUBBORN_SERVER = (
+    "import subprocess, sys, time\n"
+    "subprocess.Popen([sys.executable, '-c', 'import signal, time;"
+    " signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True);"
+    " time.sleep(60)'])\n"
+    "time.sleep(60)\n")
+
+
+@pytest.mark.parametrize("job", [None, WorkerJob.create], ids=["no job", "job"])
+def test_closing_a_server_ends_a_grandchild_that_ignores_termination(
+        monkeypatch, tmp_path, job):
+    """On POSIX the server was a plain child: only it was ended, and what it
+    had started ran on. The proof is the end of the pipe the grandchild holds."""
+    monkeypatch.setattr(protocol, "_server_argv",
+                        lambda: [sys.executable, "-c", _STUBBORN_SERVER])
+    owner = job() if job is not None else None
+    server = protocol.AppServer(tmp_path, job=owner)
+    try:
+        # The grandchild's start under load, and then its end once killed: the
+        # bounds of test_procend_group.py (`START_S`, `TREE_END_S`).
+        assert server._connection.take(time.monotonic() + 30, "start") == "1\n"
+        server.close()
+        with pytest.raises(appserver.Closed):
+            server._connection.take(time.monotonic() + 10, "end")
+    finally:
+        server.close()
+        if owner is not None:
+            owner.close()
 
 
 def test_an_exited_child_is_left_alone(monkeypatch):

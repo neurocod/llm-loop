@@ -31,7 +31,8 @@ from . import gates as gates_module
 from . import sandbox
 from .subagent_wait import (
     DRAIN_QUEUED_S, SubAgentWait, await_main_and_sub_agents, enforce_deadlines,
-    hold_sub_agents, pump_pause, ready_for_resend, resend_text, settle_sub_agents,
+    hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
+    settle_sub_agents,
 )
 from .subagents import (
     SUB_AGENT_INTERRUPT_S, SubAgentAccount, SubAgentTracker, TurnFailure,
@@ -280,6 +281,9 @@ class TurnRunner:
         `servers`: where the caller turn's app-server is started and stopped,
         inherited likewise."""
         self.outcome = TurnOutcome()
+        # An earlier attempt has results the caller is owed, whatever becomes
+        # of this one.
+        self.follows = earlier is not None
         self.servers = servers or (earlier.servers if earlier else None)
         self.network = NetworkWait(earlier.outcome.network_wait_s if earlier else 0.0)
         self.network.child_s = earlier.network.child_s if earlier else 0.0
@@ -1215,10 +1219,11 @@ class _Session:
 
 
 class _Servers:
-    """The app-server of one caller turn and its only owner: from `open` to
-    `end` it is in `session`, whichever attempts run on it, so a server held
-    from a drop to its resend is never between two owners. One at a time: two
-    would work on one thread."""
+    """The app-server of one caller turn: from `open` to `end` it is in
+    `session`, whichever attempts run on it, so a server held from a drop to
+    its resend is never between two owners. Before `open` has stored it the
+    process is `job`'s, which ends whatever is left with the turn
+    (`_contained`). One at a time: two would work on one thread."""
 
     def __init__(self, record: AgentRecord, log: Callable[[dict], None],
                  job: Optional[live_workers.WorkerJob],
@@ -1315,14 +1320,27 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
 
     Only a turn the server itself ended (`runner.done`) is held. A network
     timeout is resent too (`_service_drop`), but there the main turn is still
-    open on the server, and a second `turn/start` would meet it."""
+    open on the server, and a second `turn/start` would meet it.
+
+    A server that cannot be started raises on the caller turn's first attempt.
+    On a later one (`TurnRunner.follows`) it fails that attempt, so what the
+    earlier ones produced still reaches the caller."""
     servers = runner.servers
     wait = servers.wait
     resent_here = servers.session is not None
     held = False
     runner.network_log = log
     try:
-        session = servers.session or servers.open()
+        try:
+            session = servers.session or servers.open()
+        # SystemExit: no `codex` on PATH (an upgrade under way), no workspace.
+        except (RuntimeError, OSError, SystemExit) as exc:
+            if not runner.follows:
+                raise
+            runner.outcome.status = "failed"
+            runner.outcome.error = f"the app-server could not be started again: {exc}"
+            record_sub_agents(runner, wait)
+            return
         server = session.server
         try:
             if resent_here:

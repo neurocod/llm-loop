@@ -322,8 +322,6 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
     server says meanwhile is kept, in order, for the renderer."""
     options = argv if isinstance(argv, _CodexArgv) else None
     app_argv = [argv[0], "app-server", "--stdio"]
-    proc = appserver.spawn(runtime_argv(app_argv, "codex"), cwd=project_dir,
-                           merge_stderr=True, owned=True, **_console_isolation())
     connection = None
     buffered = []
 
@@ -333,7 +331,9 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
             on_other=buffered.append)
 
     try:
-        connection = appserver.Connection(proc)
+        connection = appserver.connect(
+            runtime_argv(app_argv, "codex"), cwd=project_dir,
+            merge_stderr=True, owned=True, **_console_isolation())
         opener(wire.codex_app_initialize(None))
         connection.send(wire.codex_app_initialized())
         thread = opener(wire.codex_app_thread_start(
@@ -349,7 +349,7 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
         if not turn_id:
             raise RuntimeError("codex app-server returned no turn id")
         process = _CodexAppProcess(connection, buffered, thread_id, turn_id)
-        share_tree(process, proc)
+        share_tree(process, connection.proc)
         return process
     except BaseException:
         # Not `reap_agent_process`: it closes stdout first, and with the pump
@@ -357,8 +357,6 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
         try:
             if connection is not None:
                 connection.close()
-            else:
-                end_unless_exited(proc)
         except KeyboardInterrupt:
             pass
         raise
