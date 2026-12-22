@@ -44,7 +44,12 @@ def test_reserved_codex_agent_without_artifacts(command, tmp_path, monkeypatch):
     assert str(registry) in str(missing.value)
 
 
-@pytest.mark.parametrize("field", ['"turns": "invalid"', '"writable": 5', '"turns": 1e999'])
+@pytest.mark.parametrize("field", [
+    '"turns": "invalid"', '"writable": 5', '"turns": 1e999',
+    '"writable": "C:/x"', '"gates": "pytest -q"',
+    '"writable": ["C:/x", 5]', '"gates": ["pytest -q", null]',
+    '"writable": {}', '"gates": false', '"writable": null', '"gates": ""',
+])
 def test_full_load_rejects_unconvertible_records(field, tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
     registry = codex.Registry()
@@ -57,6 +62,18 @@ def test_full_load_rejects_unconvertible_records(field, tmp_path, monkeypatch, c
     with pytest.raises(codex.RegistryError, match="broken"):
         registry.put(codex.AgentRecord(name="new"))
     assert registry.path.read_bytes() == original
+
+
+def test_registry_keeps_whole_paths_and_commands(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
+    registry = codex.Registry()
+    data = {"writable": ["C:/a b", "/tmp/x"], "gates": ["pytest -q", "npm run typecheck"]}
+    registry.path.write_text(json.dumps({"old": {}, "configured": data}), encoding="utf-8")
+    registry.put(codex.AgentRecord(name="new"))
+    records = registry.load()
+    for key, expected in data.items():
+        assert getattr(records["old"], key) == []
+        assert getattr(records["configured"], key) == expected
 
 
 @pytest.mark.parametrize("command, artifact", [("result", "recorded answer"), ("logs", "log")])

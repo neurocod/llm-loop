@@ -84,6 +84,13 @@ class AgentRecord:
 
     @staticmethod
     def from_json(name: str, raw: dict) -> "AgentRecord":
+        def strings(field: str) -> list[str]:
+            # Iterating a path string can grant "/" as a separate writable root.
+            values = raw.get(field, [])
+            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+                raise TypeError(f"{field} must be a list of strings")
+            return values.copy()
+
         return AgentRecord(
             name=name,
             thread_id=str(raw.get("threadId") or ""),
@@ -95,9 +102,9 @@ class AgentRecord:
             turns=int(raw.get("turns") or 0),
             touched=str(raw.get("touched") or ""),
             escalate=str(raw.get("escalate") or ""),
-            writable=[str(root) for root in (raw.get("writable") or [])],
+            writable=strings("writable"),
             role=str(raw.get("role") or ""),
-            gates=[str(command) for command in (raw.get("gates") or [])],
+            gates=strings("gates"),
             allow_online_probes=bool(raw.get("allowOnlineProbes")),
         )
 
