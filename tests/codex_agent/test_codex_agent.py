@@ -2094,6 +2094,58 @@ def test_a_server_that_dies_mid_turn_is_reported_instead_of_waited_out(
     assert elapsed < 4.0
 
 
+@pytest.fixture
+def servers(monkeypatch):
+    """Every app-server process started, in order; each must have been closed
+    by the wrapper itself — on Windows the worker's job would end a leaked one
+    too, on POSIX nothing would."""
+    started, closed = [], []
+    real_spawn, real_close = appserver.spawn, appserver.Connection.close
+
+    def spawn(*args, **kwargs):
+        started.append(real_spawn(*args, **kwargs))
+        return started[-1]
+
+    def close(connection):
+        closed.append(connection.proc)
+        real_close(connection)
+
+    monkeypatch.setattr(appserver, "spawn", spawn)
+    monkeypatch.setattr(appserver.Connection, "close", close)
+    yield started
+    for server in started:
+        assert server in closed and server.poll() is not None, \
+            "the wrapper left an app-server running"
+
+
+def test_a_server_whose_pid_cannot_be_recorded_is_stopped(
+        tmp_path, monkeypatch, servers):
+    """The record failed before the block that stops the server was entered.
+    The turn fails with the reason; the pool could not have seen the worker."""
+    from llm_agents.git import live_workers
+
+    def full(self, pid):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(live_workers.LiveRecord, "add_process", full)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "ok")
+    assert len(servers) == 1 and wire.turn_starts(tmp_path) == []
+    assert (outcome.status, outcome.error) == ("failed", "no space left on device")
+
+
+def test_a_failed_log_write_at_the_end_of_an_attempt_still_stops_the_server(
+        tmp_path, monkeypatch, servers):
+    """The attempt's last act before stopping the server is a log line about
+    the network wait; a full disk there skipped the stop."""
+    def full(self):
+        raise OSError("no space left on device")
+
+    monkeypatch.setattr(TurnRunner, "stop_network_wait", full)
+    with pytest.raises(OSError, match="no space left"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "ok")
+    assert len(servers) == 1
+
+
 def test_the_thread_id_is_handed_over_before_the_turn_ends(tmp_path, monkeypatch):
     """`on_thread` exists so a Ctrl+C mid-turn cannot orphan a live Codex
     thread. The stand-in withholds `turn/completed` until the callback's file

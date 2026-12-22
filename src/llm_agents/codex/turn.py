@@ -1183,8 +1183,6 @@ def _open_session(record: AgentRecord, runner: TurnRunner,
     server = AppServer(workspace, log=log, approve=sandbox.escalation_judge(record),
                        approve_files=sandbox.file_change_judge(record), job=runner.job,
                        env=sandbox.agent_environment(record))
-    if runner.on_server is not None:
-        runner.on_server(server.pid)
     return _Session(server, SubAgentWait(log=log, name=record.name), sandbox_policy)
 
 
@@ -1252,6 +1250,10 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             # ends before `turn/started` ends inside this turn.
             runner.subs.main_started()
         else:
+            # Inside the guard: a pid that cannot be recorded must not leave
+            # its server running.
+            if runner.on_server is not None:
+                runner.on_server(server.pid)
             thread_id = _open_thread(record, server, resume_thread, on_thread,
                                      log, runner)
 
@@ -1298,9 +1300,11 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         runner.outcome.status = runner.outcome.status or "failed"
         runner.outcome.error = runner.outcome.error or str(exc)
     finally:
-        runner.stop_network_wait()
-        if runner.held is None:
-            _end_session(session, runner)
+        try:
+            runner.stop_network_wait()  # writes the log, which may fail
+        finally:
+            if runner.held is None:
+                _end_session(session, runner)
 
 
 def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
