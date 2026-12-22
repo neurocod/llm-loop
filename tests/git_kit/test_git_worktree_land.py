@@ -1,10 +1,7 @@
 """Pin how the pool carries submodules along a gitlink bump: `land` into the
 main checkout, and `equalize` / `next` / `new` into a slot.
 
-Each test builds throwaway repositories: an upstream for the submodule, a main
-checkout that records it at `sub`, and a pool slot `main-wt2` on branch `wt2`
-whose own submodule clone makes the bumped commit (never pushed upstream, the
-way a slot's submodule commit sits before its push).
+The repositories are `pool_support.repos`.
 """
 
 import contextlib
@@ -22,81 +19,8 @@ import pytest
 from llm_agents.git import live_workers, worktree
 
 from kit_support import kit_env
-
-_CONFIG = {
-    "protocol.file.allow": "always",  # `submodule add/update` from a local path
-    "user.name": "Land test",
-    "user.email": "test@example.com",
-    "commit.gpgsign": "false",
-    # The empty host's main branch (`PoolHost.main_branch`).
-    "init.defaultBranch": "main",
-}
-
-
-def run(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
-                          text=True).stdout.strip()
-
-
-def commit_file(repo, name, text):
-    (repo / name).write_text(text, encoding="utf-8")
-    run(repo, "add", name)
-    run(repo, "commit", "-q", "-m", f"{name}: {text}")
-    return run(repo, "rev-parse", "HEAD")
-
-
-@pytest.fixture
-def repos(tmp_path, monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(_CONFIG)))
-    for i, (key, value) in enumerate(_CONFIG.items()):
-        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
-        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
-    upstream, main, slot = tmp_path / "upstream", tmp_path / "main", tmp_path / "main-wt2"
-    for repo in (upstream, main):
-        repo.mkdir()
-        run(repo, "init", "-q")
-    base = commit_file(upstream, "a.txt", "one")
-    commit_file(main, "readme.txt", "main")
-    run(main, "submodule", "add", "-q", str(upstream), "sub")
-    run(main, "commit", "-q", "-m", "add sub")
-    run(main, "worktree", "add", "-q", "-b", "wt2", str(slot))
-    run(slot, "submodule", "update", "-q", "--init", "--", "sub")
-    monkeypatch.setattr(worktree, "HOST", worktree.EMPTY)
-    monkeypatch.setattr(worktree, "main_dir", lambda: main)
-    # Bound git strips the environment's GIT_CONFIG_*; permit the throwaway
-    # local sources without changing command arguments observed by binding tests.
-    strip = worktree.Pinned.environment
-    monkeypatch.setattr(worktree.Pinned, "environment", staticmethod(lambda base=None: {
-        **strip(base), "GIT_CONFIG_PARAMETERS": "'protocol.file.allow'='always'"}))
-    pool_slot = worktree.Slot(2, slot, "wt2", "", False)
-    monkeypatch.setattr(worktree, "find_slot", lambda spec: pool_slot)
-    return main, slot, base
-
-
-def bump_in_slot(slot):
-    """A new submodule commit made in the slot's clone, recorded by the slot's branch."""
-    new = commit_file(slot / "sub", "a.txt", "two")
-    run(slot, "add", "sub")
-    run(slot, "commit", "-q", "-m", "bump sub")
-    return new
-
-
-def bump_in_main(main):
-    """A submodule commit made in the MAIN checkout's clone and recorded on
-    master, pushed nowhere: what master holds after a land, before the push."""
-    new = commit_file(main / "sub", "a.txt", "landed")
-    run(main, "add", "sub")
-    run(main, "commit", "-q", "-m", "bump sub on master")
-    return new
-
-
-def command(*argv):
-    args = worktree.build_parser().parse_args(list(argv))
-    return args.func(args)
-
-
-def land():
-    assert command("land", "wt2", "--no-push") == 0
+from pool_support import (  # noqa: F401 -- pool_template: the fixture `repos` asks for
+    bump_in_main, bump_in_slot, command, commit_file, land, pool_template, repos, run)
 
 
 def test_push_main_branch_preserves_job_creation_failure(repos, monkeypatch, capsys):
