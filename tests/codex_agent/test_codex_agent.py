@@ -3273,6 +3273,19 @@ def test_a_verdict_after_the_cut_was_told_is_owed_only_if_it_changes_it(
         assert [(fate.told, fate.answer) for fate in tracker.fates()] == [(True, "")]
 
 
+def test_a_prompt_quotes_the_children_in_the_order_they_ended():
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    for kid in ("first", "second"):
+        tracker.on_turn_started(kid, f"t-{kid}")
+    for kid in ("second", "first"):
+        tracker.on_turn_completed(kid, {
+            "id": f"t-{kid}", "status": "completed", **_says(f"from the {kid}")})
+    tracker.main_completed()
+    text = tracker.retry_prompt("", "w", 0.0).text
+    assert 0 < text.index("from the second") < text.index("from the first")
+
+
 def test_a_partial_text_after_the_write_off_survives_a_dropped_resend():
     """The verdict brought the findings while the resend that told of the cut
     ran; they were discarded because the cut was in that prompt, and then the

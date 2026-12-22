@@ -261,6 +261,10 @@ class LoopWait:
 
         wait = SubAgentWait(self.progress, None)
         initial = self.answer()
+        if self.main_verdict() is None:
+            # Before a stop can skip the wait: what ended inside the answered
+            # turn is not unread.
+            self.subs.main_answered()
         try:
             self.check_stop()
             await_main_and_sub_agents(

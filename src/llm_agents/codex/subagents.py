@@ -382,13 +382,18 @@ class _Result:
     whatever changes afterwards is owed again, and nothing else is:
 
         event                    a cut without a verdict   any other result
-        message of that turn     its text grows            ignored
+        message of that turn     its text is chosen anew   ignored
         verdict "completed"      finished                  ignored
         any other verdict        cut, its text final       ignored
         prompt answered          told: what it said        the same
         child reopened inside    settled: nothing is owed  the same for a cut;
         a main turn that answers   unless it completes       else unaffected
-    """
+        ended inside a main      a cut stays owed; one     `maybe_read`: quoted
+        turn that answers          that completed there      to the caller,
+                                   is as on the right        not sent back
+
+    A cut that names no turn is dropped when the child's first turn starts: it
+    was written off before that start arrived, and this is that turn."""
     child: _Child
     # "" when it was written off before its turn was announced.
     turn_id: str
@@ -399,6 +404,8 @@ class _Result:
     late: bool
     # The main turn it ended inside, by number; None with the main thread idle.
     main_turn: Optional[int]
+    # Which end this was, over all children: prompts quote in this order.
+    order: int
     # The turn's own verdict; "" when it was written off without one.
     status: str = ""
     error: str = ""
@@ -487,6 +494,7 @@ class SubAgentTracker:
         self._carried: dict[_Result, _Sent] = {}
         self.main_running = False
         self._main_turns = 0
+        self._ends = 0
         # When the window of the attempt in progress ends, None until a main
         # turn of it ends with children running (`open_window`).
         self.window: Optional[float] = None
@@ -529,9 +537,11 @@ class SubAgentTracker:
         """The child's current turn is over: a cut if it was interrupted, until
         a verdict says that it completed."""
         child.running = False
+        self._ends += 1
         child.results.append(_Result(
             child, child.turn_id, child.said, cut=child.cut_by is not None,
-            late=child.late_since is not None, main_turn=self._main_turn()))
+            late=child.late_since is not None, main_turn=self._main_turn(),
+            order=self._ends))
         return child.results[-1]
 
     def _main_turn(self) -> Optional[int]:
@@ -735,10 +745,11 @@ class SubAgentTracker:
         return child.path if child is not None else "?"
 
     def _owed(self) -> list[_Result]:
-        """What the main thread is owed, cut ones first."""
+        """What the main thread is owed, cut ones first, each kind in the order
+        it ended."""
         return sorted((result for child in self._children.values()
                        for result in child.results if result.owed),
-                      key=lambda result: not result.cut)
+                      key=lambda result: (not result.cut, result.order))
 
     def turn_prompt(self, report_clause: str, agent: str) -> Optional[Prompt]:
         """The one turn to send the main thread about its children, or None
@@ -858,8 +869,9 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                       f"({full_text_command(agent, fate.path)} prints it whole)"
                       if fate.told_part else
                       "its result was passed to the main thread")
-            lines.append(f"- {fate.path}: finished after a main turn had ended; "
-                         f"{passed}{touched}.")
+            ended = ("finished after a main turn had ended" if fate.late
+                     else "ended inside a main turn that gave no answer")
+            lines.append(f"- {fate.path}: {ended}; {passed}{touched}.")
         else:
             how = (("restarted by the main thread after its cut, "
                     if fate.restarted else "")

@@ -383,6 +383,21 @@ def test_stop_during_wait_cuts_children_without_follow_up(monkeypatch):
     assert "cut notes" in events[-2]["item"]["text"]
 
 
+def test_a_stop_before_the_wait_does_not_call_a_read_child_unread():
+    """The child ended inside the turn that answered; the stop skipped the wait
+    that says so, and its whole message was quoted under the answer as UNREAD."""
+    server = Server("timeout")
+    server.events.insert(1, message("child", "child-turn", "early finding"))
+    server.events.insert(2, turn("turn/completed", "child", "child-turn",
+                                 status="completed"))
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    proc.stdout.stop_requested = lambda: True
+    events = list(proc.stdout)
+    assert server.calls == [] and events[-1]["type"] == "turn.completed"
+    assert proc.stdout._wait.stopped and proc.stdout._wait.sub_agents.late == []
+    assert "UNREAD" not in str(events) and "early finding" not in str(events)
+
+
 @pytest.mark.parametrize("outcome", ["failed", "rejected", "request_timeout"])
 def test_failed_follow_up_keeps_command_and_file_events(outcome):
     server = Server(outcome)
