@@ -76,6 +76,7 @@ class Interrupt:
         self._pressed: List[None] = []
         self._hooks: Tuple[Callable[[], None], ...] = ()
         self._wake_hooks: Tuple[Callable[[], None], ...] = ()
+        self._woken = False
 
     def wake(self) -> None:
         """Release blocking I/O without counting a press.
@@ -84,6 +85,7 @@ class Interrupt:
         callback, before or after this, counts the press and runs its
         ordinary hooks.
         """
+        self._woken = True      # before a hook ends anything: see `heard`
         for hook in self._wake_hooks:
             try:
                 hook()
@@ -111,6 +113,13 @@ class Interrupt:
     def requested(self) -> bool:
         """Has the operator pressed Ctrl+C in this run at all?"""
         return self.presses > 0
+
+    @property
+    def heard(self) -> bool:
+        """`requested`, or a press that has run the `wake` hooks and is about
+        to be counted. For whoever asks why a process ended: on Windows the
+        press may have ended it before it is counted."""
+        return self._woken or self.requested
 
     def since(self, mark: int) -> bool:
         """Was Ctrl+C pressed after `mark` (an earlier reading of `presses`)?

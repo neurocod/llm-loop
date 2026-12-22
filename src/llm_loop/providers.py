@@ -373,7 +373,7 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
                 if not turn_id:
                     raise RuntimeError("codex app-server returned no turn id")
             except (OSError, RuntimeError):
-                if not (startup.pressed or startup.ended):
+                if not startup.pressed:
                     raise
                 connection.close()
         process = _CodexAppProcess(connection, buffered, thread_id, turn_id)
@@ -571,11 +571,8 @@ class TurnStream:
     Iterating stops at the first item read after a press; `pressed` then says
     why, so the runner takes its interrupt ending instead of `proc.wait()`.
     `proc.stdout` is not touched until the iteration starts, nor at all after a
-    press made by then. `ended` says that the press's hook has run: on Windows
-    it may, on the wakeup thread, a moment before the press is counted.
+    press made by then.
     """
-
-    ended = False
 
     def __init__(self, proc, interrupt: ctrlc.Interrupt) -> None:
         self._proc = proc
@@ -583,13 +580,13 @@ class TurnStream:
 
     @property
     def pressed(self) -> bool:
-        return self._interrupt.requested
+        return self._interrupt.heard
 
     def __iter__(self) -> Iterator:
-        if self._interrupt.requested:
+        if self.pressed:
             return
         for item in self._proc.stdout:
-            if self._interrupt.requested:
+            if self.pressed:
                 return
             yield item
 
@@ -619,12 +616,11 @@ def ended_on_press(proc) -> Iterator[TurnStream]:
     stream = TurnStream(proc, interrupt)
 
     def end():
-        stream.ended = True
         ask_agent_process_to_end(proc)
         end_after_grace(proc)
 
     with interrupt.on_press(end, wake=True):
-        if interrupt.requested:
+        if stream.pressed:
             end()
         yield stream
 

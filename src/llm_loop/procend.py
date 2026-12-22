@@ -579,16 +579,18 @@ def ask_agent_process_to_end(proc) -> None:
 # Children `end_after_grace` is already escalating: one watchdog per child,
 # however many presses (and a `wake=True` hook runs twice per press).
 _escalating: "weakref.WeakSet" = weakref.WeakSet()
-_escalating_lock = threading.Lock()
+# Reentrant for the same reason as `_JobTree`'s.
+_escalating_lock = threading.RLock()
 
 
 def end_after_grace(proc) -> None:
     """After an ask nothing else will follow up — a Ctrl+C hook, whose turn
     reader may be blocked on a child that prints nothing and ignores
     SIGTERM, so the stream never comes round to notice the press — end the
-    tree once `REAP_GRACE_S` (capped by the caller's stop budget) has
-    passed without the child exiting. Its killing closes the child's
-    stdout, which is what unblocks the reader.
+    tree once the child has exited or `REAP_GRACE_S` (capped by the
+    caller's stop budget) has passed. A descendant that outlives the child
+    may hold its pipes; the killing closes them, which is what unblocks the
+    reader, and a writer.
 
     From a daemon thread, which only ever acts by identity on an owned
     tree (the job, the keeper's EOF) — a thread the exiting interpreter
@@ -608,12 +610,11 @@ def end_after_grace(proc) -> None:
     def escalate():
         try:
             with stopclock.ending(deadline):
-                if _waited(proc):
-                    return
+                exited = _waited(proc)
                 tree = _tree(proc)
                 if tree is not None:
                     tree.close()
-                else:
+                elif not exited:
                     _signal_leader(proc, kill=True)
         except Exception:  # noqa: BLE001 - a watchdog must not die loudly
             pass

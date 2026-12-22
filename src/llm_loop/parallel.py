@@ -1021,7 +1021,7 @@ def worker(job_id: int, shared: Shared, source: Optional[object],
         # against the file, no "will retry", no `item_finished` verdict on a
         # turn nobody let finish. The line goes back as it was, for the next
         # run to take.
-        cut_short = rc != 0 and interrupt.requested
+        cut_short = rc != 0 and interrupt.heard
         try:
             job.finish()
         except BaseException:

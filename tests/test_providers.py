@@ -1023,6 +1023,49 @@ def test_one_press_ends_a_silent_cli_that_ignores_sigterm():
         proc.wait(timeout=30)
 
 
+class _Exited:
+    """A process that has exited by the time anybody waits for it."""
+
+    def wait(self, timeout=None):
+        return 0
+
+
+def test_a_press_ends_what_an_exited_cli_left_behind(monkeypatch):
+    """A descendant may hold the pipes that a reader or a writer is blocked on.
+    The real one: test_procend_group.py."""
+    class Tree:
+        closed = threading.Event()
+
+        def close(self):
+            self.closed.set()
+
+    proc = _Exited()
+    monkeypatch.setitem(procend._trees, proc, Tree())
+    procend.end_after_grace(proc)
+    assert Tree.closed.wait(10)
+
+
+def test_a_second_press_inside_the_first_one_s_handler_does_not_block(monkeypatch):
+    """SIGINT's handler may be interrupted by the next SIGINT, on the thread
+    that holds the lock."""
+    proc = _Exited()
+
+    class Interrupted(set):
+        again = True
+
+        def __contains__(self, item):
+            if self.again:
+                self.again = False
+                procend.end_after_grace(proc)
+            return super().__contains__(item)
+
+    monkeypatch.setattr(procend, "_escalating", Interrupted())
+    handler = threading.Thread(target=procend.end_after_grace, args=(proc,), daemon=True)
+    handler.start()
+    handler.join(10)
+    assert not handler.is_alive()
+
+
 # An app-server that answers until the method in argv[2], which it answers only
 # with argv[3] == "answered"; then it creates the file argv[1] and neither reads
 # nor writes any more.
@@ -1112,11 +1155,16 @@ def test_a_press_while_the_thread_is_opened_ends_the_turn(
 def test_a_press_frees_a_startup_blocked_in_its_write(silent_startup):
     """The prompt does not fit the pipe and is not read: only the server's end
     frees the write."""
+    def blocked(connection):
+        # `turn/start` is awaited only once the write before it is over.
+        return (any(pending.method == "turn/start"
+                    for pending in list(connection._pending.values()))
+                and connection._writing_since is not None)
+
     silent_startup.start("thread/start", "answered")
     with pytest.raises(SystemExit):
         with ctrlc.captured() as interrupt:
-            silent_startup.at(lambda connection: connection._writing_since is not None,
-                              interrupt.press)
+            silent_startup.at(blocked, interrupt.press)
             assert _run_codex_turn("sequential", "x" * 1_000_000) == ctrlc.EXIT_CODE
             took = time.monotonic() - silent_startup.acted[0]
     assert took < _PRESSED_S

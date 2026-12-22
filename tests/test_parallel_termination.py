@@ -493,6 +493,26 @@ def test_ctrl_c_ends_a_worker_s_provider_and_gives_its_file_back(
     assert driver.pending_lines() == ["products/only.md"]
 
 
+def test_a_turn_ended_before_its_press_is_counted_is_no_failed_attempt(monkeypatch):
+    """The Windows wakeup thread ends the CLI a moment before the signal
+    handler counts the press; the worker may be done with the turn by then."""
+    from llm_loop import ctrlc, procend
+
+    driver = MemListDriver(["products/only.md"])
+    shared = fleetclaims.Shared(driver, runlifecycle.RunSettings())
+    monkeypatch.setattr(parallel, "start_agent_process", lambda *args: procend.start_tree(
+        [sys.executable, "-c", _QUIET_PROVIDER_SRC],
+        stdout=subprocess.PIPE, text=True, encoding="utf-8"))
+    monkeypatch.setattr(parallel.statusline, "observe_claude_event",
+                        lambda event: ctrlc.current().wake())
+    with ctrlc.captured() as interrupt:
+        parallel.worker(1, shared, None, None, [0.0], threading.Lock())
+        assert not interrupt.requested
+    assert shared.in_progress == set() and shared.claimed == 0, (
+        "the claim was not given back")
+    assert driver.pending_lines() == ["products/only.md"]
+
+
 @pytest.mark.parametrize("pressed", ["before the claim", "in the claim"])
 def test_a_worker_starts_no_turn_once_ctrl_c_is_pressed(monkeypatch, pressed):
     """The press itself stops a worker, not the main thread's word on it.

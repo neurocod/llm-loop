@@ -221,6 +221,21 @@ def test_the_ask_reaches_every_member(tmp_path, no_group_numbers):
 
 
 @owned
+def test_a_press_ends_a_descendant_that_outlives_a_polite_leader(tmp_path, no_group_numbers):
+    """The leader ends on SIGTERM; what it started ignores it and holds the
+    pipe, until the press's escalation."""
+    polite_leader = _STUBBORN_TREE.replace(
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n", "", 1)
+    proc, reader, pids = _start(tmp_path, source=polite_leader)
+    try:
+        procend.ask_agent_process_to_end(proc)
+        procend.end_after_grace(proc)
+        _assert_ended(reader, pids)
+    finally:
+        _cleanup(proc, pids)
+
+
+@owned
 def test_an_unrelated_process_is_untouched(tmp_path, no_group_numbers):
     """Every ending entry, on a live tree and on an exited one: a process
     outside the tree — its own group, the test's sibling — lives on."""
