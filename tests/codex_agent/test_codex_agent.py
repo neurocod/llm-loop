@@ -4323,9 +4323,13 @@ def test_a_probe_that_cannot_be_started_is_a_no(monkeypatch):
 
 def test_the_reachability_probe_is_bounded_on_a_real_socket(monkeypatch):
     """A server that drips a header answers every read in time, so a timeout
-    per socket operation never passes."""
+    per socket operation never passes. The probe's clock runs out once the
+    drips are seen to come, however late that is; each read has 30 s."""
     monkeypatch.setenv("no_proxy", "*")
+    DRIPS = 200
     stop, dripped, asked = threading.Event(), [], []
+    monkeypatch.setattr(service, "time", SimpleNamespace(
+        monotonic=lambda: 1000.0 if len(dripped) >= 3 else 0.0))
     listener = socket.create_server(("127.0.0.1", 0))
 
     def drip():
@@ -4334,7 +4338,7 @@ def test_the_reachability_probe_is_bounded_on_a_real_socket(monkeypatch):
             try:
                 asked.append(client.recv(65536))
                 client.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
-                for _ in range(200):  # 20 s
+                for _ in range(DRIPS):  # 20 s, then the answer is complete
                     client.sendall(b"x")
                     dripped.append(1)
                     if stop.wait(0.1):
@@ -4346,11 +4350,9 @@ def test_the_reachability_probe_is_bounded_on_a_real_socket(monkeypatch):
     server = threading.Thread(target=drip, daemon=True)
     server.start()
     try:
-        began = time.monotonic()
         url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
-        assert service.api_reachable(url, timeout=2.0) is False
-        assert time.monotonic() - began < 12
-        assert asked and asked[0].startswith(b"GET / ") and len(dripped) > 1
+        assert service.api_reachable(url, timeout=30.0) is False
+        assert asked[0].startswith(b"GET / ") and 3 <= len(dripped) < DRIPS
     finally:
         stop.set()
         listener.close()

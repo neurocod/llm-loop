@@ -316,41 +316,66 @@ def _console_isolation() -> dict:
     return {"creationflags": subprocess.CREATE_NO_WINDOW}
 
 
+class _StartupInterrupted(RuntimeError):
+    """The run's Ctrl+C was heard while the app-server was opening the turn."""
+
+
 def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
     """Open the app-server's thread and turn; return the process streaming it.
 
     Every startup reply is awaited within `appserver.STARTUP_TIMEOUT_S`
     (`thread/start`: `appserver.THREAD_OPEN_TIMEOUT_S`), and whatever the
-    server says meanwhile is kept, in order, for the renderer."""
+    server says meanwhile is kept, in order, for the renderer.
+
+    The run's Ctrl+C raises nothing, so the startup listens for it itself, from
+    the moment there is a connection: the press ends the server
+    (`ended_on_press`), which frees a blocked write, and is looked for between
+    reads as well, since a process outside the server's tree may hold its
+    stdout open. The process is then returned already ended, and the runner's
+    own `ended_on_press`, which asks for presses made before it, takes the
+    interrupt ending. A press between the two is heard there too."""
     options = argv if isinstance(argv, _CodexArgv) else None
     app_argv = [argv[0], "app-server", "--stdio"]
     connection = None
     launch = Launch()  # until `connection` holds it (`appserver.connect`)
     buffered = []
+    thread_id = turn_id = ""
+    interrupt = ctrlc.current()
+
+    def heed_press() -> None:
+        if interrupt.requested:
+            raise _StartupInterrupted("interrupted by Ctrl+C")
 
     def opener(body: dict, timeout: Optional[float] = None) -> dict:
+        heed_press()
         return connection.request(
             body, appserver.STARTUP_TIMEOUT_S if timeout is None else timeout,
-            on_other=buffered.append)
+            on_other=buffered.append, on_poll=heed_press)
 
     try:
         connection = appserver.connect(
             runtime_argv(app_argv, "codex"), cwd=project_dir,
             merge_stderr=True, owned=True, launch=launch, **_console_isolation())
-        opener(wire.codex_app_initialize(None))
-        connection.send(wire.codex_app_initialized())
-        thread = opener(wire.codex_app_thread_start(
-            None, project_dir,
-            options.model if options is not None else "",
-            options.sandbox_mode if options is not None else "",
-        ), appserver.THREAD_OPEN_TIMEOUT_S)
-        thread_id = wire.codex_app_thread_id(thread)
-        if not thread_id:
-            raise RuntimeError("codex app-server returned no thread id")
-        turn = opener(wire.codex_app_turn_start(None, thread_id, prompt))
-        turn_id = wire.codex_app_turn_id(turn)
-        if not turn_id:
-            raise RuntimeError("codex app-server returned no turn id")
+        with ended_on_press(connection.proc) as startup:
+            try:
+                opener(wire.codex_app_initialize(None))
+                connection.send(wire.codex_app_initialized())
+                thread = opener(wire.codex_app_thread_start(
+                    None, project_dir,
+                    options.model if options is not None else "",
+                    options.sandbox_mode if options is not None else "",
+                ), appserver.THREAD_OPEN_TIMEOUT_S)
+                thread_id = wire.codex_app_thread_id(thread)
+                if not thread_id:
+                    raise RuntimeError("codex app-server returned no thread id")
+                turn = opener(wire.codex_app_turn_start(None, thread_id, prompt))
+                turn_id = wire.codex_app_turn_id(turn)
+                if not turn_id:
+                    raise RuntimeError("codex app-server returned no turn id")
+            except (OSError, RuntimeError):
+                if not (startup.pressed or startup.ended):
+                    raise
+                connection.close()
         process = _CodexAppProcess(connection, buffered, thread_id, turn_id)
         share_tree(process, connection.proc)
         return process
@@ -534,8 +559,12 @@ class TurnStream:
 
     Iterating stops at the first item read after a press; `pressed` then says
     why, so the runner takes its interrupt ending instead of `proc.wait()`.
-    `proc.stdout` is not touched until the iteration starts.
+    `proc.stdout` is not touched until the iteration starts, nor at all after a
+    press made by then. `ended` says that the press's hook has run: on Windows
+    it may, on the wakeup thread, a moment before the press is counted.
     """
+
+    ended = False
 
     def __init__(self, proc, interrupt: ctrlc.Interrupt) -> None:
         self._proc = proc
@@ -546,6 +575,8 @@ class TurnStream:
         return self._interrupt.requested
 
     def __iter__(self) -> Iterator:
+        if self._interrupt.requested:
+            return
         for item in self._proc.stdout:
             if self._interrupt.requested:
                 return
@@ -574,15 +605,17 @@ def ended_on_press(proc) -> Iterator[TurnStream]:
     Opened INSIDE `note_channel`, so the hook is gone before the pipe closes.
     """
     interrupt = ctrlc.current()
+    stream = TurnStream(proc, interrupt)
 
     def end():
+        stream.ended = True
         ask_agent_process_to_end(proc)
         end_after_grace(proc)
 
     with interrupt.on_press(end, wake=True):
         if interrupt.requested:
             end()
-        yield TurnStream(proc, interrupt)
+        yield stream
 
 
 def reap_agent_process(proc) -> None:

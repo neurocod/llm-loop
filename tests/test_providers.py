@@ -4,11 +4,12 @@ import os
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
 from llm_loop import (appserver, codex_usage, compactline, console, ctrlc, cyclecore,
-                      limits, parallel, providers, statusline, streamrender,
+                      limits, parallel, procend, providers, statusline, streamrender,
                       textwidth, win_job, wire)
 from llm_loop.agentwork import AgentCommand, Driver
 from llm_loop.providers import (build_agent_argv, provider_spec,
@@ -168,15 +169,16 @@ def test_codex_usage_source_uses_app_server_and_caches(monkeypatch):
         created.append((argv, proc))
         return proc
 
-    monkeypatch.setattr(codex_usage.shutil, "which", lambda name: "codex.CMD")
+    # A program that exists: before Python 3.11 off Windows `procend` looks for
+    # it before the launch, and there a launcher stands in front of it.
+    monkeypatch.setattr(codex_usage.shutil, "which", lambda name: sys.executable)
     monkeypatch.setattr(codex_usage.subprocess, "Popen", fake_popen)
     source = codex_usage.CodexUsageSource()
     assert source.get_usage().week_all.percent == 16
     assert source.get_usage().week_all.percent == 16
     assert len(created) == 1
     argv, proc = created[0]
-    # Before Python 3.11 off Windows a launcher stands in front (`procend`).
-    assert argv[-2:] == ["codex.CMD", "app-server"]
+    assert argv[-2:] == [sys.executable, "app-server"]
     methods = [message["method"] for message in proc.sent()]
     assert methods == ["initialize", "initialized", "account/rateLimits/read"]
 
@@ -241,6 +243,7 @@ def test_codex_process_starts_an_app_server_thread_and_turn(monkeypatch):
         return proc
 
     monkeypatch.setattr(providers.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(providers.shutil, "which", lambda name: sys.executable)
     prompt = "x" * 50_000
 
     command = AgentCommand(prompt, "gpt-test")
@@ -249,7 +252,7 @@ def test_codex_process_starts_an_app_server_thread_and_turn(monkeypatch):
         "codex", prompt, "/repo")
 
     argv, kwargs, raw_proc = created[0]
-    assert argv[-2:] == ["app-server", "--stdio"]
+    assert argv[-3:] == [sys.executable, "app-server", "--stdio"]
     assert kwargs["stdin"] is subprocess.PIPE
     assert kwargs.get("creationflags", 0) == _OWN_CONSOLE_IN_A_JOB
     requests = [json.loads(line) for line in raw_proc.stdin.text.splitlines()]
@@ -443,6 +446,7 @@ def test_codex_no_live_process_closes_stdin_after_the_turn(
         return proc
 
     monkeypatch.setattr(providers.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(providers.shutil, "which", lambda name: sys.executable)
     argv = build_agent_argv(AgentCommand("work", "gpt-test"), "codex", "/repo")
 
     proc = start_agent_process(argv, "codex", "work", "/repo")
@@ -890,7 +894,13 @@ def test_a_press_before_the_turn_s_hook_still_ends_its_cli(monkeypatch):
     """
     ended = []
     monkeypatch.setattr(providers, "ask_agent_process_to_end", ended.append)
-    proc = _ListedProcess(["never read\n"])
+
+    def lines():
+        # The read of a stream some other process holds open would not return.
+        pytest.fail("the stream was read")
+        yield
+
+    proc = _ListedProcess(lines())
     with pytest.raises(SystemExit):
         with ctrlc.captured() as interrupt:
             interrupt.press()
@@ -933,8 +943,6 @@ def test_one_press_ends_a_silent_cli_that_ignores_sigterm():
     (plus a loaded machine's slack), and the stream closes with it. A
     failsafe kills it at 30 s, so a regression fails on the time instead of
     hanging the suite."""
-    from llm_loop import procend
-    import time
     proc = procend.start_tree([sys.executable, "-c", _SILENT_STUBBORN_CLI],
                               stdout=subprocess.PIPE, text=True)
     failsafe = threading.Timer(30, proc.kill)
@@ -957,6 +965,146 @@ def test_one_press_ends_a_silent_cli_that_ignores_sigterm():
         failsafe.cancel()
         proc.kill()
         proc.wait(timeout=30)
+
+
+# An app-server that answers until the method in argv[2], which it answers only
+# with argv[3] == "answered"; then it creates the file argv[1] and neither reads
+# nor writes any more.
+_SILENT_APP_SERVER = (
+    "import json, sys, time\n"
+    "for line in sys.stdin:\n"
+    "    message = json.loads(line)\n"
+    "    last = message['method'] == sys.argv[2]\n"
+    "    if 'id' in message and (not last or sys.argv[3] == 'answered'):\n"
+    "        print(json.dumps({'id': message['id'], 'result': {\n"
+    "            'thread': {'id': 'th'}, 'turn': {'id': 'tu'}}}), flush=True)\n"
+    "    if last:\n"
+    "        open(sys.argv[1], 'w').close()\n"
+    "        break\n"
+    "time.sleep(60)\n")
+
+# How long a pressed startup may take: the grace twice over (the press's own
+# escalation, the connection's close) and 10 s for a loaded machine.
+_PRESSED_S = 2 * procend.REAP_GRACE_S + 10
+
+
+@pytest.fixture
+def silent_startup(monkeypatch, tmp_path):
+    """`start(last, reply)` makes the next Codex turn meet `_SILENT_APP_SERVER`;
+    `at(moment, act)` runs `act` on another thread once `moment(connection)`
+    holds after the server fell silent, and notes when. The bounds of the
+    startup itself are far past `_PRESSED_S`, and finite, so that a lost press
+    fails instead of hanging the suite."""
+    from types import SimpleNamespace
+
+    marker, made, real = tmp_path / "silent", [], appserver.connect
+    limit = 2 * _PRESSED_S
+    monkeypatch.setattr(appserver, "THREAD_OPEN_TIMEOUT_S", limit)
+    monkeypatch.setattr(appserver, "STARTUP_TIMEOUT_S", limit)
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", limit)
+
+    def connect(*args, **kwargs):
+        made.append(real(*args, **kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(appserver, "connect", connect)
+    kit = SimpleNamespace(made=made, acted=[])
+
+    def start(last, reply=""):
+        monkeypatch.setattr(providers, "runtime_argv", lambda *_: [
+            sys.executable, "-c", _SILENT_APP_SERVER, str(marker), last, reply])
+
+    def at(moment, act):
+        def watch():
+            deadline = time.monotonic() + 30
+            while not (marker.exists() and moment(made[0])):
+                if time.monotonic() > deadline:
+                    return
+                time.sleep(0.01)
+            kit.acted.append(time.monotonic())
+            act()
+        threading.Thread(target=watch, daemon=True).start()
+
+    kit.start, kit.at = start, at
+    yield kit
+    for connection in made:
+        connection.close()
+
+
+def _run_codex_turn(runner, prompt="p"):
+    if runner == "parallel":
+        return parallel.run_job(1, AgentCommand(prompt, "gpt-test", "j", "codex"))[0]
+    return streamrender.run_agent_streaming(["codex"], "codex", False, prompt=prompt)
+
+
+@pytest.mark.parametrize("runner", ["sequential", "parallel"])
+def test_a_press_while_the_thread_is_opened_ends_the_turn(
+        silent_startup, capsys, runner):
+    """`thread/start` is accepted and never answered. The press was counted,
+    and nobody looked before the request's own 600 s were over."""
+    silent_startup.start("thread/start")
+    with pytest.raises(SystemExit):
+        with ctrlc.captured() as interrupt:
+            silent_startup.at(lambda connection: True, interrupt.press)
+            assert _run_codex_turn(runner) == ctrlc.EXIT_CODE
+            took = time.monotonic() - silent_startup.acted[0]
+    assert took < _PRESSED_S
+    assert silent_startup.made[0].proc.poll() is not None
+    assert "nterrupted" in capsys.readouterr().out
+
+
+def test_a_press_frees_a_startup_blocked_in_its_write(silent_startup):
+    """The prompt does not fit the pipe and is not read: only the server's end
+    frees the write."""
+    silent_startup.start("thread/start", "answered")
+    with pytest.raises(SystemExit):
+        with ctrlc.captured() as interrupt:
+            silent_startup.at(lambda connection: connection._writing_since is not None,
+                              interrupt.press)
+            assert _run_codex_turn("sequential", "x" * 1_000_000) == ctrlc.EXIT_CODE
+            took = time.monotonic() - silent_startup.acted[0]
+    assert took < _PRESSED_S
+
+
+def test_a_press_is_noticed_though_the_server_s_stdout_stays_open(
+        silent_startup, monkeypatch):
+    """A process that left the server's tree may hold the pipe: no end of the
+    stream says that the server is gone. Staged as an ask that ends nothing."""
+    asked = []
+    monkeypatch.setattr(providers, "ask_agent_process_to_end", asked.append)
+    monkeypatch.setattr(providers, "end_after_grace", lambda proc: None)
+    silent_startup.start("thread/start")
+    with pytest.raises(SystemExit):
+        with ctrlc.captured() as interrupt:
+            silent_startup.at(lambda connection: True, interrupt.press)
+            assert _run_codex_turn("sequential") == ctrlc.EXIT_CODE
+            took = time.monotonic() - silent_startup.acted[0]
+    assert asked and took < _PRESSED_S
+
+
+def test_a_startup_ended_before_its_press_is_counted_is_not_a_failure(
+        silent_startup, tmp_path):
+    """The Windows wakeup thread runs the hook a moment before the signal
+    handler counts the press."""
+    silent_startup.start("thread/start")
+    with ctrlc.captured() as interrupt:
+        silent_startup.at(lambda connection: True, interrupt.wake)
+        proc = start_agent_process(["codex"], "codex", "p", str(tmp_path))
+        assert not interrupt.requested
+        assert proc.poll() is not None
+        assert list(proc.stdout) == []
+
+
+def test_a_turn_already_interrupted_opens_no_thread(silent_startup, monkeypatch):
+    sent, real = [], appserver.Connection.send
+    monkeypatch.setattr(appserver.Connection, "send",
+                        lambda self, body, *args: (sent.append(body), real(self, body, *args)))
+    silent_startup.start("thread/start")
+    with pytest.raises(SystemExit):
+        with ctrlc.captured() as interrupt:
+            interrupt.press()
+            assert _run_codex_turn("sequential") == ctrlc.EXIT_CODE
+    assert sent == [] and silent_startup.made[0].proc.poll() is not None
 
 
 def test_codex_events_render_message_commands_and_usage(capsys):
