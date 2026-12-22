@@ -216,8 +216,14 @@ class Registry:
             raise RegistryError(
                 f"{self.path} has malformed entries ({', '.join(bad)}); "
                 f"fix or remove them")
-        return {name: AgentRecord.from_json(name, value)
-                for name, value in raw.items()}
+        records = {}
+        for name, value in raw.items():
+            try:
+                records[name] = AgentRecord.from_json(name, value)
+            except (ValueError, TypeError, OverflowError) as exc:
+                raise RegistryError(
+                    f"{self.path} has malformed entry {name!r}: {exc}") from exc
+        return records
 
     def get(self, name: str) -> Optional[AgentRecord]:
         return self.load().get(name)

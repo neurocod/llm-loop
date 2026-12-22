@@ -44,16 +44,32 @@ def test_reserved_codex_agent_without_artifacts(command, tmp_path, monkeypatch):
     assert str(registry) in str(missing.value)
 
 
-@pytest.mark.parametrize("command", ["result", "logs"])
-def test_missing_artifact_survives_broken_registry(command, tmp_path, monkeypatch):
+@pytest.mark.parametrize("field", ['"turns": "invalid"', '"writable": 5', '"turns": 1e999'])
+def test_full_load_rejects_unconvertible_records(field, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
+    registry = codex.Registry()
+    original = ('{"ok": {}, "broken": {' + field + '}}').encode()
+    registry.path.write_bytes(original)
+    assert codex.main(["status"], root=tmp_path) == 2
+    error = capsys.readouterr().err
+    assert str(registry.path) in error
+    assert "malformed entry 'broken'" in error
+    with pytest.raises(codex.RegistryError, match="broken"):
+        registry.put(codex.AgentRecord(name="new"))
+    assert registry.path.read_bytes() == original
+
+
+@pytest.mark.parametrize("command, artifact", [("result", "recorded answer"), ("logs", "log")])
+def test_missing_artifact_survives_broken_registry(command, artifact, tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
     path = codex.Registry().path
     path.write_text('{"other": {"turns": "invalid"}}', encoding="utf-8")
-    with pytest.raises(SystemExit, match="missing.*CODEX_AGENTS_DIR"):
+    prefix = f"no {artifact} for 'missing'"
+    with pytest.raises(SystemExit, match=prefix + ".*CODEX_AGENTS_DIR"):
         codex.main([command, "missing"], root=tmp_path)
     for data in [b"{", b"\xff"]:
         path.write_bytes(data)
-        with pytest.raises(SystemExit, match="missing.*Registry lookup failed") as error:
+        with pytest.raises(SystemExit, match=prefix + ".*Registry lookup failed") as error:
             codex.main([command, "missing"], root=tmp_path)
         assert str(path) in str(error.value)
 
