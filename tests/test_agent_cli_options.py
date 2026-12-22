@@ -44,6 +44,20 @@ def test_reserved_codex_agent_without_artifacts(command, tmp_path, monkeypatch):
     assert str(registry) in str(missing.value)
 
 
+@pytest.mark.parametrize("command", ["result", "logs"])
+def test_missing_artifact_survives_broken_registry(command, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
+    path = codex.Registry().path
+    path.write_text('{"other": {"turns": "invalid"}}', encoding="utf-8")
+    with pytest.raises(SystemExit, match="missing.*CODEX_AGENTS_DIR"):
+        codex.main([command, "missing"], root=tmp_path)
+    for data in [b"{", b"\xff"]:
+        path.write_bytes(data)
+        with pytest.raises(SystemExit, match="missing.*Registry lookup failed") as error:
+            codex.main([command, "missing"], root=tmp_path)
+        assert str(path) in str(error.value)
+
+
 @pytest.mark.parametrize("command", ["result", "logs", "wait_agent", "status", "interrupt", "send"])
 def test_missing_claude_agent_names_explicit_registry(command, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)

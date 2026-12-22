@@ -498,9 +498,11 @@ def cmd_steer(args: argparse.Namespace) -> int:
 
 def _missing_artifact(what: str, name: str) -> SystemExit:
     message = f"no {what} for {name!r}"
-    if Registry().get(name) is None:
-        message = _registry_hint(message)
-    return SystemExit(message)
+    try:
+        known = Registry().contains(name)
+    except RegistryError as exc:
+        return SystemExit(f"{message}. Registry lookup failed: {exc}")
+    return SystemExit(message if known else _registry_hint(message))
 
 
 def cmd_result(args: argparse.Namespace) -> int:

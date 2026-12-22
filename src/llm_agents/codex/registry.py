@@ -177,7 +177,7 @@ class Registry:
                         raise RegistryError(f"timed out waiting for {self.lock_path}")
             time.sleep(0.05)
 
-    def load(self) -> dict[str, AgentRecord]:
+    def _raw(self) -> dict:
         """Read the registry, or raise if it exists but cannot be read.
 
         "Missing" and "unreadable" must not be the same answer. They were, and
@@ -190,15 +190,23 @@ class Registry:
                 lambda: self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             raise RegistryError(f"cannot read {self.path}: {exc}") from exc
         try:
             raw = json.loads(text)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise RegistryError(
                 f"{self.path} is not valid JSON ({exc}); fix or delete it") from exc
         if not isinstance(raw, dict):
             raise RegistryError(f"{self.path} does not hold an object")
+        return raw
+
+    def contains(self, name: str) -> bool:
+        """Check a reservation without decoding unrelated agent records."""
+        return name in self._raw()
+
+    def load(self) -> dict[str, AgentRecord]:
+        raw = self._raw()
         bad = sorted(name for name, value in raw.items()
                      if not isinstance(value, dict))
         if bad:
