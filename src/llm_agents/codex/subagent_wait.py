@@ -137,13 +137,14 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
-    def restore_report(self) -> None:
+    def restore_report(self, *, stopped: bool) -> None:
         """Put back the report a failed turn about the children was asked to
-        replace. Only once the server is stopped: a turn that timed out may
-        still have been writing it until then."""
+        replace. Only once the server is stopped is that final: a turn that
+        timed out may still have been writing it until then."""
         if self.report_restore is not None:
             _restore_report(*self.report_restore)
-            self.report_restore = None
+            if stopped:
+                self.report_restore = None
 
 
 def _over(deadline: float) -> None:

@@ -12,6 +12,7 @@ does about sub-agents that outlive its main answer is `subagent_wait`'s.
 
 from __future__ import annotations
 
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1248,37 +1249,50 @@ class _Servers:
         under a clean-looking report. Nested, because it pumps for up to
         `SUB_AGENT_INTERRUPT_S`: a second Ctrl+C in it must still not leave the
         app-server running, and neither must a third, in the close itself
-        (`_close`). So one call is enough, and another does nothing."""
-        session = self.session
-        if session is None:
+        (`_close`). So one call is enough, and another does nothing — unless
+        the close failed: the server is still ours then, and the outer guard's
+        call tries again."""
+        if self.session is None:
             return
+        server = self.session.server
+        interrupt = sys.exc_info()[1]  # the one this is called on the way out of
         try:
-            settle_sub_agents(session.server, runner, self.wait)
-        finally:
-            try:
-                _close(session.server)
-            finally:
-                self.session = None
-                self.wait.restore_report()
-                runner.outcome.declined_edits.extend(
-                    entry for entry in session.server.file_decisions
-                    if entry.get("decision") != "accept")
-
-
-def _close(server: AppServer) -> None:
-    """Close `server`, starting over when a Ctrl+C lands inside, and raise that
-    Ctrl+C only once the process has been ended: `AppServer.close` may be
-    repeated, each pass is bounded (`protocol.REAP_GRACE_S`), and one over an
-    exited process waits for nothing."""
-    interrupt: Optional[KeyboardInterrupt] = None
-    while True:
-        try:
-            server.close()
-            break
+            settle_sub_agents(server, runner, self.wait)
         except KeyboardInterrupt as error:
             interrupt = error
-    if interrupt is not None:
-        raise interrupt
+            raise
+        finally:
+            try:
+                self._close(server, interrupt)
+            finally:
+                self.wait.restore_report(stopped=self.session is None)
+                if self.session is None:
+                    runner.outcome.declined_edits.extend(
+                        entry for entry in server.file_decisions
+                        if entry.get("decision") != "accept")
+
+    def _close(self, server: AppServer, unwinding: Optional[BaseException]) -> None:
+        """Close `server`, starting over when a Ctrl+C lands inside, and raise
+        that Ctrl+C only once the process has been ended: `AppServer.close` may
+        be repeated, each pass is bounded (`protocol.REAP_GRACE_S`), and one
+        over an exited process waits for nothing. A close that FAILS keeps the
+        session, and its error does not replace a Ctrl+C — one of these, or the
+        `unwinding` one that led here."""
+        interrupt: Optional[KeyboardInterrupt] = None
+        while self.session is not None:
+            try:
+                server.close()
+                self.session = None
+            except KeyboardInterrupt as error:
+                interrupt = error
+            except Exception as error:
+                if interrupt is None and isinstance(unwinding, KeyboardInterrupt):
+                    interrupt = unwinding
+                if interrupt is None:
+                    raise
+                raise interrupt from error
+        if interrupt is not None:
+            raise interrupt
 
 
 def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,

@@ -3892,6 +3892,38 @@ def test_an_operator_interrupt_inside_the_close_does_not_leave_it_half_done(
     assert AgentStore("w").last_turn().ended
 
 
+@pytest.mark.parametrize("before, errors, raised", [
+    ("", [OSError], OSError),
+    ("", [KeyboardInterrupt, OSError], KeyboardInterrupt),
+    ("the turn", [OSError], KeyboardInterrupt),
+    ("the drain", [OSError], KeyboardInterrupt),
+])
+def test_a_close_that_fails_is_tried_again_and_does_not_hide_a_ctrl_c(
+        tmp_path, monkeypatch, servers, before, errors, raised):
+    """The session was given up with the server still running (`servers` checks
+    that it is not), and the error replaced a Ctrl+C from inside the close,
+    or from the turn or the drain `before` it."""
+    real, left = turn.AppServer.close, list(errors)
+
+    def close(server):
+        if left:
+            raise left.pop(0)("the close failed")
+        real(server)
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(turn.AppServer, "close", close)
+    if before == "the turn":
+        monkeypatch.setattr(turn, "await_main_and_sub_agents", interrupted)
+    elif before == "the drain":
+        monkeypatch.setattr(TurnRunner, "on_sub_agent_event", interrupted)
+    with pytest.raises(raised):
+        wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-fail")
+    assert left == [] and len(servers) == 1
+    assert AgentStore("w").last_turn().ended
+
+
 def test_an_operator_interrupt_in_the_drain_still_names_the_child(
         tmp_path, monkeypatch, servers):
     """The second Ctrl+C lands while the interrupted child is waited for."""
