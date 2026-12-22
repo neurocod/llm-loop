@@ -72,7 +72,9 @@ from .service import (
 # for sub-agents —
 # `SUB_AGENT_GRACE_S + timeout + 2 * SUB_AGENT_INTERRUPT_S`: the wait, the one
 # turn sent about the children, and an interrupt drain at the wait's end and at
-# the attempt's (`subagent_wait.await_main_and_sub_agents`). A dropped
+# the attempt's (`subagent_wait.await_main_and_sub_agents`), each with one
+# ceiling whatever its children spawn meanwhile
+# (`SubAgentTracker.interrupt_overdue`). A dropped
 # attempt's children are waited for within the pauses and the resends; what
 # they can add is in `RESEND_OVERHEAD_S`.
 # Like the attempt's own openers (`TURN_STARTUP_GRACE_S`), the formula leaves
@@ -144,10 +146,10 @@ assert max(SERVICE_RETRY_PAUSES_S) < TURN_STARTUP_GRACE_S
 MAX_SERVICE_RETRIES = len(SERVICE_RETRY_PAUSES_S)
 
 # What a resend may take on top of its pause and its own attempt: the
-# reachability check, reading what a held server sent meanwhile, and two
-# interrupt drains — the children whose window ended, and the ones still open
-# when the held server is given up.
-RESEND_OVERHEAD_S = (API_PROBE_TIMEOUT_S + DRAIN_QUEUED_S
+# reachability check, reading what a held server sent meanwhile (before and
+# after the first drain), and two interrupt drains — the children whose window
+# ended, and the ones still open when the held server is given up.
+RESEND_OVERHEAD_S = (API_PROBE_TIMEOUT_S + 2 * DRAIN_QUEUED_S
                      + 2 * SUB_AGENT_INTERRUPT_S)
 
 # What the resent turn says. Not the original prompt: that would have the agent
@@ -354,7 +356,9 @@ class TurnRunner:
         """`on_event` between a drop and its resend. The main thread may start
         a turn by itself then: it is tracked like any (`subs.main_running`),
         its work counts and its answer is kept for a resend that says nothing,
-        but the verdict stays the drop, which is what will be resent."""
+        but the verdict stays the drop, which is what will be resent — with the
+        results of the children that ended inside that turn
+        (`SubAgentTracker.main_answered`)."""
         outcome = self.outcome
         verdict = outcome.status, outcome.error, outcome.error_kind
         outcome.status = outcome.error = outcome.error_kind = ""
@@ -451,7 +455,7 @@ class TurnRunner:
             # A silent continuation keeps the previous answer, but its first
             # message must start a fresh answer even on streams without ids.
             self._finals.clear()
-            self.subs.main_completed(_completed(self.outcome))
+            self.subs.main_completed()
         else:
             self._on_message(params["item"])
 
@@ -953,7 +957,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     the first that completes, and their account is the last attempt's."""
     ended = attempts[-1]
     # A turn that timed out never said that it ended.
-    ended.subs.main_completed(ok=False)
+    ended.subs.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended)
     runner.subs = ended.subs

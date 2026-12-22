@@ -10,7 +10,6 @@ bounds below at call time — tests shorten them by patching this module.
 from __future__ import annotations
 
 import dataclasses
-import enum
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -123,7 +122,9 @@ BLOCK_HEADING = "### Sub-agents still running when the main turn ended"
 
 @dataclass
 class SubAgentFate:
-    """A sub-agent still running when a main turn ended: what became of it."""
+    """A sub-agent still running when a main turn ended: what became of it. One
+    whose earlier result reached nobody before it was given another turn has a
+    second entry for that result."""
     path: str
     thread_id: str
     # "finished" (its turn ended while the wrapper waited, on its own) or
@@ -134,6 +135,9 @@ class SubAgentFate:
     # carried it: its result, or the news of its cut. Its last message,
     # quoted to the caller when nothing did.
     told: bool = False
+    # Told, but its message was longer than one quote: the turn carried the
+    # first `ANSWER_CHARS` characters and the command that prints the rest.
+    told_part: bool = False
     # Not told, but it ended inside a main turn that completed: that turn may
     # have read its result by itself (`wait_agent`), which the wrapper cannot
     # see.
@@ -259,23 +263,6 @@ _FOLD = {
 assert set(_FOLD) == {item.name for item in dataclasses.fields(SubAgentAccount)}
 
 
-class _Phase(enum.Enum):
-    """Where a child's current generation stands."""
-    NEW = "new"  # no turn opened yet
-    RUNNING = "running"
-    # Its turn ended inside the main turn in progress, whose own ending says
-    # which of the next two it becomes (`SubAgentTracker.main_completed`).
-    ENDED = "ended"
-    # ... that main turn completed, and may have read its result.
-    SEEN = "seen"
-    # No completed main turn can have read its result: its turn ended while
-    # the main thread was idle, or inside a main turn that failed. The next
-    # prompt owes it to the main thread (`SubAgentTracker.news`).
-    OWED = "owed"
-    # Interrupted, and did not complete by itself first.
-    CUT = "cut"
-
-
 def select_answer(item: dict, previous: str, finals: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
     """Prefer distinct finals from this turn, falling back to its last
     unphased answer. Keep the previous answer until real text arrives."""
@@ -291,46 +278,13 @@ def select_answer(item: dict, previous: str, finals: tuple[str, ...]) -> tuple[s
 
 
 @dataclass
-class _Child:
-    path: str = "?"
-    # The open turn's id; "" while the child is known only from its parent's
-    # `subAgentActivity started` record, which can precede its `turn/started`
-    # by long enough for the main turn to complete in between (rev-a: lines
-    # 52 and 57, 36 ms).
-    turn_id: str = ""
-    # Between spawn and turn/started the first tagged message supplies a
-    # provisional interrupt target. Keep other candidates until confirmation.
-    early: Optional[list[tuple[str, dict]]] = None
-    phase: _Phase = _Phase.NEW
-    # Turn ids that reached `turn/completed`: a late completion of an older
-    # turn closes nothing and says nothing, and a `turn/started` replayed for
-    # one opens nothing.
-    ended: set[str] = field(default_factory=set)
-    files: list[str] = field(default_factory=list)
-    # Of the current turn only: reset when the child opens again.
+class _Messages:
+    """What a child said in one of its turns."""
     answer: str = ""
     finals: tuple[str, ...] = ()
     commentary: str = ""
-    status: str = ""
-    error: str = ""
-    error_kind: str = ""
-    # The current generation — set when the child (re)opens. `late`: it runs
-    # on a deadline — open when a main turn ended, or opened while the main
-    # thread was idle (a grandchild spawned during the wait). A child opened
-    # inside a main turn belongs to that turn instead: the restart turn
-    # resuming a cut child must not see it interrupted at once against the
-    # deadline that cut it. `deadline`: the end of the window that was open
-    # when it became late, its own from then on. `cut_by`: it was interrupted,
-    # and is written off then. `told`: a COMPLETED turn the wrapper sent
-    # carried it.
-    late: bool = False
-    deadline: Optional[float] = None
-    cut_by: Optional[float] = None
-    told: bool = False
-    # Across generations: it was cut and then reopened.
-    restarted: bool = False
 
-    def observe_message(self, item: dict) -> None:
+    def observe(self, item: dict) -> None:
         if item.get("type") == "agentMessage":
             if item.get("phase") == "commentary":
                 text = text_of(item)
@@ -347,7 +301,7 @@ class _Child:
         self.finals = ()
         for item in items:
             if isinstance(item, dict):
-                self.observe_message(item)
+                self.observe(item)
         self.commentary = progress or self.commentary
         if live:
             # A live suffix can see a repeated final first. Order shared
@@ -363,10 +317,72 @@ class _Child:
             self.finals = tuple(merged)
             self.answer = "\n\n".join(merged)
 
-    def report_text(self) -> str:
-        if self.phase is _Phase.CUT or self.status in ("failed", "interrupted"):
-            return self.answer or self.commentary
-        return self.answer
+
+@dataclass
+class _Child:
+    thread: str
+    path: str = "?"
+    # The open turn's id; "" while the child is known only from its parent's
+    # `subAgentActivity started` record, which can precede its `turn/started`
+    # by long enough for the main turn to complete in between (rev-a: lines
+    # 52 and 57, 36 ms).
+    turn_id: str = ""
+    # Between spawn and turn/started the first tagged message supplies a
+    # provisional interrupt target. Keep other candidates until confirmation.
+    early: Optional[list[tuple[str, dict]]] = None
+    running: bool = False
+    # Turn ids that reached `turn/completed`: a repeated completion says
+    # nothing, and a `turn/started` replayed for one opens nothing.
+    ended: set[str] = field(default_factory=set)
+    files: list[str] = field(default_factory=list)
+    # How its last turn ended; None while it runs (or before its first).
+    result: Optional["_Result"] = None
+    # The rest is of the current turn, set when the child (re)opens. `late`:
+    # it runs on a deadline — open when a main turn ended, or opened while the
+    # main thread was idle (a grandchild spawned during the wait). A child
+    # opened inside a main turn belongs to that turn instead: the restart turn
+    # resuming a cut child must not see it interrupted at once against the
+    # deadline that cut it. `deadline`: the end of the window that was open
+    # when it became late, its own from then on. `cut_by`: it was interrupted,
+    # and is written off then.
+    said: _Messages = field(default_factory=_Messages)
+    late: bool = False
+    deadline: Optional[float] = None
+    cut_by: Optional[float] = None
+    # Across turns: it was cut and then reopened.
+    restarted: bool = False
+
+
+@dataclass(frozen=True, eq=False)
+class _Result:
+    """How one turn of a child ended, kept under (thread id, turn id) whatever
+    the child does next. Never changed, and compared by identity: a prompt
+    delivers the record it carried, not one that replaced it since
+    (`SubAgentTracker.on_turn_completed`)."""
+    child: _Child
+    turn_id: str
+    # Interrupted, and did not complete by itself first.
+    cut: bool
+    late: bool
+    # The main turn it ended inside, by number; None with the main thread idle.
+    main_turn: Optional[int]
+    text: str
+    # The turn's own verdict; "" when it was written off without one.
+    status: str
+    error: str
+    error_kind: str
+    # Where `text` came from, for a verdict that comes after the write-off.
+    said: _Messages
+
+
+@dataclass(frozen=True)
+class Prompt:
+    """A turn to send the main thread; `finished` and `cut` are the paths of
+    the children whose results its text delivers."""
+    kind: str
+    text: str
+    finished: list[str]
+    cut: list[str]
 
 
 def full_text_command(agent: str, path: str) -> str:
@@ -395,38 +411,65 @@ def _verdict(child) -> str:
 class SubAgentTracker:
     """Every thread but the main one, keyed by thread id — grandchildren
     included, since a grandchild's spawn and turns are announced on the same
-    connection, on its own and its parent's threads."""
+    connection, on its own and its parent's threads.
+
+    What the main thread is owed is kept per RESULT (`_Result`), not per child:
+    a result stays owed until a main turn that answered had it in its prompt
+    (`main_answered`) or saw it end."""
 
     def __init__(self) -> None:
         self._children: dict[str, _Child] = {}
+        self._results: dict[tuple[str, str], _Result] = {}
+        # Results the prompt sent last carries, and those an answered prompt
+        # did: True when the message was quoted whole.
+        self._carried: dict[_Result, bool] = {}
+        self._told: dict[_Result, bool] = {}
+        # Results of children that ended inside a main turn that answered.
+        self._maybe_read: set[_Result] = set()
         self.main_running = False
+        self._main_turns = 0
         # When the window of the attempt in progress ends, None until a main
         # turn of it ends with children running (`open_window`).
         self.window: Optional[float] = None
-        # The threads whose fate the resend now running carries
-        # (`retry_prompt`): told once it completes (`tell_carried`).
-        self._carried: list[str] = []
+        # Window end -> when its interrupted children are written off.
+        self._drains: dict[float, float] = {}
 
     def _child(self, thread: str) -> _Child:
-        return self._children.setdefault(thread, _Child())
+        return self._children.setdefault(thread, _Child(thread))
 
     def _open(self, child: _Child, turn_id: str) -> None:
-        running = child.phase is _Phase.RUNNING
-        if not running:
+        if not child.running:
             child.late = not self.main_running
             child.deadline = self.window if child.late else None
             child.cut_by = None
-            child.told = False
-            if child.phase is _Phase.CUT:
-                child.restarted = True
+            if child.result is not None and child.result.cut:
+                if child.result.turn_id:
+                    child.restarted = True
+                else:
+                    # Written off before its first turn was announced: this
+                    # is that turn, not a restart.
+                    self._results.pop((child.thread, ""), None)
+            child.result = None
         # A new turn may supersede one that never completed. Learning the
         # id of a turn opened by a spawn record keeps its messages.
-        if not running or (turn_id and child.turn_id and turn_id != child.turn_id):
-            child.finals = ()
-            child.commentary = ""
-            child.answer = child.status = child.error = child.error_kind = ""
-        child.phase = _Phase.RUNNING
+        if not child.running or (turn_id and child.turn_id
+                                 and turn_id != child.turn_id):
+            child.said = _Messages()
+        child.running = True
         child.turn_id = turn_id
+
+    def _end(self, child: _Child, turn_id: str, said: _Messages, *, cut: bool,
+             late: bool, status: str = "", error: object = None) -> _Result:
+        partial = cut or status in ("failed", "interrupted")
+        result = self._results[child.thread, turn_id] = _Result(
+            child, turn_id, cut=cut, late=late,
+            main_turn=self._main_turns if self.main_running else None,
+            text=said.answer or (said.commentary if partial else ""),
+            status=status,
+            error=str((error.get("message") if isinstance(error, dict)
+                       else error) or ""),
+            error_kind=error_kind(error), said=said)
+        return result
 
     # --- events
 
@@ -445,8 +488,7 @@ class SubAgentTracker:
             return
         child = self._child(thread)
         child.path = str(item.get("agentPath") or "?")
-        if (child.phase not in (_Phase.RUNNING, _Phase.CUT)
-                and not child.ended):
+        if not child.running and child.result is None and not child.ended:
             self._open(child, "")
             child.early = []
 
@@ -457,43 +499,57 @@ class SubAgentTracker:
         self._open(child, turn_id)
         for tag, item in child.early or ():
             if tag == turn_id:
-                child.observe_message(item)
+                child.said.observe(item)
         child.early = None
 
     def on_turn_completed(self, thread: str, turn: dict) -> None:
-        """Only the child's CURRENT turn speaks: an older turn's completion
-        (or a repeat) closes nothing and its payload is ignored."""
+        """The verdict of the child's CURRENT turn, or of one written off
+        before it came. That one replaces the record: a child that completed
+        after all is finished, and owed again if the main thread was told of a
+        cut. Any other verdict only confirms the cut, which a prompt may have
+        carried already. An older turn's completion (or a repeat) closes
+        nothing and its payload is ignored."""
         child = self._child(thread)
         turn_id = str(turn.get("id") or "")
         if turn_id and turn_id in child.ended:
             return
         if turn_id:
             child.ended.add(turn_id)
-        running = child.phase is _Phase.RUNNING
-        if not (turn_id == child.turn_id or (running and not child.turn_id)):
-            return
-        child.early = None
-        child.replay(turn.get("items") or [])
-        child.status = str(turn.get("status") or "completed")
-        error = turn.get("error")
-        child.error_kind = error_kind(error)
-        child.error = str((error.get("message") if isinstance(error, dict)
-                           else error) or "")
-        if running and child.cut_by is not None and child.status != "completed":
-            child.phase = _Phase.CUT
-        elif running:
-            child.phase = _Phase.ENDED if self.main_running else _Phase.OWED
+        status = str(turn.get("status") or "completed")
+        said, late = child.said, child.late
+        written_off = None
+        if child.running and child.turn_id in ("", turn_id):
+            cut = child.cut_by is not None and status != "completed"
+            child.running = False
+            child.turn_id, child.early = turn_id, None
+        else:
+            written_off = next(
+                (result for key in (turn_id, "")
+                 for result in [self._results.get((thread, key))]
+                 if result is not None and result.cut and not result.status), None)
+            if written_off is None:
+                return
+            cut = status != "completed"
+            if cut and (written_off in self._told or written_off in self._carried):
+                return
+            said, late = written_off.said, written_off.late
+            del self._results[thread, written_off.turn_id]
+        said.replay(turn.get("items") or [])
+        result = self._end(child, turn_id, said, cut=cut, late=late,
+                           status=status, error=turn.get("error"))
+        if child.result is written_off:
+            child.result = result
 
     def on_item(self, thread: str, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event
         declares it, "" when it does not): only its current turn's message
         is its answer; every edit counts."""
         child = self._child(thread)
-        if (child.phase is _Phase.RUNNING and not child.turn_id and turn_id
+        if (child.running and not child.turn_id and turn_id
                 and turn_id not in child.ended and item.get("type") == "agentMessage"):
             child.turn_id = turn_id
         if not turn_id or not child.turn_id or turn_id == child.turn_id:
-            child.observe_message(item)
+            child.said.observe(item)
         elif (child.early is not None and turn_id not in child.ended
               and item.get("type") == "agentMessage"):
             child.early.append((turn_id, item))
@@ -502,18 +558,30 @@ class SubAgentTracker:
                             or ["(an edit the server named no file for)"])
 
     def main_started(self) -> None:
+        """A main turn starts; again for the same turn, it changes nothing."""
+        self._main_turns += not self.main_running
         self.main_running = True
 
-    def main_completed(self, ok: bool = True) -> None:
-        """The main turn in progress ended; `ok`: with an answer, not failed,
-        dropped or given up on. Again for the same turn, it changes nothing."""
+    def main_completed(self) -> None:
+        """The main turn in progress ended, whatever its verdict. Again for the
+        same turn, it changes nothing."""
         self.main_running = False
         for child in self._children.values():
-            if child.phase is _Phase.RUNNING:
+            if child.running:
                 child.late = True
-            elif child.phase is _Phase.ENDED:
-                child.phase = _Phase.SEEN if ok else _Phase.OWED
         self._stamp()
+
+    def main_answered(self) -> None:
+        """The main turn that ended last is one whose answer counts. Exactly
+        what its prompt carried is told, and the results of the children that
+        ended inside it may have been read. Not called for a turn that failed,
+        nor for one the main thread ran by itself between a drop and its
+        resend: what ended inside those stays owed."""
+        self._told.update(self._carried)
+        self._carried = {}
+        self._maybe_read.update(
+            result for result in self._owed()
+            if not result.cut and result.main_turn == self._main_turns)
 
     def open_window(self, end: float) -> None:
         """The attempt starts waiting: `end` is the deadline of every late child
@@ -524,41 +592,54 @@ class SubAgentTracker:
 
     def _stamp(self) -> None:
         for child in self._children.values():
-            if (child.phase is _Phase.RUNNING and child.late
-                    and child.deadline is None):
+            if child.running and child.late and child.deadline is None:
                 child.deadline = self.window
 
     # --- deadlines
 
-    def overdue(self, now: float) -> dict[str, str]:
-        """The open children past their deadline and not interrupted yet."""
-        return {thread: child.turn_id for thread, child in self._children.items()
-                if child.phase is _Phase.RUNNING and child.cut_by is None
-                and child.deadline is not None and now >= child.deadline}
+    def interrupt_overdue(self, now: float, cut_by: float) -> dict[str, str]:
+        """Mark the open children past their deadline as interrupted; return
+        them (thread -> open turn id) for `turn/interrupt`. Each is cut when
+        its turn ends other than `completed` (`on_turn_completed`; one that
+        completed meanwhile finished by itself), or when it is written off.
 
-    def interrupted(self, threads, cut_by: float) -> None:
-        """`turn/interrupt` was sent to `threads`: each is cut when its turn
-        ends other than `completed` (`on_turn_completed`; one that completed
-        meanwhile finished by itself), or at `cut_by`, answered or not."""
+        `cut_by` is when the first ones of a window are written off, and so is
+        every later one of that window: children spawned by children on their
+        way out do not extend it."""
+        overdue = {}
+        for thread, child in self._children.items():
+            if (child.running and child.cut_by is None
+                    and child.deadline is not None and now >= child.deadline):
+                child.cut_by = self._drains.setdefault(child.deadline, cut_by)
+                overdue[thread] = child.turn_id
+        return overdue
+
+    def interrupt_open(self, cut_by: float) -> dict[str, str]:
+        """`interrupt_overdue` for every open child, deadline or not."""
+        threads = {thread: child.turn_id for thread, child in self._children.items()
+                   if child.running and child.cut_by is None}
         for thread in threads:
-            self._child(thread).cut_by = cut_by
+            self._children[thread].cut_by = cut_by
+        return threads
 
-    def being_cut(self) -> dict[str, str]:
-        return {thread: child.turn_id for thread, child in self._children.items()
-                if child.phase is _Phase.RUNNING and child.cut_by is not None}
+    def being_cut(self) -> bool:
+        return any(child.running and child.cut_by is not None
+                   for child in self._children.values())
 
     def write_off(self, now: float) -> None:
+        """Cut the interrupted children whose time to answer has passed."""
         for child in self._children.values():
-            if (child.phase is _Phase.RUNNING and child.cut_by is not None
-                    and now >= child.cut_by):
-                child.phase = _Phase.CUT
+            if child.running and child.cut_by is not None and now >= child.cut_by:
+                child.running = False
+                child.result = self._end(child, child.turn_id, child.said,
+                                         cut=True, late=child.late)
 
     def next_due(self) -> Optional[float]:
         """When the next child has to be interrupted or written off; None when
         no open child has a deadline."""
         return min((child.deadline if child.cut_by is None else child.cut_by
                     for child in self._children.values()
-                    if child.phase is _Phase.RUNNING
+                    if child.running
                     and (child.cut_by is not None or child.deadline is not None)),
                    default=None)
 
@@ -571,113 +652,102 @@ class SubAgentTracker:
     def open_threads(self, *, late_only: bool = False) -> dict[str, str]:
         """thread -> open turn id ("" before its `turn/started`)."""
         return {thread: child.turn_id for thread, child in self._children.items()
-                if child.phase is _Phase.RUNNING
-                and (child.late or not late_only)}
+                if child.running and (child.late or not late_only)}
 
     def path(self, thread: str) -> str:
         child = self._children.get(thread)
         return child.path if child is not None else "?"
 
-    def news(self) -> tuple[list[str], list[str]]:
-        """(finished, cut) threads whose fate no completed main turn accounts
-        for yet (`_Phase.OWED`, `_Phase.CUT`). One that ended inside a main
-        turn that completed is quoted to the caller instead (`fates`), not
-        sent back."""
-        def untold(phase: _Phase) -> list[str]:
-            return [thread for thread, child in self._children.items()
-                    if child.phase is phase and not child.told]
+    def _owed(self) -> list[_Result]:
+        """The results no main turn that answered accounts for, cut ones
+        first. One that ended inside such a turn is quoted to the caller
+        instead (`fates`), not sent back."""
+        return sorted((result for result in self._results.values()
+                       if result not in self._told
+                       and result not in self._maybe_read),
+                      key=lambda result: not result.cut)
 
-        return untold(_Phase.OWED), untold(_Phase.CUT)
-
-    def turn_prompt(self, report_clause: str, agent: str
-                    ) -> Optional[tuple[str, str, list[str], list[str]]]:
-        """The one turn to send the main thread about its children: (kind,
-        text, finished threads, cut threads), or None when there is no news.
-        Marks nothing: `tell` does, once the turn has completed."""
-        finished, cut = self.news()
-        if not finished and not cut:
+    def turn_prompt(self, report_clause: str, agent: str) -> Optional[Prompt]:
+        """The one turn to send the main thread about its children, or None
+        when it is owed nothing."""
+        owed = self._owed()
+        if not owed:
             return None
-        kind = RESTART_TURN if cut else DONE_TURN
-        template = RESTART_PROMPT if kind == RESTART_TURN else DONE_PROMPT
-        return (kind, template.format(report=report_clause,
-                                      children=self._quoted(finished, cut, agent)),
-                finished, cut)
+        cut = any(result.cut for result in owed)
+        return self._prompt(
+            RESTART_TURN if cut else DONE_TURN,
+            (RESTART_PROMPT if cut else DONE_PROMPT).format(
+                report=report_clause, children=self._quoted(owed, agent)))
 
-    def retry_prompt(self, prompt: str, agent: str, now: float) -> str:
-        """`prompt`, the resend of a turn the service dropped, with the news
-        (`news`) and the children still running. The news is told only if that
-        turn completes (`tell_carried`); dropped again, it goes into the next
-        resend too."""
-        finished, cut = self.news()
-        self._carried = finished + cut
-        if self._carried:
-            prompt += RETRY_NEWS_PROMPT.format(
-                children=self._quoted(finished, cut, agent))
+    def retry_prompt(self, prompt: str, agent: str, now: float) -> Prompt:
+        """`prompt`, the resend of a turn the service dropped, with what the
+        main thread is owed and the children still running."""
+        quoted = self._quoted(self._owed(), agent)
+        if quoted:
+            prompt += RETRY_NEWS_PROMPT.format(children=quoted)
         running = [f"{self.path(thread)} (about "
                    f"{self.time_left(thread, now):.0f} s left)"
                    for thread in self.open_threads()]
         if running:
             prompt += RETRY_OPEN_PROMPT.format(running=", ".join(running))
-        return prompt
+        return self._prompt(RETRY_TURN, prompt)
 
-    def tell_carried(self) -> None:
-        """A main turn completed: what its resend's text carried is told."""
-        self.tell(self._carried)
-        self._carried = []
+    def _prompt(self, kind: str, text: str) -> Prompt:
+        return Prompt(kind, text, *(
+            [result.child.path for result in self._carried if result.cut is cut]
+            for cut in (False, True)))
 
-    def _quoted(self, finished: list[str], cut: list[str], agent: str) -> str:
-        """Each thread's verdict, files and last message, capped, for a prompt."""
+    def _quoted(self, results: list[_Result], agent: str) -> str:
+        """Each result's verdict, the child's files and its message, capped, for
+        the next prompt. What it delivers becomes `_carried`: a result left
+        unquoted for want of room is not delivered by the command that prints
+        it, though the news of a cut is delivered without the message."""
+        self._carried = {}
         parts, room = [], PROMPT_CHARS
-        for state, threads in (("Interrupted", cut), ("Finished", finished)):
-            for thread in threads:
-                child = self._children[thread]
-                files = ", ".join(child.files) if child.files else "none"
-                verdict = "" if child.phase is _Phase.CUT else _verdict(child)
-                head = (f"### {state}{verdict}: {child.path}\n"
-                        f"Files it changed: {files}\n")
-                message = child.report_text()
-                if not message.strip():
-                    answer = "(no message)"
-                elif room <= 0 and agent is not None:
-                    answer = (f"(omitted: the quoted messages reached "
-                              f"{PROMPT_CHARS} characters; "
-                              f"{full_text_command(agent, child.path)} "
-                              f"prints it)")
-                else:
-                    answer = _capped(message, min(ANSWER_CHARS, room),
-                                     agent, child.path)
-                    room -= len(answer)
-                label = ("Its last message:" if child.status == "completed"
-                         else "Its last message (PARTIAL — its turn did not "
-                              "complete):")
-                parts.append(f"{head}{label}\n{answer}\n")
+        for result in results:
+            child = result.child
+            files = ", ".join(child.files) if child.files else "none"
+            verdict = "" if result.cut else _verdict(result)
+            since = "" if result is child.result else " (it was given another turn since)"
+            message = result.text.strip()
+            quote = _capped(message, ANSWER_CHARS, agent, child.path) or "(no message)"
+            fits = agent is None or len(quote) <= room
+            if fits:
+                room -= len(quote)
+            else:
+                quote = (f"(omitted: one prompt quotes at most {PROMPT_CHARS} "
+                         f"characters of messages; "
+                         f"{full_text_command(agent, child.path)} prints it)")
+            if fits or result.cut:
+                self._carried[result] = quote in (message, "(no message)")
+            label = ("Its last message:" if result.status == "completed"
+                     else "Its last message (PARTIAL — its turn did not "
+                          "complete):")
+            parts.append(f"### {'Interrupted' if result.cut else 'Finished'}"
+                         f"{verdict}: {child.path}{since}\n"
+                         f"Files it changed: {files}\n{label}\n{quote}\n")
         return "\n".join(parts)
-
-    def tell(self, threads) -> None:
-        """The turn that carried `threads` completed. A child the main thread
-        reopened during it (a restart) is a new generation, not the one told
-        about."""
-        for thread in threads:
-            child = self._child(thread)
-            if child.phase in (_Phase.CUT, _Phase.OWED):
-                child.told = True
 
     def fates(self) -> list[SubAgentFate]:
         """Every child that outlived a main turn, was cut, or was restarted
-        after a cut, in spawn order; one that ran and ended inside one main
-        turn is not news."""
-        return [SubAgentFate(path=child.path, thread_id=thread,
-                             state=("cut" if child.phase is _Phase.CUT
-                                    else "finished"),
-                             files=list(child.files), told=child.told,
-                             maybe_read=(child.phase is _Phase.SEEN
-                                         and not child.told),
-                             answer="" if child.told else child.report_text(),
-                             status=child.status, error=child.error,
-                             error_kind=child.error_kind,
-                             restarted=child.restarted)
-                for thread, child in self._children.items()
-                if child.late or child.phase is _Phase.CUT or child.restarted]
+        after a cut, in spawn order, by its last turn — and by each earlier one
+        whose result is still owed. One that ran and ended inside one main turn
+        is not news."""
+        owed = self._owed()
+        return [SubAgentFate(path=child.path, thread_id=child.thread,
+                             state="cut" if result.cut else "finished",
+                             files=list(child.files), told=result in self._told,
+                             told_part=not self._told.get(result, True),
+                             maybe_read=result in self._maybe_read,
+                             answer="" if result in self._told else result.text,
+                             status=result.status, error=result.error,
+                             error_kind=result.error_kind,
+                             restarted=child.restarted and result is child.result)
+                for child in self._children.values()
+                for result in self._results.values()
+                if result.child is child
+                and (result is child.result or result in owed)
+                and (result.late or result.cut or child.restarted)]
 
 
 def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
@@ -702,8 +772,13 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
             if fate.answer.strip():
                 lines.append("  Its last message (PARTIAL):")
         elif fate.told:
+            passed = (f"the first {ANSWER_CHARS} characters of its result were "
+                      f"passed to the main thread "
+                      f"({full_text_command(agent, fate.path)} prints it whole)"
+                      if fate.told_part else
+                      "its result was passed to the main thread")
             lines.append(f"- {fate.path}: finished after a main turn had ended; "
-                         f"its result was passed to the main thread{touched}.")
+                         f"{passed}{touched}.")
         else:
             how = (("restarted by the main thread after its cut, "
                     if fate.restarted else "")

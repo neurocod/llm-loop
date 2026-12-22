@@ -485,7 +485,7 @@ def held_child_turn():
         if SCENARIO == "held-die":
             child_done("th-a", "t-a", "A's result")
             sys.exit(1)
-        if SCENARIO in ("held-done", "held-twice", "held-new-child"):
+        if SCENARIO in ("held-done", "held-twice", "held-new-child", "held-again"):
             child_done("th-kid", "t-kid", "the kid's result")
         elif SCENARIO == "held-ended-first":
             child_done("th-b", "t-b", "B's result")
@@ -503,12 +503,26 @@ def held_child_turn():
             wait_for(os.path.join(WORK, "checked"))
             root_says("noted")
             root_done("t-self")
+        elif SCENARIO == "held-wakes-first":
+            # The main thread wakes by itself, and the child ends inside that
+            # turn, which then completes.
+            root_turn("t-self")
+            child_done("th-kid", "t-kid", "the kid's result")
+            root_says("noted")
+            root_done("t-self")
         elif SCENARIO == "held-wakes-stuck":
             root_turn("t-self")  # and never ends
         return
     if attempt == 2:
         if SCENARIO in ("held-always", "held-twice"):
             root_turn(turn_id)
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            return
+        if SCENARIO == "held-again":
+            # The main thread gives the finished child another turn, and is
+            # dropped again before it answers.
+            root_turn(turn_id)
+            child_turn("th-kid", "t-kid2")
             fail(DROP_MESSAGE, "other", reconnect=True)
             return
         if SCENARIO == "held-ends-in-dropped":
@@ -555,6 +569,8 @@ def held_child_turn():
     wrapper_turn()
     if SCENARIO == "held-open" and attempt == 2:
         child_done("th-kid", "t-kid", "the kid's result")
+    if SCENARIO == "held-again" and attempt == 3:
+        child_done("th-kid", "t-kid2", "a second result")
 
 
 def held_start_refused(request_id):

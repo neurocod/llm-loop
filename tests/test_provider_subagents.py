@@ -274,7 +274,9 @@ def test_child_finals_are_local_to_one_thread_and_turn(completed):
         {"type": "agentMessage", "text": "replacement"},
         {"type": "agentMessage", "text": "  "}]})
     tracker.on_turn_completed("two", {"id": "other"})
-    assert [f.answer for f in tracker.fates()] == ["replacement", "independent"]
+    # A completed turn's result is owed on its own, whatever the next one says.
+    assert [f.answer for f in tracker.fates()] == (
+        ["old"] * completed + ["replacement", "independent"])
 
 
 def test_notes_disabled_still_uses_controllable_transport(monkeypatch, tmp_path):

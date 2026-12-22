@@ -740,6 +740,8 @@ def _sub_agents_lines(message: dict) -> list[str]:
             what = ("ended inside a later main turn, which may have read its "
                     "result (quoted under the answer)" if child.get("maybe_read")
                     else labels[state, bool(child.get("told"))])
+            if child.get("told_part") and state == "finished":
+                what = what.replace("result passed", "the start of its result passed")
             lines.append(f"--- sub-agent {child.get('path', '?')}{restarted} "
                          f"{what}{verdict}"
                          + (f"; touched {', '.join(files)}" if files else ""))

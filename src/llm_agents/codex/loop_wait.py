@@ -189,7 +189,7 @@ class LoopWait:
             self.done = True
             self.terminal = event
             self.terminal_kind = error_kind(turn.get("error"))
-            self.subs.main_completed(self.main_verdict() is None)
+            self.subs.main_completed()
         return event
 
     def _observe_text(self, item):

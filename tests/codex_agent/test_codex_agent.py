@@ -1253,11 +1253,11 @@ def test_a_cut_child_and_grandchild_are_named_and_the_main_thread_asked_to_resta
     assert lines[1]["cut"] == ["/root/kid", "/root/kid/grand"]
     assert lines[3]["cut"] == [
         {"path": "/root/kid", "thread": "th-kid", "files": ["kid.py"],
-         "told": True, "maybe_read": False, "status": "interrupted",
-         "restarted": False},
+         "told": True, "told_part": False, "maybe_read": False,
+         "status": "interrupted", "restarted": False},
         {"path": "/root/kid/grand", "thread": "th-grand",
-         "files": ["grand.py"], "told": True, "maybe_read": False,
-         "status": "interrupted", "restarted": False}]
+         "files": ["grand.py"], "told": True, "told_part": False,
+         "maybe_read": False, "status": "interrupted", "restarted": False}]
 
     for quiet in (False, True):
         assert cli.print_outcome("w", outcome, quiet=quiet) == 0
@@ -1509,12 +1509,31 @@ def test_a_long_child_answer_is_capped_in_the_turn_about_it():
         tracker.on_turn_completed(f"th-{n}", {"id": f"t-{n}", "status": "completed",
                                               "items": [{"type": "agentMessage",
                                                          "text": "x" * 50_000}]})
-    kind, text, finished, cut = tracker.turn_prompt("", "w")
-    assert kind == subagents.DONE_TURN and len(finished) == 15
-    assert len(text) < subagents.PROMPT_CHARS + 20_000
-    assert ("more characters: `python -m llm_agents.codex logs w --child "
-            "/root/c0` prints them") in text
-    assert "(omitted: the quoted messages reached" in text
+    tracker.main_answered()
+    delivered = []
+    for quoted in (9, 6):
+        prompt = tracker.turn_prompt("", "w")
+        assert prompt.kind == subagents.DONE_TURN and prompt.cut == []
+        assert len(prompt.finished) == quoted
+        assert len(prompt.text) < subagents.PROMPT_CHARS + 20_000
+        assert prompt.text.count("(omitted: one prompt quotes at most") == (
+            15 - len(delivered) - quoted)
+        assert (f"more characters: `python -m llm_agents.codex logs w --child "
+                f"{prompt.finished[0]}` prints them") in prompt.text
+        # A turn that carried only the command to print a result has not
+        # delivered it: it is owed to the next one, and to the caller.
+        delivered += prompt.finished
+        tracker.main_started()
+        tracker.main_completed()
+        tracker.main_answered()
+        fates = tracker.fates()
+        assert [fate.path for fate in fates if fate.told] == delivered
+        assert all(fate.told_part for fate in fates if fate.told)
+        assert all(len(fate.answer) == 50_000 for fate in fates if not fate.told)
+    assert tracker.turn_prompt("", "w") is None
+    assert ("the first 20000 characters of its result were passed to the main "
+            "thread (`python -m llm_agents.codex logs w --child /root/c0` prints "
+            "it whole)") in subagents.render_block(fates, "", "w")
 
 
 def test_a_main_thread_continuing_by_itself_is_waited_out_not_prodded(
@@ -3121,25 +3140,222 @@ def test_each_child_keeps_the_deadline_of_the_window_it_became_late_in():
     tracker = subagents.SubAgentTracker()
     tracker.main_started()
     tracker.on_turn_started("held", "t-held")
-    tracker.main_completed(ok=False)
+    tracker.main_completed()
     tracker.open_window(100.0)
     tracker.on_turn_started("grandchild", "t-grand")  # spawned in the pause
     tracker.window = None  # the resend
     tracker.main_started()
     tracker.on_turn_started("new", "t-new")
     assert tracker.next_due() == 100.0
-    assert tracker.overdue(99.0) == {}
-    assert tracker.overdue(5000.0) == {"held": "t-held", "grandchild": "t-grand"}
+    assert tracker.interrupt_overdue(99.0, 109.0) == {}
     tracker.main_completed()
     tracker.open_window(700.0)
     assert [tracker.time_left(thread, 0.0) for thread in tracker.open_threads()] == [
         100.0, 100.0, 700.0]
-    tracker.interrupted(tracker.overdue(100.0), 110.0)
+    assert tracker.interrupt_overdue(100.0, 110.0) == {
+        "held": "t-held", "grandchild": "t-grand"}
     tracker.on_turn_completed("held", {"id": "t-held", "status": "completed"})
     assert tracker.next_due() == 110.0
     tracker.write_off(110.0)
-    assert tracker.news() == (["held"], ["grandchild"])
+    assert [(fate.thread_id, fate.state) for fate in tracker.fates()] == [
+        ("held", "finished"), ("grandchild", "cut")]
     assert tracker.open_threads() == {"new": "t-new"}
+
+
+def _says(text):
+    return {"items": [{"type": "agentMessage", "phase": "final_answer", "text": text}]}
+
+
+def _ended(tracker, turn_id, text, status="completed"):
+    tracker.on_turn_completed("kid", {"id": turn_id, "status": status, **_says(text)})
+
+
+def _cut_kid():
+    """A child written off with no verdict, its cut still owed."""
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "t-1")
+    tracker.main_completed()
+    tracker.interrupt_open(10.0)
+    tracker.write_off(10.0)
+    return tracker
+
+
+def test_only_the_results_a_prompt_carried_are_told_when_it_is_answered():
+    """The child got another turn and ended it while the prompt with its first
+    result was being answered: the second result was marked as told too."""
+    tracker = subagents.SubAgentTracker()
+    tracker.on_turn_started("kid", "t-1")
+    _ended(tracker, "t-1", "first result")
+    assert "first result" in tracker.retry_prompt("", "w", 0.0).text
+    tracker.main_started()
+    tracker.on_turn_started("kid", "t-2")
+    tracker.main_completed()
+    _ended(tracker, "t-2", "second result")  # before the answer is judged
+    tracker.main_answered()
+    text = tracker.turn_prompt("", "w").text
+    assert "second result" in text and "first result" not in text
+    assert [(fate.told, fate.answer) for fate in tracker.fates()] == [
+        (False, "second result")]
+
+
+def test_a_result_is_owed_whatever_its_child_does_next():
+    """Nobody was told of the first turn's result; the child is running again,
+    which the prompt says, and then cut. The caller gets both."""
+    tracker = subagents.SubAgentTracker()
+    tracker.on_turn_started("kid", "t-1")
+    _ended(tracker, "t-1", "first result")
+    tracker.on_turn_started("kid", "t-2")
+    text = tracker.retry_prompt("", "w", 0.0).text
+    assert "### Finished: ? (it was given another turn since)" in text
+    assert "first result" in text and "still running: ?" in text
+    tracker.interrupt_open(10.0)
+    tracker.write_off(10.0)
+    assert [(fate.state, fate.told, fate.answer) for fate in tracker.fates()] == [
+        ("finished", False, "first result"), ("cut", False, "")]
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_child_that_completes_after_its_write_off_is_finished(restarted):
+    """Its verdict came between the write-off and the prompt, which still said
+    "interrupted" and asked for the work to be done again."""
+    tracker = _cut_kid()
+    if restarted:
+        tracker.on_turn_started("kid", "t-2")
+    _ended(tracker, "t-1", "done after all")
+    prompt = tracker.retry_prompt("", "w", 0.0)
+    assert (prompt.finished, prompt.cut) == (["?"], [])
+    assert "### Finished: ?" in prompt.text and "done after all" in prompt.text
+    assert "### Interrupted" not in prompt.text
+
+
+@pytest.mark.parametrize("status, owed", [("completed", True), ("interrupted", False)])
+def test_a_verdict_after_the_cut_was_told_is_owed_only_if_it_changes_it(status, owed):
+    """The prompt in flight tells of the cut; the child's completion is news the
+    prompt did not carry, its confirmed interruption is not."""
+    tracker = _cut_kid()
+    assert tracker.retry_prompt("", "w", 0.0).cut == ["?"]
+    tracker.main_started()
+    tracker.main_completed()
+    _ended(tracker, "t-1", "its words", status)
+    tracker.main_answered()
+    prompt = tracker.turn_prompt("", "w")
+    assert (prompt is not None and "its words" in prompt.text) == owed
+    assert [fate.told for fate in tracker.fates()] == [not owed]
+
+
+def test_a_child_written_off_before_its_first_turn_was_announced_is_not_cut_twice():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record({"type": "subAgentActivity", "kind": "started",
+                       "agentThreadId": "kid", "agentPath": "/root/kid"})
+    tracker.interrupt_open(10.0)
+    tracker.write_off(10.0)
+    assert tracker.retry_prompt("", "w", 0.0).cut == ["/root/kid"]
+    tracker.on_turn_started("kid", "t-1")
+    prompt = tracker.retry_prompt("", "w", 0.0)
+    assert prompt.cut == [] and "still running: /root/kid" in prompt.text
+
+
+class _SpawningServer:
+    """Every message is one more child, `step` seconds after the last: each
+    interrupted child leaves another behind."""
+    finished = False
+
+    def __init__(self, clock, step):
+        self.clock, self.step, self.late, self.interrupts = clock, step, [], 0
+
+    def pump(self, deadline, on_event):
+        if deadline < self.clock.now:
+            self.late.append(deadline)
+        self.clock.now += self.step
+        assert self.clock.now < 10_000, "the drain has no end"
+        on_event({"method": protocol.N_TURN_STARTED, "params": {
+            "threadId": f"th-{self.clock.now}", "turn": {"id": f"t-{self.clock.now}"}}})
+
+    def send_request(self, method, params=None):
+        self.interrupts += 1
+
+
+@pytest.fixture
+def frozen(monkeypatch):
+    """`subagent_wait`'s clock, moved by the test alone."""
+    clock = SimpleNamespace(now=1000.0, strftime=time.strftime)
+    clock.monotonic = lambda: clock.now
+    monkeypatch.setattr(subagent_wait, "time", clock)
+    return clock
+
+
+def _late_child(window):
+    runner = TurnRunner()
+    runner.outcome.thread_id = "th-main"
+    runner.subs.on_turn_started("th-kid", "t-kid")
+    runner.subs.open_window(window)
+    runner.done = True
+    return runner, subagent_wait.SubAgentWait(log=lambda message: None, name="w")
+
+
+@pytest.mark.parametrize("wait_for_it", ["idle", "held", "settle"])
+def test_an_interrupt_drain_has_one_ceiling_whatever_its_children_spawn(
+        frozen, wait_for_it):
+    """Each child seen past the deadline got `SUB_AGENT_INTERRUPT_S` of its
+    own, so children spawning children kept the drain open without end."""
+    runner, wait = _late_child(frozen.now)
+    server = _SpawningServer(frozen, 3.0)
+    if wait_for_it == "idle":
+        assert subagent_wait._pump_idle_main(server, runner, wait)
+    elif wait_for_it == "held":
+        # The drain, then `DRAIN_QUEUED_S` of reading: one message here.
+        assert subagent_wait.ready_for_resend(server, runner, wait, 1800.0)
+    else:
+        subagent_wait.settle_sub_agents(server, runner, wait)
+    spent = frozen.now - 1000.0
+    assert spent <= subagents.SUB_AGENT_INTERRUPT_S + 2 * server.step
+    assert runner.subs.open_threads() == {}
+    # Every child but one opened by the very last message was told to stop.
+    assert server.interrupts >= spent / server.step
+
+
+def test_only_a_running_main_turn_is_bounded_by_the_turns_timeout(frozen):
+    """With nothing but an interrupt to wait for, the wait polled a deadline
+    already past until the child was written off: a busy loop."""
+    runner, wait = _late_child(frozen.now)
+    asked = []
+
+    class Silent:
+        finished = False
+
+        def pump(self, deadline, on_event):
+            asked.append(deadline - frozen.now)
+            frozen.now = max(frozen.now, deadline) + 0.001
+            raise TimeoutError
+
+        def send_request(self, method, params=None):
+            pass
+
+    assert subagent_wait.ready_for_resend(Silent(), runner, wait, 1.0)
+    assert asked[0] == pytest.approx(subagents.SUB_AGENT_INTERRUPT_S)
+    assert len(asked) == 2  # that wait, and the look at what is queued
+
+
+@pytest.mark.parametrize("dead", [True, False])
+def test_a_log_that_cannot_be_written_leaves_no_child_marked_as_running(
+        frozen, dead):
+    """The line about the interrupts came before the marks and the interrupts
+    themselves; when it failed, the next prompt named a dead server's
+    children as running."""
+    runner, wait = _late_child(frozen.now + 600.0)
+    sent = []
+
+    def full(message):
+        raise OSError("no space left on device")
+
+    wait.log = full
+    server = SimpleNamespace(finished=dead, send_request=lambda *args: sent.append(args))
+    subagent_wait.settle_sub_agents(server, runner, wait)
+    assert len(sent) == (0 if dead else 1)
+    assert [fate.state for fate in runner.sub_agents.late] == ["cut"]
+    text = runner.subs.retry_prompt("", "w", frozen.now).text
+    assert "### Interrupted" in text and "still running" not in text
 
 
 def test_a_childs_result_is_repeated_until_a_resend_completes(
@@ -3152,6 +3368,54 @@ def test_a_childs_result_is_repeated_until_a_resend_completes(
     assert len(starts) == 3
     assert all("the kid's result" in _asked(start) for start in starts[1:])
     assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_quoted_result_survives_its_childs_next_turn_and_another_drop(
+        tmp_path, held_turn):
+    """Finished, quoted, restarted, dropped again: the child's new turn erased
+    the result no completed turn had read. The resend after it quotes it once
+    more, beside the child running again; the turn about the child then
+    carries the second result alone."""
+    outcome = held_turn("held-again", arrives=KID_ENDED)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.service_retries == 2 and len(held_turn.servers) == 1
+    starts = [_asked(start) for start in wire.turn_starts(tmp_path)]
+    assert len(starts) == 4
+    assert "the kid's result" in starts[1] and "still running" not in starts[1]
+    assert "### Finished: /root/kid (it was given another turn since)" in starts[2]
+    assert "the kid's result" in starts[2]
+    assert "still running: /root/kid" in starts[2]
+    assert "a second result" in starts[3] and "the kid's result" not in starts[3]
+    assert _interrupts(tmp_path) == []
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_child_ending_inside_a_main_turn_of_its_own_is_owed(tmp_path, held_turn):
+    """The main thread woke by itself in the pause, and the child ended inside
+    that turn. It completed, so the result was taken as read, though what
+    answers the task is the resend, and its text said nothing of the child."""
+    outcome = held_turn("held-wakes-first", arrives=_turn_event(
+        protocol.N_TURN_COMPLETED, "t-self"))
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2 and "the kid's result" in _asked(starts[1])
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_failed_log_line_does_not_name_a_dead_servers_child_as_running(
+        tmp_path, monkeypatch, held_turn):
+    real = subagent_wait.SubAgentWait.log_line
+
+    def log_line(wait, phase, **fields):
+        if phase == events.SUB_AGENTS_CUT:
+            raise OSError("no space left on device")
+        real(wait, phase, **fields)
+
+    monkeypatch.setattr(subagent_wait.SubAgentWait, "log_line", log_line)
+    outcome = held_turn("held-die")
+    assert outcome.status == "completed" and len(held_turn.servers) == 2
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "### Interrupted: /root/b" in asked and "still running" not in asked
 
 
 def test_the_last_failed_resend_cuts_the_held_child(tmp_path, held_turn):
