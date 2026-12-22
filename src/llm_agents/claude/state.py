@@ -22,6 +22,10 @@ def validate_name(name: str) -> str:
     return name
 
 
+class UnknownAgent(KeyError):
+    """The registry has no agent with this name."""
+
+
 class Store:
     """completed_turn identifies the latest successful answer, not any ended turn."""
 
@@ -68,7 +72,7 @@ class Store:
         validate_name(name)
         row = db.execute("SELECT * FROM agents WHERE name = ?", (name,)).fetchone()
         if row is None:
-            raise KeyError(f"Unknown agent: {name}")
+            raise UnknownAgent(f"Unknown agent: {name}")
         result = dict(row)
         result["options"] = json.loads(result["options"])
         result["session_started"] = bool(result["session_started"])

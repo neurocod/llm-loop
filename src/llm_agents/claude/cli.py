@@ -18,7 +18,7 @@ from ..answer_contract import (
 
 from . import activity, denials
 from .protocol import invocation_root
-from .state import Store
+from .state import Store, UnknownAgent
 from .worker import entered, entry_point, launch, work
 
 # The model a spawned Claude runs on when `--model` names none (see the flag).
@@ -388,14 +388,8 @@ def _run(args) -> int:
                 value["status"] = "interrupt_requested"
             emit(value, args.json)
         elif args.action in {"result", "wait", "logs"}:
-            try:
-                result = (wait_result(store, args.name, args.turn, args.timeout)
-                          if args.action == "wait" else turn_result(store, args.name, args.turn))
-            except KeyError as exc:
-                raise ValueError(
-                    f"{exc.args[0]} in {store.root}. For another checkout, pass "
-                    "--state-dir <absolute path to the spawn registry> before the command."
-                ) from exc
+            result = (wait_result(store, args.name, args.turn, args.timeout)
+                      if args.action == "wait" else turn_result(store, args.name, args.turn))
             if args.action != "logs":
                 return emit_result(store, result, args.json, waiting=args.action == "wait")
             directory = store.root / result["name"] / f"turn-{result['turn']:04d}"
@@ -408,6 +402,9 @@ def _run(args) -> int:
         return 0
     except (ValueError, KeyError, OSError, RuntimeError, sqlite3.Error) as exc:
         message = str(exc.args[0]) if isinstance(exc, KeyError) else str(exc)
+        if isinstance(exc, UnknownAgent):
+            message += (f" in {store.root}. For another checkout, pass "
+                        "--state-dir <absolute path to the spawn registry> before the command.")
         if getattr(args, "json", False):
             print(json.dumps({"status": "error", "error": message}, ensure_ascii=False))
         else:

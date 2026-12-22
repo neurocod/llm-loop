@@ -11,28 +11,57 @@ from llm_agents.codex import cli as codex
 from llm_agents.git import commit, worktree
 
 
-@pytest.mark.parametrize("command", ["result", "logs"])
+@pytest.mark.parametrize("command", ["result", "logs", "send", "steer"])
 def test_missing_codex_artifact_names_the_selected_registry(command, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("CODEX_AGENTS_DIR", raising=False)
     root = tmp_path / "coordinator"
     with pytest.raises(SystemExit) as error:
-        codex.main([command, "missing"], root=root)
+        prompt = ["--prompt", "test"] if command in {"send", "steer"} else []
+        codex.main([command, "missing", *prompt], root=root)
     message = str(error.value)
     assert str(root / ".codex-agents") in message
     assert "CODEX_AGENTS_DIR" in message
 
 
-@pytest.mark.parametrize("command", ["result", "logs", "wait_agent"])
+def test_drop_unknown_codex_agent(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
+    assert codex.main(["drop", "missing"], root=tmp_path) == 1
+    assert str(tmp_path) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("command", ["result", "logs"])
+def test_reserved_codex_agent_without_artifacts(command, tmp_path, monkeypatch):
+    registry = tmp_path / "override"
+    monkeypatch.setenv("CODEX_AGENTS_DIR", str(registry))
+    codex.Registry().put(codex.AgentRecord(name="busy"))
+    with pytest.raises(SystemExit) as error:
+        codex.main([command, "busy"], root=tmp_path)
+    assert "busy" in str(error.value)
+    assert "CODEX_AGENTS_DIR" not in str(error.value)
+    with pytest.raises(SystemExit) as missing:
+        codex.main([command, "missing"], root=tmp_path)
+    assert str(registry) in str(missing.value)
+
+
+@pytest.mark.parametrize("command", ["result", "logs", "wait_agent", "status", "interrupt", "send"])
 def test_missing_claude_agent_names_explicit_registry(command, tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     registry = tmp_path / "coordinator" / ".claude-agents"
-    args = claude.build_parser().parse_args(
-        ["--state-dir", str(registry), command, "missing", "--json"])
+    argv = ["--state-dir", str(registry), command, "missing", "--json"]
+    args = claude.build_parser().parse_args(argv + (["--prompt", "test"] if command == "send" else []))
     assert claude._run(args) == 1
     message = json.loads(capsys.readouterr().out)["error"]
     assert str(registry.resolve()) in message
     assert "--state-dir" in message
+
+
+def test_unknown_claude_turn_does_not_suggest_another_registry(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_AGENTS_DIR", str(tmp_path))
+    claude.Store(tmp_path).create("known", str(tmp_path), {}, "test")
+    args = claude.build_parser().parse_args(["result", "known", "--turn", "9", "--json"])
+    assert claude._run(args) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "Unknown turn 9 for agent known"
 
 
 @pytest.mark.parametrize("command", ["spawn", "send"])

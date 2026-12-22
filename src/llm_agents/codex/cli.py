@@ -373,12 +373,17 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
     return print_outcome(args.name, outcome, quiet=args.quiet)
 
 
+def _registry_hint(message: str) -> str:
+    return (f"{message} in {state_dir().absolute()}. "
+            "For another checkout, use the absolute path of the Codex entry point "
+            "used at spawn or set CODEX_AGENTS_DIR to its registry.")
+
+
 def _recorded(registry: Registry, name: str) -> AgentRecord:
     """The agent's record, refused when there is none."""
     record = registry.get(name)
     if record is None:
-        raise SystemExit(f"no agent named {name!r}; `spawn` one first "
-                         f"(see `status` for the list)")
+        raise SystemExit(_registry_hint(f"no agent named {name!r}"))
     return record
 
 
@@ -492,10 +497,10 @@ def cmd_steer(args: argparse.Namespace) -> int:
 
 
 def _missing_artifact(what: str, name: str) -> SystemExit:
-    return SystemExit(
-        f"no {what} for {name!r} in {state_dir().absolute()}. "
-        "For another checkout, use the absolute path of the Codex entry point "
-        "used at spawn or set CODEX_AGENTS_DIR to its registry.")
+    message = f"no {what} for {name!r}"
+    if Registry().get(name) is None:
+        message = _registry_hint(message)
+    return SystemExit(message)
 
 
 def cmd_result(args: argparse.Namespace) -> int:
@@ -953,7 +958,7 @@ def cmd_drop(args: argparse.Namespace) -> int:
     if Registry().drop(args.name):
         sys.stdout.write(f"dropped {args.name}\n")
         return 0
-    sys.stdout.write(f"no agent named {args.name}\n")
+    sys.stdout.write(_registry_hint(f"no agent named {args.name}") + "\n")
     return 1
 
 
