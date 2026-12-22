@@ -821,7 +821,10 @@ def test_ctrl_c_over_a_stuck_console_still_stops_the_workers_and_reports(
 
     monkeypatch.setattr(parallel, "Shared", _Recorded)
 
+    workers = []
+
     def interrupt(threads):
+        workers.extend(threads)
         # One line stuck in the console, one waiting in the one slot: full.
         deadline = time.monotonic() + WAIT_S
         while owner.backlog < 2 and time.monotonic() < deadline:
@@ -845,7 +848,13 @@ def test_ctrl_c_over_a_stuck_console_still_stops_the_workers_and_reports(
         assert not runner.is_alive(), "Ctrl+C waited for a stuck console"
     finally:
         stall.release.set()
-        owner.close(WAIT_S)
+        # Ctrl+C deliberately lets the runner finish before a blocked worker.
+        # Let it post its final lines before pytest restores the console globals.
+        closed = owner.close(WAIT_S)
+        for thread in workers:
+            thread.join(WAIT_S)
+            assert not thread.is_alive(), "worker outlived the released console"
+        assert closed
 
     assert exit_codes == [130], "the interrupted run never reached its epilogue"
     assert runs[0].stop.is_set(), "the workers were never told to stop"
