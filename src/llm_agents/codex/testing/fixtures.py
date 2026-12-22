@@ -80,10 +80,23 @@ _SHIM = _python_shim()
 BROKER_PYTHON = "python" if _SHIM is None else str(_SHIM / "python3")
 
 
+def set_bridge_path(monkeypatch) -> None:
+    """PATH = `bridge_path_folders()`, without `MSYSTEM`.
+
+    Under Git Bash the first git on PATH is not the `cmd` folder's launcher
+    but the bare `git.exe` of `<Git>/ucrt64/bin`. That one adds Git's own
+    folders, `sh` among them, to its PATH only while `MSYSTEM` is unset: set,
+    it takes the shell that set it to have done so. The narrowed PATH holds no
+    `sh`, so with `MSYSTEM` left in place every hook, editor and `git
+    submodule` died with "cannot spawn" (Git for Windows, measured
+    2026-12-22). A real Git Bash passes on both, and the brokers work there."""
+    monkeypatch.setenv("PATH", os.pathsep.join(bridge_path_folders(_SHIM)))
+    monkeypatch.delenv("MSYSTEM", raising=False)
+
+
 @pytest.fixture(autouse=True)
 def bridge_path(monkeypatch):
-    """PATH = `bridge_path_folders()` for every test of a module that imports
-    this fixture.
+    """`set_bridge_path` for every test of a module that imports this fixture.
 
     The broker launch judge (`command_brokers.trusted_python`) judges EVERY
     PATH entry of the bridge, and a verdict read from the test machine's own
@@ -96,7 +109,7 @@ def bridge_path(monkeypatch):
     test can make: the shim, its scripts and the folders above it stand in
     for root's (`_fixed` patched for those paths only), the way the chain
     tests stand their own trees in."""
-    monkeypatch.setenv("PATH", os.pathsep.join(bridge_path_folders(_SHIM)))
+    set_bridge_path(monkeypatch)
     monkeypatch.setenv("FAKE_BROKER_PYTHON", BROKER_PYTHON)
     if _SHIM is None:
         return

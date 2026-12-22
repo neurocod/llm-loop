@@ -8,8 +8,10 @@ this checkout — and assert what happened: which hooks ran, which git ran,
 what was committed. Each "did not run" has its control showing that the
 same fixture runs it without the broker."""
 
-from llm_agents.codex.testing.fixtures import BROKER_PYTHON as PY, bridge_path, no_badge  # noqa: F401 — see their docstrings
+from llm_agents.codex.testing.fixtures import (  # noqa: F401 — see their docstrings
+    BROKER_PYTHON as PY, bridge_path, no_badge, set_bridge_path)
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -478,6 +480,25 @@ def test_the_sandbox_temp_folder_counts_as_a_writable_root(tmp_path, monkeypatch
 
 
 # --- effects -----------------------------------------------------------------
+
+@windows
+def test_the_bridge_path_carries_git_bash_s_bare_git(tmp_path, monkeypatch):
+    """The suite started from Git Bash, staged from any shell: the bare git
+    first on PATH and `MSYSTEM` set. Under `bridge_path` that git still finds
+    the `sh` its hooks and `git submodule` run in."""
+    core = Path(git_in(tmp_path, "--exec-path").stdout.strip())
+    bare = core.parents[1] / "bin" / "git.exe"
+    if not bare.is_file():
+        pytest.skip(f"no bare git at {bare}")
+    slot, marker = _slot(tmp_path)
+    monkeypatch.setenv("PATH", f"{bare.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("MSYSTEM", bare.parents[1].name.upper())
+    set_bridge_path(monkeypatch)
+    assert Path(shutil.which("git")).resolve() == bare.resolve()
+    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "hooked")
+    assert "pre-commit" in marker.read_text(encoding="utf-8")
+    git_in(slot, "submodule", "status")
+
 
 def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeypatch):
     slot, marker = _slot(tmp_path)
