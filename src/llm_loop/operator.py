@@ -133,12 +133,18 @@ class AgentChannel:
     offering the console a pipe nobody reads. Left None, the channel exists only
     to be closed — which every process of a streaming-input CLI needs, whether
     or not anybody is listening (see `providers.note_channel`).
+
+    `_lock` guards the state alone, never a delivery: `close` runs on the
+    thread that reads the provider's output, and with it the acknowledgement a
+    delivery may be waiting for.
     """
 
     def __init__(self, stream, mailbox: Optional["Mailbox"] = None):
         self._stream = stream
         self._lock = threading.Lock()
         self._closed = False
+        self._write_order = threading.Lock()  # one line at a time on a plain pipe
+        self._writing = False
         self._mailbox = mailbox
         if mailbox is not None:
             mailbox.attach(self)
@@ -150,22 +156,35 @@ class AgentChannel:
 
     def send(self, text: str) -> None:
         """Write one user message. Raises ChannelError if it did not go out."""
-        with self._lock:
-            if self._closed:
-                raise ChannelError("the turn is over")
-            try:
-                send_user_message = getattr(self._stream,
-                                            "send_user_message", None)
-                if send_user_message is not None:
-                    send_user_message(text)
-                else:
-                    self._stream.write(user_message_line(text))
-                    self._stream.flush()
-            except (OSError, ValueError) as exc:
-                # ValueError: the file object was closed under us. Both mean the
-                # same thing to the caller - the note did not reach the agent.
+        if self.closed:
+            raise ChannelError("the turn is over")
+        deliver = getattr(self._stream, "send_user_message", self._write)
+        try:
+            deliver(text)
+        except (OSError, ValueError) as exc:
+            # ValueError: the file object was closed under us. Both mean the
+            # same thing to the caller - the note did not reach the agent.
+            with self._lock:
                 self._closed = True
-                raise ChannelError(str(exc)) from exc
+            raise ChannelError(str(exc)) from exc
+
+    def _write(self, text: str) -> None:
+        """Write one message to a plain pipe, and close the pipe after it when
+        `close` came meanwhile."""
+        with self._write_order:
+            with self._lock:
+                if self._closed:
+                    raise OSError("the turn is over")
+                self._writing = True
+            try:
+                self._stream.write(user_message_line(text))
+                self._stream.flush()
+            finally:
+                with self._lock:
+                    self._writing = False
+                    closed = self._closed
+                if closed:
+                    self._close_stream()
 
     def close(self) -> None:
         """Close the pipe: for a streaming-input CLI this is what ends the session.
@@ -175,6 +194,10 @@ class AgentChannel:
         the window in which the console can still reach a closing pipe is as
         small as it can be — and a note that lands inside it is refused and
         queued rather than lost.
+
+        Waits for no note. One still being written to a plain pipe has the
+        pipe closed behind it by its own thread (`_write`): closed from here,
+        the file object would make this thread wait for that write.
         """
         mailbox, self._mailbox = self._mailbox, None
         if mailbox is not None:
@@ -183,10 +206,15 @@ class AgentChannel:
             if self._closed:
                 return
             self._closed = True
-            try:
-                self._stream.close()
-            except (OSError, ValueError):
-                pass
+            if self._writing:
+                return
+        self._close_stream()
+
+    def _close_stream(self) -> None:
+        try:
+            self._stream.close()
+        except (OSError, ValueError):
+            pass
 
 
 class NullChannel:

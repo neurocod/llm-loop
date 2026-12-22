@@ -332,6 +332,80 @@ def test_a_note_that_loses_the_race_with_the_pipe_is_queued():
     assert mailbox.take_queued() == ["too late"]
 
 
+def test_a_turn_ends_while_its_last_note_waits_for_an_answer(monkeypatch):
+    """`close` runs on the thread that reads the answers: waiting there for the
+    note's own is waiting for nobody."""
+    monkeypatch.setattr(providers, "APP_SERVER_RESPONSE_TIMEOUT", 30.0)
+    steered = threading.Event()
+
+    class Mute(_Sink):
+        def write(self, value):
+            super().write(value)
+            steered.set()
+
+    raw = _RawAppServer()
+    raw.stdin = Mute()
+    raw.stdout.finish()
+    proc = providers._CodexAppProcess(
+        appserver.Connection(raw), [], thread_id="thread-1", turn_id="turn-1")
+    mailbox = operator.Mailbox()
+    channel = operator.AgentChannel(proc.stdin, mailbox)
+    delivered = []
+    sender = threading.Thread(
+        target=lambda: delivered.append(mailbox.submit("one more thing")), daemon=True)
+    sender.start()
+    assert steered.wait(10)
+    closer = threading.Thread(target=channel.close, daemon=True)
+    closer.start()
+    closer.join(10)
+    assert not closer.is_alive() and channel.closed
+    sender.join(10)
+    assert delivered == [operator.Delivery(live=False, queued=1, error="the turn is over")]
+    assert mailbox.take_queued() == ["one more thing"]
+    assert raw.stdin.closed
+
+
+def test_closing_a_plain_pipe_leaves_a_note_in_the_middle_of_its_write_whole():
+    """The close does not wait for the write, nor cut it; the note behind it is
+    refused, not written into its middle."""
+    writing, release, second = threading.Event(), threading.Event(), threading.Event()
+
+    class Slow(_Sink):
+        def write(self, value):
+            if writing.is_set():
+                second.set()
+            writing.set()
+            assert release.wait(30)
+            return super().write(value)
+
+    sink, mailbox = Slow(), operator.Mailbox()
+    channel = operator.AgentChannel(sink, mailbox)
+    delivered = {}
+
+    def submit(text):
+        sender = threading.Thread(
+            target=lambda: delivered.update({text: mailbox.submit(text)}), daemon=True)
+        sender.start()
+        return sender
+
+    senders = [submit("first")]
+    try:
+        assert writing.wait(10)
+        senders.append(submit("second"))
+        assert not second.wait(0.5)     # only a missing order can end this early
+        closer = threading.Thread(target=channel.close, daemon=True)
+        closer.start()
+        closer.join(10)
+        assert not closer.is_alive() and not sink.closed
+    finally:
+        release.set()
+    for sender in senders:
+        sender.join(10)
+    assert delivered["first"].live and not delivered["second"].live
+    assert len(sink.messages()) == 1 and sink.closed
+    assert mailbox.take_queued() == ["second"]
+
+
 def test_only_this_mailboxs_own_notes_are_claimed_from_the_replay():
     """--replay-user-messages echoes the ITERATION PROMPT back too."""
     sink = _Sink()
