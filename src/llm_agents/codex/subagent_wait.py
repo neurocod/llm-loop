@@ -473,8 +473,8 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
 def enforce_deadlines(server: Server, attempt: Attempt,
                       wait: SubAgentWait) -> None:
     """Interrupt the children past their deadline, and write off those that
-    let `SUB_AGENT_INTERRUPT_S` pass after that: one such bound for all the
-    children of a window (`SubAgentTracker.interrupt_overdue`). Reads nothing:
+    let `SUB_AGENT_INTERRUPT_S` pass after that, a bound children share
+    (`SubAgentTracker.interrupt_overdue`). Reads nothing:
     what they do on the way out, and their ending, arrive with the messages the
     caller pumps. So it may run while a request awaits its reply
     (`turn._run_turn_logged`)."""
@@ -555,7 +555,7 @@ def settle_sub_agents(server: Server, attempt: Attempt,
         def listed(state: str) -> list[dict]:
             return [{"path": fate.path, "thread": fate.thread_id,
                      "files": fate.files, "told": fate.told,
-                     "told_part": fate.told_part,
+                     "told_part": fate.told_part, "late": fate.late,
                      "maybe_read": fate.maybe_read,
                      "status": fate.status, "restarted": fate.restarted}
                     for fate in fates if fate.state == state]

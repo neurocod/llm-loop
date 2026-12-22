@@ -1253,10 +1253,10 @@ def test_a_cut_child_and_grandchild_are_named_and_the_main_thread_asked_to_resta
     assert lines[1]["cut"] == ["/root/kid", "/root/kid/grand"]
     assert lines[3]["cut"] == [
         {"path": "/root/kid", "thread": "th-kid", "files": ["kid.py"],
-         "told": True, "told_part": False, "maybe_read": False,
+         "told": True, "told_part": False, "late": True, "maybe_read": False,
          "status": "interrupted", "restarted": False},
         {"path": "/root/kid/grand", "thread": "th-grand",
-         "files": ["grand.py"], "told": True, "told_part": False,
+         "files": ["grand.py"], "told": True, "told_part": False, "late": True,
          "maybe_read": False, "status": "interrupted", "restarted": False}]
 
     for quiet in (False, True):
@@ -3233,19 +3233,191 @@ def test_a_child_that_completes_after_its_write_off_is_finished(restarted):
     assert "### Interrupted" not in prompt.text
 
 
-@pytest.mark.parametrize("status, owed", [("completed", True), ("interrupted", False)])
-def test_a_verdict_after_the_cut_was_told_is_owed_only_if_it_changes_it(status, owed):
-    """The prompt in flight tells of the cut; the child's completion is news the
-    prompt did not carry, its confirmed interruption is not."""
+def _main_turn(tracker, answers=True):
+    tracker.main_started()
+    tracker.main_completed()
+    if answers:
+        tracker.main_answered()
+
+
+@pytest.mark.parametrize("status, words, owed", [
+    ("completed", "", True),
+    ("completed", "its words", True),
+    ("interrupted", "its words", True),
+    ("interrupted", "", False),
+])
+def test_a_verdict_after_the_cut_was_told_is_owed_only_if_it_changes_it(
+        status, words, owed):
+    """The prompt in flight tells of the cut, with no message. What the child's
+    verdict adds is owed: that it completed, or words the prompt did not have —
+    those of an interrupted one without asking for its restart again. A bare
+    confirmation of the cut adds nothing."""
     tracker = _cut_kid()
     assert tracker.retry_prompt("", "w", 0.0).cut == ["?"]
     tracker.main_started()
     tracker.main_completed()
-    _ended(tracker, "t-1", "its words", status)
+    _ended(tracker, "t-1", words, status)
+    tracker.main_answered()
+    assert [(fate.told, fate.answer) for fate in tracker.fates()] == [
+        (status == "interrupted", words)]
+    if words and status == "interrupted":
+        block = subagents.render_block(tracker.fates(), "", "w")
+        assert "which the main thread was not sent:\n  > its words" in block
+    prompt = tracker.turn_prompt("", "w")
+    assert (prompt is not None) == owed
+    if owed:
+        assert prompt.kind == subagents.DONE_TURN and words in prompt.text
+        assert ("you were told of this" in prompt.text) == (status == "interrupted")
+        _main_turn(tracker)
+        assert tracker.turn_prompt("", "w") is None
+        assert [(fate.told, fate.answer) for fate in tracker.fates()] == [(True, "")]
+
+
+def test_a_partial_text_after_the_write_off_survives_a_dropped_resend():
+    """The verdict brought the findings while the resend that told of the cut
+    ran; they were discarded because the cut was in that prompt, and then the
+    resend was dropped."""
+    tracker = _cut_kid()
+    assert "(no message)" in tracker.retry_prompt("", "w", 0.0).text
+    tracker.main_started()
+    _ended(tracker, "t-1", "late findings", "interrupted")
+    tracker.main_completed()
+    prompt = tracker.retry_prompt("", "w", 0.0)
+    assert prompt.cut == ["?"] and "late findings" in prompt.text
+    assert "you were told of this" not in prompt.text  # by a dropped turn
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.parametrize("tag", ["t-1", ""])
+def test_a_message_after_the_write_off_is_quoted_without_a_verdict(restarted, tag):
+    """A final message with no completion after it: the text was the one at the
+    write-off. A prompt already sent is still taken for what it said."""
+    tracker = _cut_kid()
+    if restarted:
+        tracker.on_turn_started("kid", "t-2")
+        tag = "t-1"  # an untagged message would be the running turn's
+    tracker.on_item("kid", tag, _says("first part")["items"][0])
+    assert "first part" in tracker.retry_prompt("", "w", 0.0).text
+    tracker.on_item("kid", tag, _says("second part")["items"][0])
+    _main_turn(tracker)
+    assert "second part" in tracker.turn_prompt("", "w").text
+    assert tracker.fates()[0].answer == "first part\n\nsecond part"
+    if restarted:
+        _ended(tracker, "t-2", "its own")
+        assert tracker.fates()[-1].answer == "its own"
+
+
+@pytest.mark.parametrize("answers", [True, False])
+@pytest.mark.parametrize("told", [True, False])
+def test_a_cut_the_answered_main_turn_restarted_is_dealt_with(answers, told):
+    """The child was cut inside the main turn, which gave it another turn,
+    waited and answered: it was asked to restart it once more, and the caller
+    was told of a cut. A main turn that was dropped settles nothing."""
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "t-1")
+    tracker.on_item("kid", "t-1", _says("half")["items"][0])
+    tracker.interrupt_open(10.0)
+    tracker.write_off(10.0)
+    if told:
+        tracker.main_completed()
+        tracker.retry_prompt("", "w", 0.0)
+        tracker.main_started()
+    tracker.on_turn_started("kid", "t-2")
+    _ended(tracker, "t-2", "whole")
+    tracker.main_completed()
+    if answers:
+        tracker.main_answered()
+        # Even a late word of the cut turn: its child went on from there.
+        _ended(tracker, "t-1", "half and a bit", "interrupted")
+        assert tracker.turn_prompt("", "w") is None
+        assert [(fate.state, fate.restarted, fate.answer)
+                for fate in tracker.fates()] == [("finished", True, "whole")]
+    else:
+        assert tracker.turn_prompt("", "w").kind == subagents.RESTART_TURN
+        assert [fate.state for fate in tracker.fates()] == ["cut", "finished"]
+
+
+def test_a_restarted_child_cut_again_is_owed_and_so_is_a_late_completion():
+    """Only the cut BEFORE the restart is settled by it, and only as a cut."""
+    tracker = _cut_kid()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "t-2")
+    tracker.interrupt_open(20.0)
+    tracker.write_off(20.0)
+    tracker.main_completed()
     tracker.main_answered()
     prompt = tracker.turn_prompt("", "w")
-    assert (prompt is not None and "its words" in prompt.text) == owed
-    assert [fate.told for fate in tracker.fates()] == [not owed]
+    assert prompt.kind == subagents.RESTART_TURN and prompt.cut == ["?"]
+    _main_turn(tracker)
+    assert tracker.turn_prompt("", "w") is None
+    _ended(tracker, "t-1", "done after all")
+    assert "done after all" in tracker.turn_prompt("", "w").text
+
+
+def test_a_new_turn_of_a_child_being_cut_is_not_cut_for_the_old_one():
+    """The old turn's end was never announced: the new one inherited its
+    interrupt, was written off without one of its own, and the cut was lost."""
+    tracker = subagents.SubAgentTracker()
+    tracker.on_turn_started("kid", "t-1")
+    tracker.on_item("kid", "t-1", _says("half")["items"][0])
+    tracker.interrupt_open(10.0)
+    tracker.on_turn_started("kid", "t-2")
+    tracker.write_off(10.0)
+    assert tracker.open_threads() == {"kid": "t-2"}
+    prompt = tracker.retry_prompt("", "w", 0.0)
+    assert prompt.cut == ["?"] and "half" in prompt.text
+
+
+def test_a_repeated_start_of_a_written_off_turn_opens_nothing():
+    tracker = _cut_kid()
+    tracker.on_turn_started("kid", "t-1")
+    assert tracker.open_threads() == {}
+    assert [(fate.state, fate.restarted) for fate in tracker.fates()] == [("cut", False)]
+
+
+def test_results_of_turns_without_ids_do_not_replace_each_other():
+    tracker = subagents.SubAgentTracker()
+    for text in ("first result", "second result"):
+        tracker.on_turn_started("kid", "")
+        tracker.on_turn_completed("kid", _says(text))
+    assert [fate.answer for fate in tracker.fates()] == ["first result", "second result"]
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_a_result_left_out_of_a_full_prompt_is_the_callers(cut):
+    """The children ended inside a dropped main turn, so none was ever late;
+    the resend had no room for the last ones, and the caller's account did not
+    list them. Of a cut the news went without its message."""
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    count = subagents.PROMPT_CHARS // subagents.ANSWER_CHARS + 2
+    for n in range(count):
+        tracker.on_turn_started(f"th-{n}", f"t-{n}")
+        said = _says(f"result {n} " + "x" * subagents.ANSWER_CHARS)
+        if cut:
+            tracker.on_item(f"th-{n}", f"t-{n}", said["items"][0])
+        else:
+            tracker.on_turn_completed(f"th-{n}", {"id": f"t-{n}", **said})
+    if cut:
+        tracker.interrupt_open(10.0)
+        tracker.write_off(10.0)
+    tracker.main_completed()
+    prompt = tracker.retry_prompt("", "w", 0.0)
+    omitted = prompt.text.count("(omitted: one prompt quotes at most")
+    assert omitted >= 2
+    _main_turn(tracker)
+    unread = [fate for fate in tracker.fates() if fate.answer]
+    assert [fate.thread_id for fate in unread] == [
+        f"th-{n}" for n in range(count - omitted, count)]
+    assert all((fate.told, fate.told_part, fate.late) == (cut, cut, False)
+               for fate in unread)
+    block = subagents.render_block(tracker.fates(), "", "w")
+    assert block.count("  > result ") == omitted
+    assert block.count("which the main thread was not sent:" if cut else
+                       "ended inside a main turn that gave no answer, UNREAD"
+                       ) == omitted
+    assert tracker.turn_prompt("", "w").kind == subagents.DONE_TURN
 
 
 def test_a_child_written_off_before_its_first_turn_was_announced_is_not_cut_twice():
@@ -3258,6 +3430,31 @@ def test_a_child_written_off_before_its_first_turn_was_announced_is_not_cut_twic
     tracker.on_turn_started("kid", "t-1")
     prompt = tracker.retry_prompt("", "w", 0.0)
     assert prompt.cut == [] and "still running: /root/kid" in prompt.text
+
+
+def test_a_child_late_after_the_windows_drain_gets_a_drain_of_its_own():
+    """A later main turn left it running past the window: it inherited the end
+    of the drain before it, and was written off before its interrupt was sent.
+    What it spawns shares its drain, also when that has passed."""
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "t-1")
+    tracker.main_completed()
+    tracker.open_window(100.0)
+    assert tracker.interrupt_overdue(100.0, 110.0) == {"kid": "t-1"}
+    tracker.write_off(110.0)
+    tracker.main_started()
+    tracker.on_turn_started("new", "t-2")
+    tracker.main_completed()
+    assert tracker.interrupt_overdue(200.0, 210.0) == {"new": "t-2"}
+    tracker.write_off(200.0)
+    assert tracker.open_threads() == {"new": "t-2"} and tracker.next_due() == 210.0
+    for now, name in ((205.0, "grand"), (212.0, "last")):
+        tracker.on_turn_started(name, f"t-{name}")
+        assert tracker.interrupt_overdue(now, now + 10.0) == {name: f"t-{name}"}
+        assert tracker.next_due() == 210.0
+    tracker.write_off(212.0)
+    assert tracker.open_threads() == {}
 
 
 class _SpawningServer:
@@ -3302,7 +3499,9 @@ def _late_child(window):
 def test_an_interrupt_drain_has_one_ceiling_whatever_its_children_spawn(
         frozen, wait_for_it):
     """Each child seen past the deadline got `SUB_AGENT_INTERRUPT_S` of its
-    own, so children spawning children kept the drain open without end."""
+    own, so children spawning children kept the drain open without end. In
+    "settle" they never did (`_cut_open` has one end for them all): an
+    invariant, held beside the two that broke."""
     runner, wait = _late_child(frozen.now)
     server = _SpawningServer(frozen, 3.0)
     if wait_for_it == "idle":
@@ -3314,6 +3513,7 @@ def test_an_interrupt_drain_has_one_ceiling_whatever_its_children_spawn(
         subagent_wait.settle_sub_agents(server, runner, wait)
     spent = frozen.now - 1000.0
     assert spent <= subagents.SUB_AGENT_INTERRUPT_S + 2 * server.step
+    assert server.late == []  # nothing was waited for past its end
     assert runner.subs.open_threads() == {}
     # Every child but one opened by the very last message was told to stop.
     assert server.interrupts >= spent / server.step
@@ -3708,7 +3908,7 @@ def test_an_operator_interrupt_in_the_drain_still_names_the_child(
 
 def test_a_marker_the_stand_in_waits_for_in_vain_fails_the_test(
         tmp_path, monkeypatch):
-    monkeypatch.setenv("FAKE_MARKER_WAIT_S", "0.05")
+    monkeypatch.setenv("FAKE_MARKER_WAIT_S", "0")  # expired from the start
     monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", (0.0, 0.0))
     with pytest.raises(AssertionError, match="in vain for the marker 'checking'"):
         # The check returns once the stand-in has given up.

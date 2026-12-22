@@ -136,12 +136,13 @@ def print_outcome(name: str, outcome: TurnOutcome, *, quiet: bool) -> int:
             parts.append(f"{len(outcome.declined_edits)} edit(s) declined by "
                          f"the wrapper")
         subs = outcome.sub_agents
-        if subs.late:
+        waited_for = sum(fate.late for fate in subs.late)
+        if waited_for:
             asked = {DONE_TURN: ", then gave their results to the main thread",
                      RESTART_TURN: ", then asked the main thread to restart "
                                    "the cut ones"}.get(subs.turn, "")
             parts.append(f"waited {subs.wait_s:.0f}s for "
-                         f"{len(subs.late)} sub-agent(s){asked}")
+                         f"{waited_for} sub-agent(s){asked}")
         if outcome.input_tokens or outcome.output_tokens:
             parts.append(f"{_thousands(outcome.input_tokens)} in / "
                          f"{_thousands(outcome.output_tokens)} out")
@@ -721,8 +722,10 @@ def _sub_agents_lines(message: dict) -> list[str]:
             return [f"--- asking the main thread to restart or finish the cut "
                     f"sub-agents: {', '.join(message.get('cut') or ['?'])} "
                     f"(finished: {finished})"]
-        return [f"--- sub-agents finished: {finished}; their results sent to "
-                f"the main thread"]
+        cut = ", ".join(message.get("cut") or [])
+        return [f"--- sub-agents finished: {finished}"
+                + (f"; interrupted earlier: {cut}" if cut else "")
+                + "; their results sent to the main thread"]
     labels = {("finished", True): "finished after a main turn had ended; "
                                   "result passed to the main thread",
               ("finished", False): "finished after a main turn had ended; UNREAD "
@@ -740,6 +743,9 @@ def _sub_agents_lines(message: dict) -> list[str]:
             what = ("ended inside a later main turn, which may have read its "
                     "result (quoted under the answer)" if child.get("maybe_read")
                     else labels[state, bool(child.get("told"))])
+            if not child.get("late", True):
+                what = what.replace("finished after a main turn had ended",
+                                    "ended inside a main turn that gave no answer")
             if child.get("told_part") and state == "finished":
                 what = what.replace("result passed", "the start of its result passed")
             lines.append(f"--- sub-agent {child.get('path', '?')}{restarted} "

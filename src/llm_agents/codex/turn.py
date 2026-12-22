@@ -71,10 +71,10 @@ from .service import (
 # resend `RESEND_OVERHEAD_S`, plus once — only the attempt that answers waits
 # for sub-agents —
 # `SUB_AGENT_GRACE_S + timeout + 2 * SUB_AGENT_INTERRUPT_S`: the wait, the one
-# turn sent about the children, and an interrupt drain at the wait's end and at
-# the attempt's (`subagent_wait.await_main_and_sub_agents`), each with one
-# ceiling whatever its children spawn meanwhile
-# (`SubAgentTracker.interrupt_overdue`). A dropped
+# turn sent about the children, and two interrupt drains: at the wait's end,
+# and of the children that turn left running
+# (`subagent_wait.await_main_and_sub_agents`), each with one ceiling whatever
+# its children spawn meanwhile (`SubAgentTracker.interrupt_overdue`). A dropped
 # attempt's children are waited for within the pauses and the resends; what
 # they can add is in `RESEND_OVERHEAD_S`.
 # Like the attempt's own openers (`TURN_STARTUP_GRACE_S`), the formula leaves
@@ -84,8 +84,9 @@ from .service import (
 # resend costs one such request and stop more, and a fresh server's openers.
 # Network waits add at most `service.MAX_NETWORK_WAIT_S` across all attempts.
 # A main thread continuing by itself, in the pause before a resend too
-# (`subagent_wait.ready_for_resend`), re-arms `timeout`, each time — which
-# Codex does not do by default (`subagents.SUB_AGENT_GRACE_S`).
+# (`subagent_wait.ready_for_resend`), re-arms `timeout`, each time, and may
+# leave children to one more drain — which Codex does not do by default
+# (`subagents.SUB_AGENT_GRACE_S`).
 DEFAULT_TURN_TIMEOUT_S = 1800.0
 
 # How long a turn may be silent BEFORE its own timeout starts counting.
