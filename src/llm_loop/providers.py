@@ -569,7 +569,7 @@ class TurnStream:
     """A provider's output lines, read until the run's Ctrl+C.
 
     Iterating stops at the first item read after a press; `pressed` then says
-    why, so the runner takes its interrupt ending instead of `proc.wait()`.
+    why, and `wait` answers None, so the runner takes its interrupt ending.
     `proc.stdout` is not touched until the iteration starts, nor at all after a
     press made by then.
     """
@@ -589,6 +589,18 @@ class TurnStream:
             if self.pressed:
                 return
             yield item
+
+    def wait(self) -> Optional[int]:
+        """The CLI's exit code; None for a turn the press cut short.
+
+        For inside the `ended_on_press` block: a CLI may close its stdout and
+        stay alive, and then only the press's hook ends this wait. The caller
+        closes the note channel first (`note_channel`). A CLI that exits 0 has
+        finished its turn, press or no press."""
+        if self.pressed:
+            return None
+        returncode = self._proc.wait()
+        return None if returncode != 0 and self.pressed else returncode
 
 
 @contextmanager
@@ -610,7 +622,8 @@ def ended_on_press(proc) -> Iterator[TurnStream]:
     press also arms `procend.end_after_grace`, which kills the tree once
     the grace has passed; the killing closes the stream.
 
-    Opened INSIDE `note_channel`, so the hook is gone before the pipe closes.
+    Opened INSIDE `note_channel`, and kept until the CLI has exited
+    (`TurnStream.wait`).
     """
     interrupt = ctrlc.current()
     stream = TurnStream(proc, interrupt)

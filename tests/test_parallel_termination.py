@@ -513,6 +513,26 @@ def test_a_turn_ended_before_its_press_is_counted_is_no_failed_attempt(monkeypat
     assert driver.pending_lines() == ["products/only.md"]
 
 
+def test_a_turn_that_failed_by_itself_is_counted_whatever_is_pressed_next(monkeypatch):
+    """The press belongs to the whole run: heard after this worker's turn had
+    failed, it does not make that failure an interruption."""
+    from llm_loop import ctrlc
+
+    line = "products/only.md"
+    driver = MemListDriver([line])
+    shared = fleetclaims.Shared(driver, runlifecycle.RunSettings())
+
+    def failed_then_pressed(job_id, command, mailbox=None):
+        ctrlc.current().press()
+        return 1, None, None
+
+    monkeypatch.setattr(parallel, "run_job", failed_then_pressed)
+    with pytest.raises(SystemExit), ctrlc.captured():
+        parallel.worker(1, shared, None, None, [0.0], threading.Lock())
+    assert shared.in_progress == set() and shared.claimed == 1, (
+        "the failed turn was given back as if nobody had attempted it")
+
+
 @pytest.mark.parametrize("pressed", ["before the claim", "in the claim"])
 def test_a_worker_starts_no_turn_once_ctrl_c_is_pressed(monkeypatch, pressed):
     """The press itself stops a worker, not the main thread's word on it.

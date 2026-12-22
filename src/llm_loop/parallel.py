@@ -573,7 +573,7 @@ def run_job(job_id: int, command: AgentCommand, mailbox=None) -> tuple:
     # `exit 1` and no cause anywhere. Kept as a bounded tail — a chatty CLI must
     # not be able to grow a worker's memory — and printed only if the job fails.
     diagnostics = collections.deque(maxlen=FAILURE_TAIL_LINES)
-    # Everything from here down to `proc.wait()` runs with a child process
+    # Everything from here down to `stream.wait()` runs with a child process
     # alive, and every step of it can raise: formatting an `out.*` line (and,
     # with no run open, the console write behind it), `note_channel`'s close, a
     # decoder error on the child's own stream. `wait()` is the only exit that
@@ -686,15 +686,15 @@ def run_job(job_id: int, command: AgentCommand, mailbox=None) -> tuple:
                         console.record_timing(costlog.pool_result(
                             job_id, dur, (result_cost - previous_cost
                                           if result_cost is not None else None)))
-        if stream.pressed:
+            # A worker waiting on a CLI whose stdin is still open never returns,
+            # and a run whose final join() never finishes is the whole fleet.
+            channel.close()
+            returncode = stream.wait()
+        if returncode is None:
             # Whatever the CLI had done: the operator asked for the run, not
             # this turn, to end. The worker gives the claim back (`worker`).
             out.line("⏹ interrupted (Ctrl+C)", "yellow")
             return ctrlc.EXIT_CODE, cost_usd, duration_s
-        # Outside the `with`, so the pipe is closed before we wait on the process:
-        # a worker waiting on a CLI whose stdin is still open never returns, and a
-        # run whose final join() never finishes is the whole fleet.
-        returncode = proc.wait()
     finally:
         reap_agent_process(proc)
     if provider == "codex":
@@ -1020,8 +1020,10 @@ def worker(job_id: int, shared: Shared, source: Optional[object],
         # Ctrl+C cut it short (`run_job`), not failed: no attempt counted
         # against the file, no "will retry", no `item_finished` verdict on a
         # turn nobody let finish. The line goes back as it was, for the next
-        # run to take.
-        cut_short = rc != 0 and interrupt.heard
+        # run to take. `run_job`'s own word on ITS turn: the press alone speaks
+        # of the whole run, and a turn that had failed by itself just before it
+        # is a failed attempt. `heard` rules out a CLI's own exit 130.
+        cut_short = rc == ctrlc.EXIT_CODE and interrupt.heard
         try:
             job.finish()
         except BaseException:

@@ -1023,6 +1023,49 @@ def test_one_press_ends_a_silent_cli_that_ignores_sigterm():
         proc.wait(timeout=30)
 
 
+@pytest.mark.parametrize("runner", ["sequential", "parallel"])
+def test_a_press_ends_a_cli_that_closed_its_output_and_stayed(
+        monkeypatch, no_live_messages, runner):
+    """The stream is over and the runner waits for the exit: the press's hook
+    is still what ends the CLI. The end of the stream is staged on this side,
+    since a Python launcher may hold the child's stdout for it."""
+    waiting = threading.Event()
+    proc = procend.start_tree(
+        [sys.executable, "-c", f"import time; time.sleep({_ORPHAN_LIFETIME_S})"],
+        stdout=subprocess.DEVNULL)
+    proc.stdout = io.StringIO("")
+    real_wait = proc.wait
+
+    def wait(timeout=None):
+        if timeout is None:
+            waiting.set()
+        return real_wait(timeout=timeout)
+
+    proc.wait = wait
+    monkeypatch.setattr(streamrender, "start_agent_process", lambda *a: proc)
+    monkeypatch.setattr(parallel, "start_agent_process", lambda *a: proc)
+    codes = []
+
+    def run():
+        if runner == "parallel":
+            codes.append(parallel.run_job(1, AgentCommand("p", "opus", "j"))[0])
+        else:
+            codes.append(streamrender.run_agent_streaming(["claude"], "claude", raw=False))
+
+    try:
+        with pytest.raises(SystemExit):
+            with ctrlc.captured() as interrupt:
+                turn = threading.Thread(target=run, daemon=True)
+                turn.start()
+                assert waiting.wait(30)
+                interrupt.press()
+                turn.join(_PRESSED_S)
+                assert codes == [ctrlc.EXIT_CODE]
+    finally:
+        proc.kill()
+        real_wait(timeout=30)
+
+
 class _Exited:
     """A process that has exited by the time anybody waits for it."""
 

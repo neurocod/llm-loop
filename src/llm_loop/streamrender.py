@@ -270,7 +270,7 @@ def run_agent_streaming(cmd: list, provider: str, raw: bool,
     an unclosed pipe is a run that never returns, and the redundancy is
     deliberate: a crash that swallows `result` must not be able to hang the loop.
 
-    Everything from `start_agent_process` down to `proc.wait()` runs with a
+    Everything from `start_agent_process` down to `stream.wait()` runs with a
     child process alive, and `wait()` is the only exit that reaps it: the
     console write behind each rendered line, `note_channel`'s close and a
     decoder error on the child's own stream all raise past it. Hence the
@@ -332,15 +332,15 @@ def run_agent_streaming(cmd: list, provider: str, raw: bool,
                     _render_claude_event(ev, partial, mailbox)
                 else:
                     _render_codex_event(ev, mailbox)
-        if stream.pressed:
+            # Waiting on a process whose stdin is still open is the hang this
+            # whole seam exists to prevent.
+            channel.close()
+            returncode = stream.wait()
+        if returncode is None:
             # The press may have come before the turn did (a run checks at its
             # boundaries, not in between): this turn is not the run's to start.
             print("\nInterrupted by user (Ctrl+C).")
             return ctrlc.EXIT_CODE
-        # Outside the `with`, so the pipe is already closed: waiting on a
-        # process whose stdin is still open is the hang this whole seam exists
-        # to prevent.
-        returncode = proc.wait()
         if provider == "codex":
             outcome_code = codex_outcome.exit_code(returncode)
             if outcome_code:
