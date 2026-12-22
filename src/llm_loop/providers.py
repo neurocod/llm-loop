@@ -591,7 +591,7 @@ def ended_on_press(proc) -> Iterator[TurnStream]:
     never hears Ctrl+C itself, so every caller of `start_agent_process` inside
     a run reads its stream through this, or its child outlives the run: a
     run that gives up joining a worker exits under it, and a daemon thread
-    dies without its `finally` (review of 0072, F3). The press's hook runs
+    dies without its `finally`. The press's hook runs
     `ask_agent_process_to_end` at once — a press read as a key by the status
     line then ends the stream from the key reader's thread — and a press made
     before the hook went in is asked for once it is in (`Interrupt.on_press`).

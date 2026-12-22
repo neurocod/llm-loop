@@ -22,7 +22,7 @@ from .command_shell import (
 
 # Programs that run a command they are handed rather than being one: a rule
 # matching `npm test` in their argument would grant whatever they make of it
-# (round 3 of 2432, Codex: `& $env:ComSpec /c 'npm test'`). `%` and
+# (`& $env:ComSpec /c 'npm test'`). `%` and
 # `foreach-object` call a method named by their argument on every input
 # (`… | % Delete`). Lower-case, without `.exe`.
 _INDIRECT_PROGRAMS = frozenset({
@@ -39,7 +39,7 @@ _PROGRAM_SUFFIXES = (".exe", ".com", ".cmd", ".bat", ".ps1")
 # config and hooks from its cwd, so fsmonitor, textconv and external diff
 # run what the agent planted, and `diff --output=<path>` writes anywhere —
 # outside the sandbox under an escalate grant, for a worker and a reviewer
-# alike (both reviews of 2445). Their reads run inside the sandbox; a
+# alike. Their reads run inside the sandbox; a
 # worker's commits and rebases go through the brokers.
 _GIT_FAMILY = frozenset({"git", "gitk", "scalar"})
 
@@ -52,9 +52,9 @@ def _git_family(name: str) -> bool:
 # `npx`, `yarn` and any tool the PATH holds as a `.cmd`/`.bat` are cmd
 # shims: PowerShell writes their command line for cmd.exe, which acts on
 # `& | < > ^` in a word it sees unquoted (`npm.cmd test 'a&whoami'` runs
-# `whoami`; Codex review of 2445), on `!`, a line break, and on a `%…%`
+# `whoami`), on `!`, a line break, and on a `%…%`
 # pair anywhere (`%CMDCMDLINE%` brings its own quotes: `shim 'x&echo
-# INJECT' %CMDCMDLINE%` ran `echo INJECT`, Claude review of 2445). So
+# INJECT' %CMDCMDLINE%` ran `echo INJECT`). So
 # every escalated command is judged as if it were one. A single `%` stays
 # (`--format=%H`): cmd leaves it be. PowerShell double-quotes a word holding
 # whitespace, which is why `-k 'a or b'` passes (`command_node._shim_refusal`
@@ -103,8 +103,7 @@ def escalate_refusal(command: str, pattern: Pattern[str]) -> str:
     (`re.fullmatch`: `^`/`\\Z` in a rule are redundant, never needed), not
     searched for in the line: a search for `npm test` granted `npm test;
     python -c …`, `Set-Alias npm C:\\x\\evil.exe; npm test`, `npm test >
-    <any path>` and a git commit whose message was `npm test` (round 4 of
-    2432's review). So:
+    <any path>` and a git commit whose message was `npm test`. So:
 
     - the line is read through Codex's wrapper into literal words
       (`command_shell._lexed`: no `$`, no `&` call, no `( )`, nothing

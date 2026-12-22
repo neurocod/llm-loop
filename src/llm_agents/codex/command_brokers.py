@@ -193,7 +193,7 @@ def trusted_python(name: str, roots: tuple[Path, ...],
         # Judged as SPELLED, not only resolved: the shell walks this text
         # after the grant, so a junction along it (`C:\slot\python-link` ->
         # the real Python) resolves clean at the judge and is the worker's
-        # to swap before PowerShell looks `name` up (review of 2432).
+        # to swap before PowerShell looks `name` up.
         if _dotted_entry(folder):
             return None, (f"PATH entry {folder} has `.`/`..` segments or starts with "
                           f"a doubled separator: what it names depends on the links "

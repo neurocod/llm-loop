@@ -269,7 +269,7 @@ def test_the_broker_runs_the_pinned_git_not_one_from_the_cwd(tmp_path, monkeypat
 
 
 def test_status_and_diff_run_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypatch):
-    """Review 2 of 2432: the binding holds for the broker's git, not for the
+    """The binding holds for the broker's git, not for the
     git its `status`/`diff` start per submodule, which discovers the
     worker-writable `<sub>/.git` and ran the clean filter its config names."""
     slot, sub, _ = slot_with_submodule(tmp_path)
@@ -291,7 +291,7 @@ def _touch(path: Path, ahead_s: float) -> None:
 
 
 def test_a_resumed_rebase_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypatch):
-    """Round 3 of 2432: `rebase --continue` after a conflict commits with an
+    """`rebase --continue` after a conflict commits with an
     editor, and an editor commit writes a status template that asks every
     submodule through its `<sub>/.git` — the command-line
     `SKIP_SUBMODULES` cannot reach git's internal status

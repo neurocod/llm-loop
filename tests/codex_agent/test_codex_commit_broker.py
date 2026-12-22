@@ -148,7 +148,7 @@ def test_the_broker_needs_a_host_that_lets_workers_commit(tmp_path, monkeypatch)
 
 def test_a_cmd_wrapped_escalation_is_refused(tmp_path, monkeypatch):
     """cmd looks a program up in the working directory before the PATH: a
-    `python.cmd` the worker left there would run (item 2432)."""
+    `python.cmd` the worker left there would run."""
     _, ask = worker_judge(tmp_path, monkeypatch)
     for command in ('C:\\WINDOWS\\system32\\cmd.exe /d /s /c "python -m pytest"',
                     'cmd.exe /c "npm test"'):
@@ -160,7 +160,7 @@ def test_a_cmd_wrapped_escalation_is_refused(tmp_path, monkeypatch):
 def test_the_cmd_refusal_is_final_over_the_escalate_rule(tmp_path, monkeypatch):
     """The escalate regex reads the command unwrapped: without the final
     refusal it would grant `cmd /c "npm test"`, and cmd would run an npm.cmd
-    planted in the cwd (review of 2432). PowerShell's spelling still passes."""
+    planted in the cwd. PowerShell's spelling still passes."""
     _, ask = worker_judge(tmp_path, monkeypatch, escalate=r"^npm test$")
     for command in ('C:\\WINDOWS\\system32\\cmd.exe /d /s /c "npm test"',
                     'cmd.exe /c "npm test"'):
@@ -171,7 +171,7 @@ def test_the_cmd_refusal_is_final_over_the_escalate_rule(tmp_path, monkeypatch):
 
 
 def test_a_cmd_inside_powershell_is_refused_over_the_escalate_rule(tmp_path, monkeypatch):
-    """Review 2 of 2432: the final refusal saw only Codex's wrapper; a `cmd`
+    """The final refusal once saw only Codex's wrapper; a `cmd`
     the worker typed inside PowerShell's reached the unanchored escalate
     rule as `cmd /c npm test` and was granted. (The rule now matches each
     command whole, so the arguments it grants are its own words.)"""
@@ -188,8 +188,8 @@ def test_a_cmd_inside_powershell_is_refused_over_the_escalate_rule(tmp_path, mon
 
 @pytest.mark.parametrize("role", ["worker", "reviewer"])
 def test_an_indirect_invocation_is_refused_over_the_escalate_rule(tmp_path, monkeypatch, role):
-    """Round 3 of 2432 (Codex): `& $env:ComSpec /c 'npm test'` names no
-    `cmd` word, so the final cmd refusal missed it and an unanchored rule
+    """`& $env:ComSpec /c 'npm test'` names no
+    `cmd` word, so the final cmd refusal once missed it and an unanchored rule
     granted cmd running whatever npm.cmd the cwd holds. The rule now reads
     literal command lines only (`command_escalate.escalate_refusal`)."""
     _, ask = worker_judge(tmp_path, monkeypatch, escalate=r"npm test", role=role)
@@ -261,7 +261,7 @@ def test_python_is_pinned_on_the_path(tmp_path):
 def test_a_python_path_entry_through_a_junction_is_not_pinned(tmp_path):
     """A junction resolves to the real Python at the judge and is the
     worker's to swap before PowerShell walks the PATH: the entry is judged
-    as spelled (review of 2432). Outside the writable roots too — the link
+    as spelled. Outside the writable roots too — the link
     itself is the risk — and through a parent folder as well as the entry."""
     real = Path(sys.executable).parent
     link = tmp_path / "python-link"
@@ -460,10 +460,10 @@ def test_a_python_path_entry_in_the_roots_refuses_the_launch(tmp_path, monkeypat
 
 
 def test_the_sandbox_temp_folder_counts_as_a_writable_root(tmp_path, monkeypatch):
-    """Review 2 of 2432: the worker may write its temp folder beside its
+    """The worker may write its temp folder beside its
     roots, so a `python` on the PATH there is the worker's. That folder is
     the scratch root the policy grants, never the bridge's own TEMP/TMP
-    (2470: Codex's grant of those is excluded)."""
+    (Codex's grant of those is excluded)."""
     from llm_agents.codex import paths
     from llm_agents.codex.registry import AgentRecord
     for name in ("TEMP", "TMP", "TMPDIR"):
@@ -622,10 +622,10 @@ def test_the_granted_line_runs_the_pinned_git_and_python(tmp_path, monkeypatch):
     assert not planted.exists()
 
 
-# --- the repository is named, never discovered (item 2432, 2435) -------------
+# --- the repository is named, never discovered -------------------------------
 
 def test_the_judge_never_asks_git_through_a_submodule_s_git_file(tmp_path, monkeypatch):
-    """Review A: `<sub>/.git` is writable under Codex's sandbox (only each
+    """`<sub>/.git` is writable under Codex's sandbox (only each
     root's top-level `.git` is protected); flipped to a worker repository
     between the ownership check and the folder listing, a discovering
     `ls-files` started that repository's fsmonitor with the user's rights."""
@@ -650,7 +650,7 @@ def test_the_judge_never_asks_git_through_a_submodule_s_git_file(tmp_path, monke
 
 
 def test_the_approvals_live_in_the_registered_admin_not_the_git_file_s(tmp_path, monkeypatch):
-    """Review B: a slot `.git` naming the worker's own `<main>/.git/
+    """A slot `.git` naming the worker's own `<main>/.git/
     worktrees/<slot>` (it passes `pool_slot`) must not move the approval
     store or the empty hooks folder where the worker could forge a ticket
     or plant a hook; both stay in the admin the MAIN clone registers."""
@@ -678,7 +678,7 @@ def test_the_approvals_live_in_the_registered_admin_not_the_git_file_s(tmp_path,
 
 
 def test_no_broker_over_an_admin_directory_the_worker_may_write(tmp_path, monkeypatch):
-    """Review B: a writable root holding the main clone's `.git` makes the
+    """A writable root holding the main clone's `.git` makes the
     registered admin the worker's too; no store, no grant."""
     slot, _ = _slot(tmp_path)
     ask = commit_judge(tmp_path, monkeypatch, slot, writable=[str(tmp_path / "main")])
@@ -687,7 +687,7 @@ def test_no_broker_over_an_admin_directory_the_worker_may_write(tmp_path, monkey
 
 
 def test_no_broker_over_a_writable_root_inside_the_slot_s_repository(tmp_path, monkeypatch):
-    """Review 2 of 2432: the other direction — a `--writable` folder inside
+    """The other direction — a `--writable` folder inside
     the main clone's `.git` (a submodule's admin, its config) is the
     worker's to write; no store, no grant."""
     slot, _ = _slot(tmp_path)
@@ -700,9 +700,9 @@ def test_no_broker_over_a_writable_root_inside_the_slot_s_repository(tmp_path, m
 
 @windows
 def test_every_git_after_the_ticket_is_bound_to_its_repository(tmp_path, monkeypatch):
-    """Review C: the post-commit `log` and `status` (a status runs the clean
+    """The post-commit `log` and `status` (a status runs the clean
     filter `.gitattributes` names, from the config of whatever repository it
-    finds) ran after the last identity check, discovering through the
+    finds) once ran after the last identity check, discovering through the
     submodule's writable `.git`. A recording wrapper as the pinned git shows
     every command after the ticket carrying the approved `--git-dir`."""
     slot, sub, _ = slot_with_submodule(tmp_path)
@@ -729,7 +729,7 @@ def test_every_git_after_the_ticket_is_bound_to_its_repository(tmp_path, monkeyp
 
 @windows
 def test_the_commit_takes_the_approved_message_not_a_re_pointed_file(tmp_path, monkeypatch):
-    """Review 2 of 2432: after the approval the worker swaps its message
+    """After the approval the worker swaps its message
     folder for a junction to a folder outside its writable roots. The
     broker commits the text the judge read, and neither reads nor deletes
     the file the junction now reaches."""
@@ -755,7 +755,7 @@ def test_the_commit_takes_the_approved_message_not_a_re_pointed_file(tmp_path, m
 
 
 def test_a_commit_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypatch):
-    """Review 2 of 2432: binding the outer git does not bind the git its
+    """Binding the outer git does not bind the git its
     `status` starts per submodule, which discovers `<sub>/.git` — the
     worker's to point at a repository with a clean filter of its own. A
     commit of an unrelated slot file must not run it."""
@@ -777,7 +777,7 @@ def test_a_commit_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypa
 
 
 def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkeypatch):
-    """Round 3 of 2432: git answers "nothing to commit" with a full status,
+    """Git answers "nothing to commit" with a full status,
     `-F` or not, and a worker's `.gitmodules` `ignore = none` beats the
     forced `diff.ignoreSubmodules=all` there. The broker refuses before git
     runs (`commit.nothing_staged`)."""
@@ -804,7 +804,7 @@ def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkey
 
 
 def test_the_message_reaches_git_on_stdin_not_through_a_temp_file(tmp_path, monkeypatch):
-    """Round 3 of 2432: the broker wrote the approved message to a file in
+    """The broker once wrote the approved message to a file in
     %TEMP% — a root the worker writes — and closed it before git read it,
     so a racing worker could change the committed text. The pinned git is
     a recording wrapper: `commit -F -`, and no file appears in TEMP."""

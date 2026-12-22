@@ -615,7 +615,7 @@ def _stage_and_commit(host, options, expected, message) -> int:
     # happens to sit in the index stays staged for its own future commit.
     # The message goes on stdin, never through a file: %TEMP% is a writable
     # root of a sandboxed worker (`sandbox.sandbox_temp_dirs`), which could
-    # rewrite a file there between its close and git's read (round 3 of 2432).
+    # rewrite a file there between its close and git's read.
     # Under the broker `--allow-empty`: `commit -- <paths>` re-reads the work
     # tree, and a worker that reverts its file after `nothing_staged` must
     # get an empty commit, not git's "nothing to commit" status.

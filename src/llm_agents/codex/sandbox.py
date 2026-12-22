@@ -849,8 +849,8 @@ def escalation_judge(record: AgentRecord) -> Optional[Callable[[dict], Verdict]]
         # Final for a worker, over the escalate rule and the cleanup grant
         # below: those read the command unwrapped, and cmd would still look
         # its program up in the worker's cwd first (`npm test` under
-        # `cmd /c` -> a planted npm.cmd; review of 2432) — Codex's wrapper
-        # or one the worker typed inside PowerShell's (review 2).
+        # `cmd /c` -> a planted npm.cmd) — Codex's wrapper
+        # or one the worker typed inside PowerShell's.
         if worker and _runs_cmd(command):
             return Verdict(False, f"{refusal}; {decline_tail}")
         unmatched = (escalate_refusal(command, pattern)
@@ -1046,7 +1046,7 @@ def sandbox_temp_dirs(record: AgentRecord) -> list[Path]:
     `temp_root` -- `turn_sandbox_policy` excludes Codex's grants of the
     command environment's TEMP/TMP and of `/tmp`, which the user's Codex
     config could point anywhere. Kept a separate list for the escalation
-    judge's "outside the writable roots" checks (review 2 of 2432) and for
+    judge's "outside the writable roots" checks and for
     `turn.worker_roots`; both now see the folder the policy grants."""
     root = temp_root(record)
     return [root] if root is not None else []

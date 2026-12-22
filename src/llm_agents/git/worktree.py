@@ -349,7 +349,7 @@ def gitlink_drift_hold(slot_path: Path, sub: str, pinned: Pinned, rev: str = "HE
     `rev` other than HEAD: the main branch a reset is about to put the slot on
     (`reset_to_main_branch` asks before it).
 
-    The case it exists for (2699, measured): a land bumped a gitlink, the
+    The case it exists for (measured): a land bumped a gitlink, the
     orchestrator rebased the slot onto it, and the slot's clone stayed on the
     old commit -- ` M <sub>` in the slot's status, so the create hook refused
     it as dirty ("no free slot") with two slots really free. The move is safe
@@ -358,7 +358,7 @@ def gitlink_drift_hold(slot_path: Path, sub: str, pinned: Pinned, rev: str = "HE
     one a remote-tracking branch has: such a ref proves the commit reachable
     here, not published (a fetch from a local path or a stale ref counts as
     one), so whether it is a worker's unrecorded submodule work (e.g. on a
-    branch like `wt1-2689`) is the orchestrator's call. A HEAD that diverged
+    branch like `wt1-task`) is the orchestrator's call. A HEAD that diverged
     from the gitlink holds it too. Ancestry is read in the slot's clone, or
     else in the main checkout's when only that one has the gitlink (landed but
     not fetched yet); a gitlink in neither holds the slot. Nothing is fetched
@@ -1039,8 +1039,8 @@ def slot_top(slot_path: Path) -> tuple[Optional[Pinned], str]:
     `.git` and the admin directory it names: the main clone's
     `core.hooksPath` is `.githooks`, RELATIVE, so a discovered git in the
     slot runs `<slot>/.githooks/*` -- the worker's files, tracked or not
-    (review of 2442 ran an untracked `reference-transaction` on `reset
-    --hard` and a `post-index-change` on `status`'s index refresh). So the
+    (measured: an untracked `reference-transaction` on `reset
+    --hard` and a `post-index-change` on `status`'s index refresh ran). So the
     same shape as `slot_submodule`: the admin directory the main clone
     registers for the slot, named to git, the absolute git of this
     process's PATH, `gitlib.FORCED`, the empty hooks folder, and

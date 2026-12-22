@@ -440,11 +440,11 @@ def test_ctrl_c_ends_a_worker_s_provider_and_gives_its_file_back(
     console's Ctrl+C, so it is the run's to end — and a run that gave up
     joining its workers exits under them: daemon threads die without their
     `finally`, the reap never came, and the agent went on editing the tree
-    after the run had left (review of 0072, F3). The press is made once the
+    after the run had left. The press is made once the
     worker has read the child's first event, so the CLI sits silent in its
     turn — nothing but the press can end the read. The turn it cut short is
     no failed attempt either: no "will retry", and the file goes back to
-    the list as it was (F9).
+    the list as it was.
     """
     from llm_loop import ctrlc
 
@@ -499,7 +499,7 @@ def test_a_worker_starts_no_turn_once_ctrl_c_is_pressed(monkeypatch, pressed):
 
     `shared.stop` is set only once the join has heard the press (a quarter
     second on), and in between a worker went on to claim, start a fresh CLI
-    and count it a failure (review of 0072, F9). Asked at the loop's head —
+    and count it a failure. Asked at the loop's head —
     no claim at all — and again just before the turn starts, the claim given
     back.
     """

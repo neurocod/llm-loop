@@ -174,7 +174,7 @@ def worker_command_refusal(command: str, cwd: Path,
     if shell == "cmd":
         # cmd looks a program up in the working directory before the PATH,
         # so `python`/`npm` there is whatever `python.cmd`/`npm.bat` the
-        # worker left in its tree (item 2432). PowerShell does not.
+        # worker left in its tree. PowerShell does not.
         return ("a command wrapped in cmd, which runs a program planted in "
                 "the working directory before the PATH's; request it under "
                 "PowerShell")

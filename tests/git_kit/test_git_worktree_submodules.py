@@ -617,7 +617,7 @@ def test_a_failed_gitlink_checkout_warns_and_the_hook_still_starts_the_agent(rep
     run(main, "worktree", "unlock", str(slot))
 
 
-# ------------------------ a slot whose submodule only lags its gitlink (2699)
+# ------------------------------- a slot whose submodule only lags its gitlink
 
 def lagging_slot(main, slot):
     """What a land plus `git -C <slot> rebase <main>` left (measured
@@ -685,12 +685,12 @@ def test_a_dirty_lagging_submodule_holds_the_slot(repos, monkeypatch):
 
 
 def test_unpushed_submodule_commits_on_a_branch_hold_the_slot(repos, monkeypatch):
-    """A worker's submodule work on its own branch (2689 used `wt1-2689`),
+    """A worker's submodule work on its own branch,
     not recorded by the gitlink and on no remote."""
     main, slot, base = repos
-    run(slot / "sub", "checkout", "-q", "-b", "wt2-2699")
+    run(slot / "sub", "checkout", "-q", "-b", "wt2-task")
     mine = commit_file(slot / "sub", "mine.txt", "unpushed")
-    held_by_the_hook(monkeypatch, slot, f"its HEAD {mine[:9]} (branch wt2-2699) carries 1 commit(s) past "
+    held_by_the_hook(monkeypatch, slot, f"its HEAD {mine[:9]} (branch wt2-task) carries 1 commit(s) past "
                                         f"the gitlink {base[:9]}")
     assert run(slot / "sub", "rev-parse", "HEAD") == mine
     with pytest.raises(worktree.Fail, match="past the gitlink"):

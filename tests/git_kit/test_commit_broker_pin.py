@@ -90,7 +90,7 @@ def test_the_repository_s_fsmonitor_does_not_run(repo, tmp_path):
     ["add", "a.txt"],
 ])
 def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, question):
-    """Item 2432, review A/C: a `.git` under a writable root (a submodule's)
+    """A `.git` under a writable root (a submodule's)
     is the worker's to repoint; bound, git reads the trusted repository."""
     work, marker = repo
     trusted = _hijacked(work, tmp_path, marker)
@@ -107,7 +107,7 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
 
 def test_a_per_call_pin_binds_that_call_alone(repo, tmp_path):
     """`gitlib.git(..., pinned=)`: the pool's commands run git both in their
-    own trees and in a worker's submodule (item 2442), one pin per call."""
+    own trees and in a worker's submodule, one pin per call."""
     work, marker = repo
     trusted = _hijacked(work, tmp_path, marker)
     hooks = tmp_path / "no-hooks"
@@ -131,7 +131,7 @@ def test_the_repository_s_editor_is_not_the_editor(repo, tmp_path):
 
 
 def test_git_s_own_status_asks_no_submodule_under_the_pin(repo, tmp_path):
-    """Round 3 of 2432: a commit with nothing to commit prints a full status
+    """A commit with nothing to commit prints a full status
     (`-F` or not), which asks each checked-out submodule through its own
     `.git` — the worker's to fill with a clean filter. The forced
     `diff.ignoreSubmodules=all` (`gitlib.FORCED`) keeps that status out."""

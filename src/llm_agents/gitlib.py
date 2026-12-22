@@ -56,7 +56,7 @@ def trusted_git(roots: tuple[Path, ...], path: Optional[str] = None) -> tuple[Op
 # start). On Windows a program started by bare name (CreateProcess, cmd,
 # Node's libuv: a hook's `execFileSync("git")`) is looked up in the current
 # directory before the PATH unless this variable is set; a hook's cwd is the
-# committed tree's root, the worker's to write (review of 2432 reproduced a
+# committed tree's root, the worker's to write (measured: a
 # planted git.exe running from a real pre-commit hook). Ignored elsewhere.
 NO_CWD_LOOKUP = {"NoDefaultCurrentDirectoryInExePath": "1"}
 
@@ -69,7 +69,7 @@ NO_CWD_LOOKUP = {"NoDefaultCurrentDirectoryInExePath": "1"}
 # `--no-ext-diff` instead.
 #
 # The last two keep git's INTERNAL status scans out of submodules, where a
-# command-line `SKIP_SUBMODULES` cannot reach (round 3 of 2432). Measured
+# command-line `SKIP_SUBMODULES` cannot reach. Measured
 # 2026-11-18 (Git for Windows 2.53, a planted `<sub>/.git` whose config names
 # a clean filter, the submodule's file touched), plain git ran the filter in
 # `status`, `status --porcelain -uno`, `diff`, `diff-index HEAD`,

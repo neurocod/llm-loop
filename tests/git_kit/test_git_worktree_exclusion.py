@@ -26,7 +26,7 @@ from pool_support import (
 # ------------------------------- the worker's own git in a slot's submodule
 
 def plant(slot, tmp_path):
-    """What a sandboxed worker may do to its slot's submodule (item 2442): point
+    """What a sandboxed worker may do to its slot's submodule: point
     `<slot>/sub/.git` at a repository of its own whose config names a program
     (`marker`'s) as fsmonitor and as clean filter for every file. Returns the
     marker file the program appends to."""
@@ -52,7 +52,7 @@ def plant(slot, tmp_path):
 def test_next_and_the_create_hook_refuse_a_repointed_submodule(repos, tmp_path, monkeypatch):
     """Neither `next` nor the create hook it arms hands out a slot whose
     submodule git cannot be bound: an agent started there would work beside
-    a `.git` nobody may touch (review of 2442)."""
+    a `.git` nobody may touch."""
     main, slot, base = repos
     bump_in_main(main)
     commit_file(slot, "work.txt", "task")
@@ -287,7 +287,7 @@ def write_record(roots, processes, job=""):
 @pytest.mark.parametrize("held_by", ["guard", "record"])
 @pytest.mark.parametrize("operation", sorted(TREE_COMMANDS))
 def test_a_live_worker_refuses_every_tree_command(locked_slot, operation, held_by):
-    """The pool's checks assume the slot's worker has ended (review of 2442):
+    """The pool's checks assume the slot's worker has ended:
     while a turn holds the slot's guard, or a record whose process lives
     names it, nothing acts on it."""
     main, slot, pool_slot = locked_slot
@@ -650,7 +650,7 @@ def test_a_free_slot_whose_reset_cannot_move_a_submodule_is_not_handed_out(repos
 @pytest.mark.parametrize("install", [True, False])
 @pytest.mark.parametrize("root", ["slot", "parent"])
 def test_new_creates_nothing_under_a_worker(repos, monkeypatch, install, root):
-    """Review 4 of 2470: `new` took the guard only around npm, so a worker
+    """`new` once took the guard only around npm, so a worker
     allowed to write the new slot (or a parent of it) saw the tree created,
     linked and given submodules; `--no-install` skipped the guard entirely."""
     main, slot, base = repos

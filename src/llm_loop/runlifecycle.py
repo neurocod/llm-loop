@@ -1063,8 +1063,8 @@ class RunBoundary:
         The first, because that is where this ending began, whenever the
         runner got to its door: the fleet's join (`parallel._Interrupt.hear`)
         has already given a second press its meaning — stop waiting — and a
-        mark read here, after it, waited for a third press over a stuck push
-        (llm-loop review of 0072, F2). Zero for a KeyboardInterrupt with no
+        mark read here, after it, waited for a third press over a stuck push.
+        Zero for a KeyboardInterrupt with no
         press behind it: then the first press is already past it."""
         self._door(ctrlc.EXIT_CODE, ending="interrupted",
                    reason=INTERRUPTED_REASON,

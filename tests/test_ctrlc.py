@@ -211,8 +211,8 @@ def test_a_sigint_while_the_main_thread_holds_the_hooks_lock_is_counted():
 
     `on_press` registers a hook every turn under the Interrupt's lock, on the
     main thread — the thread the SIGINT handler then runs on. A `press` that
-    took that plain lock waited for its own thread for ever (review of 0072,
-    F1). Staged in a child process: a deadlock there is a timeout here, not a
+    took that plain lock waited for its own thread for ever.
+    Staged in a child process: a deadlock there is a timeout here, not a
     hung test run.
     """
     script = textwrap.dedent("""

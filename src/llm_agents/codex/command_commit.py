@@ -119,7 +119,7 @@ def _message_file_refusal(value: str, cwd: Path, ctx: CommandContext) -> str:
     for it. Resolved against the caller's cwd, as commit.py reads it before
     its `-C`. Read once, here (`_message_snapshot`): the broker commits that
     text from the ticket and never opens, moves or deletes the path, which
-    the worker may re-point after the approval (review 2 of 2432: a
+    the worker may re-point after the approval (measured: a
     junction swapped in for the folder had the broker read and delete a
     file outside the writable roots)."""
     why = _value_refusal(value, cwd, ctx, is_path=True)
@@ -202,7 +202,7 @@ def _git_names(repository: Repository, *args: str, ctx: CommandContext,
     The commit broker's pinned invocation (`gitlib.Pinned`: the bridge's
     git, never `git` by name, which on Windows is looked up in the bridge's
     cwd; forced settings; no `GIT_*`) bound to `repository`, so the
-    question never runs a configuration the worker wrote (item 2432)."""
+    question never runs a configuration the worker wrote."""
     if ctx.commit is None:
         return None
     pinned = Pinned(ctx.commit.git, ctx.commit.no_hooks, repository)

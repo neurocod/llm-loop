@@ -66,7 +66,7 @@ class Interrupt:
     the main thread between any two bytecodes, the ones inside a `with lock:`
     of the main thread's own included — `on_press` registers a hook every turn
     — and a handler waiting for a plain lock its own thread holds waits for
-    ever (llm-loop review of 0072, F1). So a press is a `list.append` (atomic
+    ever. So a press is a `list.append` (atomic
     under the GIL, from either thread) and the hooks are an immutable tuple,
     REPLACED whole by `on_press`; `_lock` only orders two registrations.
     """

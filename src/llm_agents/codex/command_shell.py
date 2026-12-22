@@ -20,7 +20,7 @@ _SHELL_WRAPPER = re.compile(
 # starting with it alone). Only this text is taken off: a pattern for "any
 # `try { … OutputEncoding … } catch {}`" took `try { Write-Output
 # OutputEncoding } catch {}; npm test` for the wrapper's and granted the
-# agent's own code under a rule for `npm test` (Codex review of 2445).
+# agent's own code under a rule for `npm test`.
 _ENCODING_PREAMBLE = (
     "try { [Console]::OutputEncoding=[System.Text.Encoding]::UTF8 } catch {}\n")
 _SHELL_NAMES = {"powershell": "powershell", "pwsh": "powershell", "cmd": "cmd"}
@@ -164,7 +164,7 @@ _CMD_SPECIAL = frozenset("%^!()<'*?,;=@`")
 # string on a `’` (any of the single ones, any of the double ones for `"…`).
 # Refused ANYWHERE, inside a string as well: a reader that kept only the
 # ASCII rule saw `'x’ ; Set-Content …'` as one literal while PowerShell ran
-# the tail (review of 2432, round 4). Re-implementing the rule buys an agent
+# the tail. Re-implementing the rule buys an agent
 # nothing it cannot type in ASCII.
 _CURLY_QUOTES = frozenset("\u2018\u2019\u201a\u201b\u201c\u201d\u201e")
 # PowerShell's stop-parsing token: the rest of the line goes to the program
@@ -185,7 +185,7 @@ def unreadable_character(text: str) -> str:
     from the escalate rule's guard), takes the en dash as a parameter prefix
     (`Select-Object \u2013First:1` passed the pipe filters' allowlist,
     `\u2013Path:C:/outside/\u2026` made Select-String read a file) and closes a string
-    on a typographic quote (reviews of 2432 round 4 and of 2445). Listing
+    on a typographic quote. Listing
     those is never finished; an agent loses nothing it cannot type in ASCII.
     """
     for char in text:
@@ -304,7 +304,7 @@ def _lexed(text: str, shell: str) -> list[tuple[Token, str]]:
         if char in "\r\n":
             # A lone CR ends a statement in PowerShell 5.1 as LF does: read
             # as a space, `npm test\rSet-Content …` was granted by
-            # `npm test( .*)?` (both reviews of 2445).
+            # `npm test( .*)?`.
             flush()
             operator(";")
             at += 1

@@ -1,6 +1,6 @@
 """The `escalate` rule matched against each command of a line, whole
 (`command_escalate.escalate_refusal`), and the literal reader under it
-(`command_shell._words`): round 4 of 2432's review (item 2445)."""
+(`command_shell._words`)."""
 
 import re
 
@@ -58,7 +58,7 @@ def _why(command: str, rule: str) -> str:
 
 @pytest.mark.parametrize("role", ["worker", "reviewer"])
 def test_a_rule_grants_no_program_given_by_a_path(tmp_path, monkeypatch, role):
-    """Review of 2445: `C:\\<slot>\\git.exe` passed as an absolute path and
+    """`C:\\<slot>\\git.exe` once passed as an absolute path and
     was then judged as `git`; a path names a file the agent may have
     written, and the rule has no roots to tell."""
     rule = r"(\S*[\\/:])?(npm|git)(\.exe)? .*"
@@ -72,7 +72,7 @@ def test_a_rule_grants_no_program_given_by_a_path(tmp_path, monkeypatch, role):
 
 @pytest.mark.parametrize("role", ["worker", "reviewer"])
 def test_git_and_its_family_are_refused_whatever_the_rule_says(tmp_path, monkeypatch, role):
-    """Both reviews of 2445: a "read-only" git runs the fsmonitor, external
+    """A "read-only" git runs the fsmonitor, external
     diff and textconv programs of a config the agent plants (`status`,
     `diff`, `log -p`, `show`, `blame`, `ls-files -m`) and `diff --output`
     writes anywhere — a reviewer's as much as a worker's, and `gitk`,
@@ -94,9 +94,9 @@ def test_git_and_its_family_are_refused_whatever_the_rule_says(tmp_path, monkeyp
 
 @pytest.mark.parametrize("role", ["worker", "reviewer"])
 def test_a_cmd_shim_s_metacharacters_are_refused(tmp_path, monkeypatch, role):
-    """Codex review of 2445: `npm.cmd test 'a&whoami'` matched `npm(\\.cmd)?
+    """`npm.cmd test 'a&whoami'` once matched `npm(\\.cmd)?
     test( .*)?`, PowerShell handed the unspaced quoted word to the shim bare
-    and cmd ran `whoami`. Claude's: a `%…%` pair expands in cmd
+    and cmd ran `whoami`. A `%…%` pair expands in cmd
     (`%CMDCMDLINE%` brings quotes). The rule cannot see whether a name
     resolves to a `.cmd`, so every escalated command is judged as one."""
     rule = r"(npm(\.cmd)?|shimx) test( .*)?"
@@ -145,7 +145,7 @@ def test_a_typographic_quote_is_refused_inside_a_string(tmp_path, monkeypatch, r
 
 @pytest.mark.parametrize("role", ["worker", "reviewer"])
 def test_a_lone_carriage_return_ends_a_command(tmp_path, monkeypatch, role):
-    """Both reviews of 2445: PowerShell 5.1 ends a statement at a lone CR;
+    """PowerShell 5.1 ends a statement at a lone CR;
     read as a space, `npm test\\rSet-Content …` matched `npm test( .*)?`."""
     _, ask = worker_judge(tmp_path, monkeypatch, escalate=r"npm test( .*)?", role=role)
     for command in ("npm test\rSet-Content C:\\x\\a.txt b",
@@ -157,7 +157,7 @@ def test_a_lone_carriage_return_ends_a_command(tmp_path, monkeypatch, role):
 
 
 # Each splits words in PowerShell 5.1 (or is its parameter dash) but was
-# plain text to an ASCII reader (reviews of 2445); `\x1b` and U+00E9 stand
+# plain text to an ASCII reader; `\x1b` and U+00E9 stand
 # for the rest of the non-printable and non-ASCII range.
 _UNREADABLE = ["\u00a0", "\u2003", "\u3000", "\f", "\v", "\u0085", "\u2028",
                "\u2013", "\u2014", "\x00", "\x1b", "\x7f", "\u00e9"]
@@ -199,7 +199,7 @@ def test_a_quoted_string_powershell_5_splits_is_refused(tmp_path, monkeypatch, r
 
 @pytest.mark.parametrize("role", ["worker", "reviewer"])
 def test_only_codex_s_own_preamble_is_taken_off(tmp_path, monkeypatch, role):
-    """Codex review of 2445: any `try { … OutputEncoding … } catch {}` was
+    """Any `try { … OutputEncoding … } catch {}` was once
     stripped as the wrapper's, so the agent's own code ran under a rule
     for `npm test`. Only `UTF8_OUTPUT_PREFIX` of codex-rs is the wrapper's."""
     _, ask = worker_judge(tmp_path, monkeypatch, escalate=r"npm test", role=role)

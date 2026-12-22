@@ -88,7 +88,7 @@ def point(git_file: Path, gitdir: Path) -> None:
 
 
 def nested_filter(tmp_path: Path, sub: Path) -> Path:
-    """Review 2 of 2432: `sub/.git` pointed at `planted_gitdir`, every file
+    """`sub/.git` pointed at `planted_gitdir`, every file
     of `sub` filtered `evil`, and its tracked `work.txt` touched (same size,
     new mtime), so the next git that asks whether `sub` is dirty runs the
     planted filter. The marker the filter writes."""
