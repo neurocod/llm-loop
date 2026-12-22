@@ -50,14 +50,17 @@ REPORT_META = "report"
 GATE_META = "gate"
 # Sub-agents still running when the main thread's turn completed
 # (`subagent_wait.await_main_and_sub_agents`); `phase` says which moment:
-# `SUB_AGENTS_WAITING` opens the wait (`open`: their paths, `grace_s`),
+# `SUB_AGENTS_WAITING` opens the wait (`open`: their paths, `grace_s`, and
+# `dropped` when the main turn did not answer but was dropped by the service),
 # `SUB_AGENTS_CUT` is the moment `cut` were sent `turn/interrupt`,
 # `SUB_AGENTS_FOLLOW_UP` stands before the one turn sent to the main thread
 # about them (`kind`: `subagents.DONE_TURN` / `RESTART_TURN`, with the
-# `finished` and `cut` paths it carries), and `SUB_AGENTS_END` closes the
-# attempt's account (`cut` and `finished`: one `{path, thread, files, told,
-# status, restarted}` per child; `waited_s`, `turn`, `note`). Waiting lasts
-# from the first line to the last, across any main turn in between.
+# `finished` and `cut` paths it carries) or before a dropped turn's resend that
+# speaks of them (`RETRY_TURN`, with the `open` ones too), and
+# `SUB_AGENTS_END` closes the attempt's account (`cut` and `finished`: one
+# `{path, thread, files, told, status, restarted}` per child; `waited_s`,
+# `turn`, `note`). Waiting lasts from the first line to the last, across any
+# main turn in between.
 SUB_AGENTS_META = "subagents"
 SUB_AGENTS_WAITING = "waiting"
 SUB_AGENTS_CUT = "cut"

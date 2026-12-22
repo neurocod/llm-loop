@@ -1618,9 +1618,10 @@ def test_a_late_main_failure_during_the_drain_keeps_the_timeout_verdict(
 
 
 def test_a_failed_main_turn_cuts_its_children_at_once(tmp_path, monkeypatch):
-    """A main turn that failed is not waited past (`_retry_service_drops`
-    would resend it on a fresh server anyway): its child is interrupted and
-    named without a waiting line or a turn about it."""
+    """A main turn that failed for a reason nobody will retry (a usage limit)
+    is not waited past: its child is interrupted and named without a waiting
+    line or a turn about it. A service drop is the other case
+    (`test_a_dropped_turn_keeps_its_server_and_child_for_the_resend`)."""
     monkeypatch.setattr(subagents, "SUB_AGENT_GRACE_S", 20.0)
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-fail",
                              timeout=15.0)
@@ -2750,6 +2751,237 @@ def test_a_dropped_turn_is_resent_on_the_same_thread_after_a_pause(
     assert "--- retry 1/2 after a service drop (other): waiting 60.0s" in printed
     assert ("--- retry 1/2 after a service drop (other): paused 60.0s, api "
             "reachable" in printed)
+
+
+# --- ... while its sub-agents still run -------------------------------------
+
+@pytest.fixture
+def held_turn(tmp_path, monkeypatch):
+    """Runs a "held-*" scenario of the stand-in: a held pause is pumped by the
+    clock, so the pauses are cut to `pauses` seconds. `run.servers` lists every
+    server process started."""
+    servers = []
+    real_spawn = appserver.spawn
+
+    def spawn(*args, **kwargs):
+        servers.append(real_spawn(*args, **kwargs))
+        return servers[-1]
+
+    monkeypatch.setattr(appserver, "spawn", spawn)
+
+    def run(scenario, *, grace=20.0, pauses=(0.5, 0.5), reachable=lambda: True,
+            **kwargs):
+        monkeypatch.setattr(subagents, "SUB_AGENT_GRACE_S", grace)
+        monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", pauses)
+        kwargs.setdefault("sleep", lambda _pause: None)
+        return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                                  timeout=15.0, reachable=reachable, **kwargs)
+
+    run.servers = servers
+    yield run
+    for server in servers:
+        assert server.poll() is not None, "an app-server outlived its turn"
+
+
+# For a child that must finish inside the pause: the stand-in finishes it 0.1 s
+# after the drop, and the rest is margin for a loaded machine.
+CHILD_ENDS_IN_PAUSE = (2.0, 0.5)
+
+
+def _sent(tmp_path, method):
+    return [message for message in wire.received(tmp_path)
+            if message.get("method") == method]
+
+
+def test_a_dropped_turn_keeps_its_server_and_child_for_the_resend(
+        tmp_path, held_turn, capsys):
+    """The service drops the main turn with a child running: the child's
+    result, finished inside the pause, reaches the main thread in the text of
+    the resend, a `turn/start` on the SAME server. Stopping the server at the
+    drop killed the child and lost its findings."""
+    outcome = held_turn("held-done", pauses=CHILD_ENDS_IN_PAUSE)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.service_retries == 1
+    assert len(held_turn.servers) == 1
+    assert _sent(tmp_path, "thread/resume") == []
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2 and starts[1]["params"]["threadId"] == "th-fake"
+    asked = _asked(starts[1])
+    assert asked.startswith(turn.SERVICE_RETRY_PROMPT)
+    assert "the kid's result" in asked and "still running" not in asked
+    assert outcome.message_text == "## Findings\nsaw: the kid's result, kid.py, restart it"
+    assert _interrupts(tmp_path) == []
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+    assert outcome.file_changes == 1
+    assert outcome.sub_agents.turn == "" and outcome.sub_agents.wait_s > 0.05
+    lines = _sub_agent_lines()
+    assert [line["phase"] for line in lines] == [
+        events.SUB_AGENTS_WAITING, events.SUB_AGENTS_FOLLOW_UP,
+        events.SUB_AGENTS_END]
+    assert (lines[1]["kind"], lines[1]["finished"], lines[1]["open"]) == (
+        subagents.RETRY_TURN, ["/root/kid"], [])
+    trace = AgentStore("w").last_turn()
+    assert trace.ended and trace.status == "completed" and trace.retries == 1
+    printed = _cli(capsys, "logs", "w", "--tail", "0")
+    assert "running after the service dropped the main turn: /root/kid" in printed
+    assert ("--- resending the dropped turn with its sub-agents: finished "
+            "/root/kid; interrupted none; running none") in printed
+
+
+def test_a_child_ending_during_the_reachability_check_is_in_the_resend(
+        tmp_path, held_turn):
+    """The check reads nothing from the server; what arrived meanwhile is read
+    before the resend is written."""
+    def check():
+        time.sleep(1.0)  # the child ends 0.1 s after the drop
+        return True
+
+    outcome = held_turn("held-done", pauses=(0.0, 0.0), reachable=check)
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "the kid's result" in asked and "still running" not in asked
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_child_running_past_the_resend_keeps_the_one_window(
+        tmp_path, held_turn):
+    """The resend names the child as still running, and once it is answered
+    the child is waited for on what is LEFT of the window opened at the drop;
+    then the one turn about it is sent as after any answer."""
+    outcome = held_turn("held-open")
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 3
+    asked = _asked(starts[1])
+    assert "still running: /root/kid. Do not start them again" in asked
+    assert "ended while you were stopped" not in asked
+    assert "the kid's result" in _asked(starts[2])
+    assert outcome.sub_agents.turn == subagents.DONE_TURN
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+    waits = [line["grace_s"] for line in _sub_agent_lines()
+             if line["phase"] == events.SUB_AGENTS_WAITING]
+    # 20 s at the drop, less the 0.5 s pause.
+    assert len(waits) == 2 and waits[0] == 20.0 and waits[1] <= 19.5
+
+
+def test_a_held_child_is_cut_when_the_window_ends_inside_the_pause(
+        tmp_path, held_turn):
+    """The window is not extended to the end of the pause; the resend says
+    whose work was cut, so no second turn about it is sent."""
+    outcome = held_turn("held-stuck", grace=0.2)
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == [{"threadId": "th-kid", "turnId": "t-kid"}]
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2
+    assert "### Interrupted: /root/kid" in _asked(starts[1])
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], True)]
+
+
+def test_a_childs_result_is_repeated_until_a_resend_completes(
+        tmp_path, held_turn):
+    """The resend that carried the result is dropped too: whether the main
+    thread read it is unknown, so the next one carries it again."""
+    outcome = held_turn("held-twice", pauses=CHILD_ENDS_IN_PAUSE)
+    assert outcome.status == "completed" and outcome.service_retries == 2
+    assert len(held_turn.servers) == 1
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 3
+    assert all("the kid's result" in _asked(start) for start in starts[1:])
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_the_last_failed_resend_cuts_the_held_child(tmp_path, held_turn):
+    """Every resend is dropped: the retry limit holds on the held server too,
+    and nothing is held after the last one."""
+    outcome = held_turn("held-always")
+    assert outcome.status == "failed" and "stream disconnected" in outcome.error
+    assert outcome.service_retries == turn.MAX_SERVICE_RETRIES
+    assert service.retried_note(turn.MAX_SERVICE_RETRIES) in outcome.error
+    assert len(wire.turn_starts(tmp_path)) == turn.MAX_SERVICE_RETRIES + 1
+    assert len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == [{"threadId": "th-kid", "turnId": "t-kid"}]
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], False)]
+
+
+def test_a_resend_refused_for_good_cuts_the_held_child_at_once(
+        tmp_path, held_turn):
+    """A usage limit on the resend will not be retried: no second pause."""
+    outcome = held_turn("held-limit")
+    assert outcome.error_kind == "usageLimitExceeded"
+    assert outcome.service_retries == 1 and len(wire.turn_starts(tmp_path)) == 2
+    assert len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == [{"threadId": "th-kid", "turnId": "t-kid"}]
+    assert [fate.path for fate in outcome.sub_agents.cut] == ["/root/kid"]
+
+
+def test_an_unreachable_api_gives_up_the_held_server(tmp_path, held_turn):
+    """The reachability check applies to the held server as well: both slots
+    are spent on it, nothing is resent, and the child is cut and named."""
+    checked = []
+    outcome = held_turn("held-always",
+                        reachable=lambda: checked.append(True))
+    assert len(checked) == turn.MAX_SERVICE_RETRIES
+    assert outcome.status == "failed" and outcome.service_retries == 0
+    assert len(wire.turn_starts(tmp_path)) == 1 and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == [{"threadId": "th-kid", "turnId": "t-kid"}]
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], False)]
+    # Both pauses were waited out for it.
+    assert outcome.sub_agents.wait_s >= 1.0
+
+
+def test_a_held_server_that_dies_leaves_the_resend_to_a_fresh_one(
+        tmp_path, held_turn):
+    """The rest of the pause is slept, the thread is resumed on a fresh server
+    as for any drop, and the resend still says what the children came to: one
+    had finished, the other died with the server."""
+    slept = []
+    outcome = held_turn("held-die", pauses=(5.0, 5.0), sleep=slept.append)
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    assert len(slept) == 1 and 0 < slept[0] <= 5.0
+    assert len(held_turn.servers) == 2
+    resumed = _sent(tmp_path, "thread/resume")
+    assert [message["params"]["threadId"] for message in resumed] == ["th-fake"]
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "A's result" in asked and "### Interrupted: /root/b" in asked
+    assert _interrupts(tmp_path) == []
+    assert _fates(outcome) == [("/root/a", "finished", ["a.py"], True),
+                               ("/root/b", "cut", ["b.py"], True)]
+
+
+def test_a_steer_note_queued_in_the_held_pause_goes_out_with_the_resend(
+        tmp_path, monkeypatch, held_turn):
+    """No main turn is active in the pause, so there is nothing to steer: the
+    note stays queued and is the resend's input, once and unmarked."""
+    real_pause = turn.pump_pause
+
+    def pause(*args):
+        steer.SteerInbox("w").put("mind the cache", "th-fake")
+        real_pause(*args)
+
+    monkeypatch.setattr(steer, "STEER_POLL_S", 0.1)
+    monkeypatch.setattr(turn, "pump_pause", pause)
+    outcome = held_turn("held-done", pauses=CHILD_ENDS_IN_PAUSE)
+    assert outcome.status == "completed" and outcome.steer_left == []
+    assert wire.turn_steers(tmp_path) == []
+    assert wire.turn_starts(tmp_path)[1]["params"]["input"][1:] == [
+        {"type": "text", "text": "mind the cache"}]
+
+
+def test_an_operator_interrupt_in_the_held_pause_stops_the_server(
+        tmp_path, monkeypatch, held_turn):
+    """Ctrl+C in the pause: the child is interrupted and named, the server
+    stopped (`held_turn` checks it), and the turn closes its log entry."""
+    def interrupted(*_args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(subagent_wait, "_pump_held", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        held_turn("held-stuck")
+    assert len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == [{"threadId": "th-kid", "turnId": "t-kid"}]
+    lines = _sub_agent_lines()
+    assert lines[-1]["phase"] == events.SUB_AGENTS_END
+    assert [child["path"] for child in lines[-1]["cut"]] == ["/root/kid"]
+    assert AgentStore("w").last_turn().ended
 
 
 def test_an_unreachable_api_spends_the_slot_without_resending(tmp_path,

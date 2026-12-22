@@ -432,6 +432,48 @@ def live_child_turn():
         child_done("th-kid", "t-kid", "the kid's result")
 
 
+def held_child_turn():
+    """The service drops the main turn while a child runs ("held-*"). The
+    attempts are counted on disk, so a resend is told from the first turn
+    whichever server it reaches. Per scenario, after the first drop: "-done"
+    finishes the child; "-open" finishes it only after the resend's answer;
+    "-stuck" never does; "-twice" finishes it and drops the resend as well;
+    "-always" drops every turn; "-limit" fails the resend on a usage limit;
+    "-die" finishes one child of two and exits."""
+    attempt = attempt_number()
+    if attempt == 1:
+        root_turn("t-main")
+        if SCENARIO == "held-die":
+            spawn("th-fake", "th-a", "/root/a", "t-a")
+            child_edit("th-a", "a.py")
+            spawn("th-fake", "th-b", "/root/b", "t-b")
+            child_edit("th-b", "b.py")
+        else:
+            spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+            child_edit("th-kid", "kid.py")
+        fail(DROP_MESSAGE, "other", reconnect=True)
+        if SCENARIO == "held-die":
+            child_done("th-a", "t-a", "A's result")
+            sys.exit(1)
+        if SCENARIO in ("held-done", "held-twice"):
+            # Inside the pause: the main thread's failure is read first.
+            time.sleep(0.1)
+            child_done("th-kid", "t-kid", "the kid's result")
+        return
+    if SCENARIO == "held-always" or (SCENARIO == "held-twice" and attempt == 2):
+        root_turn(f"t-main{attempt}")
+        fail(DROP_MESSAGE, "other", reconnect=True)
+        return
+    if SCENARIO == "held-limit":
+        root_turn("t-main2")
+        fail("You've hit your usage limit.", "usageLimitExceeded")
+        return
+    wrapper_turn()
+    if SCENARIO == "held-open" and attempt == 2:
+        time.sleep(0.1)
+        child_done("th-kid", "t-kid", "the kid's result")
+
+
 def on_interrupt(request_id, params):
     """As the app-server does (bespoke_event_handling.rs): the reply as the
     turn aborts, then its `turn/completed`. "-deaf" never stops; "-late-root"
@@ -559,6 +601,9 @@ def run_turn():
         return
     if SCENARIO in LIVE_CHILD_SCENARIOS:
         live_child_turn()
+        return
+    if SCENARIO.startswith("held-"):
+        held_child_turn()
         return
     if SCENARIO.startswith("report-"):
         attempt = attempt_number()

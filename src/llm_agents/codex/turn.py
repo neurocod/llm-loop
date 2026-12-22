@@ -29,7 +29,8 @@ from ..answer_contract import (
 from . import gates as gates_module
 from . import sandbox
 from .subagent_wait import (
-    SubAgentWait, await_main_and_sub_agents, settle_sub_agents,
+    SubAgentWait, await_main_and_sub_agents, drain_queued, hold_sub_agents,
+    pump_pause, resend_text, settle_sub_agents,
 )
 from .subagents import SubAgentAccount, SubAgentTracker, TurnFailure
 from .steer import (
@@ -69,7 +70,10 @@ from .service import (
 # `timeout + SUB_AGENT_GRACE_S + timeout + 2 * SUB_AGENT_INTERRUPT_S`: the
 # main turn, the wait, the one turn sent about the children, and an interrupt
 # drain at the wait's end and at the attempt's
-# (`subagent_wait.await_main_and_sub_agents`).
+# (`subagent_wait.await_main_and_sub_agents`). Holding a dropped attempt's
+# server for its children stays inside that bound: their one wait runs within
+# the pauses and the resends, and what it can add to a pause is the interrupt
+# drain at its end.
 # Like the attempt's own openers (`TURN_STARTUP_GRACE_S`), the formula leaves
 # out the extra turn's `turn/start` request (up to
 # `protocol.STARTUP_TIMEOUT_S`) and the server's teardown
@@ -295,8 +299,13 @@ class TurnRunner:
             dict(earlier._totals) if earlier is not None else {})
         self._sum_totals()
         # Sub-agents of THIS attempt: its server's threads die with it, so
-        # nothing carries over.
+        # nothing carries over — unless that server was held for them, when
+        # the resend takes the tracker over (`_take_over`).
         self.subs = SubAgentTracker()
+        # The server this attempt was dropped on, kept open for its children
+        # until the resend (`_retry_service_drops`); on the resend itself, the
+        # server to use.
+        self.held: Optional[_Session] = None
 
     # --- `subagent_wait.Attempt`
 
@@ -440,6 +449,12 @@ class TurnRunner:
         for method, params in self._early_messages:
             self._on_answer(method, params)
         self._early_messages.clear()
+
+    def stop_network_wait(self) -> None:
+        """Close the wait account: nothing reads this attempt's events now."""
+        self.network.stop(time.monotonic())
+        if self.network.total_s:
+            self.log_network_wait()
 
     def log_network_wait(self) -> None:
         self.outcome.network_wait_s = self.network.seconds(time.monotonic())
@@ -626,7 +641,8 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
     A turn the SERVICE drops is resent here rather than reported — see
     `_retry_service_drops`. `sleep` and `reachable` are parameters so the gate
     can exercise that without waiting minutes or touching the network; nothing
-    in production passes them.
+    in production passes them. A pause with a held server is not slept but
+    pumped by the clock (`subagent_wait.pump_pause`).
 
     `expect` is a regex the ANSWER must match (multiline); an answer that does
     not is followed up once on the same thread — `_follow_up_on_missing`.
@@ -682,13 +698,19 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # must retain the file its interrupted attempt already wrote.
             if report is not None:
                 _clear_report(report, log)
-            _run_turn_logged(record, prompt,
-                             record.thread_id if resume else "",
-                             timeout, effort, on_thread, log, attempts[0])
-            _retry_service_drops(
-                record=record, attempts=attempts, timeout=timeout,
-                effort=effort, on_thread=on_thread, log=log, sleep=sleep,
-                reachable=reachable)
+            try:
+                _run_turn_logged(record, prompt,
+                                 record.thread_id if resume else "",
+                                 timeout, effort, on_thread, log, attempts[0],
+                                 hold=MAX_SERVICE_RETRIES > 0)
+                _retry_service_drops(
+                    record=record, attempts=attempts, timeout=timeout,
+                    effort=effort, on_thread=on_thread, log=log, sleep=sleep,
+                    reachable=reachable)
+            finally:
+                # No resend took it: the API stayed unreachable, or an
+                # exception (a Ctrl+C in the pause) came first.
+                _release_held(attempts[-1])
             if report is not None:
                 _read_report(attempts[-1].outcome, report)
             _follow_up_on_missing(
@@ -826,6 +848,13 @@ def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
     not made at all (user decision 2026-09-13), which costs nothing and leaves
     the same refusal the operator sees today, with the reason in its text.
 
+    A dropped turn whose sub-agents still ran kept its server
+    (`TurnRunner.held`): the pause reads their events, and the resend is a
+    `turn/start` on that server, its text carrying what they came to. If the
+    server died meanwhile the resend resumes the thread on a fresh one, as for
+    any other drop, with the same text. Whatever is still held when this ends
+    is the caller's to stop (`_release_held`).
+
     The attempt in progress is APPENDED to `attempts` rather than returned, so
     that `run_turn`'s closing line names the attempt that was really running
     even when an exception (a Ctrl+C during the pause, a server that will not
@@ -855,7 +884,11 @@ def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
         # (`events.last_turn_trace` reopens the turn on this line).
         log({**slot_note, "waiting": True,
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        sleep(pause)
+        held = attempts[-1].held
+        if held is None:
+            sleep(pause)
+        else:
+            pump_pause(held.steering, attempts[-1], held.wait, pause, sleep)
         alive = bool(reachable())
         retries += alive
         unreachable += not alive
@@ -863,13 +896,38 @@ def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
         if not alive:
             continue
-        attempts.append(TurnRunner(attempts[-1]))
-        prompt = NETWORK_RETRY_PROMPT if dropped.network_wait_timeout else SERVICE_RETRY_PROMPT
+        prompt = (NETWORK_RETRY_PROMPT if dropped.network_wait_timeout
+                  else SERVICE_RETRY_PROMPT)
+        if held is None:
+            attempts.append(TurnRunner(attempts[-1]))
+        else:
+            prompt = _take_over(attempts, held, prompt)
         _run_turn_logged(record, prompt, thread_id, timeout,
-                         effort, on_thread, log, attempts[-1])
+                         effort, on_thread, log, attempts[-1],
+                         hold=slot < len(SERVICE_RETRY_PAUSES_S))
         _carry_over(dropped, attempts[-1].outcome)
     attempts[-1].outcome.service_retries = retries
     _note_retries_in_error(attempts[-1].outcome, retries, unreachable)
+
+
+def _take_over(attempts: list[TurnRunner], held: _Session, prompt: str) -> str:
+    """Append the resend of a dropped attempt whose server was held, handing
+    it the children's tracker and, unless it died meanwhile, the server;
+    return the resend's text. The tracker's account is written once, by the
+    attempt that ends with it (`settle_sub_agents`)."""
+    dropped = attempts[-1]
+    drain_queued(held.steering, dropped)
+    dropped.stop_network_wait()
+    text = resend_text(held.steering, dropped, held.wait, prompt)
+    runner = TurnRunner(dropped)
+    runner.subs = dropped.subs
+    dropped.held = None
+    if held.server.finished:
+        _close_session(held, dropped)
+    else:
+        runner.held = held
+    attempts.append(runner)
+    return text
 
 
 def _clear_report(report: Path, log: Callable[[dict], None]) -> None:
@@ -1108,76 +1166,94 @@ def _note_retries_in_error(outcome: TurnOutcome, retries: int,
         outcome.error = f"{outcome.error} ({'; '.join(notes)})"
 
 
-def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
-                     timeout: float, effort: str,
-                     on_thread: Optional[Callable[[str], None]],
-                     log: Callable[[dict], None], runner: TurnRunner) -> None:
-    """One attempt at the turn: `run_turn` owns the log and the closing line,
-    this owns the server and fills `runner.outcome`.
+@dataclass
+class _Session:
+    """One app-server and what belongs to it rather than to an attempt: a
+    dropped attempt's may be held for the resend (`TurnRunner.held`)."""
+    server: AppServer
+    wait: SubAgentWait
+    sandbox_policy: Optional[dict]
+    # The connection as the attempt in progress steers it.
+    steering: Optional[SteeringServer] = None
 
-    The thread to resume arrives as an ID rather than as a `resume` flag over
-    `record.thread_id`, because a service-drop retry resumes the thread the
-    attempt before it OPENED — which the record does not know about until its
-    caller stores it (`on_thread`), and a programmatic caller need not."""
+
+def _open_session(record: AgentRecord, runner: TurnRunner,
+                  log: Callable[[dict], None]) -> _Session:
     workspace, sandbox_policy = sandbox.prepare_workspace(record)
     server = AppServer(workspace, log=log, approve=sandbox.escalation_judge(record),
                        approve_files=sandbox.file_change_judge(record), job=runner.job,
                        env=sandbox.agent_environment(record))
     if runner.on_server is not None:
         runner.on_server(server.pid)
-    wait = SubAgentWait(log=log, name=record.name)
+    return _Session(server, SubAgentWait(log=log, name=record.name), sandbox_policy)
+
+
+def _end_session(session: _Session, runner: TurnRunner) -> None:
+    """Settle the children, then stop the server.
+
+    The settling comes before the close: the close kills every thread on the
+    server, and a child killed unnamed is a worker's half-made edits under a
+    clean-looking report. Nested, because it pumps for up to
+    `SUB_AGENT_INTERRUPT_S`: a second Ctrl+C in it must still not leave the
+    app-server running."""
+    try:
+        settle_sub_agents(session.server, runner, session.wait)
+    finally:
+        _close_session(session, runner)
+
+
+def _release_held(runner: TurnRunner) -> None:
+    """Stop the server held for a resend that will not come, if there is one."""
+    session, runner.held = runner.held, None
+    if session is not None:
+        _end_session(session, runner)
+
+
+def _close_session(session: _Session, runner: TurnRunner) -> None:
+    session.server.close()
+    session.wait.restore_report()
+    runner.outcome.declined_edits.extend(
+        entry for entry in session.server.file_decisions
+        if entry.get("decision") != "accept")
+
+
+def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
+                     timeout: float, effort: str,
+                     on_thread: Optional[Callable[[str], None]],
+                     log: Callable[[dict], None], runner: TurnRunner, *,
+                     hold: bool = False) -> None:
+    """One attempt at the turn: `run_turn` owns the log and the closing line,
+    this owns the server and fills `runner.outcome`.
+
+    The thread to resume arrives as an ID rather than as a `resume` flag over
+    `record.thread_id`, because a service-drop retry resumes the thread the
+    attempt before it OPENED — which the record does not know about until its
+    caller stores it (`on_thread`), and a programmatic caller need not.
+
+    `hold`: a drop of this attempt is going to be resent. If its children
+    still run then, the server is left open in `runner.held` instead of being
+    stopped; the caller owns it from there. An attempt that STARTS with
+    `runner.held` is that resend: it runs on that server, whose thread is
+    already open.
+
+    Only a turn the server itself ended (`runner.done`) is held. A network
+    timeout is resent too (`_service_drop`), but there the main turn is still
+    open on the server, and a second `turn/start` would meet it."""
+    session, runner.held = runner.held, None
+    resent_here = session is not None
+    if session is None:
+        session = _open_session(record, runner, log)
+    server, wait = session.server, session.wait
     runner.network_log = log
     try:
-        server.request(M_INITIALIZE, {
-            "clientInfo": {"name": "codex_agent", "title": "codex_agent",
-                           "version": "1.0.0"},
-            "capabilities": {"optOutNotificationMethods": NOISY_NOTIFICATIONS},
-        })
-        server.notify(M_INITIALIZED, {})
-
-        # Bracketed for `status` (`events.OPENER_META`): the done line is in
-        # the `finally`, so a failed open does not leave the grace standing.
-        log({"_meta": OPENER_META, "phase": OPENER_THREAD_OPEN,
-             "grace_s": THREAD_OPEN_GRACE_S,
-             "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        try:
-            if resume_thread:
-                thread = server.request(
-                    M_THREAD_RESUME,
-                    {"threadId": resume_thread, **sandbox.thread_params(record)},
-                    timeout=THREAD_OPEN_TIMEOUT_S, on_event=runner.on_event)
-            else:
-                thread = server.request(M_THREAD_START,
-                                        sandbox.thread_params(record),
-                                        timeout=THREAD_OPEN_TIMEOUT_S,
-                                        on_event=runner.on_event)
-        finally:
-            log({"_meta": OPENER_META, "phase": OPENER_DONE,
-                 "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        thread_id = str((thread.get("thread") or {}).get("id") or "")
-        if not thread_id:
-            raise RuntimeError(f"{M_THREAD_START} returned no thread id")
-        runner.outcome.thread_id = thread_id
-        if on_thread is not None:
-            on_thread(thread_id)
-
-        if not resume_thread:
-            # Best-effort: the name is for humans reading `codex agents`,
-            # so a server that rejects it must not fail the turn.
-            #
-            # Only a rejection, though. A dead server must still be reported
-            # as one: swallowing it here consumed the end-of-stream sentinel
-            # (it arrives once), and the next request then waited out its
-            # whole timeout and blamed a slow model for a crash whose stderr
-            # had already been discarded.
-            try:
-                server.request(M_THREAD_NAME_SET,
-                               {"threadId": thread_id, "name": record.name})
-            except TimeoutError:
-                pass
-            except RuntimeError:
-                if server.finished:
-                    raise
+        if resent_here:
+            thread_id = runner.outcome.thread_id = resume_thread
+            # As for the turn about the children (`subagent_wait`): one that
+            # ends before `turn/started` ends inside this turn.
+            runner.subs.main_started()
+        else:
+            thread_id = _open_thread(record, server, resume_thread, on_thread,
+                                     log, runner)
 
         # Notes `steer` queued too late for the turn they were sent to go out
         # as this one's input, after the prompt (`steer.SteeringServer`).
@@ -1192,19 +1268,23 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         # object here: `sandbox.turn_sandbox_policy`.
         if effort:
             turn_params["effort"] = effort
-        if sandbox_policy is not None:
-            turn_params["sandboxPolicy"] = sandbox_policy
+        if session.sandbox_policy is not None:
+            turn_params["sandboxPolicy"] = session.sandbox_policy
         # Every main `turn/start` of the attempt goes through the steering
         # wrapper, the one about sub-agents included: it learns the turn id
         # from the reply (`TurnRunner.turn_start_answered`).
         steering = SteeringServer(server, inbox, runner.steer_target,
                                   runner.turn_start_answered,
                                   lambda: runner.done, log)
+        session.steering = steering
         started = steering.request(M_TURN_START, turn_params,
                                    on_event=runner.on_event)
         mark_carried(carried, turn_id_of(started), log)
         await_main_and_sub_agents(steering, runner, turn_params, timeout,
                                   sandbox.report_path(record), wait)
+        if (hold and runner.done and _service_drop(runner.outcome)
+                and hold_sub_agents(runner, wait)):
+            runner.held = session
     except TimeoutError as exc:
         runner.outcome.status = "timeout"
         runner.outcome.error = str(exc)
@@ -1218,19 +1298,64 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         runner.outcome.status = runner.outcome.status or "failed"
         runner.outcome.error = runner.outcome.error or str(exc)
     finally:
-        runner.network.stop(time.monotonic())
-        if runner.network.total_s:
-            runner.log_network_wait()
-        # Before the close, on every exit: the close kills every thread on
-        # the server, and a child killed unnamed is a worker's half-made
-        # edits under a clean-looking report. Nested, because the settling
-        # pumps for up to `SUB_AGENT_INTERRUPT_S`: a second Ctrl+C in it must
-        # still not leave the app-server running.
+        runner.stop_network_wait()
+        if runner.held is None:
+            _end_session(session, runner)
+
+
+def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
+                 on_thread: Optional[Callable[[str], None]],
+                 log: Callable[[dict], None], runner: TurnRunner) -> str:
+    """Shake hands with a fresh server and start the thread, or resume
+    `resume_thread` on it; return the thread's id."""
+    server.request(M_INITIALIZE, {
+        "clientInfo": {"name": "codex_agent", "title": "codex_agent",
+                       "version": "1.0.0"},
+        "capabilities": {"optOutNotificationMethods": NOISY_NOTIFICATIONS},
+    })
+    server.notify(M_INITIALIZED, {})
+
+    # Bracketed for `status` (`events.OPENER_META`): the done line is in
+    # the `finally`, so a failed open does not leave the grace standing.
+    log({"_meta": OPENER_META, "phase": OPENER_THREAD_OPEN,
+         "grace_s": THREAD_OPEN_GRACE_S,
+         "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    try:
+        if resume_thread:
+            thread = server.request(
+                M_THREAD_RESUME,
+                {"threadId": resume_thread, **sandbox.thread_params(record)},
+                timeout=THREAD_OPEN_TIMEOUT_S, on_event=runner.on_event)
+        else:
+            thread = server.request(M_THREAD_START,
+                                    sandbox.thread_params(record),
+                                    timeout=THREAD_OPEN_TIMEOUT_S,
+                                    on_event=runner.on_event)
+    finally:
+        log({"_meta": OPENER_META, "phase": OPENER_DONE,
+             "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    thread_id = str((thread.get("thread") or {}).get("id") or "")
+    if not thread_id:
+        raise RuntimeError(f"{M_THREAD_START} returned no thread id")
+    runner.outcome.thread_id = thread_id
+    if on_thread is not None:
+        on_thread(thread_id)
+
+    if not resume_thread:
+        # Best-effort: the name is for humans reading `codex agents`,
+        # so a server that rejects it must not fail the turn.
+        #
+        # Only a rejection, though. A dead server must still be reported
+        # as one: swallowing it here consumed the end-of-stream sentinel
+        # (it arrives once), and the next request then waited out its
+        # whole timeout and blamed a slow model for a crash whose stderr
+        # had already been discarded.
         try:
-            settle_sub_agents(server, runner, wait)
-        finally:
-            server.close()
-            wait.restore_report()
-            runner.outcome.declined_edits.extend(
-                entry for entry in server.file_decisions
-                if entry.get("decision") != "accept")
+            server.request(M_THREAD_NAME_SET,
+                           {"threadId": thread_id, "name": record.name})
+        except TimeoutError:
+            pass
+        except RuntimeError:
+            if server.finished:
+                raise
+    return thread_id

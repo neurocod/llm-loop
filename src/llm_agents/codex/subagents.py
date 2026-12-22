@@ -31,10 +31,12 @@ from .paths import bridge_command
 # when a child finishes later (`wake_on_agent_messages` is off by default in
 # rust-v0.164.0), so the wrapper sends it a turn itself (`DONE_TURN`).
 #
-# One deadline per attempt, counted from the first main answer that left
-# children running, and enforced whatever the main thread does meanwhile: a
-# main turn that continues by itself does not extend it (a review reproduced
-# 1000 s of waiting under a 600 s grace when it did). What a shift costs:
+# One deadline per app-server, counted from the first main turn that ended —
+# answered, or dropped by the service — with children running, and enforced
+# whatever the main thread does meanwhile: a main turn that continues by
+# itself does not extend it (a review reproduced 1000 s of waiting under a
+# 600 s grace when it did), nor does the resend of a dropped one on the same
+# server (`subagent_wait.hold_sub_agents`). What a shift costs:
 # shorter cuts children that were going to finish (a worker's half-made
 # edits, a reviewer's findings); longer only delays a caller whose child
 # hangs. The `SUB_AGENTS_META` waiting line names it, so `status` does not
@@ -46,6 +48,11 @@ SUB_AGENT_GRACE_S = 600.0
 # its stdin closes (rust-v0.164.0), so waiting longer buys nothing. A child
 # that ignores the interrupt costs exactly this, once per cut.
 SUB_AGENT_INTERRUPT_S = 10.0
+
+# The `kind` of the `SUB_AGENTS_FOLLOW_UP` line of a dropped turn's resend that
+# speaks of its children (`SubAgentTracker.retry_prompt`). The caller's task
+# continued, not a turn about the children: it does not use up the one below.
+RETRY_TURN = "retry"
 
 # The two turns the wrapper may send the main thread about its children, at
 # most ONE per attempt: `DONE_TURN` when every child that outlived the answer
@@ -76,6 +83,22 @@ RESTART_PROMPT = (
     "your COMPLETE final answer again, in the format the task asked "
     "for{report}. Sub-agents still running when this turn ends are "
     "interrupted without another wait.\n\n{children}"
+)
+
+# What the resend of a dropped turn adds to its own text: the children that
+# ended while the main thread was stopped, and the ones still running.
+RETRY_NEWS_PROMPT = (
+    "\nThe sub-agents below ended while you were stopped, so you have not used "
+    "their results yet; they are quoted here. Take the finished ones into "
+    "account. An interrupted one's work is unfinished, and the edits it made "
+    "so far are in the tree: if that work is still needed, restart it (and "
+    "wait for it with `wait_agent` before answering) or finish it yourself."
+    "\n\n{children}"
+)
+RETRY_OPEN_PROMPT = (
+    "\nThese sub-agents you started are still running: {paths}. Do not start "
+    "them again; wait for them with `wait_agent` before answering. The wrapper "
+    "interrupts them in about {left:.0f} s.\n"
 )
 
 # How much of one child's message the turn about it (and the account under
@@ -361,6 +384,9 @@ class SubAgentTracker:
     def __init__(self) -> None:
         self._children: dict[str, _Child] = {}
         self.main_running = False
+        # The threads whose fate the resend now running carries
+        # (`retry_prompt`): told once it completes (`tell_carried`).
+        self._carried: list[str] = []
 
     def _child(self, thread: str) -> _Child:
         return self._children.setdefault(thread, _Child())
@@ -508,6 +534,34 @@ class SubAgentTracker:
         if not finished and not cut:
             return None
         kind = RESTART_TURN if cut else DONE_TURN
+        template = RESTART_PROMPT if kind == RESTART_TURN else DONE_PROMPT
+        return (kind, template.format(report=report_clause,
+                                      children=self._quoted(finished, cut, agent)),
+                finished, cut)
+
+    def retry_prompt(self, prompt: str, agent: str, left_s: float) -> str:
+        """`prompt`, the resend of a turn the service dropped, with the news
+        (`news`) and the children still running, whose deadline is `left_s`
+        away. The news is told only if that turn completes (`tell_carried`);
+        dropped again, it goes into the next resend too."""
+        finished, cut = self.news()
+        self._carried = finished + cut
+        if self._carried:
+            prompt += RETRY_NEWS_PROMPT.format(
+                children=self._quoted(finished, cut, agent))
+        running = [self.path(thread) for thread in self.open_threads()]
+        if running:
+            prompt += RETRY_OPEN_PROMPT.format(paths=", ".join(running),
+                                               left=max(0.0, left_s))
+        return prompt
+
+    def tell_carried(self) -> None:
+        """A main turn completed: what its resend's text carried is told."""
+        self.tell(self._carried)
+        self._carried = []
+
+    def _quoted(self, finished: list[str], cut: list[str], agent: str) -> str:
+        """Each thread's verdict, files and last message, capped, for a prompt."""
         parts, room = [], PROMPT_CHARS
         for state, threads in (("Interrupted", cut), ("Finished", finished)):
             for thread in threads:
@@ -532,10 +586,7 @@ class SubAgentTracker:
                          else "Its last message (PARTIAL — its turn did not "
                               "complete):")
                 parts.append(f"{head}{label}\n{answer}\n")
-        template = RESTART_PROMPT if kind == RESTART_TURN else DONE_PROMPT
-        return (kind, template.format(report=report_clause,
-                                      children="\n".join(parts)),
-                finished, cut)
+        return "\n".join(parts)
 
     def tell(self, threads) -> None:
         """The turn that carried `threads` completed. A child the main thread

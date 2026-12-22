@@ -46,7 +46,7 @@ from .service import (
     usage_limited,
 )
 from .subagents import (
-    DONE_TURN, RESTART_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
+    DONE_TURN, RESTART_TURN, RETRY_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
 )
 from .turn import (
     DEFAULT_TURN_TIMEOUT_S, MAX_SERVICE_RETRIES,
@@ -702,7 +702,9 @@ def _sub_agents_lines(message: dict) -> list[str]:
     (`subagent_wait.SubAgentWait`)."""
     phase = message.get("phase")
     if phase == SUB_AGENTS_WAITING:
-        return [f"--- sub-agents still running after the main answer: "
+        ended = ("the service dropped the main turn" if message.get("dropped")
+                 else "the main answer")
+        return [f"--- sub-agents still running after {ended}: "
                 f"{', '.join(message.get('open') or ['?'])} (waiting up to "
                 f"{message.get('grace_s', '?')}s)"]
     if phase == SUB_AGENTS_CUT:
@@ -710,6 +712,11 @@ def _sub_agents_lines(message: dict) -> list[str]:
                 f"{', '.join(message.get('cut') or ['?'])}"]
     if phase == SUB_AGENTS_FOLLOW_UP:
         finished = ", ".join(message.get("finished") or []) or "none"
+        if message.get("kind") == RETRY_TURN:
+            return [f"--- resending the dropped turn with its sub-agents: "
+                    f"finished {finished}; interrupted "
+                    f"{', '.join(message.get('cut') or []) or 'none'}; running "
+                    f"{', '.join(message.get('open') or []) or 'none'}"]
         if message.get("kind") == RESTART_TURN:
             return [f"--- asking the main thread to restart or finish the cut "
                     f"sub-agents: {', '.join(message.get('cut') or ['?'])} "
