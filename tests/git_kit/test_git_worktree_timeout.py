@@ -63,6 +63,26 @@ def test_worktree_git_timeout_ends_real_grandchild(tmp_path, monkeypatch, leader
             procend.end_process_tree(proc)
 
 
+def test_an_interrupt_before_git_s_process_is_known_ends_it(monkeypatch):
+    """A Ctrl+C on the way out of the launch; `started` keeps the process from
+    the collector, as the interrupt's traceback does."""
+    started, real = [], procend.start_tree
+
+    def interrupted(*args, **kwargs):
+        started.append(real(*args, **kwargs))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(procend, "start_tree", interrupted)
+    executable = SimpleNamespace(argv=lambda unused: [sys.executable])
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            gitlib.git(["-c", "import time; time.sleep(60)"], pinned=executable, timeout=60)
+        assert started[0].poll() is not None
+    finally:
+        for proc in started:
+            procend.end_process_tree(proc)
+
+
 def test_worktree_git_owned_timeout_preserves_input_and_output():
     executable = SimpleNamespace(argv=lambda unused: [sys.executable])
     result = gitlib.git(["-c", "import sys; print(sys.stdin.read())"],

@@ -877,6 +877,62 @@ def test_a_failed_prompt_handover_does_not_leave_the_provider_running(monkeypatc
         "start_agent_process raised past a live provider child: orphaned, not reaped"
 
 
+def test_an_interrupt_before_the_cli_s_process_is_known_ends_it(monkeypatch, tmp_path):
+    """A Ctrl+C on the way out of the launch; `started` keeps the process from
+    the collector, as the interrupt's traceback does."""
+    started, real = [], providers.start_tree
+
+    def interrupted(*args, **kwargs):
+        started.append(real(*args, **kwargs))
+        raise KeyboardInterrupt
+
+    providers.set_live_messages(True)       # put back by `isolated_run`
+    monkeypatch.setattr(providers, "start_tree", interrupted)
+    monkeypatch.setattr(providers, "runtime_argv", lambda *_: [
+        sys.executable, "-c", _FAKE_PROVIDER_SRC])
+    with pytest.raises(KeyboardInterrupt):
+        start_agent_process(["claude", "-p"], "claude", "work", str(tmp_path))
+    assert not _outlived_the_runner(started[0])
+
+
+def test_a_press_frees_a_prompt_the_cli_does_not_read(monkeypatch):
+    """The prompt does not fit the pipe: only the CLI's end frees the write."""
+    writing, pressed, real = threading.Event(), [], providers.start_tree
+
+    class Stdin:
+        def __init__(self, stream):
+            self._stream = stream
+
+        def write(self, text):
+            writing.set()
+            return self._stream.write(text)
+
+        def __getattr__(self, name):
+            return getattr(self._stream, name)
+
+    def start(*args, **kwargs):
+        proc = real(*args, **kwargs)
+        proc.stdin = Stdin(proc.stdin)
+        return proc
+
+    providers.set_live_messages(True)       # put back by `isolated_run`
+    monkeypatch.setattr(providers, "start_tree", start)
+    # Its own end, past `_PRESSED_S`, so that a lost press fails and does not hang.
+    monkeypatch.setattr(providers, "runtime_argv", lambda *_: [
+        sys.executable, "-c", f"import time; time.sleep({2 * _PRESSED_S})"])
+    with pytest.raises(SystemExit):
+        with ctrlc.captured() as interrupt:
+            def press():
+                if writing.wait(30):
+                    pressed.append(time.monotonic())
+                    interrupt.press()
+            threading.Thread(target=press, daemon=True).start()
+            assert streamrender.run_agent_streaming(
+                ["claude", "-p"], "claude", False, prompt="x" * 1_000_000) == ctrlc.EXIT_CODE
+            took = time.monotonic() - pressed[0]
+    assert took < _PRESSED_S
+
+
 class _ListedProcess:
     """A provider process that is nothing but its stdout lines."""
 

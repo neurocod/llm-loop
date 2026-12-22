@@ -465,14 +465,18 @@ def start_agent_process(argv: list[str], provider: str, prompt: str,
     by identity — its job, or its process group's keeper — and within a
     stop budget.
 
-    Everything after `Popen` runs with a child alive and is therefore inside a
-    guard of its own, ending it if the function does not get to return. Both
-    runners wrap their whole render loop in `try/finally: reap_agent_process`,
-    but that guard begins where THIS function ends — so the few lines below are
-    the one stretch in which a live provider has no reaper anywhere, and an
-    exception in them (a `ValueError` on a pipe closed under us, a
-    `UnicodeEncodeError` from the payload) would orphan the CLI before any
-    caller had a handle to reap.
+    Everything from the launch on is inside a guard of its own, ending the
+    child if the function does not get to return. Both runners wrap their whole
+    render loop in `try/finally: reap_agent_process`, but that guard begins
+    where THIS function ends — so the few lines below are the one stretch in
+    which a live provider has no reaper anywhere, and an exception in them (a
+    Ctrl+C, a `ValueError` on a pipe closed under us, a `UnicodeEncodeError`
+    from the payload) would orphan the CLI before any caller had a handle to
+    reap.
+
+    A CLI that does not read a prompt longer than the pipe blocks its write;
+    the run's Ctrl+C frees it, and the process is returned already ended, as
+    `_start_codex_app_server` does.
     """
     if provider == "codex":
         return _start_codex_app_server(argv, prompt, project_dir)
@@ -491,23 +495,30 @@ def start_agent_process(argv: list[str], provider: str, prompt: str,
     if on_stdin:
         kwargs["stdin"] = subprocess.PIPE
 
-    proc = start_tree(runtime_argv(argv, provider), **kwargs)
+    launch = Launch()
     try:
+        proc = start_tree(runtime_argv(argv, provider), launch=launch, **kwargs)
         if on_stdin:
             payload = user_message_line(prompt)
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError):
-                # The CLI may reject its flags before reading stdin. Its
-                # stdout/stderr still carries the useful diagnostic, so let the
-                # renderer show it.
-                pass
+            with ended_on_press(proc):
+                try:
+                    proc.stdin.write(payload)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    # The CLI may reject its flags before reading stdin. Its
+                    # stdout/stderr still carries the useful diagnostic, so let
+                    # the renderer show it.
+                    pass
     except BaseException:
         # Re-raised, not swallowed: the caller asked for a running CLI and did
         # not get one, so it must hear why. All this guard owes the child is an
         # ending before the news travels.
-        reap_agent_process(proc)
+        try:
+            launch.end()
+        except KeyboardInterrupt:
+            pass
+        if launch.proc is not None:
+            reap_agent_process(launch.proc)  # its pipe, and a cut-short ending
         raise
     return proc
 

@@ -203,24 +203,26 @@ def _run_timed(argv, *, timeout, input, capture_output, **options):
     """
     from llm_loop import procend
 
-    proc = procend.start_tree(argv, require_owned=True,
-                             stdin=subprocess.PIPE if input is not None else None,
-                             stdout=subprocess.PIPE if capture_output else None,
-                             stderr=subprocess.PIPE if capture_output else None, **options)
+    launch = procend.Launch()
     try:
+        proc = procend.start_tree(argv, require_owned=True, launch=launch,
+                                 stdin=subprocess.PIPE if input is not None else None,
+                                 stdout=subprocess.PIPE if capture_output else None,
+                                 stderr=subprocess.PIPE if capture_output else None, **options)
         stdout, stderr = proc.communicate(input, timeout=timeout)
         return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
     except BaseException:
-        procend.end_process_tree(proc)
+        launch.end()
         # The job/group kill closes inherited writers before the pipe readers
         # are joined. Keep even this final drain inside the existing reap bound.
         try:
-            proc.communicate(timeout=procend.REAP_GRACE_S)
+            if launch.proc is not None:
+                launch.proc.communicate(timeout=procend.REAP_GRACE_S)
         except (OSError, subprocess.TimeoutExpired):
             pass
         raise
     finally:
-        procend.release_exited(proc)
+        launch.close()
 
 
 def git(args: list[str], *, cwd: Union[str, Path, None] = None,
