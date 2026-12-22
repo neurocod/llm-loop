@@ -187,9 +187,9 @@ class LoopWait:
             if str(turn.get("id") or "") == self.extra_turn_id:
                 self.extra_done = True
             self.done = True
-            self.subs.main_completed()
             self.terminal = event
             self.terminal_kind = error_kind(turn.get("error"))
+            self.subs.main_completed(self.main_verdict() is None)
         return event
 
     def _observe_text(self, item):

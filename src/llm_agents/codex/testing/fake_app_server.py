@@ -18,9 +18,34 @@ sys.stdout.reconfigure(encoding="utf-8")
 RECEIVED = os.path.join(WORK, "received.jsonl")
 
 
-def out(msg):
+# The `turn/start` accepted and not answered yet, None otherwise (`accept`).
+PENDING_START = None
+# The main turn in progress, as the last reply or `turn/started` named it.
+main_turn_id = "t1"
+
+
+def write(msg):
     sys.stdout.write(json.dumps(msg) + "\n")
     sys.stdout.flush()
+
+
+def accept(turn_id):
+    """Answer the pending `turn/start` with the id of the turn that runs."""
+    global PENDING_START, main_turn_id
+    request_id, PENDING_START = PENDING_START, None
+    main_turn_id = turn_id
+    write({"jsonrpc": "2.0", "id": request_id,
+           "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+
+
+def out(msg):
+    """Send `msg`, after the reply to a pending `turn/start`: that names the
+    main turn `msg` announces, or "t1" for a scenario that announces none."""
+    if PENDING_START is not None:
+        params = msg.get("params") or {}
+        accept(params["turn"]["id"] if msg.get("method") == "turn/started"
+               and params.get("threadId") == "th-fake" else "t1")
+    write(msg)
 
 
 def read():
@@ -35,9 +60,6 @@ def read():
         with open(RECEIVED, "a", encoding="utf-8") as handle:
             handle.write(json.dumps(msg) + "\n")
         return msg
-
-
-main_turn_id = "t1"
 
 
 def note(method, params=None):
@@ -88,6 +110,12 @@ def attempt_number():
     return seen + 1
 
 
+def turns_asked():
+    """How many `turn/start`s were read so far, by every process of the test."""
+    with open(RECEIVED, encoding="utf-8") as handle:
+        return sum(json.loads(line).get("method") == "turn/start" for line in handle)
+
+
 def usage(total_in, cached, out, occupied):
     """Report token usage the way the server does — CUMULATIVELY OVER THE
     THREAD, so a resumed turn carries on from the dropped one's numbers rather
@@ -109,7 +137,7 @@ def fail(message, info, reconnect=False):
             "codexErrorInfo": {"responseStreamDisconnected":
                                {"httpStatusCode": None}},
             "additionalDetails": message, "misalignment": None},
-            "willRetry": True, "threadId": "th-fake", "turnId": "t1"})
+            "willRetry": True, "threadId": "th-fake", "turnId": main_turn_id})
     error = {"message": message, "codexErrorInfo": info,
              "additionalDetails": None, "misalignment": None}
     note("error", {"error": error, "willRetry": False,
@@ -283,9 +311,10 @@ def wrapper_turn(text=None):
     of a grandchild (delivered to its parent only) and of a child whose
     result Codex routes after its terminal event."""
     seen = [marker for marker in MARKERS if marker in TURN_TEXT]
-    root_turn("t-wrap")
+    turn_id = f"t-wrap{turns_asked()}"
+    root_turn(turn_id)
     root_says(text or ("## Findings\nsaw: " + (", ".join(seen) or "nothing")))
-    root_done("t-wrap")
+    root_done(turn_id)
 
 
 def live_child_turn():
@@ -433,17 +462,16 @@ def live_child_turn():
 
 
 def held_child_turn():
-    """The service drops the main turn while a child runs ("held-*"). The
-    attempts are counted on disk, so a resend is told from the first turn
-    whichever server it reaches. Per scenario, after the first drop: "-done"
-    finishes the child; "-open" finishes it only after the resend's answer;
-    "-stuck" never does; "-twice" finishes it and drops the resend as well;
-    "-always" drops every turn; "-limit" fails the resend on a usage limit;
-    "-die" finishes one child of two and exits."""
-    attempt = attempt_number()
+    """The service drops the main turn while a child runs ("held-*"). The turns
+    asked for are counted on disk, so a resend is told from the first turn
+    whichever server it reaches; one a scenario says nothing about answers with
+    what its prompt carried (`wrapper_turn`). No step waits by the clock: the
+    client reads the lines in the order they are written here."""
+    attempt = turns_asked()
+    turn_id = f"t-main{attempt}"
     if attempt == 1:
-        root_turn("t-main")
-        if SCENARIO == "held-die":
+        root_turn(turn_id)
+        if SCENARIO in ("held-die", "held-ended-first"):
             spawn("th-fake", "th-a", "/root/a", "t-a")
             child_edit("th-a", "a.py")
             spawn("th-fake", "th-b", "/root/b", "t-b")
@@ -451,30 +479,114 @@ def held_child_turn():
         else:
             spawn("th-fake", "th-kid", "/root/kid", "t-kid")
             child_edit("th-kid", "kid.py")
+        if SCENARIO == "held-ended-first":
+            child_done("th-a", "t-a", "A's result")
         fail(DROP_MESSAGE, "other", reconnect=True)
         if SCENARIO == "held-die":
             child_done("th-a", "t-a", "A's result")
             sys.exit(1)
-        if SCENARIO in ("held-done", "held-twice"):
-            # Inside the pause: the main thread's failure is read first.
-            time.sleep(0.1)
+        if SCENARIO in ("held-done", "held-twice", "held-new-child"):
             child_done("th-kid", "t-kid", "the kid's result")
+        elif SCENARIO == "held-ended-first":
+            child_done("th-b", "t-b", "B's result")
+        elif SCENARIO == "held-check":
+            wait_for(os.path.join(WORK, "checking"))
+            child_done("th-kid", "t-kid", "the kid's result")
+        elif SCENARIO == "held-delayed":
+            # The dropped turn's own events once more, late.
+            root_turn(turn_id)
+            child_done("th-kid", "t-kid", "the kid's result")
+        elif SCENARIO == "held-wakes":
+            # The child's end wakes the main thread, which takes its time.
+            child_done("th-kid", "t-kid", "the kid's result")
+            root_turn("t-self")
+            wait_for(os.path.join(WORK, "checked"))
+            root_says("noted")
+            root_done("t-self")
+        elif SCENARIO == "held-wakes-stuck":
+            root_turn("t-self")  # and never ends
         return
-    if SCENARIO == "held-always" or (SCENARIO == "held-twice" and attempt == 2):
-        root_turn(f"t-main{attempt}")
+    if attempt == 2:
+        if SCENARIO in ("held-always", "held-twice"):
+            root_turn(turn_id)
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            return
+        if SCENARIO == "held-ends-in-dropped":
+            root_turn(turn_id)
+            child_done("th-kid", "t-kid", "the kid's result")
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            return
+        if SCENARIO == "held-ends-in-resend":
+            root_turn(turn_id)
+            child_done("th-kid", "t-kid", "the kid's result")
+            root_says("## Findings\nwaited for the kid")
+            root_done(turn_id)
+            return
+        if SCENARIO == "held-overdue":
+            root_turn(turn_id)  # ends once its child was cut: `on_interrupt`
+            return
+        if SCENARIO == "held-new-child":
+            root_turn(turn_id)
+            spawn("th-fake", "th-new", "/root/new", "t-new")
+            root_says("## Findings\nwithout the new one")
+            root_done(turn_id)
+            child_done("th-new", "t-new", "the new one's result")
+            return
+        if SCENARIO == "held-limit":
+            root_turn(turn_id)
+            fail("You've hit your usage limit.", "usageLimitExceeded")
+            return
+        if SCENARIO == "held-delayed":
+            # Before the reply to `turn/start` and after it.
+            old = {"threadId": "th-fake", "turn": {"id": "t-main1", "status": "failed"}}
+            for send in (write, out):
+                send({"jsonrpc": "2.0", "method": "turn/started", "params": old})
+                send({"jsonrpc": "2.0", "method": "turn/completed", "params": old})
+                if PENDING_START is not None:
+                    accept(turn_id)
+            root_turn(turn_id)
+            root_says("## Findings\nthe resend's own answer")
+            root_done(turn_id)
+            return
+    elif SCENARIO == "held-always":
+        root_turn(turn_id)
         fail(DROP_MESSAGE, "other", reconnect=True)
-        return
-    if SCENARIO == "held-limit":
-        root_turn("t-main2")
-        fail("You've hit your usage limit.", "usageLimitExceeded")
         return
     wrapper_turn()
     if SCENARIO == "held-open" and attempt == 2:
-        time.sleep(0.1)
         child_done("th-kid", "t-kid", "the kid's result")
 
 
+def held_start_refused(request_id):
+    """Whether the resend's `turn/start` on the held server is not taken:
+    "held-refuse" rejects it, "held-exit" dies, "held-silent" says nothing. The
+    server is given up then, so the third one reaches a fresh process.
+    "held-slow-start" takes it late: `on_interrupt`."""
+    global PENDING_START
+    if turns_asked() != 2:
+        return False
+    if SCENARIO == "held-exit":
+        sys.exit(1)
+    if SCENARIO == "held-refuse":
+        out({"jsonrpc": "2.0", "id": request_id, "error": {
+            "code": -32600, "message": "no such thread"}})
+    if SCENARIO == "held-slow-start":
+        PENDING_START = request_id  # answered once the child is cut
+    return SCENARIO in ("held-refuse", "held-silent", "held-slow-start")
+
+
 def on_interrupt(request_id, params):
+    global PENDING_START
+    late_start, PENDING_START = PENDING_START, None
+    interrupt_child(request_id, params)
+    if late_start is not None:
+        PENDING_START = late_start
+        root_turn("t-main2")
+        root_says("## Findings\nwithout the kid")
+        root_done("t-main2")
+
+
+def interrupt_child(request_id, params):
     """As the app-server does (bespoke_event_handling.rs): the reply as the
     turn aborts, then its `turn/completed`. "-deaf" never stops; "-late-root"
     lets the never-finished main turn fail the way a service drop does first."""
@@ -490,6 +602,9 @@ def on_interrupt(request_id, params):
         return
     note("turn/completed", {"threadId": params.get("threadId"), "turn": {
         "id": params.get("turnId"), "status": "interrupted"}})
+    if SCENARIO == "held-overdue":
+        root_says("## Findings\nwithout the kid")
+        root_done(main_turn_id)
 
 
 # The main turn the "steer" scenarios keep open for `turn/steer`, "" once it
@@ -692,7 +807,22 @@ def run_turn():
         sub_agent_turn("## Findings\n1. server half\n## Coverage\nall of them")
         return
     if SCENARIO == "die":
+        accept("t1")
         sys.exit(1)  # mid-turn death: the client must see EOF, not a stall
+    if SCENARIO == "network-live-child":
+        if attempt_number() > 1:
+            wrapper_turn()
+            return
+        # A child runs when the main thread's network is lost for good.
+        root_turn("t-main1")
+        spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+        child_edit("th-kid", "kid.py")
+        NETWORK_FIXTURE["params"]["threadId"] = "th-fake"
+        out({**NETWORK_FIXTURE, "emittedAtMs": NETWORK_TIMES[0]})
+        for elapsed in (367000, 467000):  # as in "network-stale"
+            out({"method": "thread/tokenUsage/updated", "params": {},
+                 "emittedAtMs": NETWORK_TIMES[0] + elapsed})
+        return
     if SCENARIO.startswith("network-"):
         attempt = attempt_number()
         if SCENARIO in ("network-child-stale", "network-child-heartbeats"):
@@ -928,7 +1058,7 @@ def run_turn():
 
 
 def main():
-    global TURN_TEXT
+    global TURN_TEXT, PENDING_START
     while True:
         msg = read()
         if msg is None:
@@ -999,9 +1129,12 @@ def main():
                               "text": f"answer {attempt}"}})
                 root_done(current)
                 continue
-            out({"jsonrpc": "2.0", "id": request_id,
-                 "result": {"turn": {"id": "t1", "status": "inProgress"}}})
+            if held_start_refused(request_id):
+                continue
+            PENDING_START = request_id
             run_turn()
+            if PENDING_START is not None:
+                accept("t1")
         elif method == "turn/interrupt":
             on_interrupt(request_id, msg.get("params") or {})
         elif method == "turn/steer":

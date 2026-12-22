@@ -234,14 +234,18 @@ class AppServer:
 
     def request(self, method: str, params: Optional[dict] = None,
                 timeout: float = STARTUP_TIMEOUT_S,
-                on_event: Optional[Callable[[dict], None]] = None) -> dict:
+                on_event: Optional[Callable[[dict], None]] = None,
+                on_poll: Optional[Callable[[], None]] = None) -> dict:
         """Send a request and return its result, feeding events to `on_event`.
 
         Notifications and server-initiated requests keep arriving while we
-        wait, and each is routed as it comes (`Connection.request`)."""
+        wait, and each is routed as it comes (`Connection.request`). `on_poll`
+        is called between them, on a silent stream too; it may send, but not
+        read: the reply it read would be dropped as a stale one."""
         return self._connection.request(
             appserver.message(method, params), timeout,
-            on_other=lambda item: self._received(item, on_event))
+            on_other=lambda item: self._received(item, on_event),
+            on_poll=on_poll)
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:
         """Send a request without waiting for its answer; return its id.

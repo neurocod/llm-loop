@@ -122,6 +122,9 @@ intact, so the wrapper resends the turn ON THE SAME thread, asking it to carry
 on — `turn.MAX_SERVICE_RETRIES` times, with a pause
 (`turn.SERVICE_RETRY_PAUSES_S`) and an API reachability check before each
 attempt; what counts as a service failure is `service.is_service_failure`.
+Sub-agents still running at the drop keep their server for the resend, and its
+text carries what became of every child no completed turn accounts for
+(`turn._retry_service_drops`).
 Waiting for the network: `service.is_network_wait`,
 `service.NETWORK_WAIT_GAP_S`, `service.MAX_NETWORK_WAIT_S`,
 `service.NetworkWait.deadline`. A retry shows in the turn's summary, in

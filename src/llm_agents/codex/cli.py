@@ -49,7 +49,7 @@ from .subagents import (
     DONE_TURN, RESTART_TURN, RETRY_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
 )
 from .turn import (
-    DEFAULT_TURN_TIMEOUT_S, MAX_SERVICE_RETRIES,
+    DEFAULT_TURN_TIMEOUT_S, MAX_SERVICE_RETRIES, RESEND_OVERHEAD_S,
     TURN_STARTUP_GRACE_S, TurnOutcome, run_turn,
 )
 
@@ -723,10 +723,10 @@ def _sub_agents_lines(message: dict) -> list[str]:
                     f"(finished: {finished})"]
         return [f"--- sub-agents finished: {finished}; their results sent to "
                 f"the main thread"]
-    labels = {("finished", True): "finished after the main answer; result "
-                                  "passed to the main thread",
-              ("finished", False): "finished after the main answer; UNREAD by "
-                                   "the main thread (quoted under the answer)",
+    labels = {("finished", True): "finished after a main turn had ended; "
+                                  "result passed to the main thread",
+              ("finished", False): "finished after a main turn had ended; UNREAD "
+                                   "by the main thread (quoted under the answer)",
               ("cut", True): "CUT: interrupted; the main thread was asked to "
                              "restart it",
               ("cut", False): "CUT: interrupted, still running"}
@@ -737,8 +737,11 @@ def _sub_agents_lines(message: dict) -> list[str]:
             restarted = " (restarted after a cut)" if child.get("restarted") else ""
             verdict = (f" [{child['status']}]" if child.get("status") not in
                        (None, "", "completed") and state == "finished" else "")
+            what = ("ended inside a later main turn, which may have read its "
+                    "result (quoted under the answer)" if child.get("maybe_read")
+                    else labels[state, bool(child.get("told"))])
             lines.append(f"--- sub-agent {child.get('path', '?')}{restarted} "
-                         f"{labels[state, bool(child.get('told'))]}{verdict}"
+                         f"{what}{verdict}"
                          + (f"; touched {', '.join(files)}" if files else ""))
     if message.get("note"):
         lines.append(f"--- {message['note']}")
@@ -1071,9 +1074,9 @@ def build_parser() -> argparse.ArgumentParser:
                          help="seconds before an ATTEMPT is abandoned; a turn "
                               "the service drops is resent with the same bound, "
                               "so the wall-clock worst case is this times "
-                              f"{MAX_SERVICE_RETRIES + 1} plus the pauses; an "
-                              "attempt whose sub-agents outlive the answer "
-                              "adds up to "
+                              f"{MAX_SERVICE_RETRIES + 1} plus the pauses and "
+                              f"up to {RESEND_OVERHEAD_S:.0f}s more per resend; "
+                              "sub-agents that outlive the answer add up to "
                               f"{SUB_AGENT_GRACE_S:.0f}s of waiting, one more "
                               "of this for the turn sent about them, and "
                               f"2x{SUB_AGENT_INTERRUPT_S:.0f}s of interrupts")

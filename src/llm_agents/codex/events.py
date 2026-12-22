@@ -57,10 +57,12 @@ GATE_META = "gate"
 # about them (`kind`: `subagents.DONE_TURN` / `RESTART_TURN`, with the
 # `finished` and `cut` paths it carries) or before a dropped turn's resend that
 # speaks of them (`RETRY_TURN`, with the `open` ones too), and
-# `SUB_AGENTS_END` closes the attempt's account (`cut` and `finished`: one
-# `{path, thread, files, told, status, restarted}` per child; `waited_s`,
-# `turn`, `note`). Waiting lasts from the first line to the last, across any
-# main turn in between.
+# `SUB_AGENTS_END` closes the account of the server that stops (`cut` and
+# `finished`: one `{path, thread, files, told, maybe_read, status, restarted}`
+# per child; `waited_s`, `turn`, `note`). A resend on a fresh server goes on
+# with the same children, so a later line corrects an earlier one about the
+# same thread. Waiting lasts from the first line to the last, across any main
+# turn in between.
 SUB_AGENTS_META = "subagents"
 SUB_AGENTS_WAITING = "waiting"
 SUB_AGENTS_CUT = "cut"
@@ -374,6 +376,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         return None
     trace: Optional[TurnTrace] = None
     main = ""  # this turn's main thread (`codex_app_learn_main_thread`)
+    cut: dict[str, str] = {}  # thread -> path, by the last line that names it
     # From the last opening line, not from the top: everything before it
     # belongs to turns this function would only overwrite (`_TAIL_CHUNK_BYTES`).
     for message in iter_log(path, start=_last_turn_offset(path)):
@@ -383,6 +386,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                               timeout_s=float(message.get("timeout") or 0),
                               owned=bool(message.get("owned")))
             main = ""
+            cut = {}
             continue
         main = codex_app_learn_main_thread(message, main)
         if trace is None:
@@ -447,9 +451,12 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             if phase == SUB_AGENTS_END:
                 trace.sub_agent_phase = False
                 trace.waiting_sub_agents = 0
-                trace.cut_sub_agents += tuple(
-                    str(cut.get("path") or "?")
-                    for cut in message.get("cut") or [])
+                for child in message.get("finished") or []:
+                    cut.pop(str(child.get("thread") or child.get("path")), None)
+                for child in message.get("cut") or []:
+                    cut[str(child.get("thread") or child.get("path"))] = str(
+                        child.get("path") or "?")
+                trace.cut_sub_agents = tuple(cut.values())
                 continue
             # The main thread's `turn/completed` above is not the end of this
             # turn, and no main `turn/completed` is until the closing line.

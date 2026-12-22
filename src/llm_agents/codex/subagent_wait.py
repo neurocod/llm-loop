@@ -6,9 +6,14 @@ The phase reaches the attempt only through `Attempt` and the app-server only
 through `Server` — `turn.TurnRunner` and `protocol.AppServer` are one of each
 — so that it can be driven by any loop that folds app-server events, not only
 by `turn`'s. `turn._run_turn_logged` calls `await_main_and_sub_agents` once
-the turn is started and `settle_sub_agents` from its `finally` — except after
-a drop the service will be asked about again: then the server and its children
-are held for the resend (`hold_sub_agents`, `pump_pause`, `resend_text`).
+the turn is started, and stopping the server (`turn._Servers.end`) calls
+`settle_sub_agents` first. After a drop the service will be asked about again
+the server is not stopped but held while children run on it
+(`hold_sub_agents`, `pump_pause`, `ready_for_resend`).
+
+Deadlines are kept per child (`subagents.SubAgentTracker`) and enforced in one
+place that never reads the stream, `enforce_deadlines`: every loop here calls
+it between messages, and a request awaiting its reply may too.
 
 The bounds are read at call time from `subagents` (`SUB_AGENT_GRACE_S`,
 `SUB_AGENT_INTERRUPT_S`), so tests shorten them by patching that module.
@@ -87,16 +92,19 @@ class Attempt(Protocol):
         """The main thread's own last message (never a report file's)."""
 
 
+class HeldAttempt(Attempt, Protocol):
+    """An attempt whose main turn was dropped and whose server is held."""
+
+    def on_held_event(self, message: dict) -> None:
+        """`on_event`, but the attempt's verdict stays the drop."""
+
+
 @dataclass
 class SubAgentWait:
-    """One app-server's wait for its sub-agents (`await_main_and_sub_agents`,
-    `hold_sub_agents`) and its `SUB_AGENTS_META` lines."""
+    """The waits for sub-agents (`await_main_and_sub_agents`,
+    `hold_sub_agents`), one at a time, and their `SUB_AGENTS_META` lines."""
     log: Callable[[dict], None]
     name: str
-    # The children's deadline once a main turn ended with some running; one
-    # per server, whatever the main thread does after it — a dropped turn's
-    # resend included.
-    grace_end: Optional[float] = None
     # When the current attempt began waiting, None while it does not.
     started: Optional[float] = None
     # When the waiting stopped being for the children: the turn sent about
@@ -111,17 +119,17 @@ class SubAgentWait:
                   **fields, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
 
     def begin(self, subs: SubAgentTracker, **fields: Any) -> None:
-        """Start waiting for the running children; the deadline is set only
-        the first time."""
-        self.started, self.stopped = time.monotonic(), 0.0
-        left = subagents.SUB_AGENT_GRACE_S
-        if self.grace_end is None:
-            self.grace_end = self.started + left
-        else:
-            left = round(max(0.0, self.grace_end - self.started), 1)
+        """Start waiting for the running children, on the attempt's window
+        (`SubAgentTracker.open_window`)."""
+        now = time.monotonic()
+        self.started, self.stopped = now, 0.0
+        subs.open_window(now + subagents.SUB_AGENT_GRACE_S)
+        running = subs.open_threads()
         self.log_line(SUB_AGENTS_WAITING,
-                      open=[subs.path(thread) for thread in subs.open_threads()],
-                      grace_s=left, **fields)
+                      open=[subs.path(thread) for thread in running],
+                      grace_s=round(max((subs.time_left(thread, now)
+                                         for thread in running), default=0.0), 1),
+                      **fields)
 
     def account_time(self, account: SubAgentAccount) -> None:
         """Close the current wait and add it to `account`."""
@@ -135,9 +143,10 @@ class SubAgentWait:
         still have been writing it until then."""
         if self.report_restore is not None:
             _restore_report(*self.report_restore)
+            self.report_restore = None
 
 
-def _over(deadline: float, what: str = "turn") -> None:
+def _over(deadline: float) -> None:
     """Raise the pump's own TimeoutError once `deadline` has passed.
 
     By the clock, not only by an empty queue: `Queue.get(timeout=0)` on a
@@ -145,27 +154,24 @@ def _over(deadline: float, what: str = "turn") -> None:
     child that keeps streaming (token usage, items) kept every loop of this
     kind past its deadline for as long as it streamed (found in review)."""
     if time.monotonic() >= deadline:
-        raise TimeoutError(f"codex app-server did not answer {what} in time")
+        raise TimeoutError("codex app-server did not answer turn in time")
 
 
 def _pump_main(server: Server, attempt: Attempt, deadline: float,
                wait: SubAgentWait) -> None:
     """Pump until the main thread's turn completes; TimeoutError past
-    `deadline`. A child that outlived an earlier main answer is interrupted
+    `deadline`. A child that outlived an earlier main turn is interrupted
     on ITS deadline meanwhile — a main thread busy with a turn of its own
     does not extend the children's wait."""
     baseline_s = attempt.network.seconds(time.monotonic())
     while not attempt.done:
         extended = attempt.network.deadline(deadline, baseline_s, time.monotonic())
         _over(extended)
-        overdue = (attempt.subs.open_threads(late_only=True)
-                   if wait.grace_end is not None else {})
-        if overdue and time.monotonic() >= wait.grace_end:
-            _interrupt_sub_agents(server, attempt, wait, overdue, keep_main=True)
-            continue
-        limit = min(extended, wait.grace_end) if overdue else extended
+        enforce_deadlines(server, attempt, wait)
+        due = attempt.subs.next_due()
         try:
-            server.pump(limit, attempt.on_event)
+            server.pump(extended if due is None else min(extended, due),
+                        attempt.on_event)
         except TimeoutError:
             _over(attempt.network.deadline(deadline, baseline_s, time.monotonic()))
         # A completed answer already delivered before teardown wins the race
@@ -196,8 +202,8 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
     and like the turn about the children it cannot cost the complete answer
     before it (`_continuation`). A main turn that did not complete is not
     waited past here: whether its children are held for a resend is
-    `turn._run_turn_logged`'s. After such a resend the deadline is the one
-    already running, and what its text carried is told once it completes.
+    `turn._run_turn_logged`'s. The children held keep the deadline they had;
+    what the resend's text carried is told once that turn completes.
     """
     subs = attempt.subs
     account = attempt.sub_agents
@@ -216,8 +222,8 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                     wait.begin(subs)
                 if not _pump_idle_main(server, attempt, wait):
                     return  # the server died; the children died with it
-                # The main thread started a turn of its own meanwhile — it may
-                # even have ended it, badly, inside an interrupt drain.
+                # The main thread started a turn of its own meanwhile — one
+                # `pump` may even have read its failure too.
                 if not attempt.done or attempt.main_verdict():
                     if not _continuation(server, attempt, timeout, wait, kept):
                         return
@@ -245,52 +251,68 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
 
 
 def hold_sub_agents(attempt: Attempt, wait: SubAgentWait) -> bool:
-    """Whether the server of an attempt whose main turn failed is worth
-    keeping for the resend: children still run on it, or ended with results
-    no completed main turn has carried. Starts their wait."""
-    if attempt.subs.open_threads():
-        wait.begin(attempt.subs, dropped=True)
-        return True
-    if not any(attempt.subs.news()):
+    """Whether the server of an attempt whose main turn was dropped is worth
+    keeping for the resend: children still run on it. Starts their wait. The
+    results of those that ended need no server: the resend's text carries them
+    wherever it goes (`resend_text`)."""
+    if not attempt.subs.open_threads():
         return False
-    if wait.grace_end is None:  # for a child that starts another turn meanwhile
-        wait.grace_end = time.monotonic() + subagents.SUB_AGENT_GRACE_S
+    wait.begin(attempt.subs, dropped=True)
     return True
 
 
-def pump_pause(server: Server, attempt: Attempt, wait: SubAgentWait,
+def pump_pause(server: Server, attempt: HeldAttempt, wait: SubAgentWait,
                seconds: float, sleep: Callable[[float], None]) -> None:
-    """The pause before a resend, on a held server: its children's events are
-    read (and their requests answered), and the ones still running at their
-    deadline are interrupted. The attempt's verdict is final, so main-thread
-    events are dropped. A server that dies ends its children, not the pause:
-    the rest of it is slept."""
+    """The pause before a resend, on a held server: its events are read (and
+    its requests answered), and children past their deadline are interrupted.
+    A server that dies ends its children, not the pause: the rest of it is
+    slept."""
     end = time.monotonic() + seconds
     while not server.finished:
-        now = time.monotonic()
-        if now >= end:
+        if time.monotonic() >= end:
             return
-        running = attempt.subs.open_threads()
-        if running and now >= wait.grace_end:
-            _interrupt_sub_agents(server, attempt, wait, running, keep_main=False)
-            continue
-        _pump_held(server, attempt, min(end, wait.grace_end) if running else end)
+        enforce_deadlines(server, attempt, wait)
+        due = attempt.subs.next_due()
+        _pump_held(server, attempt, end if due is None else min(end, due))
     sleep(max(0.0, end - time.monotonic()))
 
 
-def drain_queued(server: Server, attempt: Attempt) -> None:
-    """Read what a held server has already sent, just before the resend: a
-    child that ended during the reachability check, or the server's death."""
-    end = time.monotonic() + DRAIN_QUEUED_S
-    while not server.finished and time.monotonic() < end:
-        if not _pump_held(server, attempt, time.monotonic()):
-            return
+def ready_for_resend(server: Server, attempt: HeldAttempt, wait: SubAgentWait,
+                     timeout: float) -> bool:
+    """Bring a held server to where the resend can be written and sent: what it
+    sent during the reachability check is read, children past their deadline
+    are cut (not named as running), and the main thread is idle.
+
+    The main thread may have started a turn by itself meanwhile (a child's end
+    woke it); a `turn/start` sent into it would open a second one. It is waited
+    out under `timeout`, as `_continuation` does, and the resend is sent all
+    the same: that turn answered the child, not necessarily the task. Stopping
+    the server instead would cut every child still running.
+
+    False when the resend has to go to a fresh server: this one died, or that
+    turn outlasted `timeout`."""
+    main_end = time.monotonic() + timeout
+    drained = time.monotonic() + DRAIN_QUEUED_S
+    while not server.finished:
+        enforce_deadlines(server, attempt, wait)
+        now = time.monotonic()
+        subs = attempt.subs
+        if subs.main_running or subs.being_cut():
+            if subs.main_running and now >= main_end:
+                return False
+            due = subs.next_due()
+            _pump_held(server, attempt,
+                       main_end if due is None else min(main_end, due))
+            drained = time.monotonic() + DRAIN_QUEUED_S
+        elif now >= drained or not _pump_held(server, attempt, now):
+            return True
+    return False
 
 
-def _pump_held(server: Server, attempt: Attempt, deadline: float) -> bool:
+def _pump_held(server: Server, attempt: HeldAttempt, deadline: float) -> bool:
     """One message of a held server; False when none came by `deadline`."""
     try:
-        server.pump(deadline, attempt.on_sub_agent_event)
+        server.pump(deadline, attempt.on_held_event)
     except TimeoutError:
         return False
     except RuntimeError:
@@ -301,39 +323,34 @@ def _pump_held(server: Server, attempt: Attempt, deadline: float) -> bool:
     return True
 
 
-def resend_text(server: Server, attempt: Attempt, wait: SubAgentWait,
-                prompt: str) -> str:
+def resend_text(attempt: Attempt, wait: SubAgentWait, prompt: str) -> str:
     """`prompt`, the resend of `attempt`'s dropped turn, with what it must say
-    about the held children (`SubAgentTracker.retry_prompt`). On a server that
-    died they are cut first, and the resend goes to a fresh one."""
+    about the children (`SubAgentTracker.retry_prompt`)."""
     subs = attempt.subs
-    if server.finished:
-        _interrupt_sub_agents(server, attempt, wait, subs.open_threads(),
-                              keep_main=False)
     wait.account_time(attempt.sub_agents)
     finished, cut = subs.news()
-    wait.log_line(SUB_AGENTS_FOLLOW_UP, kind=subagents.RETRY_TURN,
-                  finished=[subs.path(thread) for thread in finished],
-                  cut=[subs.path(thread) for thread in cut],
-                  open=[subs.path(thread) for thread in subs.open_threads()])
-    left = wait.grace_end - time.monotonic() if wait.grace_end is not None else 0.0
-    return subs.retry_prompt(prompt, wait.name, left)
+    running = subs.open_threads()
+    if finished or cut or running:
+        wait.log_line(SUB_AGENTS_FOLLOW_UP, kind=subagents.RETRY_TURN,
+                      finished=[subs.path(thread) for thread in finished],
+                      cut=[subs.path(thread) for thread in cut],
+                      open=[subs.path(thread) for thread in running])
+    return subs.retry_prompt(prompt, wait.name, time.monotonic())
 
 
 def _pump_idle_main(server: Server, attempt: Attempt,
                     wait: SubAgentWait) -> bool:
     """With the main thread idle, pump until its late children are all done,
-    it starts a turn of its own, or the children's deadline passes — then
-    interrupt them. False when the server died meanwhile."""
+    it starts a turn of its own, or the last of them was cut at its deadline.
+    False when the server died meanwhile."""
     subs = attempt.subs
-    while attempt.done and subs.open_threads(late_only=True):
-        if time.monotonic() >= wait.grace_end:
-            _interrupt_sub_agents(server, attempt, wait,
-                                  subs.open_threads(late_only=True),
-                                  keep_main=True)
+    while attempt.done:
+        enforce_deadlines(server, attempt, wait)
+        due = subs.next_due()
+        if due is None:
             break
         try:
-            server.pump(wait.grace_end, attempt.on_event)
+            server.pump(due, attempt.on_event)
         except TimeoutError:
             continue
         except RuntimeError:
@@ -452,36 +469,68 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
     return not reason
 
 
-def _interrupt_sub_agents(server: Server, attempt: Attempt,
-                          wait: SubAgentWait, threads: dict[str, str], *,
-                          keep_main: bool) -> None:
+def enforce_deadlines(server: Server, attempt: Attempt,
+                      wait: SubAgentWait) -> None:
+    """Interrupt the children past their deadline, and write off those that
+    let `SUB_AGENT_INTERRUPT_S` pass after that. Reads nothing: what they do on
+    the way out, and their ending, arrive with the messages the caller pumps.
+    So it may run while a request awaits its reply (`turn._run_turn_logged`)."""
+    now = time.monotonic()
+    _interrupt(server, attempt, wait, attempt.subs.overdue(now),
+               now + subagents.SUB_AGENT_INTERRUPT_S)
+    attempt.subs.write_off(now)
+
+
+def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
+               threads: dict[str, str], cut_by: float) -> None:
     """`turn/interrupt` each of `threads` (thread -> open turn id) on its own
-    thread — interrupting the main one leaves them running — and pump for up
-    to `SUB_AGENT_INTERRUPT_S` so what they do on the way out is counted;
-    then they are cut, answered or not.
+    thread — interrupting the main one leaves them running.
 
     The server answers an interrupt when the turn aborts, just BEFORE that
     turn's `turn/completed` (app-server bespoke_event_handling.rs), so the
-    reply is not waited for: the completion is. `keep_main` False is the
-    drain after the attempt's verdict, where main-thread events are dropped
-    (`Attempt.on_sub_agent_event`)."""
+    reply is not waited for: the completion is
+    (`SubAgentTracker.on_turn_completed`)."""
     if not threads:
         return
     wait.log_line(SUB_AGENTS_CUT,
                   cut=[attempt.subs.path(thread) for thread in threads])
-    if not server.finished:
-        on_event = attempt.on_event if keep_main else attempt.on_sub_agent_event
-        end = time.monotonic() + subagents.SUB_AGENT_INTERRUPT_S
+    attempt.subs.interrupted(threads, cut_by)
+    if server.finished:
+        return
+    try:
+        for thread, turn_id in threads.items():
+            server.send_request(M_TURN_INTERRUPT,
+                                {"threadId": thread, "turnId": turn_id})
+    except (RuntimeError, OSError, ValueError):
+        pass  # a dying server: its end of stream is read next
+
+
+def _cut_open(server: Server, attempt: Attempt, wait: SubAgentWait) -> None:
+    """Interrupt every child still open, deadline or not, and pump for up to
+    `SUB_AGENT_INTERRUPT_S` so what they do on the way out is counted; then
+    all of them are cut, answered or not. The attempt's verdict is final:
+    main-thread events are dropped (`Attempt.on_sub_agent_event`)."""
+    subs = attempt.subs
+    end = time.monotonic() + subagents.SUB_AGENT_INTERRUPT_S
+    while subs.open_threads():
+        # Again for one opened meanwhile, by a child on its way out.
+        _interrupt(server, attempt, wait,
+                   {thread: turn_id for thread, turn_id
+                    in subs.open_threads().items()
+                    if thread not in subs.being_cut()}, end)
+        now = time.monotonic()
+        subs.write_off(now)
+        due = subs.next_due()
+        if server.finished or now >= end or due is None:
+            break
         try:
-            for thread, turn_id in threads.items():
-                server.send_request(M_TURN_INTERRUPT,
-                                    {"threadId": thread, "turnId": turn_id})
-            while any(attempt.subs.is_open(thread) for thread in threads):
-                _over(end, "the interrupt")
-                server.pump(end, on_event)
-        except (TimeoutError, RuntimeError, OSError, ValueError):
-            pass
-    attempt.subs.mark_cut(threads)
+            server.pump(due, attempt.on_sub_agent_event)
+        except TimeoutError:
+            continue
+        except (RuntimeError, OSError, ValueError):
+            break
+    subs.interrupted(subs.open_threads(), end)
+    subs.write_off(end)
 
 
 def settle_sub_agents(server: Server, attempt: Attempt,
@@ -491,8 +540,7 @@ def settle_sub_agents(server: Server, attempt: Attempt,
     attempt's account of them and the `SUB_AGENTS_END` line. Runs from
     `finally` and never raises an OSError."""
     try:
-        _interrupt_sub_agents(server, attempt, wait,
-                              attempt.subs.open_threads(), keep_main=False)
+        _cut_open(server, attempt, wait)
         # Still counting when a held server is given up without a resend.
         wait.account_time(attempt.sub_agents)
         fates = attempt.subs.fates()
@@ -504,6 +552,7 @@ def settle_sub_agents(server: Server, attempt: Attempt,
         def listed(state: str) -> list[dict]:
             return [{"path": fate.path, "thread": fate.thread_id,
                      "files": fate.files, "told": fate.told,
+                     "maybe_read": fate.maybe_read,
                      "status": fate.status, "restarted": fate.restarted}
                     for fate in fates if fate.state == state]
 

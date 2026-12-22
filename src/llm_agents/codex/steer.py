@@ -271,10 +271,12 @@ class SteeringServer:
         return self._server.finished
 
     def request(self, method: str, params: dict, *,
-                on_event: Optional[Callable[[dict], None]] = None) -> dict:
+                on_event: Optional[Callable[[dict], None]] = None,
+                on_poll: Optional[Callable[[], None]] = None) -> dict:
         try:
             result = self._server.request(method, params,
-                                          on_event=self._watch(on_event))
+                                          on_event=self._watch(on_event),
+                                          on_poll=on_poll)
         except TimeoutError:
             # The turn this start asked for completed while its reply was
             # awaited (the caller clears `done` before every main start), and
