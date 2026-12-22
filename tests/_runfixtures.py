@@ -25,6 +25,7 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from contextlib import contextmanager
 
 from llm_loop import (clispec, console, cyclecore, exitlog, operator, parallel,
@@ -39,6 +40,22 @@ from llm_loop.stopchannel import RunResult
 # must own the resource. These children import the checkout directly.
 DIRECT_PYTHON = (getattr(sys, "_base_executable", sys.executable)
                  if os.name == "nt" else sys.executable)
+
+
+def renamed_text(path, give_up) -> str:
+    """The text of a file another process renames into place, once it is there.
+
+    `give_up()` runs before each retry and raises to end the wait. Waiting for
+    `path.exists()` is not enough on Windows: the rename holds the file open
+    with DELETE access for a moment after the new name appears, which Python's
+    `open` does not share, and the read is a PermissionError (seen 2026-12-22
+    with the parts of the suite running together)."""
+    while True:
+        try:
+            return path.read_text()
+        except (FileNotFoundError, PermissionError):
+            give_up()
+            time.sleep(0.01)
 
 
 @contextmanager

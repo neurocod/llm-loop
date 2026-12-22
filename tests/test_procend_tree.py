@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 
+from _runfixtures import renamed_text
 from llm_loop import codex_usage, procend, stopclock, win_job
 
 windows = pytest.mark.skipif(os.name != "nt", reason="job objects are Windows'")
@@ -42,10 +43,11 @@ _TREE = ("import os, subprocess, sys, time\n"
 
 def _wait_for(path: Path) -> list:
     deadline = time.monotonic() + START_S
-    while not path.exists():
+
+    def still_starting():
         assert time.monotonic() < deadline, "the tree never started"
-        time.sleep(0.02)
-    return [int(pid) for pid in path.read_text().split()]
+
+    return [int(pid) for pid in renamed_text(path, still_starting).split()]
 
 
 def _reader(stream):

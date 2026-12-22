@@ -8,7 +8,7 @@ import time
 import pytest
 
 from _job_wait import observe_abort_waits
-from _runfixtures import DIRECT_PYTHON
+from _runfixtures import DIRECT_PYTHON, renamed_text
 from llm_agents.child_job import ChildJob
 from llm_loop import win_job
 
@@ -62,6 +62,22 @@ start([sys.executable, '-c', 'pass'], stdout=subprocess.PIPE)
 """
 
 
+def test_a_renamed_file_is_read_once_the_rename_lets_go_of_it(tmp_path):
+    import _winapi
+
+    path = tmp_path / "ready"
+    path.write_text("1 2")
+    # What a rename holds: DELETE access, everything shared, OPEN_EXISTING.
+    held = [_winapi.CreateFile(str(path), 0x10000, 7, 0, 3, 0, 0)]
+    try:
+        with pytest.raises(PermissionError):
+            path.read_text()
+        assert renamed_text(path, lambda: _winapi.CloseHandle(held.pop())) == "1 2"
+    finally:
+        for handle in held:
+            _winapi.CloseHandle(handle)
+
+
 @pytest.mark.parametrize("route", ["child", "tree", "worker", "codex"])
 def test_owner_death_before_resume_closes_child_and_pipe(tmp_path, route):
     import _winapi
@@ -71,12 +87,12 @@ def test_owner_death_before_resume_closes_child_and_pipe(tmp_path, route):
                              env=dict(os.environ, PYTHONPATH=source))
     process = reader = None
     try:
-        ready = tmp_path / "ready"
         deadline = time.monotonic() + _START
-        while not ready.exists():
+
+        def still_starting():
             assert owner.poll() is None and time.monotonic() < deadline
-            time.sleep(.01)
-        pid, remote = map(int, ready.read_text().split())
+
+        pid, remote = map(int, renamed_text(tmp_path / "ready", still_starting).split())
         process = _winapi.OpenProcess(0x100000 | 1, False, pid)  # SYNCHRONIZE | PROCESS_TERMINATE
         reader = _winapi.DuplicateHandle(int(owner._handle), remote, _winapi.GetCurrentProcess(),
                                          0, False, _winapi.DUPLICATE_SAME_ACCESS)
