@@ -64,6 +64,25 @@ def test_full_load_rejects_unconvertible_records(field, tmp_path, monkeypatch, c
     assert registry.path.read_bytes() == original
 
 
+@pytest.mark.parametrize("field, value", [
+    ("writable", "/tmp"), ("gates", "pytest -q"),
+    ("writable", ["/tmp", 0]), ("gates", ["pytest -q", None]),
+])
+@pytest.mark.parametrize("operation", ["put", "reserve"])
+def test_incoming_record_cannot_split_strings(field, value, operation, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
+    registry = codex.Registry()
+    registry.put(codex.AgentRecord(name="known", writable=["/tmp"], gates=["pytest -q"]))
+    before = registry.path.read_bytes()
+    record = codex.AgentRecord(name="known", **{field: value})
+    with pytest.raises(codex.RegistryError, match=f"known.*{field}"):
+        if operation == "put":
+            registry.put(record)
+        else:
+            registry.reserve(record, replace=True)
+    assert registry.path.read_bytes() == before
+
+
 def test_registry_keeps_whole_paths_and_commands(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_AGENTS_DIR", str(tmp_path))
     registry = codex.Registry()

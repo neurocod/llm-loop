@@ -21,6 +21,13 @@ from .paths import state_dir
 REGISTRY_NAME = "registry.json"
 
 
+def _strings(field: str, values: object) -> list[str]:
+    # Iterating a path string can grant "/" as a separate writable root.
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise TypeError(f"{field} must be a list of strings")
+    return values.copy()
+
+
 @dataclass
 class AgentRecord:
     name: str
@@ -77,20 +84,13 @@ class AgentRecord:
             "sandbox": self.sandbox, "created": self.created,
             "lastTurn": self.last_turn, "turns": self.turns,
             "touched": self.touched, "escalate": self.escalate,
-            "writable": list(self.writable), "role": self.role,
-            "gates": list(self.gates),
+            "writable": _strings("writable", self.writable), "role": self.role,
+            "gates": _strings("gates", self.gates),
             "allowOnlineProbes": self.allow_online_probes,
         }
 
     @staticmethod
     def from_json(name: str, raw: dict) -> "AgentRecord":
-        def strings(field: str) -> list[str]:
-            # Iterating a path string can grant "/" as a separate writable root.
-            values = raw.get(field, [])
-            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-                raise TypeError(f"{field} must be a list of strings")
-            return values.copy()
-
         return AgentRecord(
             name=name,
             thread_id=str(raw.get("threadId") or ""),
@@ -102,9 +102,9 @@ class AgentRecord:
             turns=int(raw.get("turns") or 0),
             touched=str(raw.get("touched") or ""),
             escalate=str(raw.get("escalate") or ""),
-            writable=strings("writable"),
+            writable=_strings("writable", raw.get("writable", [])),
             role=str(raw.get("role") or ""),
-            gates=strings("gates"),
+            gates=_strings("gates", raw.get("gates", [])),
             allow_online_probes=bool(raw.get("allowOnlineProbes")),
         )
 
@@ -236,7 +236,13 @@ class Registry:
         return self.load().get(name)
 
     def _write(self, agents: dict[str, AgentRecord]) -> None:
-        payload = {name: rec.to_json() for name, rec in sorted(agents.items())}
+        payload = {}
+        for name, record in sorted(agents.items()):
+            try:
+                payload[name] = record.to_json()
+            except TypeError as exc:
+                raise RegistryError(
+                    f"cannot write {self.path} entry {name!r}: {exc}") from exc
         # Per-process temp name: two writers sharing one `registry.tmp` collide
         # on Windows with `PermissionError: WinError 32` while the other still
         # holds it (measured — that is what an unlocked run failed with, on top
