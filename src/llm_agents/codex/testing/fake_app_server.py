@@ -659,7 +659,7 @@ def on_steer(request_id, params):
     that ended just before the note, then ends; "-complete-first" ends the
     turn BEFORE replying, then goes silent; "-slow-reply" never answers the
     first note (and does not end), answering the second as usual."""
-    global STEERS_SEEN
+    global STEERS_SEEN, STEER_TURN
     STEERS_SEEN += 1
 
     def refuse(message):
@@ -674,6 +674,8 @@ def on_steer(request_id, params):
     expected = params.get("expectedTurnId")
     if expected != STEER_TURN:
         refuse(f"expected active turn id `{expected}` but found `{STEER_TURN}`")
+        # Under the id the client knows: it waits for no other turn's end.
+        STEER_TURN = expected
         end_steered_turn("## Findings\nnot steered")
         return
     if SCENARIO == "steer-slow-reply" and STEERS_SEEN == 1:
