@@ -139,14 +139,20 @@ def run_fake_turn(tmp_path: Path, monkeypatch: Any, scenario: str, *, name: str 
                   cwd: Optional[Path] = None, **kwargs):
     """One `turn.run_turn` against the stand-in playing `scenario`, the
     agent's state under `tmp_path`; `kwargs` go to `run_turn` (a 30 s
-    `timeout` unless given)."""
+    `timeout` unless given). An AssertionError when the stand-in waited for a
+    marker file the test never made."""
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     install_fake_server(monkeypatch, tmp_path, scenario)
     record = AgentRecord(name=name, cwd=str(cwd or tmp_path), sandbox=sandbox,
                          escalate=escalate, role=role)
     kwargs.setdefault("timeout", 30.0)
-    return turn.run_turn(record=record, prompt="do the thing",
-                         resume=False, **kwargs)
+    try:
+        return turn.run_turn(record=record, prompt="do the thing",
+                             resume=False, **kwargs)
+    finally:
+        never_came = tmp_path / "marker_never_came.txt"
+        assert not never_came.exists(), (
+            f"the stand-in waited in vain for the marker {never_came.read_text()!r}")
 
 
 # --- gates the wrapper runs itself ------------------------------------------

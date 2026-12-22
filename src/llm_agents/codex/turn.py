@@ -1246,19 +1246,38 @@ class _Servers:
         the server, and a child killed unnamed is a worker's half-made edits
         under a clean-looking report. Nested, because it pumps for up to
         `SUB_AGENT_INTERRUPT_S`: a second Ctrl+C in it must still not leave the
-        app-server running."""
+        app-server running, and neither must a third, in the close itself
+        (`_close`). So one call is enough, and another does nothing."""
         session = self.session
         if session is None:
             return
         try:
             settle_sub_agents(session.server, runner, self.wait)
         finally:
-            session.server.close()
-            self.session = None
-            self.wait.restore_report()
-            runner.outcome.declined_edits.extend(
-                entry for entry in session.server.file_decisions
-                if entry.get("decision") != "accept")
+            try:
+                _close(session.server)
+            finally:
+                self.session = None
+                self.wait.restore_report()
+                runner.outcome.declined_edits.extend(
+                    entry for entry in session.server.file_decisions
+                    if entry.get("decision") != "accept")
+
+
+def _close(server: AppServer) -> None:
+    """Close `server`, starting over when a Ctrl+C lands inside, and raise that
+    Ctrl+C only once the process has been ended: `AppServer.close` may be
+    repeated, each pass is bounded (`protocol.REAP_GRACE_S`), and one over an
+    exited process waits for nothing."""
+    interrupt: Optional[KeyboardInterrupt] = None
+    while True:
+        try:
+            server.close()
+            break
+        except KeyboardInterrupt as error:
+            interrupt = error
+    if interrupt is not None:
+        raise interrupt
 
 
 def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,

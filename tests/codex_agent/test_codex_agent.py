@@ -2121,8 +2121,9 @@ def test_a_server_that_dies_mid_turn_is_reported_instead_of_waited_out(
 @pytest.fixture
 def servers(monkeypatch):
     """Every app-server process started, in order; each must have been closed
-    by the wrapper itself — on Windows the worker's job would end a leaked one
-    too, on POSIX nothing would."""
+    by the wrapper itself, once, and be gone when that close returns — on
+    Windows the worker's job would end a leaked one later, on POSIX nothing
+    would. A close a Ctrl+C cut short is no close."""
     started, closed = [], []
     real_spawn, real_close = appserver.spawn, appserver.Connection.close
 
@@ -2131,15 +2132,15 @@ def servers(monkeypatch):
         return started[-1]
 
     def close(connection):
-        closed.append(connection.proc)
         real_close(connection)
+        closed.append((connection.proc, connection.proc.poll() is not None))
 
     monkeypatch.setattr(appserver, "spawn", spawn)
     monkeypatch.setattr(appserver.Connection, "close", close)
     yield started
     for server in started:
-        assert server in closed and server.poll() is not None, \
-            "the wrapper left an app-server running"
+        assert [gone for proc, gone in closed if proc is server] == [True], \
+            "not closed exactly once, or still running after its close"
 
 
 def test_a_server_whose_pid_cannot_be_recorded_is_stopped(
@@ -2991,7 +2992,10 @@ def test_a_child_running_past_the_resend_keeps_the_one_window(
     starts = wire.turn_starts(tmp_path)
     assert len(starts) == 3
     asked = _asked(starts[1])
-    assert "still running: /root/kid (about 600 s left). Do not start" in asked
+    left = re.search(r"still running: /root/kid \(about (\d+) s left\)\. Do not start",
+                     asked)
+    # The clock also runs by itself, for less than `HANG_S`.
+    assert 600 - held_turn.clock.HANG_S <= int(left[1]) <= 600
     assert "ended before this message" not in asked
     assert "the kid's result" in _asked(starts[2])
     assert outcome.sub_agents.turn == subagents.DONE_TURN
@@ -3656,6 +3660,69 @@ def test_an_operator_interrupt_anywhere_up_to_the_resend_stops_the_held_server(
     assert lines[-1]["phase"] == events.SUB_AGENTS_END
     assert [child["path"] for child in lines[-1]["cut"]] == ["/root/kid"]
     assert AgentStore("w").last_turn().ended
+
+
+@pytest.mark.parametrize("scenario, expect, closes_before", [
+    ("sub-agent-fail", "", 0),
+    # A follow-up's server, stopped outside the guard over the first turn's.
+    ("partial", "^## Coverage", 1),
+])
+def test_an_operator_interrupt_inside_the_close_does_not_leave_it_half_done(
+        tmp_path, monkeypatch, servers, scenario, expect, closes_before):
+    """Ctrl+C twice while the server's process is being ended: the guard around
+    the turn settled the children and closed again, and a follow-up, outside
+    it, was not closed at all. Now the close itself is started over until the
+    process is gone (`servers`), and the children are settled once."""
+    real, calls = appserver.end_unless_exited, []
+
+    def interrupted(proc):
+        calls.append(proc)
+        if closes_before < len(calls) <= closes_before + 2:
+            raise KeyboardInterrupt
+        real(proc)
+
+    monkeypatch.setattr(appserver, "end_unless_exited", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        wire.run_fake_turn(tmp_path, monkeypatch, scenario, expect=expect)
+    assert len(servers) == closes_before + 1
+    assert calls == servers[:-1] + [servers[-1]] * 3
+    ends = [line for line in _sub_agent_lines()
+            if line["phase"] == events.SUB_AGENTS_END]
+    assert len(ends) == (1 if scenario == "sub-agent-fail" else 0)
+    assert AgentStore("w").last_turn().ended
+
+
+def test_an_operator_interrupt_in_the_drain_still_names_the_child(
+        tmp_path, monkeypatch, servers):
+    """The second Ctrl+C lands while the interrupted child is waited for."""
+    def interrupted(runner, message):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TurnRunner, "on_sub_agent_event", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-fail")
+    line = _sub_agent_lines()[-1]
+    assert line["phase"] == events.SUB_AGENTS_END
+    assert [child["path"] for child in line["cut"]] == ["/root/kid"]
+
+
+def test_a_marker_the_stand_in_waits_for_in_vain_fails_the_test(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_MARKER_WAIT_S", "0.05")
+    monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", (0.0, 0.0))
+    with pytest.raises(AssertionError, match="in vain for the marker 'checking'"):
+        # The check returns once the stand-in has given up.
+        wire.run_fake_turn(
+            tmp_path, monkeypatch, "held-check",
+            reachable=lambda: _until((tmp_path / "marker_never_came.txt").exists))
+
+
+def _until(condition):
+    deadline = time.monotonic() + 30.0
+    while not condition():
+        assert time.monotonic() < deadline, "never happened"
+        time.sleep(0.005)
+    return True
 
 
 def test_an_unreachable_api_spends_the_slot_without_resending(tmp_path,

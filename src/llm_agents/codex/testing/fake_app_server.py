@@ -16,6 +16,8 @@ sys.stdin.reconfigure(encoding="utf-8")
 sys.stdout.reconfigure(encoding="utf-8")
 
 RECEIVED = os.path.join(WORK, "received.jsonl")
+# Read by `wire.run_fake_turn`.
+NEVER_CAME = "marker_never_came.txt"
 
 
 # The `turn/start` accepted and not answered yet, None otherwise (`accept`).
@@ -85,13 +87,26 @@ def ask(request_id, method, params=None):
             return msg
 
 
-def wait_for(path, limit=10.0):
+def arrives(path, limit=10.0):
     deadline = time.monotonic() + limit
     while time.monotonic() < deadline:
         if os.path.exists(path):
             return True
         time.sleep(0.02)
     return False
+
+
+def wait_for(name):
+    """Wait for the marker file `name` the test puts in WORK. One that never
+    comes means the test did not stage what it meant to: said in
+    `NEVER_CAME`, which `wire.run_fake_turn` turns into the test's failure,
+    and the scenario stops here (`FAKE_MARKER_WAIT_S`: how long, for the test of
+    this very rule)."""
+    if not arrives(os.path.join(WORK, name),
+                   float(os.environ.get("FAKE_MARKER_WAIT_S", "10"))):
+        with open(os.path.join(WORK, NEVER_CAME), "w", encoding="utf-8") as handle:
+            handle.write(name)
+        sys.exit(f"the marker {name!r} never came")
 
 
 def attempt_number():
@@ -490,7 +505,7 @@ def held_child_turn():
         elif SCENARIO == "held-ended-first":
             child_done("th-b", "t-b", "B's result")
         elif SCENARIO == "held-check":
-            wait_for(os.path.join(WORK, "checking"))
+            wait_for("checking")
             child_done("th-kid", "t-kid", "the kid's result")
         elif SCENARIO == "held-delayed":
             # The dropped turn's own events once more, late.
@@ -500,7 +515,7 @@ def held_child_turn():
             # The child's end wakes the main thread, which takes its time.
             child_done("th-kid", "t-kid", "the kid's result")
             root_turn("t-self")
-            wait_for(os.path.join(WORK, "checked"))
+            wait_for("checked")
             root_says("noted")
             root_done("t-self")
         elif SCENARIO == "held-wakes-first":
@@ -1060,7 +1075,7 @@ def run_turn():
     elif SCENARIO == "silent":
         pass
     elif SCENARIO == "callback":
-        seen = wait_for(os.path.join(WORK, "thread_seen"))
+        seen = arrives(os.path.join(WORK, "thread_seen"))
         item({"type": "agentMessage",
               "text": "callback:" + ("yes" if seen else "no")})
     else:
