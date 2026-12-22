@@ -230,6 +230,16 @@ python -m pytest -q
 python scripts/ci_local.py 3.9 3.13     # a subset; no argument runs them all
 ```
 
+The suite in three parts, for a shell that ends a command after ten minutes.
+They share nothing and may run at the same time; a new test file falls into
+one of them by itself:
+
+```bash
+python -m pytest -q tests --ignore=tests/git_kit
+python -m pytest -q tests/git_kit --ignore=tests/git_kit/test_git_worktree_submodules.py --ignore=tests/git_kit/test_git_worktree_exclusion.py
+python -m pytest -q tests/git_kit/test_git_worktree_submodules.py tests/git_kit/test_git_worktree_exclusion.py
+```
+
 ## Layout
 
 ```

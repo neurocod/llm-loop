@@ -12,6 +12,7 @@ import io
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -170,3 +171,37 @@ def command(*argv):
 
 def land():
     assert command("land", "wt2", "--no-push") == 0
+
+
+def bump_main_with(main, incoming):
+    """The main branch's gitlink moves to a commit that adds `incoming`."""
+    (main / "sub" / incoming).parent.mkdir(parents=True, exist_ok=True)
+    landed = commit_file(main / "sub", incoming, "incoming")
+    run(main, "add", "sub")
+    run(main, "commit", "-q", "-m", f"bump sub with {incoming}")
+    return landed
+
+
+def ignore_in_slot_clone(slot, *patterns):
+    admin = Path(run(slot / "sub", "rev-parse", "--absolute-git-dir"))
+    (admin / "info").mkdir(exist_ok=True)
+    (admin / "info" / "exclude").write_text("".join(f"{p}\n" for p in patterns), encoding="utf-8")
+
+
+def first_free_hook(monkeypatch, slot):
+    """The create hook with no assignment and no slot asked for by name;
+    returns what it printed to the harness."""
+    monkeypatch.setattr(worktree, "list_slots", lambda: [worktree.Slot(2, slot, "wt2", "", False)])
+    monkeypatch.setattr(worktree, "is_permitted", lambda path: True)
+    monkeypatch.setattr(worktree, "push_main_branch", lambda: True)
+    monkeypatch.setattr(worktree.sys, "stdin", io.StringIO('{"name": "agent", "session_id": "s"}'))
+    printed = io.StringIO()
+    monkeypatch.setattr(worktree.sys, "__stdout__", printed)
+    assert command("hook-create") == 0
+    return printed.getvalue().strip()
+
+
+def held_by_the_hook(monkeypatch, slot, reason):
+    with pytest.raises(worktree.Fail, match="no free slot") as refused:
+        first_free_hook(monkeypatch, slot)
+    assert reason in str(refused.value)
