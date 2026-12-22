@@ -5,9 +5,11 @@ import hashlib
 import re
 import subprocess
 
-from pool_support import (  # noqa: F401 -- pool_template is a fixture
+import pytest
+
+from pool_support import (
     MAIN, SLOT, UPSTREAM, _spellings, build_pool, bump_in_main, bump_in_slot, commit_file,
-    copy_pool, pool_template, run, set_git_config)
+    copy_pool, hidden, move_paths, run, set_git_config)
 
 _ID = re.compile(rb"\b[0-9a-f]{40}\b")
 _CHECKOUTS = (UPSTREAM, MAIN, f"{MAIN}/sub", SLOT, f"{SLOT}/sub")
@@ -21,7 +23,7 @@ def _described(root):
     """What a test may read of a pool: every file git keeps for it but the
     objects, the indexes and the reflogs, `root` in them written `<root>`; and
     each checkout's branch, history, config and submodules as git tells them."""
-    kept = {}
+    kept = {"hidden": hidden(root)}
     for path in _files(root):
         where = path.relative_to(root)
         if {"objects", "logs"} & set(where.parts) or path.name == "index":
@@ -63,6 +65,50 @@ def test_a_copied_pool_is_the_one_git_builds_in_place(tmp_path, monkeypatch, poo
         if "objects" not in path.parts:
             data = path.read_bytes()
             assert not any(old in data for old in _spellings(pool_template)), path
+
+
+def test_the_user_s_git_settings_stay_out_of_a_pool(tmp_path, monkeypatch):
+    """A split index, refs in one table and a template folder of the user's own
+    each give a repository other files than the copy knows how to move."""
+    template_dir = tmp_path / "user-template"
+    (template_dir / "hooks").mkdir(parents=True)
+    (template_dir / "hooks" / "pre-commit").write_text("exit 1\n", encoding="utf-8")
+    settings = tmp_path / "user.gitconfig"
+    settings.write_text(f"[core]\n\tsplitIndex = true\n[init]\n\tdefaultRefFormat = reftable\n"
+                        f"\ttemplateDir = {template_dir.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.splitIndex=true'")
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(template_dir))
+    set_git_config(monkeypatch)
+    template, copied = tmp_path / "template", tmp_path / "copied"
+    build_pool(template)
+    copied.mkdir()
+    copy_pool(template, copied)
+    assert _described(copied) == _described(template)
+    names = {part for path in _files(copied) for part in path.relative_to(copied).parts}
+    assert not {name for name in names
+                if name in ("reftable", "pre-commit") or name.startswith("sharedindex.")}
+
+
+def test_only_git_s_own_path_files_are_moved(tmp_path):
+    """Never through a link: its target lies outside the copy."""
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"at /old")
+    pool = tmp_path / "pool"
+    (pool / "logs" / "refs").mkdir(parents=True)
+    for name in ("config", "gitdir", "logs/refs/main", "a.txt"):
+        (pool / name).write_bytes(b"at /old")
+    move_paths(pool, [(b"/old", b"/newer")])
+    assert {path.relative_to(pool).as_posix(): path.read_bytes() for path in _files(pool)} == {
+        "config": b"at /newer", "gitdir": b"at /newer", "logs/refs/main": b"at /newer",
+        "a.txt": b"at /old"}
+    try:
+        (pool / ".gitmodules").symlink_to(outside)
+    except OSError:
+        pytest.skip("this user may not create symlinks")
+    move_paths(pool, [(b"/old", b"/newer")])
+    assert outside.read_bytes() == b"at /old"
 
 
 def test_work_in_a_copy_leaves_the_template_alone(tmp_path, monkeypatch, pool_template):

@@ -4,13 +4,16 @@ repositories, and the pool's commands run in this process.
 `repos` hands each test an upstream for the submodule, a main checkout that
 records it at `sub`, and a pool slot `main-wt2` on branch `wt2` whose own
 submodule clone makes the bumped commit (never pushed upstream, the way a
-slot's submodule commit sits before its push). A fixture is registered by
-importing it, with `pool_template` beside `repos`.
+slot's submodule commit sits before its push). The fixtures are registered by
+the conftest: a session fixture imported by several test modules is set up
+once for each.
 """
 
+import ctypes
 import io
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -18,6 +21,8 @@ import pytest
 
 from llm_agents.git import worktree
 
+# What `copy_pool` and the tests take for granted about git, and what a user's
+# own settings or a later git's defaults may have otherwise.
 _CONFIG = {
     "protocol.file.allow": "always",  # `submodule add/update` from a local path
     "user.name": "Land test",
@@ -25,6 +30,12 @@ _CONFIG = {
     "commit.gpgsign": "false",
     # The empty host's main branch (`PoolHost.main_branch`).
     "init.defaultBranch": "main",
+    "core.splitIndex": "false",  # an index is one file, `index`
+    "init.templateDir": "",  # no hooks and no files that git did not write
+}
+_ENVIRONMENT = {
+    "GIT_DEFAULT_REF_FORMAT": "files",  # a branch is a file under refs/heads
+    "GIT_DEFAULT_HASH": "sha1",
 }
 UPSTREAM, MAIN, SLOT = "upstream", "main", "main-wt2"
 
@@ -42,10 +53,17 @@ def commit_file(repo, name, text):
 
 
 def set_git_config(monkeypatch):
-    monkeypatch.setenv("GIT_CONFIG_COUNT", str(len(_CONFIG)))
-    for i, (key, value) in enumerate(_CONFIG.items()):
-        monkeypatch.setenv(f"GIT_CONFIG_KEY_{i}", key)
-        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{i}", value)
+    """`_CONFIG` and `_ENVIRONMENT` for every git of the test, over the user's.
+
+    One variable for the whole config: it outranks the files and
+    GIT_CONFIG_COUNT, and it can say the empty `init.templateDir`, which
+    GIT_CONFIG_VALUE_<n> cannot on Windows (git reads an empty variable there
+    as an unset one)."""
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", " ".join(
+        f"'{key}'='{value}'" for key, value in _CONFIG.items()))
+    monkeypatch.delenv("GIT_TEMPLATE_DIR", raising=False)  # outranks the config
+    for name, value in _ENVIRONMENT.items():
+        monkeypatch.setenv(name, value)
 
 
 def build_pool(root):
@@ -68,6 +86,41 @@ def _spellings(root):
             (str(root).replace("\\", "\\\\"), root.as_posix(), str(root))]
 
 
+# The files git writes an absolute path into; the reflogs (`logs/`) too.
+_PATH_FILES = {".git", ".gitmodules", "config", "gitdir"}
+
+
+def move_paths(folder, moves):
+    """Replace each (before, after) of `moves` in the git files under `folder`
+    that name paths. A link is left alone: what it leads to is not the copy's."""
+    for where, folders, files in os.walk(folder):
+        if "objects" in folders:
+            folders.remove("objects")
+        reflogs = "logs" in Path(where).relative_to(folder).parts
+        for file in files:
+            path = os.path.join(where, file)
+            if not (reflogs or file in _PATH_FILES) or os.path.islink(path):
+                continue
+            # In place: a worktree's `.git` is hidden on Windows, and "wb" may
+            # not create over a hidden file.
+            with open(path, "r+b") as stream:
+                old = new = stream.read()
+                for before, after in moves:
+                    new = new.replace(before, after)
+                if new != old:
+                    stream.seek(0)
+                    stream.write(new)
+                    stream.truncate()
+
+
+def hidden(folder):
+    """What Windows hides under `folder`, relative to it: git hides every `.git`."""
+    if os.name != "nt":
+        return []
+    return [path.relative_to(folder) for path in sorted(folder.rglob(".*"))
+            if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN]
+
+
 def copy_pool(template, root):
     """The pool `build_pool` made in `template`, as if it had made it in `root`.
 
@@ -84,23 +137,13 @@ def copy_pool(template, root):
     moves = list(zip(_spellings(template), _spellings(root)))
     for name in (UPSTREAM, MAIN, SLOT):
         shutil.copytree(template / name, root / name, symlinks=True)
-        for folder, folders, files in os.walk(root / name):
-            if "objects" in folders:
-                folders.remove("objects")
-            for file in files:
-                if file == "index" or file.endswith(".sample"):
-                    continue
-                path = os.path.join(folder, file)
-                with open(path, "rb") as stream:
-                    old = new = stream.read()
-                for before, after in moves:
-                    new = new.replace(before, after)
-                if new != old:
-                    # In place: a worktree's `.git` is hidden on Windows, and
-                    # "wb" may not create over a hidden file.
-                    with open(path, "r+b") as stream:
-                        stream.write(new)
-                        stream.truncate()
+        move_paths(root / name, moves)
+        # `copytree` drops the attribute from folders, and before Python 3.12
+        # from files; code that opens a hidden `.git` with "w" fails, and must
+        # fail in a copy too.
+        for path in hidden(template / name):
+            ctypes.windll.kernel32.SetFileAttributesW(
+                str(root / name / path), stat.FILE_ATTRIBUTE_HIDDEN)
     main, slot = root / MAIN, root / SLOT
     run(main, "commit", "-q", "--amend", "--no-edit", "--", ".gitmodules")
     # Where `worktree add` leaves the branch's commit (not every git does), the

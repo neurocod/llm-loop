@@ -14,9 +14,9 @@ import pytest
 
 from llm_agents.git import worktree
 
-from pool_support import (  # noqa: F401 -- pool_template: the fixture `repos` asks for
+from pool_support import (
     bump_in_main, bump_in_slot, bump_main_with, command, commit_file, first_free_hook,
-    held_by_the_hook, ignore_in_slot_clone, land, pool_template, repos, run)
+    held_by_the_hook, ignore_in_slot_clone, land, run)
 
 
 # ------------------------------------------- an unpushed gitlink in a slot

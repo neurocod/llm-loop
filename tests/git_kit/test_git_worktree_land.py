@@ -16,9 +16,9 @@ import pytest
 
 from llm_agents.git import worktree
 
-from pool_support import (  # noqa: F401 -- pool_template: the fixture `repos` asks for
+from pool_support import (
     bump_in_main, bump_in_slot, bump_main_with, command, commit_file, ignore_in_slot_clone,
-    land, pool_template, repos, run)
+    land, run)
 
 
 def test_push_main_branch_preserves_job_creation_failure(repos, monkeypatch, capsys):
@@ -161,6 +161,7 @@ def test_main_sync_preserves_ignored_file_collision(repos, capsys, detached):
     if detached:
         run(repo, "checkout", "-q", "--detach", base)
     admin = Path(run(repo, "rev-parse", "--absolute-git-dir"))
+    (admin / "info").mkdir(exist_ok=True)
     (admin / "info" / "exclude").write_text("cfg.local\n", encoding="utf-8")
     (repo / "cfg.local").write_text("keep local", encoding="utf-8")
     commit_file(slot / "sub", "cfg.local", "incoming tracked file")

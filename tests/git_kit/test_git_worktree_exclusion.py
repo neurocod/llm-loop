@@ -19,9 +19,8 @@ import pytest
 from llm_agents.git import live_workers, worktree
 
 from kit_support import kit_env
-from pool_support import (  # noqa: F401 -- pool_template: the fixture `repos` asks for
-    bump_in_main, bump_in_slot, command, commit_file, held_by_the_hook, land, pool_template,
-    repos, run)
+from pool_support import (
+    bump_in_main, bump_in_slot, command, commit_file, held_by_the_hook, land, run)
 
 
 # ------------------------------- the worker's own git in a slot's submodule
