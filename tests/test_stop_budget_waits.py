@@ -25,6 +25,11 @@ from llm_loop import (codex_usage, ownership, parallel, procend, runlifecycle,
 # a second or more, so half a second tells the two apart either way.
 NO_WAIT_S = 0.5
 
+# What is left of a budget is a difference of clock readings: with no tick in
+# between, `(t + 60.0) - t` may read 60.00000000000023 (a Windows runner,
+# Python 3.9). This covers that rounding only.
+ROUNDING_S = 1e-6
+
 
 def spent():
     """An ending whose budget ran out as it began."""
@@ -34,9 +39,9 @@ def spent():
 def test_an_inner_ending_never_extends_the_outer_one():
     with stopclock.ending(time.monotonic() + 1.0):
         with stopclock.ending(None):
-            assert 0 < stopclock.left() <= 1.0
+            assert 0 < stopclock.left() <= 1.0 + ROUNDING_S
         with stopclock.ending(time.monotonic() + 100.0):
-            assert stopclock.left() <= 1.0
+            assert stopclock.left() <= 1.0 + ROUNDING_S
     assert stopclock.left() is None
     assert stopclock.within(7.0) == 7.0
 
@@ -483,7 +488,7 @@ def test_an_unwinding_ending_takes_its_budget_before_the_release(monkeypatch):
             raise RuntimeError("staged")
     assert seen and seen[0] is not None, (
         "the held resources were released outside the ending's budget")
-    assert seen[0] <= runlifecycle.UNWIND_PUSH_DEADLINE_S
+    assert seen[0] <= runlifecycle.UNWIND_PUSH_DEADLINE_S + ROUNDING_S
 
 
 def test_the_pusher_closes_on_a_spent_budget_without_waiting(monkeypatch,

@@ -1440,7 +1440,8 @@ def test_an_interrupted_fleet_waits_for_its_workers_one_budget_in_all(
     assert exit_info.value.code == 130
     # Both ways: no wait at all passes the upper bound too, and the workers
     # are held past the budget, so the fleet waits it out exactly once.
-    assert elapsed >= JOIN_BUDGET_S, (
+    # 1e-6: a difference of clock readings rounds in its last digits.
+    assert elapsed >= JOIN_BUDGET_S - 1e-6, (
         f"the fleet's join took {elapsed:.1f} s — it never waited")
     assert elapsed < 4.5, (
         f"the fleet's join took {elapsed:.1f} s — a budget per worker?")
