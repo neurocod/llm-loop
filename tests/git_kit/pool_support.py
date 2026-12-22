@@ -4,9 +4,10 @@ repositories, and the pool's commands run in this process.
 `repos` hands each test an upstream for the submodule, a main checkout that
 records it at `sub`, and a pool slot `main-wt2` on branch `wt2` whose own
 submodule clone makes the bumped commit (never pushed upstream, the way a
-slot's submodule commit sits before its push). The fixtures are registered by
-the conftest: a session fixture imported by several test modules is set up
-once for each.
+slot's submodule commit sits before its push). A pytest plugin of
+`tests/conftest.py`: a session fixture imported by several test modules is set
+up once for each, and pytest 9.1 may lose the fixtures of a conftest in this
+folder (`_core_host` there).
 """
 
 import ctypes
@@ -33,7 +34,12 @@ _CONFIG = {
     "core.splitIndex": "false",  # an index is one file, `index`
     "init.templateDir": "",  # no hooks and no files that git did not write
 }
+# One variable for the whole config: it outranks the files and
+# GIT_CONFIG_COUNT, and it can say the empty `init.templateDir`, which
+# GIT_CONFIG_VALUE_<n> cannot on Windows (git reads an empty variable there
+# as an unset one).
 _ENVIRONMENT = {
+    "GIT_CONFIG_PARAMETERS": " ".join(f"'{key}'='{value}'" for key, value in _CONFIG.items()),
     "GIT_DEFAULT_REF_FORMAT": "files",  # a branch is a file under refs/heads
     "GIT_DEFAULT_HASH": "sha1",
 }
@@ -53,14 +59,7 @@ def commit_file(repo, name, text):
 
 
 def set_git_config(monkeypatch):
-    """`_CONFIG` and `_ENVIRONMENT` for every git of the test, over the user's.
-
-    One variable for the whole config: it outranks the files and
-    GIT_CONFIG_COUNT, and it can say the empty `init.templateDir`, which
-    GIT_CONFIG_VALUE_<n> cannot on Windows (git reads an empty variable there
-    as an unset one)."""
-    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", " ".join(
-        f"'{key}'='{value}'" for key, value in _CONFIG.items()))
+    """`_ENVIRONMENT` for every git of the test, over the user's settings."""
     monkeypatch.delenv("GIT_TEMPLATE_DIR", raising=False)  # outranks the config
     for name, value in _ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
@@ -142,8 +141,9 @@ def copy_pool(template, root):
         # from files; code that opens a hidden `.git` with "w" fails, and must
         # fail in a copy too.
         for path in hidden(template / name):
-            ctypes.windll.kernel32.SetFileAttributesW(
-                str(root / name / path), stat.FILE_ATTRIBUTE_HIDDEN)
+            if not ctypes.windll.kernel32.SetFileAttributesW(
+                    str(root / name / path), stat.FILE_ATTRIBUTE_HIDDEN):
+                raise ctypes.WinError()
     main, slot = root / MAIN, root / SLOT
     run(main, "commit", "-q", "--amend", "--no-edit", "--", ".gitmodules")
     # Where `worktree add` leaves the branch's commit (not every git does), the
@@ -180,11 +180,11 @@ def repos(tmp_path, monkeypatch, pool_template):
     base = run(tmp_path / UPSTREAM, "rev-parse", "HEAD")
     monkeypatch.setattr(worktree, "HOST", worktree.EMPTY)
     monkeypatch.setattr(worktree, "main_dir", lambda: main)
-    # Bound git strips the environment's GIT_CONFIG_*; permit the throwaway
-    # local sources without changing command arguments observed by binding tests.
+    # The product's bound git strips every GIT_*; the test's settings come back
+    # without changing command arguments observed by binding tests.
     strip = worktree.Pinned.environment
-    monkeypatch.setattr(worktree.Pinned, "environment", staticmethod(lambda base=None: {
-        **strip(base), "GIT_CONFIG_PARAMETERS": "'protocol.file.allow'='always'"}))
+    monkeypatch.setattr(worktree.Pinned, "environment", staticmethod(
+        lambda base=None: {**strip(base), **_ENVIRONMENT}))
     pool_slot = worktree.Slot(2, slot, "wt2", "", False)
     monkeypatch.setattr(worktree, "find_slot", lambda spec: pool_slot)
     return main, slot, base

@@ -169,12 +169,15 @@ def test_status_and_equalize_run_no_hook_of_the_slot(repos, tmp_path, capsys):
 
 
 def test_a_new_slot_s_submodules_are_cloned_by_the_bound_git(repos, tmp_path, monkeypatch):
+    """Also with a template folder of the user's own, which the pool's settings
+    keep out of the clones the product makes."""
     main, slot, base = repos
-    # The bound git drops the fixture's GIT_CONFIG_* (`Pinned.environment`),
-    # and the submodule's clone reads no config of the superproject.
-    strip = worktree.Pinned.environment
-    monkeypatch.setattr(worktree.Pinned, "environment", staticmethod(lambda base=None: {
-        **strip(base), "GIT_CONFIG_PARAMETERS": "'protocol.file.allow'='always'"}))
+    template_dir = tmp_path / "home" / "template"
+    template_dir.mkdir(parents=True)
+    (template_dir / "user-file").touch()
+    (tmp_path / "home" / ".gitconfig").write_text(
+        f"[init]\n\ttemplateDir = {template_dir.as_posix()}\n", encoding="utf-8")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     run(main, "config", "core.hooksPath", ".githooks")
     monkeypatch.setattr(worktree, "slot_path", lambda number: tmp_path / f"main-wt{number}")
     monkeypatch.setattr(worktree, "is_permitted", lambda path: True)
@@ -190,6 +193,8 @@ def test_a_new_slot_s_submodules_are_cloned_by_the_bound_git(repos, tmp_path, mo
     assert command("new", "3", "--submodules", "all", "--no-install", "--no-push") == 0
     assert (tmp_path / "main-wt3" / "sub" / "a.txt").read_text(encoding="utf-8") == "one"
     assert seen and all(p is not None and "--git-dir" in p.argv([]) for p in seen)
+    clone = Path(run(tmp_path / "main-wt3" / "sub", "rev-parse", "--absolute-git-dir"))
+    assert (clone / "HEAD").exists() and not (clone / "user-file").exists()
 
 
 def test_a_bound_git_takes_the_main_checkout_s_lfs_endpoint(repos, tmp_path):

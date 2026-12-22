@@ -77,8 +77,8 @@ llm_agents = ["py.typed"]
 # `tests/codex_agent` is for `core_policy`, which tests/conftest.py's
 # `_core_host` imports: collection puts that directory on sys.path only for a
 # test module directly in it, so a nested test or a text doctest selected alone
-# would not find it.
-pythonpath = ["src", "ideas", "agent-tools", "tests/codex_agent"]
+# would not find it. `tests/git_kit` is for its plugin `pool_support`.
+pythonpath = ["src", "ideas", "agent-tools", "tests/codex_agent", "tests/git_kit"]
 testpaths = ["tests"]
 # The `test` extra's floor, said where an older pytest reads it first.
 minversion = "8.0"

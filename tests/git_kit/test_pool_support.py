@@ -1,7 +1,9 @@
 """`pool_support.copy_pool`: a copy is the pool git would have built there, and
 shares nothing with its template."""
 
+import ctypes
 import hashlib
+import os
 import re
 import subprocess
 
@@ -89,6 +91,13 @@ def test_the_user_s_git_settings_stay_out_of_a_pool(tmp_path, monkeypatch):
     names = {part for path in _files(copied) for part in path.relative_to(copied).parts}
     assert not {name for name in names
                 if name in ("reftable", "pre-commit") or name.startswith("sharedindex.")}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the hidden attribute is Windows'")
+def test_a_copy_that_cannot_hide_a_file_is_refused(tmp_path, monkeypatch, pool_template):
+    monkeypatch.setattr(ctypes.windll.kernel32, "SetFileAttributesW", lambda *_: 0)
+    with pytest.raises(OSError):
+        copy_pool(pool_template, tmp_path)
 
 
 def test_only_git_s_own_path_files_are_moved(tmp_path):
