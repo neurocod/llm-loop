@@ -370,7 +370,8 @@ def api_reachable(url: str = API_PROBE_URL,
     A 5xx is the one HTTP answer that counts as unreachable: it is the service
     saying it cannot serve, which is what the caller is waiting out. Everything
     below the HTTP layer (DNS, TLS, a refused connection, a reply that is not
-    HTTP) is a plain "no", and so is no answer within `timeout`.
+    HTTP) is a plain "no", and so are no answer within `timeout` and no thread
+    to ask from: the caller holds a turn's outcome that an exception would lose.
 
     That bound is kept here, by a thread the caller stops waiting for:
     `urlopen`'s own restarts at every socket operation and every address, and
@@ -381,7 +382,10 @@ def api_reachable(url: str = API_PROBE_URL,
     probe = threading.Thread(target=lambda: answers.append(_answers(url, timeout)),
                              name="api-probe", daemon=True)
     deadline = time.monotonic() + timeout
-    probe.start()
+    try:
+        probe.start()
+    except RuntimeError:  # "can't start new thread"
+        return False
     while probe.is_alive() and time.monotonic() < deadline:
         # In slices: a join does not return for a Ctrl+C on Windows.
         probe.join(min(0.5, max(0.0, deadline - time.monotonic())))

@@ -361,6 +361,8 @@ def _pump_idle_main(server: Server, attempt: Attempt,
             if server.finished:
                 return False
             raise
+        except OSError:
+            pass  # as in `_pump_held`
     return True
 
 

@@ -153,17 +153,56 @@ def test_a_server_that_stops_reading_is_ended_and_the_write_given_up(monkeypatch
         connection.close()
 
 
-def test_a_callers_deadline_passing_in_a_write_does_not_cost_the_server():
+def test_a_write_its_sender_gave_up_on_is_still_timed(monkeypatch):
+    """Only a waiting sender looked at the clock: a note given up on by its own
+    deadline left a write that nobody would ever end."""
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 2.0)
+    connection = appserver.connect([sys.executable, "-c", _DEAF], owned=True)
+    try:
+        with pytest.raises(TimeoutError, match="did not answer turn/start in time"):
+            connection.request(_LONG, 0.0)
+        with pytest.raises(appserver.Closed, match="stopped reading its input"):
+            connection.take(time.monotonic() + 2.0 + _ENDING_S, "turn")
+        connection._writer.join(_ENDING_S)
+        assert not connection._writer.is_alive()
+    finally:
+        connection.close()
+
+
+def test_a_write_that_was_taken_is_timed_no_longer(monkeypatch):
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 1.0)
+    connection = appserver.connect(
+        [sys.executable, "-c", "import sys\nfor line in sys.stdin: print(1, flush=True)"],
+        owned=True)
+    try:
+        connection.send({"method": "first"})
+        assert connection.take(time.monotonic() + 30, "echo") == "1\n"
+        time.sleep(1.5)  # past the bound the write had
+        assert connection.proc.poll() is None and not connection.stalled
+        connection.send({"method": "second"})
+        assert connection.take(time.monotonic() + 30, "echo") == "1\n"
+    finally:
+        connection.close()
+
+
+def test_a_callers_deadline_passing_in_a_write_does_not_cost_the_server(tmp_path):
     """The caller has little time left; the server is only slow to read. The
-    request times out, and its message arrives whole all the same."""
-    script = ("import sys, time\n"
-              "time.sleep(1.5)\n"
+    request times out, and its message arrives whole all the same. The server
+    reads nothing until the request is over, so a write that held its sender
+    would last until the server gives up."""
+    go = tmp_path / "go"
+    script = ("import os, sys, time\n"
+              "end = time.monotonic() + 20\n"
+              "while not os.path.exists(sys.argv[1]):\n"
+              "    if time.monotonic() > end: sys.exit(1)\n"
+              "    time.sleep(0.02)\n"
               "for line in sys.stdin: print(len(line), flush=True)\n")
-    connection = appserver.connect([sys.executable, "-c", script], owned=True)
+    connection = appserver.connect([sys.executable, "-c", script, str(go)], owned=True)
     try:
         with pytest.raises(TimeoutError, match="did not answer turn/start in time"):
             connection.request(_LONG, 0.2)
         assert connection.proc.poll() is None and not connection.stalled
+        go.touch()
         connection.send({"method": "late"})
         sizes = [connection.take(time.monotonic() + 30, "echo") for _ in range(2)]
         assert sizes == [
@@ -387,6 +426,25 @@ def test_the_loop_opens_its_turn_and_streams_it(loop_server, tmp_path, scenario)
     assert events[1]["item"]["text"] == "fake answer"
     assert [message.get("method") for message in fake.received(tmp_path)] == [
         "initialize", "initialized", "thread/start", "turn/start"]
+
+
+@pytest.mark.parametrize("scenario,reads", [("die", True), ("loop-turn", False)],
+                         ids=["the server exits", "the reader gives up"])
+def test_a_turn_cut_short_without_live_notes_lets_its_writer_go(
+        loop_server, monkeypatch, scenario, reads):
+    """No note channel closes the input then, and the writer waited for the
+    next message for good, holding the connection and the process."""
+    monkeypatch.setattr(providers, "_LIVE_MESSAGES", False)
+    proc = loop_server(scenario)
+    try:
+        if reads:
+            assert [event["type"] for event in proc.stdout] == ["thread.started"]
+            assert proc.input_closed
+    finally:
+        providers.reap_agent_process(proc)
+    writer = proc.connection._writer
+    writer.join(_ENDING_S)
+    assert not writer.is_alive() and proc.poll() is not None
 
 
 def test_the_loop_s_startup_is_bounded(loop_server, monkeypatch):

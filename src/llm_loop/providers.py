@@ -193,6 +193,8 @@ class _CodexEventStream:
             connection.fail_pending("codex app-server closed")
             if deadline is not None:
                 raise
+            # A server that closed its output alone still waits for this one.
+            self._owner.close_input()
             raise StopIteration from None
 
     def __next__(self):
@@ -638,7 +640,13 @@ def _reap(proc) -> None:
             proc.stdout.close()
         except OSError:
             pass
-    end_unless_exited(proc)
+    try:
+        if isinstance(proc, _CodexAppProcess):
+            # Its writer waits for the next message until told there is none.
+            # Nobody else tells it when a turn without live notes is cut short.
+            proc.close_input()
+    finally:
+        end_unless_exited(proc)
 
 
 def build_agent_argv(command: AgentCommandLike, provider: str,

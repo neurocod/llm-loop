@@ -248,7 +248,7 @@ LIVE_CHILD_SCENARIOS = (
     "sub-agent-idle-grand", "sub-agent-done-fail", "sub-agent-done-reject",
     "sub-agent-restart-timeout", "sub-agent-restart-spawn",
     "sub-agent-child-fail", "sub-agent-drain-done", "sub-agent-continue-fail",
-    "sub-agent-long", "subrep-silent-gatefail")
+    "sub-agent-long", "subrep-silent-gatefail", "sub-agent-stall")
 # A child message past `subagents.ANSWER_CHARS`, with a mark at its very end.
 LONG_ANSWER = "L" * 30000 + "TAIL-MARK"
 # Children that never finish on their own: cut at the deadline.
@@ -429,6 +429,12 @@ def live_child_turn():
     elif SCENARIO != "sub-agent-mute":
         root_says("## Findings\nwithout the kid")
     root_done("t-main")
+    if SCENARIO == "sub-agent-stall":
+        # The child asks for an approval, and the answer is never read.
+        out({"jsonrpc": "2.0", "id": 9301, "method": "execCommandApproval",
+             "params": {"callId": "c1"}})
+        time.sleep(60)
+        sys.exit(1)
     if SCENARIO in STUCK_SCENARIOS:
         return
     time.sleep(0.2)

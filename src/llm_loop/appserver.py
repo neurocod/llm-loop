@@ -213,7 +213,7 @@ class Pending:
 
 
 class _Write:
-    """One line on its way to the server, settled by the writer thread."""
+    """One line on its way to the server, marked `done` by the writer thread."""
 
     def __init__(self, line: str) -> None:
         self.line = line
@@ -230,8 +230,9 @@ class Connection:
     Request ids count up from `first_id`; a response settles the `Pending` of
     its id (`resolve`), whichever thread reads it. Writes are serialized, so a
     second thread may send while the first one reads; every one is made by the
-    writer thread, which owns stdin from the first `send` on, and waited for by
-    its sender with a bound.
+    writer thread, which owns stdin from the first `send` on, and timed by a
+    second one, whether or not its sender still waits for it. Both hold the
+    connection, and with it the process, until `close_input` or a stall.
     """
 
     def __init__(self, proc, *, first_id: int = 0) -> None:
@@ -247,7 +248,12 @@ class Connection:
         self._write_lock = threading.Lock()
         self._writer: Optional[threading.Thread] = None
         self._outbox: "queue.Queue[Optional[_Write]]" = queue.Queue()
+        # When the write in progress began, None between writes. Its end and
+        # the verdict that it stalled exclude each other under this condition.
+        self._write_state = threading.Condition()
         self._writing_since: Optional[float] = None
+        self._writer_over = False
+        self._stall_over = threading.Event()  # the stalled server was ended
         self._stdin_closed = threading.Event()
         self._inbox: "queue.Queue[object]" = queue.Queue()
         threading.Thread(target=self._pump_stdout, name="app-server-stdout",
@@ -334,16 +340,62 @@ class Connection:
             write = self._outbox.get()
             if write is None:
                 break
-            self._writing_since = time.monotonic()
+            with self._write_state:
+                self._writing_since = time.monotonic()
+                self._write_state.notify_all()
             try:
                 self.proc.stdin.write(write.line)
                 self.proc.stdin.flush()
             except Exception as exc:  # noqa: BLE001 - the sender raises it
                 write.error = exc
-            finally:
+            with self._write_state:
                 self._writing_since = None
-                write.done.set()
+                if self.stalled:
+                    write.error = InputStalled()
+            write.done.set()
+            if self.stalled:
+                break
+        with self._write_state:
+            self._writer_over = True
+            self._write_state.notify_all()
         self._close_stdin()
+
+    def _watch_writes(self) -> None:
+        """End the server once one write has lasted `WRITE_TIMEOUT_S`, which
+        frees the write. A thread of its own: a sender may have given up on its
+        message long before, and nobody else looks."""
+        with self._write_state:
+            while True:
+                if self._writer_over:
+                    return
+                since = self._writing_since
+                if since is None:
+                    self._write_state.wait()
+                    continue
+                left = since + WRITE_TIMEOUT_S - time.monotonic()
+                if left <= 0:
+                    self.stalled = True
+                    break
+                self._write_state.wait(left)
+        try:
+            end_unless_exited(self.proc)
+        finally:
+            self._stall_over.set()
+
+    def _start_writer(self) -> None:
+        try:
+            for target, name in ((self._pump_stdin, "app-server-stdin"),
+                                 (self._watch_writes, "app-server-stdin-watch")):
+                thread = threading.Thread(target=target, name=name, daemon=True)
+                thread.start()
+                self._writer = self._writer or thread
+        except BaseException:
+            # Nothing was written yet, so neither the close nor a writer
+            # already running can block.
+            self.input_closed = True
+            self._outbox.put(None)
+            self._close_stdin()
+            raise
 
     def _close_stdin(self) -> None:
         try:
@@ -357,11 +409,11 @@ class Connection:
 
         Two bounds, because they mean different things. A message the server
         has left unread for `WRITE_TIMEOUT_S`, this one or one before it, is a
-        hung server: it is ended, which also frees the blocked write, and
-        `InputStalled` raised. `deadline` is the caller's own and may be a
-        millisecond away, which says nothing of the server: past it
-        `TimeoutError`, and the message may still be read later, as a request
-        whose answer did not come in time may still be answered."""
+        hung server: it is ended (`_watch_writes`), and `InputStalled` raised.
+        `deadline` is the caller's own and may be a millisecond away, which
+        says nothing of the server: past it `TimeoutError`, and the message may
+        still be read later, as a request whose answer did not come in time may
+        still be answered."""
         write = _Write(encode(body))
         with self._write_lock:
             if self.input_closed:
@@ -369,27 +421,22 @@ class Connection:
             if self.stalled:
                 raise InputStalled()
             if self._writer is None:
-                writer = threading.Thread(target=self._pump_stdin,
-                                          name="app-server-stdin", daemon=True)
-                writer.start()
-                self._writer = writer
+                self._start_writer()
             self._outbox.put(write)
         while True:
-            now = time.monotonic()
-            since = self._writing_since
-            limit = (now if since is None else since) + WRITE_TIMEOUT_S
-            if deadline is not None:
-                limit = min(limit, deadline)
-            if write.done.wait(min(max(0.0, limit - now), _IDLE_WAKE_S)):
+            if write.done.is_set() and (write.error is None or not self.stalled):
                 break
-            now, since = time.monotonic(), self._writing_since
-            if since is not None and now - since >= WRITE_TIMEOUT_S:
-                self.stalled = True
-                end_unless_exited(self.proc)
+            if self._stall_over.is_set():
+                # Not only when the write came back: one may never do so, on a
+                # pipe that a process outside the server's tree holds too.
                 raise InputStalled()
-            if deadline is not None and now >= deadline:
-                raise TimeoutError("codex app-server did not answer "
-                                   f"{body.get('method') or 'a reply'} in time")
+            left = _IDLE_WAKE_S
+            if deadline is not None:
+                left = min(left, deadline - time.monotonic())
+                if left <= 0:
+                    raise TimeoutError("codex app-server did not answer "
+                                       f"{body.get('method') or 'a reply'} in time")
+            (self._stall_over if self.stalled else write.done).wait(left)
         if write.error is not None:
             raise write.error
 

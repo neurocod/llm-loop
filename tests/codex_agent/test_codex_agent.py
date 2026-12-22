@@ -2162,6 +2162,21 @@ def test_a_server_that_stops_reading_fails_the_turn_in_bounded_time(
     assert len(servers) == 1
 
 
+def test_a_stall_while_only_a_child_runs_keeps_the_complete_answer(
+        tmp_path, monkeypatch, servers):
+    """The main turn is done and answered. An approval the child asked for
+    cannot be delivered: that costs the child, not the answer, which was
+    reported as a failed turn."""
+    monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", 0.5)
+    monkeypatch.setitem(protocol.APPROVAL_ANSWERS, "execCommandApproval",
+                        {"decision": {"denied": {"rejection": "x" * 1_000_000}}})
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-stall")
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.text.startswith("## Findings\nwithout the kid")
+    assert [fate.path for fate in outcome.sub_agents.cut] == ["/root/kid"]
+    assert len(servers) == 1
+
+
 def test_a_server_whose_pid_cannot_be_recorded_is_stopped(
         tmp_path, monkeypatch, servers):
     """The record failed before the block that stops the server was entered.
@@ -4267,20 +4282,53 @@ def test_the_reachability_probe_believes_any_http_answer(monkeypatch):
         assert service.api_reachable() is False
 
 
-def test_the_reachability_probe_is_bounded_as_a_whole(monkeypatch):
+def test_a_probe_that_outlasts_its_timeout_is_a_no(monkeypatch):
+    """`urlopen` does answer, only later: the "no" can come from the probe's
+    own bound alone."""
+    entered, release, answered = (threading.Event() for _ in range(3))
+
+    def urlopen(request, timeout=None):
+        entered.set()
+        release.wait(60)
+        answered.set()
+        raise urllib.error.HTTPError(service.API_PROBE_URL, 405, "no", {}, None)
+
+    monkeypatch.setattr(service.urllib.request, "urlopen", urlopen)
+    try:
+        assert service.api_reachable(timeout=0.5) is False
+        assert entered.wait(30) and not answered.is_set()
+    finally:
+        release.set()
+    assert answered.wait(30)
+    assert service.api_reachable(timeout=30) is True
+
+
+def test_a_probe_that_cannot_be_started_is_a_no(monkeypatch):
+    """The exception left the retry loop, and with it went the outcome."""
+    class NoThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(service, "threading", SimpleNamespace(Thread=NoThread))
+    assert service.api_reachable() is False
+
+
+def test_the_reachability_probe_is_bounded_on_a_real_socket(monkeypatch):
     """A server that drips a header answers every read in time, so a timeout
     per socket operation never passes."""
     monkeypatch.setenv("no_proxy", "*")
-    stop = threading.Event()
+    stop, dripped, asked = threading.Event(), [], []
     listener = socket.create_server(("127.0.0.1", 0))
 
     def drip():
         client, _ = listener.accept()
         with client:
             try:
+                asked.append(client.recv(65536))
                 client.sendall(b"HTTP/1.1 200 OK\r\nX-Slow: ")
                 for _ in range(200):  # 20 s
                     client.sendall(b"x")
+                    dripped.append(1)
                     if stop.wait(0.1):
                         return
                 client.sendall(b"\r\nContent-Length: 0\r\n\r\n")
@@ -4292,8 +4340,9 @@ def test_the_reachability_probe_is_bounded_as_a_whole(monkeypatch):
     try:
         began = time.monotonic()
         url = f"http://127.0.0.1:{listener.getsockname()[1]}/"
-        assert service.api_reachable(url, timeout=0.5) is False
-        assert time.monotonic() - began < 10
+        assert service.api_reachable(url, timeout=2.0) is False
+        assert time.monotonic() - began < 12
+        assert asked and asked[0].startswith(b"GET / ") and len(dripped) > 1
     finally:
         stop.set()
         listener.close()
