@@ -1,6 +1,7 @@
 """agent-tools' waiters: they end by themselves, on the marker or the timeout."""
 
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -280,6 +281,95 @@ def test_follow_file_grep_prints_every_line_of_a_multi_line_marker(tmp_path):
                 "--grep", "^boot", "--poll", "0.05", "--timeout", "30")
     assert done.returncode == 0, done.stdout + done.stderr
     assert done.stdout.splitlines() == ["boot", "step 2", "FAIL two", "VERDICT pass"]
+
+
+def test_follow_file_grep_cuts_a_long_line_around_the_match(tmp_path):
+    """One line of a runner's JSON put 270 KB into the waiting agent's context."""
+    log = tmp_path / "probe.log"
+    lines = ["FAIL " + "h" * 995, "a" * 5000 + "FAIL" + "b" * 5000, "FAIL " + "s" * 395,
+             "c" * 900 + "VERDICT pass"]
+    log.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    args = (str(log), "--until", "VERDICT", "--grep", "FAIL", "--poll", "0.05", "--timeout", "30")
+    done = _run("follow_file.py", *args)
+    assert done.returncode == 0, done.stdout + done.stderr
+    head, middle, short, marker = done.stdout.splitlines()
+    assert head == "FAIL " + "h" * 395 + " ... [600 chars cut]"
+    assert middle == "[4900 chars cut] ... " + "a" * 100 + "FAIL" + "b" * 296 + " ... [4704 chars cut]"
+    assert short == lines[2]  # exactly at the limit
+    assert marker == "[800 chars cut] ... " + "c" * 100 + "VERDICT pass"
+    done = _run("follow_file.py", *args, "--full-lines")
+    assert done.stdout.splitlines() == lines
+
+
+def test_follow_file_grep_keeps_a_far_marker_of_a_cut_line(tmp_path):
+    out = tmp_path / "out"
+    out.write_text("FAIL first" + "x" * 3000 + "[exited with code 3]" + "y" * 900 + "\n", encoding="utf-8")
+    done = _run("follow_file.py", str(out), "--preset", "task", "--grep", "FAIL", "--timeout", "30")
+    line, = done.stdout.splitlines()
+    assert done.returncode == 0 and line.startswith("FAIL first") and "[exited with code 3]" in line
+    assert len(line) < 500 and line.count("chars cut]") == 2
+    cut = sum(int(n) for n in re.findall(r"\[(\d+) chars cut\]", line))
+    kept = re.sub(r"( \.\.\. )?\[\d+ chars cut\]( \.\.\. )?", "", line)
+    assert cut + len(kept) == len(out.read_text(encoding="utf-8")) - 1
+
+
+def test_follow_file_grep_shows_the_match_of_every_pattern(tmp_path):
+    out = tmp_path / "out"
+    out.write_text("INFO" + "x" * 3000 + "FAIL" + "y" * 3000 + "DONE" + "z" * 900 + "\n", encoding="utf-8")
+    done = _run("follow_file.py", str(out), "--until", "DONE", "--grep", "INFO", "--grep", "FAIL", "--timeout", "30")
+    line, = done.stdout.splitlines()
+    assert "INFO" in line and "FAIL" in line and "DONE" in line and len(line) < 520, line
+
+
+def test_follow_file_grep_shows_the_end_of_a_match_longer_than_the_cut(tmp_path):
+    out = tmp_path / "out"
+    out.write_text("a" * 500 + "FAIL" + "x" * 3000 + "verdict" + "y" * 900 + "\nend\n", encoding="utf-8")
+    done = _run("follow_file.py", str(out), "--until", "^end", "--grep", "FAIL.*verdict", "--timeout", "30")
+    assert "verdict" in done.stdout and len(done.stdout.splitlines()[0]) < 500, done.stdout
+
+
+@pytest.mark.parametrize("text, grep, marker", [
+    ("FAIL" + "x" * 3000 + "[done 3]" + "y" * 3000, "FAIL.*", r"\[done \d\]"),
+    ("a" * 900 + "BEGIN" + "x" * 3000 + "DONE" + "y" * 3000 + "END" + "z" * 900, "BEGIN.*END", "DONE"),
+])
+def test_follow_file_grep_shows_a_marker_inside_the_match(tmp_path, text, grep, marker):
+    out = tmp_path / "out"
+    out.write_text(text + "\n", encoding="utf-8")
+    done = _run("follow_file.py", str(out), "--until", marker, "--grep", grep, "--timeout", "30")
+    line, = done.stdout.splitlines()
+    assert re.search(marker, line) and len(line) < 500, line
+    cut = sum(int(n) for n in re.findall(r"\[(\d+) chars cut\]", line))
+    assert cut + len(re.sub(r"( \.\.\. )?\[\d+ chars cut\]( \.\.\. )?", "", line)) == len(text)
+
+
+def test_follow_file_grep_shows_a_marker_a_later_poll_ends_in_a_line_already_cut(tmp_path):
+    out = tmp_path / "out"
+    out.write_text("FAIL " + "x" * 3000 + "tests over\n", encoding="utf-8")
+    with subprocess.Popen(
+            [sys.executable, str(TOOLS / "follow_file.py"), str(out), "--until", r"tests over\nexit \d", "--grep", "FAIL",
+             "--poll", "0.05", "--timeout", "30"],
+            stdout=subprocess.PIPE, text=True, encoding="utf-8") as follower:
+        assert follower.stdout.readline().startswith("FAIL xxx")
+        with out.open("a", encoding="utf-8") as writer:
+            writer.write("exit 3\n")
+        rest, _ = follower.communicate(timeout=30)
+    # The place alone, once.
+    begun, end = rest.splitlines()
+    assert begun.startswith("[") and begun.endswith("tests over") and len(begun) < 500 and end == "exit 3"
+
+
+@pytest.mark.parametrize("wait", [["--quiet"], ["--grep", "nothing"]])
+def test_follow_file_idle_tail_cuts_long_lines(tmp_path, wait):
+    out = tmp_path / "out"
+    text = "head" + "x" * 3000 + " 82 of 90 jobs".rjust(120, "=")
+    out.write_text(text, encoding="utf-8")  # unfinished: a progress bar's end is its news
+    args = [str(out), "--until", "^end", "--poll", "0.05", "--idle-timeout", "0.3", "--timeout", "30", *wait]
+    done = _run("follow_file.py", *args)
+    last = done.stdout.splitlines()[-1]
+    assert done.returncode == 3 and last.startswith("head") and last.endswith(text[-120:]) and len(last) < 500, done.stdout
+    # Whole by the flag, and where the caller asked for the tail.
+    for whole in (["--full-lines"], ["--tail", "1"]):
+        assert _run("follow_file.py", *args, *whole).stdout.splitlines()[-1] == text
 
 
 def test_follow_file_refuses_an_invalid_grep_regex(tmp_path):

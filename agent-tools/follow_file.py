@@ -62,6 +62,48 @@ PRESETS: dict[str, list[str]] = {
 }
 
 
+# The most characters printed of one line that --grep or an idle exit chose: a
+# runner's one-line JSON of hundreds of kilobytes that happens to hold the word
+# would otherwise fill the context of the agent that waits for a short verdict.
+LINE_CHARS = 400
+
+
+def windows_of(length: int, spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The parts to print of a line of `length`: all of it, or LINE_CHARS shared
+    among the matches [start, end) in `spans`."""
+    if length <= LINE_CHARS:
+        return [(0, length)]
+    spans = sorted({(start, min(end, length)) for start, end in spans})
+    width = LINE_CHARS // len(spans)
+    windows = []
+    for start, end in spans:
+        # From the line's start when the match is in reach of it, else a quarter
+        # of the window before the match; one longer than that shows its end.
+        first = 0 if end <= width else max(start - width // 4, end - width)
+        windows.append((first, min(length, first + width)))
+    return windows
+
+
+def cut_to(line: str, windows: list[tuple[int, int]]) -> str:
+    """The `windows` of `line`, with the number of characters cut at each gap."""
+    out, shown = "", 0
+    for first, last in sorted(windows):
+        if first > shown:
+            out += f"{' ... ' if out else ''}[{first - shown} chars cut] ... "
+        out += line[max(first, shown):last]
+        shown = max(shown, last)
+    return out + (f" ... [{len(line) - shown} chars cut]" if shown < len(line) else "")
+
+
+def with_its_end(line: str) -> str:
+    """A line nobody matched, cut: a little of its start, and its end, where a
+    progress bar or a last status has its news."""
+    if len(line) <= LINE_CHARS:
+        return line
+    head = LINE_CHARS // 4
+    return cut_to(line, [(0, head), (len(line) - (LINE_CHARS - head), len(line))])
+
+
 def read_from(path: str, offset: int) -> tuple[str, int]:
     """Text appended since `offset` and the new offset; ("", offset) when absent or unchanged."""
     try:
@@ -119,6 +161,10 @@ def main() -> int:
                     help="stream only the lines matching this regex (repeatable), plus the "
                          "lines the end match spans; the --tail lines still print "
                          "unfiltered at exit. Do not pipe into grep -- use --grep")
+    ap.add_argument("--full-lines", action="store_true",
+                    help=f"do not cut to {LINE_CHARS} characters the lines --grep streams, around "
+                         "their matches, and the last lines an --idle-timeout exit prints; "
+                         "the --tail lines are never cut")
     ap.add_argument("--quiet", action="store_true",
                     help="do not stream lines; print only the last --tail lines at the end "
                          "(the --grep lines and end-marker lines still stream; an "
@@ -161,25 +207,27 @@ def main() -> int:
         except (re.error, OverflowError, RecursionError) as exc:
             ap.error(f"--grep: invalid regex {pattern!r}: {exc}")
 
-    def marker_lines(text: str) -> list[int]:
-        """Start offsets of the lines the end match spans in `text` -- the
+    def marker_lines(text: str) -> dict[int, tuple[int, int]]:
+        """Start offsets of the lines the end match spans in `text`, each with
+        where in the line the match begins and ends -- the
         very match that ends the wait, read over the accumulated text, so a
         marker needing its newline (`pass\\n`) or spanning lines is printed
         whole. Empty while no end pattern matches."""
         match = next((m for m in (p.search(text) for p in patterns) if m), None)
         if match is None:
-            return []
+            return {}
         start = text.rfind("\n", 0, match.start()) + 1
         end = max(match.end(), match.start() + 1)
-        lines = []
+        lines = {}
         while start < end and start < len(text):
-            lines.append(start)
+            lines[start] = max(0, match.start() - start), end - start
             start = text.find("\n", start) + 1
             if start == 0:
                 break
         return lines
 
-    printed: set[int] = set()  # start offsets of the lines --grep has printed
+    # Start offsets of the lines --grep has printed, each with the parts shown.
+    shown: dict[int, list[tuple[int, int]]] = {}
 
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -207,18 +255,30 @@ def main() -> int:
                 base = len(seen)
                 seen += chunk
                 if greps:
-                    keep = set()
+                    keep: dict[int, list[tuple[int, int]]] = {}
                     at = base
                     for line in chunk.splitlines(keepends=True):
-                        if any(g.search(line.rstrip("\r\n")) for g in greps):
-                            keep.add(at)
+                        spans = [m.span() for g in greps if (m := g.search(line.rstrip("\r\n")))]
+                        if spans:
+                            keep[at] = spans
                         at += len(line)
-                    keep.update(marker_lines(seen))
+                    for start, span in marker_lines(seen).items():
+                        keep.setdefault(start, []).append(span)
                     # A kept line goes out with a bare "\n": its own "\r\n"
                     # would print as "\r\r\n" through Windows' text-mode stdout.
-                    out = "".join(seen[at:seen.index("\n", at)].rstrip("\r") + "\n"
-                                  for at in sorted(keep - printed))
-                    printed |= keep
+                    out = ""
+                    for at in sorted(keep):
+                        line = seen[at:seen.index("\n", at)].rstrip("\r")
+                        windows = [(0, len(line))] if args.full_lines else windows_of(len(line), keep[at])
+                        # Printed by an earlier poll, a line comes again only for a
+                        # marker that has ended since in a part cut out of it.
+                        if at in shown:
+                            wanted = [(start, min(end, len(line))) for start, end in keep[at]]
+                            if all(any(a <= first and last <= b for a, b in shown[at])
+                                   for first, last in wanted) or set(windows) <= set(shown[at]):
+                                continue
+                        out += cut_to(line, windows) + "\n"
+                        shown.setdefault(at, []).extend(windows)
                 else:
                     out = "" if args.quiet else chunk
                 if out:
@@ -262,7 +322,8 @@ def main() -> int:
                 # unfinished last line (a progress bar, a final status) is read
                 # too: the streaming holds it back.
                 if args.tail <= 0 and (args.quiet or greps):
-                    print("\n".join((seen + unfinished(path, offset)).splitlines()[-10:]))
+                    for line in (seen + unfinished(path, offset)).splitlines()[-10:]:
+                        print(line if args.full_lines else with_its_end(line))
                 code = 3
                 break
             if total_due:
