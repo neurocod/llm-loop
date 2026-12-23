@@ -53,7 +53,8 @@ struct BadgeVisibility {
 	// Per-pixel layered windows above it that overlap it ("exe [class]"):
 	// GetLayeredWindowAttributes cannot say how much they paint (Qt's
 	// translucent background, frameless Electron windows), so they decide no
-	// raise, block the hover where they are, and are logged by name.
+	// raise, block the hover where they are unless the mouse passes through
+	// them, and are logged by name.
 	QStringList unclearCovers;
 
 	bool ok() const { return state == QLatin1String("idle") || state == QLatin1String("visible"); }
@@ -79,7 +80,8 @@ bool raiseTopmost(const QWidget* window);
 
 // Whether `window` is what one sees at `physical` (device pixels, the
 // coordinates of GetCursorPos): shown, not minimized or cloaked, inside its
-// rectangle, and no opaque or unclear window above it paints the point.
+// rectangle, and no window above it paints the point — an opaque one, or an
+// unclear one that takes the mouse.
 bool shownAt(const QWidget* window, const QPoint& physical);
 // The cursor, in the device pixels `shownAt` takes; none when it cannot be
 // read (a secure desktop has the input).

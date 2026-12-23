@@ -127,6 +127,13 @@ Paint paintOf(HWND window) {
 	return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha < 255) ? Paint::Translucent : Paint::Opaque;
 }
 
+// The mouse goes to whatever is under this LAYERED window: on a window that
+// is not layered WS_EX_TRANSPARENT is about paint order only.
+bool clickThrough(HWND window) {
+	constexpr LONG_PTR kBoth = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+	return (GetWindowLongPtrW(window, GWL_EXSTYLE) & kBoth) == kBoth;
+}
+
 // The predicate a window must pass to be seen at all: the badge's own, and
 // every candidate cover's.
 bool onScreen(HWND window) {
@@ -324,8 +331,14 @@ bool shownAt(const QWidget* window, const QPoint& physical) {
 		// The rectangle first: the DWM calls only for the few windows at the point.
 		if (!IsWindowVisible(above) || !windowRect(above).contains(physical) || !onScreen(above))
 			continue;
+		const Paint paint = paintOf(above);
 		// An unclear window may be solid where the cursor is: no hover there.
-		if (paintOf(above) != Paint::Translucent && paintedRegion(above).contains(physical))
+		// Unless the mouse passes through it: that is an overlay, usually
+		// see-through, and one that stays over the whole screen (the Windows
+		// handwriting canvas of TabTip.exe) would switch the hover off for good.
+		if (paint == Paint::Translucent || (paint == Paint::Unclear && clickThrough(above)))
+			continue;
+		if (paintedRegion(above).contains(physical))
 			return false;
 	}
 	return true;

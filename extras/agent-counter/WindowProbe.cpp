@@ -74,8 +74,9 @@ HWND testWindow(const RECT& rect, DWORD exStyle, const wchar_t* title) {
 
 // A topmost per-pixel layered window (UpdateLayeredWindow), every pixel
 // fully opaque: solid on screen, yet GetLayeredWindowAttributes cannot say so.
-HWND unclearWindow(const RECT& rect) {
-	const HWND window = create(rect, WS_EX_TOPMOST | WS_EX_LAYERED, L"probe unclear");
+// `extraStyle` WS_EX_TRANSPARENT lets the mouse through it.
+HWND unclearWindow(const RECT& rect, DWORD extraStyle = 0) {
+	const HWND window = create(rect, WS_EX_TOPMOST | WS_EX_LAYERED | extraStyle, L"probe unclear");
 	if (!window)
 		return nullptr;
 	const int width = rect.right - rect.left;
@@ -363,6 +364,15 @@ int runWindowProbe() {
 	      "the watchdog does not raise over it and names it in the log once");
 	check(!shownAt(&badge, middle), "the hover does not react under an unclear window");
 	DestroyWindow(unclear);
+
+	// The full-screen overlay case: unclear too, but the mouse passes through.
+	const HWND overlay = unclearWindow(around, WS_EX_TRANSPARENT);
+	seen = badge.visibility();
+	check(overlay && above(overlay, own)
+	          && seen.unclearCovers.join(QString()).contains(QLatin1String("AgentCounterProbeWindow")),
+	      "a click-through per-pixel overlay over the badge is still named as unclear", &seen);
+	check(shownAt(&badge, middle), "the hover works under an unclear window the mouse passes through");
+	DestroyWindow(overlay);
 
 	// A window whose rectangle covers the whole badge but whose region
 	// (SetWindowRgn) only its left half.
