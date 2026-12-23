@@ -1,0 +1,160 @@
+"""Whose turn it is: what each turn of the main thread said, by turn id.
+
+The main thread runs the turns we ask for with `turn/start` and may run turns
+of its own beside them, and their events interleave with the reply that names
+ours in any order: ours may complete before its reply, another may start before
+ours completes. So nothing is decided by "a turn has ended". Every answer,
+error and verdict is kept under the turn it belongs to, and the attempt reports
+exactly one turn (`MainTurns.reported`): the one the reply named, and, once that
+has ended, the one the main thread goes on with.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Optional
+
+from .events import text_of
+from .protocol import N_ERROR, N_TURN_COMPLETED
+from .service import error_kind
+from .steer import turn_id_of
+
+
+@dataclass
+class MainTurn:
+    """What one main turn has said so far."""
+    announced: bool = False  # its `turn/started` was read
+    named: bool = False      # the reply to our `turn/start` named it
+    ended: bool = False
+    status: str = ""
+    error: str = ""
+    error_kind: str = ""
+    text: str = ""
+    _finals: dict[str, str] = field(default_factory=dict)
+
+    def hear(self, method: str, params: dict) -> None:
+        if method == N_ERROR:
+            error = params.get("error") or params
+            detail = error.get("message") if isinstance(error, dict) else error
+            self.error = self.error or str(detail)
+            self.error_kind = self.error_kind or error_kind(error)
+        elif method == N_TURN_COMPLETED:
+            self._on_verdict(params.get("turn") or {})
+        else:
+            self._on_message(params["item"])
+
+    def _on_verdict(self, turn: dict) -> None:
+        self.ended = True
+        self.status = str(turn.get("status") or "completed")
+        if self.status == "completed":
+            return
+        error = turn.get("error") or {}
+        detail = error.get("message") if isinstance(error, dict) else error
+        # `or self.error` because a failed verdict may carry no error object at
+        # all, and the loose `error` notification that preceded it is then the
+        # only thing that named the reason — overwriting it with the word
+        # "failed" threw away both the message and (with it) the retry.
+        self.error = str(detail or self.error or self.status)
+        # The verdict's own kind wins over the one a loose `error` notification
+        # left: they agree on a service drop (measured 2026-09-13), and when
+        # they do not, the turn's is the reason the turn ended.
+        self.error_kind = error_kind(error) or self.error_kind
+
+    def _on_message(self, item: dict) -> None:
+        text = text_of(item)
+        phase = item.get("phase")
+        if phase == "final_answer" and text.strip():
+            self._finals.setdefault(text.strip(), text)
+            self.text = "\n\n".join(self._finals.values())
+        elif phase is None and text and not self._finals:
+            # Older servers leave the phase unset. Only the last such
+            # message counts, and an explicit final takes precedence.
+            self.text = text
+
+
+class MainTurns:
+    """The main thread's turns as one attempt sees them.
+
+    A turn is known by its id, "" standing for the one of a server that names
+    none. An event without an id belongs to the `active` turn."""
+
+    def __init__(self, earlier: Optional["MainTurns"] = None) -> None:
+        # The turn in progress, "" between turns: the one a `steer` note is
+        # sent into.
+        self.active = ""
+        self._turns: dict[str, MainTurn] = {}
+        # Turns that ended before the last `turn/start`, those of `earlier`
+        # attempts included: a late or replayed event of one, on the same
+        # server or a resumed thread, says nothing.
+        self._over: set[str] = earlier._ended() if earlier else set()
+        # The id of the turn the attempt reports, None while a `turn/start`
+        # awaits its reply: until then no turn is known to be ours.
+        self._reported: Optional[str] = ""
+
+    def _ended(self) -> set[str]:
+        return self._over | {turn_id for turn_id, turn in self._turns.items()
+                             if turn_id and turn.ended}
+
+    @property
+    def reported(self) -> Optional[MainTurn]:
+        return None if self._reported is None else self._turns.get(self._reported)
+
+    def asked(self) -> None:
+        """A `turn/start` is on its way."""
+        self._over = self._ended()
+        self._turns = {turn_id: turn for turn_id, turn in self._turns.items()
+                       if turn_id and not turn.ended}
+        self._reported = None
+
+    def answered(self, turn_id: str) -> MainTurn:
+        """The reply names the turn that took our input: a new one, or the
+        active one when Codex joined it to that. The turn may have ended
+        already. A reply that names none ("", an old server) means the last one
+        announced, or the next."""
+        named = bool(turn_id)
+        turn_id = turn_id or self.last_announced()
+        self._over.discard(turn_id)  # ids are the server's own: a new one may reuse them
+        turn = self._turns.setdefault(turn_id, MainTurn())
+        turn.named = named
+        self._reported = turn_id
+        if not turn.ended:
+            self.active = turn_id
+        return turn
+
+    def last_announced(self) -> str:
+        return next((turn_id for turn_id, turn in reversed(self._turns.items())
+                     if turn.announced), "")
+
+    def started(self, turn_id: str) -> bool:
+        """A `turn/started` was read; False for a turn that is already over.
+        It is the reported one unless we wait for the turn we asked for."""
+        turn_id = turn_id or self.active
+        turn = self._turns.get(turn_id)
+        if turn_id in self._over or (turn_id and turn is not None and turn.ended):
+            return False
+        if turn is None or turn.ended:
+            turn = self._turns[turn_id] = MainTurn()
+        turn.announced = True
+        self.active = turn_id
+        ours = self.reported
+        if self._reported is not None and not (
+                ours is not None and ours.named and not ours.ended):
+            self._reported = turn_id
+        return True
+
+    def heard(self, method: str, params: dict) -> Optional[MainTurn]:
+        """Keep an answer, an error or a verdict under its turn, and return
+        that turn; None when it is over."""
+        turn_id = turn_id_of(params) or str(params.get("turnId") or "") or self.active
+        if turn_id in self._over:
+            return None
+        turn = self._turns.setdefault(turn_id, MainTurn())
+        if turn.ended:
+            return None
+        turn.hear(method, params)
+        if turn.ended and turn_id == self.active:
+            ours = self.reported
+            self.active = ""
+            if ours is not None and ours.named and not ours.ended:
+                self.active = self._reported or ""
+        return turn

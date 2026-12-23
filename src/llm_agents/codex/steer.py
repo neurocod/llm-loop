@@ -45,7 +45,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Optional, Protocol
 
 from llm_loop import appserver
 from llm_agents.ownership_lock import owned
@@ -260,6 +260,23 @@ def steer_line(phase: str, note: SteerNote, turn_id: str, **fields) -> dict:
             **fields, "at": time.strftime("%Y-%m-%d %H:%M:%S")}
 
 
+class MainThread(Protocol):
+    """What the connection asks of, and tells, whoever follows the main thread."""
+
+    def steer_target(self) -> tuple[str, str]:
+        """(main thread, its active turn), "" for the turn when none runs."""
+
+    def turn_start_sent(self) -> None:
+        """A main `turn/start` is on its way: no turn is known to be its."""
+
+    def turn_start_answered(self, turn_id: str) -> None:
+        """The reply names the turn that took the input."""
+
+    def turn_start_unanswered(self) -> Optional[str]:
+        """No reply will come, and no turn but the one asked for can have run:
+        the id of the one that ran to its end, None when none did."""
+
+
 class SteeringServer:
     """An app-server connection whose waits look into the agent's inbox.
 
@@ -267,9 +284,8 @@ class SteeringServer:
     `Server`): `pump` still handles at least one message per call and raises
     `TimeoutError` only past the caller's deadline, but it waits in slices of
     `STEER_POLL_S` and, between them, sends each queued note as `turn/steer`
-    into the main thread's active turn (`active()` gives (thread, turn), ""
-    for the turn when none runs). A `turn/start` it carries tells
-    `started(turn_id)` the id its reply names.
+    into the active turn of `main`, the main thread, which it also tells what
+    became of each `turn/start` it carries.
 
     Each note's fate is logged as the module docstring says; a refusal
     stops sending until another turn is active, an unanswered note does not
@@ -277,15 +293,13 @@ class SteeringServer:
     """
 
     def __init__(self, server, inbox: SteerInbox,
-                 active: Callable[[], tuple[str, str]],
-                 started: Callable[[str], None],
-                 done: Callable[[], bool],
-                 log: Callable[[dict], None]) -> None:
+                 main: MainThread, log: Callable[[dict], None], *,
+                 fresh: bool = True) -> None:
+        """`fresh`: no main turn was asked for on this server before."""
         self._server = server
         self._inbox = inbox
-        self._active = active
-        self._started = started
-        self._done = done
+        self._main = main
+        self._fresh = fresh
         self._log = log
         self._next_look = 0.0
         self._refused_turn = ""
@@ -299,20 +313,29 @@ class SteeringServer:
     def request(self, method: str, params: dict, *,
                 on_event: Optional[Callable[[dict], None]] = None,
                 on_poll: Optional[Callable[[], None]] = None) -> dict:
+        def send() -> dict:
+            return self._server.request(method, params,
+                                        on_event=self._watch(on_event), on_poll=on_poll)
+
+        if method != M_TURN_START:
+            return send()
+        # On a server that has run a main turn the thread may run others by
+        # itself, so one that ends there while the reply is awaited proves
+        # nothing about ours.
+        fresh, self._fresh = self._fresh, False
+        self._main.turn_start_sent()
         try:
-            result = self._server.request(method, params,
-                                          on_event=self._watch(on_event),
-                                          on_poll=on_poll)
-        except TimeoutError:
-            # The turn this start asked for completed while its reply was
-            # awaited (the caller clears `done` before every main start), and
-            # the reply never came: the turn ran, and its completion — not a
-            # timeout — is the outcome.
-            if method == M_TURN_START and self._done():
-                return {}
+            result = send()
+        except appserver.RpcError:
             raise
-        if method == M_TURN_START:
-            self._started(turn_id_of(result))
+        except (RuntimeError, OSError):
+            ran = self._main.turn_start_unanswered() if fresh else None
+            if ran is None:
+                raise
+            # The turn ran, and its completion — not the missing reply — is
+            # the outcome.
+            return {"turn": {"id": ran}}
+        self._main.turn_start_answered(turn_id_of(result))
         return result
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:
@@ -370,7 +393,7 @@ class SteeringServer:
     def deliver(self, deadline: float, on_event: Callable[[dict], None]) -> None:
         """Send every queued, unsent note into the active main turn, oldest
         first, each reply awaited no longer than the caller's deadline."""
-        thread, turn = self._active()
+        thread, turn = self._main.steer_target()
         if not thread or not turn or turn == self._refused_turn:
             return
         for note in self._inbox.for_thread(thread, self._log, turn):

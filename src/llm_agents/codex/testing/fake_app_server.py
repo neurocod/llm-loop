@@ -142,23 +142,25 @@ def usage(total_in, cached, out, occupied):
         "last": {"totalTokens": occupied}, "modelContextWindow": 258400}})
 
 
-def fail(message, info, reconnect=False):
-    """Fail the turn the way the 2026-09-13 outage did: five reconnects with
+def fail(message, info, reconnect=False, turn_id=""):
+    """Fail the turn (the one in progress unless named) the way the 2026-09-13
+    outage did: five reconnects with
     `willRetry` and the kind in its object spelling, then the terminal error
     with the kind degraded to `"other"`, then the failed `turn/completed`."""
+    turn_id = turn_id or main_turn_id
     if reconnect:
         note("error", {"error": {
             "message": "Reconnecting... 5/5",
             "codexErrorInfo": {"responseStreamDisconnected":
                                {"httpStatusCode": None}},
             "additionalDetails": message, "misalignment": None},
-            "willRetry": True, "threadId": "th-fake", "turnId": main_turn_id})
+            "willRetry": True, "threadId": "th-fake", "turnId": turn_id})
     error = {"message": message, "codexErrorInfo": info,
              "additionalDetails": None, "misalignment": None}
     note("error", {"error": error, "willRetry": False,
-                   "threadId": "th-fake", "turnId": main_turn_id})
+                   "threadId": "th-fake", "turnId": turn_id})
     note("turn/completed", {"threadId": "th-fake", "turn": {
-        "id": main_turn_id, "items": [], "itemsView": "notLoaded", "status": "failed",
+        "id": turn_id, "items": [], "itemsView": "notLoaded", "status": "failed",
         "error": error, "durationMs": 179014}})
 
 
@@ -273,8 +275,19 @@ def root_says(text):
     child_says("th-fake", text)
 
 
+def says_in(turn_id, text):
+    """`root_says`, naming its turn, for where two of them overlap."""
+    note("item/completed", {"threadId": "th-fake", "turnId": turn_id, "item": {
+        "type": "agentMessage", "phase": "final_answer", "text": text}})
+
+
 def root_done(turn_id):
     child_done("th-fake", turn_id)
+
+
+def refuse_start(request_id):
+    write({"jsonrpc": "2.0", "id": request_id, "error": {
+        "code": -32600, "message": "no such thread"}})
 
 
 def spawn(parent, thread, path, turn_id=""):
@@ -507,8 +520,8 @@ def held_child_turn():
         if SCENARIO == "held-die":
             child_done("th-a", "t-a", "A's result")
             sys.exit(1)
-        if SCENARIO in ("held-done", "held-twice", "held-new-child", "held-again",
-                        "held-self-done", "held-self-fail", "held-self-late"):
+        if (SCENARIO in ("held-done", "held-twice", "held-new-child", "held-again")
+                or SCENARIO.startswith("held-self-")):
             child_done("th-kid", "t-kid", "the kid's result")
         elif SCENARIO == "held-ended-first":
             child_done("th-b", "t-b", "B's result")
@@ -573,10 +586,40 @@ def held_child_turn():
             root_turn(turn_id)
             fail("You've hit your usage limit.", "usageLimitExceeded")
             return
+        if SCENARIO in ("held-self-between", "held-self-after"):
+            # Ours ends while a turn of the main thread's own runs: before the
+            # reply that names ours, or after it.
+            request_id, PENDING_START = PENDING_START, None
+            if SCENARIO == "held-self-after":
+                PENDING_START = request_id
+                accept(turn_id)
+            root_turn(turn_id)
+            says_in(turn_id, "## Findings\nthe resend's own answer")
+            root_turn("t-self")
+            says_in("t-self", "noted")
+            if SCENARIO == "held-self-after":
+                note("error", {"threadId": "th-fake", "turnId": "t-self", "willRetry": False,
+                               "error": {"message": "not the resend's"}})
+                root_done(turn_id)
+            else:
+                root_done(turn_id)
+                PENDING_START = request_id
+                accept(turn_id)
+            return
         if SCENARIO.startswith("held-self-"):
             # The main thread has run a turn of its own that the client could
             # not have seen when it asked: it began before the reply.
             request_id, PENDING_START = PENDING_START, None
+            if SCENARIO in ("held-self-refused", "held-self-silent", "held-self-exit"):
+                # ... and ours never comes to be.
+                root_turn("t-self")
+                root_says("noted")
+                root_done("t-self")
+                if SCENARIO == "held-self-refused":
+                    refuse_start(request_id)
+                elif SCENARIO == "held-self-exit":
+                    sys.exit(1)
+                return
             root_turn("t-self")
             root_says("noted")
             if SCENARIO == "held-self-done":
@@ -588,6 +631,8 @@ def held_child_turn():
             accept(turn_id)
             if SCENARIO == "held-self-late":
                 root_done("t-self")
+            elif SCENARIO == "held-self-late-fail":
+                fail("You've hit your usage limit.", "usageLimitExceeded", turn_id="t-self")
             root_turn(turn_id)
             root_says("## Findings\nthe resend's own answer")
             root_done(turn_id)
@@ -626,8 +671,7 @@ def held_start_refused(request_id):
     if SCENARIO == "held-exit":
         sys.exit(1)
     if SCENARIO == "held-refuse":
-        out({"jsonrpc": "2.0", "id": request_id, "error": {
-            "code": -32600, "message": "no such thread"}})
+        refuse_start(request_id)
     if SCENARIO == "held-slow-start":
         PENDING_START = request_id  # answered once the child is cut
     return SCENARIO in ("held-refuse", "held-silent", "held-slow-start")
@@ -1168,11 +1212,14 @@ def main():
             if SCENARIO.startswith("steer") and attempt_number() == 1:
                 start_steered_turn(request_id)
                 continue
-            if SCENARIO == "start-reply-withheld":
-                # The turn runs and completes; its reply never comes.
+            if SCENARIO in ("start-reply-withheld", "start-reply-lost"):
+                # The turn runs and completes; its reply never comes, or the
+                # server dies first.
                 root_turn("t1")
                 root_says("done before the reply")
                 root_done("t1")
+                if SCENARIO == "start-reply-lost":
+                    sys.exit(1)
                 continue
             if SCENARIO == "early-final":
                 attempt = attempt_number()

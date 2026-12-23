@@ -30,6 +30,7 @@ The package seams, one module each:
   * `registry.py` — the state: names, thread ids, the lock they share;
   * `store.py`    — the other half of it: each agent's event log and answer;
   * `turn.py`     — turn execution, events, retries, follow-ups and logging;
+  * `main_turns.py` — what each turn of the main thread said, by its id;
   * `steer.py`    — notes for a running turn: the inbox and its delivery;
   * `sandbox.py`  — permissions, workspaces, briefings and escalation;
   * `cli.py`      — the commands and everything they print;

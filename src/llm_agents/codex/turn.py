@@ -34,6 +34,7 @@ from .subagent_wait import (
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
     settle_sub_agents,
 )
+from .main_turns import MainTurns
 from .subagents import (
     SUB_AGENT_INTERRUPT_S, SubAgentAccount, SubAgentTracker, TurnFailure,
 )
@@ -44,7 +45,7 @@ from .steer import (
 from .beacon import announce
 from .events import (
     END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
-    OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work, text_of,
+    OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
 )
 from .paths import host_root
 from .protocol import (
@@ -56,7 +57,7 @@ from .protocol import (
 from .registry import AgentRecord
 from .store import AgentStore
 from .service import (
-    API_PROBE_TIMEOUT_S, NetworkWait, NetworkWaitTimeout, api_reachable, error_kind,
+    API_PROBE_TIMEOUT_S, NetworkWait, NetworkWaitTimeout, api_reachable,
     is_service_failure, retried_note,
 )
 
@@ -293,16 +294,8 @@ class TurnRunner:
         self.network.child_s = earlier.network.child_s if earlier else 0.0
         self.network_log: Callable[[dict], None] = lambda _message: None
         self.done = False
-        # The main thread's turn in progress, "" between turns: the one a
-        # `steer` note is sent into (`steer.SteeringServer`).
-        self.active_turn = ""
-        # Main turns that completed: a late or replayed event of one, on the
-        # same server or a resumed thread, neither starts nor ends a turn.
-        self._ended_turns: set[str] = set(earlier._ended_turns) if earlier else set()
-        # The turn whose completion set `done`, "" when it named none.
-        self._done_turn = ""
-        self._early_messages: list[tuple[str, dict]] = []
-        self._finals: dict[str, str] = {}
+        # Whose words are whose; the outcome carries one turn's (`_report`).
+        self.turns = MainTurns(earlier.turns if earlier else None)
         self._week_used = week_used or (earlier._week_used if earlier else None)
         # Each thread's own cumulative `tokenUsage.total` (in, cached, out):
         # the main thread and every sub-agent report theirs separately
@@ -402,12 +395,9 @@ class TurnRunner:
             # Ours, or the main thread continuing on its own after its answer
             # (`subagent_wait.await_main_and_sub_agents`): either way the
             # turn is not over.
-            started = turn_id_of(params)
-            if started in self._ended_turns:
-                return
-            if started and self.active_turn and started != self.active_turn:
-                self._finals.clear()
-            self._main_turn_runs(started or self.active_turn)
+            if self.turns.started(turn_id_of(params)):
+                self.subs.main_started()
+                self._report()
         elif item is not None:
             self._on_item(item)
             if item.get("type") == "agentMessage":
@@ -419,93 +409,62 @@ class TurnRunner:
 
     def _on_answer(self, method: str, params: dict) -> None:
         # A retryable error is already being handled by the server.
-        if self.done or (method == N_ERROR and params.get("willRetry")):
+        if method == N_ERROR and params.get("willRetry"):
             return
-        # A resumed thread can replay a whole earlier answer, including its
-        # verdict, before turn/start replies. Only the reply or turn/started
-        # identifies our turn. Keep subsequent untagged events in wire order.
-        source = turn_id_of(params) or str(params.get("turnId") or "")
-        if not self.active_turn and (source or self._early_messages):
-            # An untagged answer before a tagged boundary belongs to the
-            # turn that ended. Keep its text for a silent continuation.
-            if method == N_TURN_COMPLETED and not self._early_messages:
-                self._finals.clear()
-            self._early_messages.append((method, params))
+        turn = self.turns.heard(method, params)
+        if turn is None:
             return
-        if source and source != self.active_turn:
-            return
-        if method == N_ERROR:
-            error = params.get("error") or params
-            detail = error.get("message") if isinstance(error, dict) else error
-            self.outcome.error = self.outcome.error or str(detail)
-            self.outcome.error_kind = self.outcome.error_kind or error_kind(error)
-        elif method == N_TURN_COMPLETED:
-            turn = params.get("turn") or {}
-            self.outcome.status = str(turn.get("status") or "completed")
-            if self.outcome.status != "completed":
-                error = turn.get("error") or {}
-                detail = error.get("message") if isinstance(error, dict) else error
-                # `or self.outcome.error` because a failed verdict may carry no
-                # error object at all, and the loose `error` notification that
-                # preceded it is then the only thing that named the reason —
-                # overwriting it with the word "failed" threw away both the
-                # message and (with it) the retry.
-                self.outcome.error = str(
-                    detail or self.outcome.error or self.outcome.status)
-                # The verdict's own kind wins over the one a loose `error`
-                # notification left: they agree on a service drop (measured
-                # 2026-09-13), and when they do not, the turn's is the reason
-                # the turn ended.
-                self.outcome.error_kind = error_kind(error) or self.outcome.error_kind
-            self.done = True
-            self._done_turn = source or self.active_turn
-            if self._done_turn:
-                self._ended_turns.add(self._done_turn)
-            self.active_turn = ""
-            # A silent continuation keeps the previous answer, but its first
-            # message must start a fresh answer even on streams without ids.
-            self._finals.clear()
+        # Another main turn may still run when ours ends, and the other way
+        # round; an unannounced one is a replay until a reply names it.
+        if turn.ended and (turn is self.turns.reported
+                           or (turn.announced and not self.turns.active)):
             self.subs.main_completed()
-        else:
-            self._on_message(params["item"])
+            if self.turns.active:
+                self.subs.main_started()
+        self._report()
+
+    def _report(self) -> None:
+        """Make the outcome that of the turn the attempt reports, and of no
+        other. One that says nothing keeps the answer before it (a silent
+        continuation, a silent turn about the children)."""
+        turn = self.turns.reported
+        if turn is None:
+            return
+        self.outcome.status = turn.status
+        self.outcome.error = turn.error
+        self.outcome.error_kind = turn.error_kind
+        if turn.text:
+            self.outcome.text = self.outcome.message_text = turn.text
+        self.done = turn.ended
+
+    # --- `steer.MainThread`
+
+    @property
+    def active_turn(self) -> str:
+        """The main thread's turn in progress, "" between turns."""
+        return self.turns.active
 
     def steer_target(self) -> tuple[str, str]:
-        """(main thread, its active turn) for `steer.SteeringServer`."""
         return self.outcome.thread_id, self.active_turn
 
-    def turn_start_answered(self, turn_id: str) -> None:
-        """A main `turn/start` was accepted as `turn_id`: the active turn,
-        unless its `turn/started` already named it or it already completed
-        (both may arrive before the reply is read). The fallback for a late
-        or missing `turn/started`.
-
-        A turn the main thread ran by itself may have completed meanwhile: the
-        reply names the turn that took our input (Codex answers with the
-        active one's id when it joins that), so the end of any other is not
-        ours, and we go on waiting."""
-        last = self._done_turn if self.done else self.active_turn
-        if not (self.done or last):
-            self._main_turn_runs(turn_id)
-        elif last and turn_id and turn_id != last and turn_id not in self._ended_turns:
-            self._finals.clear()
-            self._main_turn_runs(turn_id)
-
-    def _main_turn_runs(self, turn_id: str) -> None:
-        """Main turn `turn_id` is under way, and the verdict of one that ended
-        before it is not its own."""
-        if self.done:
-            self.outcome.status = self.outcome.error = self.outcome.error_kind = ""
-        self.subs.main_started()
+    def turn_start_sent(self) -> None:
+        self.turns.asked()
         self.done = False
-        self.active_turn = turn_id
-        self._resolve_messages(turn_id)
 
-    def _resolve_messages(self, turn_id: str) -> None:
-        if not turn_id:
-            return
-        for method, params in self._early_messages:
-            self._on_answer(method, params)
-        self._early_messages.clear()
+    def turn_start_answered(self, turn_id: str) -> None:
+        turn = self.turns.answered(turn_id)
+        if not turn.ended:
+            self.subs.main_started()
+        elif not turn.announced:
+            # It came and went unannounced: only the reply says it was ours.
+            self.subs.main_started()
+            self.subs.main_completed()
+        self._report()
+
+    def turn_start_unanswered(self) -> Optional[str]:
+        turn_id = self.turns.last_announced()
+        self.turn_start_answered("")
+        return turn_id if self.done else None
 
     def stop_network_wait(self) -> None:
         """Close the wait account: nothing reads this attempt's events now."""
@@ -552,18 +511,6 @@ class TurnRunner:
         self.outcome.items.append(kind)
         self.subs.on_record(item)
         self._count_work(item)
-
-    def _on_message(self, item: dict) -> None:
-        text = text_of(item)
-        phase = item.get("phase")
-        if phase == "final_answer" and text.strip():
-            self._finals.setdefault(text.strip(), text)
-            self.outcome.text = self.outcome.message_text = "\n\n".join(
-                self._finals.values())
-        elif phase is None and text and not self._finals:
-            # Older servers leave the phase unset. Only the last such
-            # message counts, and an explicit final takes precedence.
-            self.outcome.text = self.outcome.message_text = text
 
     def _count_work(self, item: dict) -> None:
         # What counts as a command or an edit is `events.item_work`'s to say,
@@ -1397,9 +1344,8 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             # Every main `turn/start` of the attempt goes through the steering
             # wrapper, the one about sub-agents included: it learns the turn id
             # from the reply (`TurnRunner.turn_start_answered`).
-            steering = SteeringServer(server, inbox, runner.steer_target,
-                                      runner.turn_start_answered,
-                                      lambda: runner.done, log)
+            steering = SteeringServer(server, inbox, runner, log,
+                                      fresh=not resent_here)
             session.steering = steering
             # As for the turn about the children (`subagent_wait`): a child
             # that ends before `turn/started` ends inside this turn.
@@ -1411,14 +1357,12 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
                     # The children held may reach their deadline meanwhile.
                     on_poll=lambda: enforce_deadlines(steering, runner, wait))
             except (RuntimeError, OSError) as exc:
-                # Whether the server took it is unknown; the caller stops the
-                # server either way (`_retry_service_drops`) — unless the turn
-                # has already run to its end, which is then the outcome.
-                runner.unstarted = resent_here and not runner.done
-                if not (resent_here and runner.done):
-                    mark_not_carried(carried, exc, log)
-                    raise
-                started = {}
+                # Refused, or not known to be taken: a turn that ended while we
+                # waited may be the main thread's own. The caller stops the
+                # server and resends on a fresh one (`_retry_service_drops`).
+                runner.unstarted = resent_here
+                mark_not_carried(carried, exc, log)
+                raise
             mark_carried(carried, turn_id_of(started), log)
             await_main_and_sub_agents(steering, runner, turn_params, timeout,
                                       sandbox.report_path(record), wait)

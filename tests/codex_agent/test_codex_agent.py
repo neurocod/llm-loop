@@ -2238,7 +2238,10 @@ def test_an_interrupt_before_the_wrapper_holds_the_server_leaves_no_process(
     try:
         with pytest.raises(KeyboardInterrupt):
             wire.run_fake_turn(tmp_path, monkeypatch, "ok")
-        assert len(started) == 1 and started[0].poll() is not None
+        assert len(started) == 1
+        # The job was terminated; the process's own handle may tell a moment
+        # later. One left alone reads its stdin for good.
+        started[0].wait(timeout=30)
         assert AgentStore("w").last_turn().ended
     finally:
         for child in started:
@@ -2441,11 +2444,34 @@ def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
 
     runner = TurnRunner()
     steering = steer.SteeringServer(Stub(), steer.SteerInbox("unused"),
-                                    runner.steer_target,
-                                    runner.turn_start_answered,
-                                    lambda: runner.done, lambda _m: None)
+                                    runner, lambda _m: None)
     steering.request(protocol.M_TURN_START, {})
     assert runner.active_turn == "t-wrap"
+
+
+def test_a_later_start_left_unanswered_is_not_answered_by_another_turn():
+    """The turn about the children, on a server that has run a main turn: one
+    the main thread ran by itself meanwhile was taken for it."""
+    class Stub:
+        finished = False
+        starts = 0
+
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            self.starts += 1
+            turn_id = f"t-{self.starts}"
+            for name in (protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED):
+                on_event(_event(name, {"turn": {"id": turn_id}}))
+            raise TimeoutError("no reply")
+
+    runner = TurnRunner()
+    steering = steer.SteeringServer(Stub(), steer.SteerInbox("unused"),
+                                    runner, lambda _m: None)
+    assert steering.request(protocol.M_TURN_START, {}, on_event=runner.on_event) == {
+        "turn": {"id": "t-1"}}
+    assert runner.done
+    with pytest.raises(TimeoutError):
+        steering.request(protocol.M_TURN_START, {}, on_event=runner.on_event)
+    assert not runner.done
 
 
 def test_a_steer_naming_another_turn_is_refused_and_kept(
@@ -2666,17 +2692,24 @@ def test_send_refuses_an_agent_replaced_while_its_prompt_was_read(
     assert wire.turn_starts(tmp_path) == []
 
 
-def test_a_turn_completed_before_its_start_reply_is_not_a_timeout(
-        tmp_path, monkeypatch):
+@pytest.mark.parametrize("scenario", ["start-reply-withheld", "start-reply-lost"])
+def test_a_turn_completed_before_its_start_reply_is_not_a_failure(
+        tmp_path, monkeypatch, scenario):
     """The server ran the turn to completion and its `turn/start` reply never
-    came: the completion was seen inside the request, so the outcome is the
-    answer, not the request's timeout."""
+    came: the completion was seen inside the request, and no other turn can
+    have run on a server just started, so the outcome is the answer, not the
+    request's timeout or the server's end. The turn had the note."""
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    steer.SteerInbox("w").put("mind the cache")
     # turn/start's reply bound, 60 s in production, cut to 1 s here.
     monkeypatch.setattr(protocol.AppServer.request, "__defaults__",
                         (1.0, None, None))
-    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "start-reply-withheld")
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario)
     assert (outcome.status, outcome.error) == ("completed", "")
     assert outcome.text == "done before the reply"
+    assert outcome.steer_left == []
+    assert [(line["phase"], line["turn"]) for line in AgentStore("w").events()
+            if line.get("_meta") == events.STEER_META] == [(events.STEER_CARRIED, "t1")]
 
 
 def test_a_note_for_a_replaced_agent_is_set_aside_not_delivered(
@@ -3951,12 +3984,16 @@ def test_late_events_of_the_dropped_turn_neither_start_nor_end_another(
     assert outcome.service_retries == 1 and len(held_turn.servers) == 1
 
 
-@pytest.mark.parametrize("scenario", ["held-self-done", "held-self-fail", "held-self-late"])
+@pytest.mark.parametrize("scenario", [
+    # Its end is read before the reply to `turn/start`, with ours announced or
+    # not; after the reply; and it runs on when ours ends, before the reply or
+    # after it.
+    "held-self-done", "held-self-fail", "held-self-late", "held-self-late-fail",
+    "held-self-between", "held-self-after"])
 def test_only_the_turn_the_reply_names_answers_the_resend(tmp_path, held_turn, scenario):
     """The main thread started a turn by itself after the last look at the
-    server, and it ended before ours did (its end is read before the reply to
-    `turn/start`, with ours announced or not, or after it): its answer, or its
-    failure, was taken for the resend's."""
+    server: its answer, or its failure, was taken for the resend's, or the end
+    of ours was missed."""
     outcome = held_turn(scenario, arrives=KID_ENDED)
     assert (outcome.status, outcome.error) == ("completed", "")
     assert outcome.message_text == "## Findings\nthe resend's own answer"
@@ -4001,10 +4038,13 @@ def test_a_steer_note_queued_in_the_held_pause_goes_out_with_the_resend(
 
 
 @pytest.mark.parametrize("scenario, repeated", [
-    ("held-silent", True), ("held-exit", True), ("held-refuse", False)])
+    ("held-silent", True), ("held-exit", True), ("held-refuse", False),
+    ("held-self-silent", True), ("held-self-exit", True), ("held-self-refused", False)])
 def test_a_steer_note_of_a_start_that_was_not_answered_goes_out_marked(
         tmp_path, monkeypatch, held_turn, scenario, repeated):
-    """The server may have read it: only its refusal says that it did not."""
+    """The server may have read it: only its refusal says that it did not. A
+    turn the main thread ran by itself meanwhile ("-self-") is no answer to
+    the start: taken for one, it ended the resend and the note was deleted."""
     real_pause, real_poll = turn.pump_pause, turn.enforce_deadlines
 
     def pause(*args):
@@ -4019,8 +4059,13 @@ def test_a_steer_note_of_a_start_that_was_not_answered_goes_out_marked(
 
     monkeypatch.setattr(turn, "pump_pause", pause)
     monkeypatch.setattr(turn, "enforce_deadlines", poll)
-    outcome = held_turn(scenario)
+    if scenario == "held-self-silent":
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                       lambda: held_turn.clock.skip(protocol.STARTUP_TIMEOUT_S))
+    outcome = held_turn(scenario, arrives=KID_ENDED if "-self-" in scenario else None)
     assert outcome.status == "completed" and outcome.steer_left == []
+    assert outcome.message_text.startswith("## Findings\nsaw: ")
+    assert outcome.service_retries == 1 and len(held_turn.servers) == 2
     sent = [start["params"]["input"][1:] for start in wire.turn_starts(tmp_path)]
     again = (steer.REPEAT_PREFIX if repeated else "") + "mind the cache"
     assert sent == [[], [{"type": "text", "text": "mind the cache"}],
@@ -4029,6 +4074,45 @@ def test_a_steer_note_of_a_start_that_was_not_answered_goes_out_marked(
               if line.get("_meta") == events.STEER_META]
     assert phases == ([(events.STEER_UNKNOWN, False)] if repeated else []) + [
         (events.STEER_CARRIED, repeated)]
+
+
+@pytest.mark.parametrize("error, sent", [
+    (appserver.RpcError("turn/start", "no"), ("", "t-old")),
+    (TimeoutError("late"), (steer.UNNAMED_TURN, "t-old"))])
+def test_a_refused_start_gives_its_notes_their_earlier_marking_back(
+        tmp_path, monkeypatch, error, sent):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    inbox = steer.SteerInbox("w")
+    inbox.put("new")
+    inbox.put("sent before").write("t-old")
+    notes = inbox.pending()
+    steer.mark_sending(notes)
+    assert [note.sent for note in inbox.pending()] == [steer.UNNAMED_TURN, "t-old"]
+    steer.mark_not_carried(notes, error, lambda _line: None)
+    assert tuple(note.sent for note in inbox.pending()) == sent
+
+
+def test_a_main_turn_that_runs_on_after_ours_is_still_running():
+    """Ours ended while a turn of the main thread's own was under way: its end
+    is ours to report, and the main thread is not idle for a next `turn/start`.
+    What the other says later changes nothing."""
+    runner = TurnRunner()
+    runner.outcome.thread_id = "th-main"
+
+    def tell(method, turn_id, **fields):
+        runner.on_event(_event(method, {"threadId": "th-main", "turn": {
+            "id": turn_id, **fields}}))
+
+    runner.turn_start_sent()
+    runner.turn_start_answered("t-ours")
+    tell(protocol.N_TURN_STARTED, "t-own")
+    assert not runner.done and runner.active_turn == "t-own"
+    tell(protocol.N_TURN_COMPLETED, "t-ours", status="completed")
+    assert runner.done and runner.outcome.status == "completed"
+    assert runner.subs.main_running and runner.active_turn == "t-own"
+    tell(protocol.N_TURN_COMPLETED, "t-own", status="failed", error={"message": "its own"})
+    assert runner.done and (runner.outcome.status, runner.outcome.error) == ("completed", "")
+    assert not runner.subs.main_running and runner.active_turn == ""
 
 
 @pytest.mark.parametrize("module, name, calls_before", [
