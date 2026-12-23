@@ -694,7 +694,7 @@ def run_job(job_id: int, command: AgentCommand, mailbox=None) -> tuple:
             # Whatever the CLI had done: the operator asked for the run, not
             # this turn, to end. The worker gives the claim back (`worker`).
             out.line("⏹ interrupted (Ctrl+C)", "yellow")
-            return ctrlc.EXIT_CODE, cost_usd, duration_s
+            return ctrlc.INTERRUPTED_TURN, cost_usd, duration_s
     finally:
         reap_agent_process(proc)
     if provider == "codex":
@@ -1022,8 +1022,8 @@ def worker(job_id: int, shared: Shared, source: Optional[object],
         # turn nobody let finish. The line goes back as it was, for the next
         # run to take. `run_job`'s own word on ITS turn: the press alone speaks
         # of the whole run, and a turn that had failed by itself just before it
-        # is a failed attempt. `heard` rules out a CLI's own exit 130.
-        cut_short = rc == ctrlc.EXIT_CODE and interrupt.heard
+        # is a failed attempt.
+        cut_short = rc is ctrlc.INTERRUPTED_TURN
         try:
             job.finish()
         except BaseException:

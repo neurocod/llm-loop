@@ -37,7 +37,7 @@ import socket
 import threading
 from typing import Callable, Iterator, List, NoReturn, Optional, Tuple
 
-__all__ = ["EXIT_CODE", "INTERRUPTED_REASON", "WAIT_INTERRUPTED_LINE",
+__all__ = ["EXIT_CODE", "INTERRUPTED_REASON", "INTERRUPTED_TURN", "WAIT_INTERRUPTED_LINE",
            "Interrupt", "asked", "captured", "current", "deliver", "leave",
            "leave_wait"]
 
@@ -45,6 +45,16 @@ __all__ = ["EXIT_CODE", "INTERRUPTED_REASON", "WAIT_INTERRUPTED_LINE",
 # shell reports for a process SIGINT killed. A constant so a wrapper telling an
 # interrupt from a failure (a phase that "gave up") names it rather than 130.
 EXIT_CODE = 130
+
+
+class _InterruptedTurn(int):
+    """The type of `INTERRUPTED_TURN` alone."""
+
+
+# What a turn that Ctrl+C cut short returns in place of its CLI's exit code.
+# Equal to EXIT_CODE, and told apart from a CLI that exited 130 by itself, or
+# from a turn that had failed before the press, with `is`.
+INTERRUPTED_TURN = _InterruptedTurn(EXIT_CODE)
 
 # What the exit record says about a run the operator ended with Ctrl+C —
 # from every door of the epilogue (`runlifecycle`) and from `captured`.

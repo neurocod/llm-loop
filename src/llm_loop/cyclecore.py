@@ -869,8 +869,9 @@ def run_loop(driver: Driver, args: argparse.Namespace,
                         mailbox=mailbox)
             job.finish()
             # A turn Ctrl+C cut short is not an error to count or retry. One
-            # that got through before the press is credited; the head ends it.
-            if interrupt.requested and returncode != 0:
+            # that ended before the press, well or badly, is recorded like any
+            # other; the head ends the run.
+            if returncode is ctrlc.INTERRUPTED_TURN:
                 boundary.interrupt()
             timing = statlog.iteration_finished(
                 iteration, returncode, time.monotonic() - iteration_clock)
@@ -927,6 +928,8 @@ def run_loop(driver: Driver, args: argparse.Namespace,
             elapsed = time.time() - session_start
             print_error(f"{spec.display_name} exited with code {returncode} "
                         f"(error #{consecutive_errors} in a row).")
+            if interrupt.requested:
+                continue    # nothing to wait for or to retry: the head ends it
 
             if not ignore_usage_limits and not handback.pending:
                 # The pause exclusion is the refusal branch's (see there): this

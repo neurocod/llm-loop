@@ -826,7 +826,7 @@ def test_an_interrupted_turn_stays_in_the_invocation_exit_total(
 
     def interrupted(*args, **kwargs):
         ctrlc.current().press()
-        return 130
+        return ctrlc.INTERRUPTED_TURN
 
     monkeypatch.setattr(runlifecycle, "usage_source_for", lambda provider: None)
     monkeypatch.setattr(cyclecore, "run_agent_streaming", interrupted)

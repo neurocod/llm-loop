@@ -219,7 +219,7 @@ def test_a_mixed_run_interrupted_mid_turn_closes_every_account_it_opened(
     def interrupted(*args, **kwargs):
         # What a turn Ctrl+C cut short answers (`run_agent_streaming`).
         ctrlc.current().press()
-        return ctrlc.EXIT_CODE
+        return ctrlc.INTERRUPTED_TURN
 
     monkeypatch.setattr(cyclecore, "run_agent_streaming", lambda *a, **k: 0)
     monkeypatch.setattr(cyclecore, "run_claude_streaming", interrupted)
@@ -231,6 +231,36 @@ def test_a_mixed_run_interrupted_mid_turn_closes_every_account_it_opened(
     assert runtime.snapshots == ["at start (codex)", "at start (claude)",
                                  "at end (codex: interrupted)",
                                  "at end (claude: interrupted)"]
+
+
+@pytest.mark.parametrize("code", [1, ctrlc.EXIT_CODE])
+def test_a_turn_that_failed_by_itself_is_counted_whatever_is_pressed_next(
+        monkeypatch, runtime, capsys, code):
+    """As in the fleet: the press that follows a failure does not make it an
+    interruption, not even of a CLI whose own exit code is the interrupt's.
+    The run ends at once all the same, with no quota read for a retry."""
+    finished = []
+
+    class Queue(Driver):
+        def next_command(self):
+            return AgentCommand("work", "opus", provider="claude")
+
+        def item_finished(self, command, returncode):
+            finished.append(returncode)
+
+    def failed(*args, **kwargs):
+        runtime.events.clear()      # the gate before this turn
+        ctrlc.current().press()
+        return code
+
+    monkeypatch.setattr(cyclecore, "run_claude_streaming", failed)
+    with pytest.raises(SystemExit) as stopped:
+        run(Queue(), runtime)
+    assert stopped.value.code == ctrlc.EXIT_CODE
+    assert finished == [code]
+    out = capsys.readouterr().out
+    assert f"exited with code {code} (error #1 in a row)" in out
+    assert "Retrying" not in out and runtime.events == []
 
 
 def test_dry_run_uses_step_provider_without_querying_quota(monkeypatch, runtime, capsys):

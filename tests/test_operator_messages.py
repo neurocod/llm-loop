@@ -407,6 +407,89 @@ def test_a_note_the_agent_echoed_is_not_queued_when_its_turn_ends_first():
     assert mailbox.take_pending() == ([], [], 0)
 
 
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_note_echoed_after_its_acknowledgement_timed_out_leaves_the_queue(
+        monkeypatch, raw, capsys):
+    """The server took the note and was only slow to say so: the turn goes on,
+    and the echo proves the receipt, shown (`raw`) or rendered."""
+    monkeypatch.setattr(providers, "APP_SERVER_RESPONSE_TIMEOUT", 0.0)
+    requests, mailbox, delivered = [], operator.Mailbox(), []
+
+    class Mute(_Sink):
+        def write(self, value):
+            super().write(value)
+            requests.append(json.loads(value))
+
+    server = _RawAppServer()
+    server.stdin = Mute()
+    proc = providers._CodexAppProcess(
+        appserver.Connection(server), [], thread_id="thread-1", turn_id="turn-1")
+
+    class Stdout:
+        # Typed while the turn runs, on this thread: the order is the test's.
+        def __iter__(self):
+            delivered.append(mailbox.submit("one more thing"))
+            queued.append(mailbox.queued_count)
+            request, = requests
+            server.stdout.put({"id": request["id"], "result": {"turnId": "turn-1"}})
+            server.stdout.put({"method": "item/completed", "params": {
+                "item": {"id": "note-1", "type": "userMessage",
+                         "content": request["params"]["input"]},
+                "threadId": "thread-1", "turnId": "turn-1", "completedAtMs": 1}})
+            server.stdout.put({"method": "turn/completed", "params": {
+                "threadId": "thread-1",
+                "turn": {"id": "turn-1", "items": [], "status": "completed"}}})
+            server.stdout.finish()
+            return iter(stream)
+
+        def __getattr__(self, name):
+            return getattr(stream, name)
+
+    stream, queued = proc.stdout, []
+    proc.stdout = Stdout()
+    monkeypatch.setattr(streamrender, "start_agent_process", lambda *args: proc)
+    assert streamrender.run_agent_streaming(
+        ["codex"], "codex", raw, prompt="task", mailbox=mailbox) == 0
+    assert not delivered[0].live and queued == [1], "nothing timed out: nothing staged"
+    assert mailbox.take_pending() == ([], [], 0)
+    assert ("operator note: one more thing" in capsys.readouterr().out) == (not raw)
+
+
+def test_a_note_whose_delivery_failed_is_reported_once():
+    """It waits both in the queue and for a late echo; once it has gone into a
+    prompt, or into the closing report, nothing of it is left."""
+    def failed_note():
+        mailbox, sink = operator.Mailbox(), _Sink()
+        operator.AgentChannel(sink, mailbox)
+        sink.close()
+        assert not mailbox.submit("too late").live
+        return mailbox
+
+    assert failed_note().take_pending() == (["too late"], [], 0)
+    mailbox = failed_note()
+    assert mailbox.take_queued() == ["too late"]
+    assert mailbox.take_pending() == ([], [], 0)
+
+
+@pytest.mark.parametrize("raw", [False, True])
+def test_a_raw_run_counts_the_receipt_of_a_note_too(monkeypatch, raw):
+    """Uncounted, the note is reported as unconfirmed at the end of the run,
+    or goes to the agent again when its acknowledgement fails."""
+    sink, mailbox = _Sink(), operator.Mailbox()
+
+    def stream():
+        assert mailbox.submit("skip the fasteners").live
+        yield json.dumps({"type": "user", "message": {"role": "user", "content": [
+            {"type": "text", "text": sink.messages()[-1]}]}})
+        yield json.dumps(_RESULT)
+
+    monkeypatch.setattr(streamrender, "start_agent_process",
+                        lambda *args: _FakeProc(stdout=stream(), stdin=sink))
+    streamrender.run_agent_streaming(["claude", "-p"], "claude", raw,
+                                     prompt="task", mailbox=mailbox)
+    assert mailbox.take_pending() == ([], [], 0)
+
+
 def test_a_failed_write_leaves_the_pipe_for_close_to_close():
     """The failure refuses further notes; a CLI that is still alive ends only
     once its stdin is closed."""

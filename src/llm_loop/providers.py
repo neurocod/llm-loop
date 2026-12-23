@@ -540,7 +540,7 @@ def note_channel(proc, provider: str, mailbox: Optional[object] = None,
     transport" - so a caller closing at the turn's `result` event needs no
     None-check, and the guard that caused the bug has nowhere to come back.
 
-    The caller must still close before `proc.wait()`: waiting on a process whose
+    The caller must still close before `TurnStream.wait`: waiting on a process whose
     stdin is open is the same hang seen from the other end. The context manager
     covers the paths a caller cannot - an exception, KeyboardInterrupt, a stream
     that ends without ever reporting a result.
@@ -618,7 +618,7 @@ def ended_on_press(proc) -> Iterator[TurnStream]:
 
     The ask alone is not the ending: a CLI that ignores SIGTERM and prints
     nothing leaves the stream blocked in its read, where neither the press
-    nor the runner's escalation after `proc.wait()` is ever reached. So the
+    nor the runner's own reaping (`reap_agent_process`) is ever reached. So the
     press also arms `procend.end_after_grace`, which kills the tree once
     the grace has passed; the killing closes the stream.
 
@@ -641,11 +641,11 @@ def ended_on_press(proc) -> Iterator[TurnStream]:
 def reap_agent_process(proc) -> None:
     """End and collect a provider child whose reader is not coming back.
 
-    Both runners have exactly one reaping exit — the `proc.wait()` after the
+    Both runners have exactly one reaping exit — `TurnStream.wait`, after the
     stream ends — and every step above it can raise while the CLI runs: the
     console write behind each rendered line, `note_channel`'s close, a decoder
     error on the child's own stream, a Ctrl+C. Without this the exception
-    unwinds past `wait()` and the provider is simply left ALIVE — nothing has
+    unwinds past that wait and the provider is simply left ALIVE — nothing has
     asked it to stop, and it goes on writing into the same terminal, over the
     output of whatever the run does next.
 

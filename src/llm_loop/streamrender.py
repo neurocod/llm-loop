@@ -89,6 +89,23 @@ def last_rate_limit_event() -> Optional[RateLimitEvent]:
     return _last_rate_limit_event
 
 
+def _claim_notes(ev: dict, provider: str, mailbox) -> list:
+    """The operator notes whose receipt `ev` is, claimed from `mailbox`."""
+    if mailbox is None:
+        return []
+    et = wire.event_type(ev)
+    if provider == "claude":
+        texts = [wire.block_text(block) for block in wire.message_blocks(ev)
+                 if wire.block_type(block) == wire.BLOCK_TEXT] if et == wire.USER else []
+    else:
+        item = wire.codex_item(ev)
+        texts = ([wire.codex_user_message_text(item)]
+                 if et == wire.ITEM_COMPLETED
+                 and wire.codex_item_type(item) == wire.USER_MESSAGE else [])
+    claimed = [mailbox.claim_echo(text) for text in texts]
+    return [note for note in claimed if note is not None]
+
+
 def _render_claude_event(ev: dict, partial: bool, mailbox=None) -> None:
     """Print a single stream-json event in the style of interactive mode.
 
@@ -150,12 +167,9 @@ def _render_claude_event(ev: dict, partial: bool, mailbox=None) -> None:
         return
 
     if et == wire.USER:
+        for note in _claim_notes(ev, "claude", mailbox):
+            print_note(note)
         for block in wire.message_blocks(ev):
-            if wire.block_type(block) == wire.BLOCK_TEXT and mailbox is not None:
-                note = mailbox.claim_echo(wire.block_text(block))
-                if note is not None:
-                    print_note(note)
-                continue
             if wire.block_type(block) != wire.BLOCK_TOOL_RESULT:
                 continue
             is_err = wire.tool_result_failed(block)
@@ -204,10 +218,8 @@ def _render_codex_event(ev: dict, mailbox=None) -> None:
         return
 
     if event_type == wire.ITEM_COMPLETED and item_type == wire.USER_MESSAGE:
-        if mailbox is not None:
-            note = mailbox.claim_echo(wire.codex_user_message_text(item))
-            if note is not None:
-                print_note(note)
+        for note in _claim_notes(ev, "codex", mailbox):
+            print_note(note)
         return
 
     if event_type == wire.ITEM_STARTED and item_type == wire.COMMAND_EXECUTION:
@@ -281,8 +293,8 @@ def run_agent_streaming(cmd: list, provider: str, raw: bool,
 
     Inside a run Ctrl+C is the run's `ctrlc.Interrupt`, not an exception: a
     press ends the CLI (`providers.ended_on_press`), the turn is
-    said to be interrupted and `ctrlc.EXIT_CODE` is returned — whatever the
-    CLI had done, since the operator asked for the run, not the turn, to end.
+    said to be interrupted and `ctrlc.INTERRUPTED_TURN` is returned — whatever
+    the CLI had done, since the operator asked for the run, not the turn, to end.
     The runner asks its Interrupt next and takes its interrupt ending. Outside
     a run Ctrl+C is Python's KeyboardInterrupt, and the `finally` still reaps.
     """
@@ -325,6 +337,8 @@ def run_agent_streaming(cmd: list, provider: str, raw: bool,
                     # turn that has already reported its ending.
                     channel.close()
                 if raw:
+                    # The line below is the receipt's own display.
+                    _claim_notes(ev, provider, mailbox)
                     print(line if line is not None
                           else json.dumps(ev, ensure_ascii=True))
                     continue
@@ -340,7 +354,7 @@ def run_agent_streaming(cmd: list, provider: str, raw: bool,
             # The press may have come before the turn did (a run checks at its
             # boundaries, not in between): this turn is not the run's to start.
             print("\nInterrupted by user (Ctrl+C).")
-            return ctrlc.EXIT_CODE
+            return ctrlc.INTERRUPTED_TURN
         if provider == "codex":
             outcome_code = codex_outcome.exit_code(returncode)
             if outcome_code:

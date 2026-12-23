@@ -270,10 +270,12 @@ class Mailbox:
 
     def __init__(self):
         self._lock = threading.Lock()
-        self._queued: List[str] = []
+        # (submission identity, text).
+        self._queued: List[Tuple[object, str]] = []
         self._channel: Optional[AgentChannel] = None
         # (what was written, what the human typed, submission identity) for notes
-        # whose replay echo has not come back yet - see claim_echo.
+        # whose replay echo has not come back yet - see claim_echo. A note whose
+        # delivery failed is here and in `_queued` both: the agent may have it.
         self._awaiting: List[Tuple[str, str, object]] = []
         # Registered at the first locked step of a live submit, before framing,
         # so the closing report cannot pass through a pre-write gap and miss it.
@@ -306,8 +308,15 @@ class Mailbox:
     def take_queued(self) -> List[str]:
         """Drain the queue - the caller is about to put these into a prompt."""
         with self._lock:
-            queued, self._queued = self._queued, []
-            return queued
+            return self._drain_queue()
+
+    def _drain_queue(self) -> List[str]:
+        """The queued texts, no longer awaited as echoes either: the turn that
+        could have echoed them is over (called under `_lock`)."""
+        queued, self._queued = self._queued, []
+        tokens = {token for token, _text in queued}
+        self._awaiting = [pair for pair in self._awaiting if pair[2] not in tokens]
+        return [text for _token, text in queued]
 
     def splice(self, prompt: str) -> Tuple[str, List[str]]:
         """(`prompt` with the queued notes in it, the notes that went in).
@@ -330,12 +339,17 @@ class Mailbox:
         mailbox actually sent is what separates "the note landed" from "the task
         prompt is being echoed back", without the renderer having to know the
         difference.
+
+        The echo is the proof of receipt, however late: a note queued because
+        its acknowledgement did not come in time leaves the queue here.
         """
         with self._lock:
             for index, (framed, original, token) in enumerate(self._awaiting):
                 if framed == replayed:
                     del self._awaiting[index]
                     self._sending.pop(token, None)
+                    self._queued = [entry for entry in self._queued
+                                    if entry[0] is not token]
                     return original
             return None
 
@@ -358,7 +372,7 @@ class Mailbox:
         with self._lock:
             channel = self._channel
             if channel is None:
-                self._queued.append(text)
+                self._queued.append((token, text))
                 return Delivery(live=False, queued=len(self._queued))
             self._sending[token] = text
         try:
@@ -375,11 +389,11 @@ class Mailbox:
                 return Delivery(live=False, queued=0,
                                 error="run ended before the write",
                                 reported=True)
-            # Recorded BEFORE the write, and unrecorded if the write fails. The
-            # replay comes back on the RUNNER's thread, which can be inside
-            # claim_echo while this one is still between two statements: an echo
-            # that arrives before its entry exists matches nothing and is
-            # dropped, so the note lands and the log never says so.
+            # Recorded BEFORE the write. The replay comes back on the RUNNER's
+            # thread, which can be inside claim_echo while this one is still
+            # between two statements: an echo that arrives before its entry
+            # exists matches nothing and is dropped, so the note lands and the
+            # log never says so.
             self._awaiting.append(pair)
             # Keep the newest: a mailbox this far behind is one whose replays
             # are not coming back at all. Count what ages out so shutdown states
@@ -388,17 +402,16 @@ class Mailbox:
             if overflow:
                 evicted = self._awaiting[:overflow]
                 del self._awaiting[:overflow]
+                waiting = {queued_token for queued_token, _text in self._queued}
                 for _framed, _original, evicted_token in evicted:
                     if evicted_token in self._sending:
                         self._evicted_sends.add(evicted_token)
-                    else:
+                    elif evicted_token not in waiting:
                         self._forgotten_receipts += 1
         try:
             channel.send(framed)
         except ChannelError as exc:
             with self._lock:
-                if pair in self._awaiting:
-                    self._awaiting.remove(pair)
                 received = self._sending.pop(token, None) is None
                 self._evicted_sends.discard(token)
                 if received:
@@ -408,7 +421,9 @@ class Mailbox:
                 reported = token in self._reported_sends
                 self._reported_sends.discard(token)
                 if not reported:
-                    self._queued.append(text)
+                    # Its entry in `_awaiting` stays: the failure may be only a
+                    # late acknowledgement (see claim_echo).
+                    self._queued.append((token, text))
                 queued = len(self._queued)
             return Delivery(live=False, queued=queued, error=str(exc),
                             reported=reported)
@@ -431,7 +446,7 @@ class Mailbox:
         queuing it after the only closing report has passed.
         """
         with self._lock:
-            queued, self._queued = self._queued, []
+            queued = self._drain_queue()
             unconfirmed = [original for _framed, original, _token
                            in self._awaiting]
             awaiting_tokens = {token for _framed, _original, token

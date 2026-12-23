@@ -513,7 +513,8 @@ def test_a_turn_ended_before_its_press_is_counted_is_no_failed_attempt(monkeypat
     assert driver.pending_lines() == ["products/only.md"]
 
 
-def test_a_turn_that_failed_by_itself_is_counted_whatever_is_pressed_next(monkeypatch):
+@pytest.mark.parametrize("code", [1, 130])     # 130: the CLI's own
+def test_a_turn_that_failed_by_itself_is_counted_whatever_is_pressed_next(monkeypatch, code):
     """The press belongs to the whole run: heard after this worker's turn had
     failed, it does not make that failure an interruption."""
     from llm_loop import ctrlc
@@ -524,7 +525,7 @@ def test_a_turn_that_failed_by_itself_is_counted_whatever_is_pressed_next(monkey
 
     def failed_then_pressed(job_id, command, mailbox=None):
         ctrlc.current().press()
-        return 1, None, None
+        return code, None, None
 
     monkeypatch.setattr(parallel, "run_job", failed_then_pressed)
     with pytest.raises(SystemExit), ctrlc.captured():
