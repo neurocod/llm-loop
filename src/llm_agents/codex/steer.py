@@ -23,8 +23,9 @@ Hence delivery is AT LEAST ONCE, never exactly once. A note leaves the inbox
 only when its item shows it read (`STEER_CONSUMED`) or a new turn took it as
 input (`STEER_CARRIED`). One that was sent and then not seen read — accepted
 (`STEER_ACCEPTED`) and the turn ended, or the reply never came
-(`STEER_UNKNOWN`) — goes into the next turn's input under `REPEAT_PREFIX`, so
-the model knows it may have heard it already. An explicit refusal
+(`STEER_UNKNOWN`, to a `turn/start` that carried it too) — goes into the next
+turn's input under `REPEAT_PREFIX`, so the model knows it may have heard it
+already. An explicit refusal
 (`STEER_REFUSED`) means the server does not hold it: carried plainly. A note
 addressed to another thread of the name is set aside unread (`STEER_STALE`).
 
@@ -225,6 +226,31 @@ def mark_carried(notes: list[SteerNote], turn_id: str,
         log(steer_line(STEER_CARRIED, note, turn_id,
                        **({"repeat": True} if note.sent else {})))
         note.path.unlink(missing_ok=True)
+
+
+# `SteerNote.sent` of a note that went out with a `turn/start` whose reply has
+# not named the turn.
+UNNAMED_TURN = "?"
+
+
+def mark_sending(notes: list[SteerNote]) -> None:
+    """Notes about to go out as a new turn's input: on disk they count as sent
+    from here on, so that whatever cuts the request short, the next turn
+    carries them as a possible repeat. `notes` themselves stay as read."""
+    for note in notes:
+        if not note.sent:
+            note.write(UNNAMED_TURN)
+
+
+def mark_not_carried(notes: list[SteerNote], error: Exception,
+                     log: Callable[[dict], None]) -> None:
+    """The `turn/start` that carried `notes` failed. Refused, the server does
+    not hold them; any other failure leaves that unknown."""
+    for note in notes:
+        if isinstance(error, appserver.RpcError):
+            note.write(note.sent)
+        else:
+            log(steer_line(STEER_UNKNOWN, note, UNNAMED_TURN, reason=str(error)))
 
 
 def steer_line(phase: str, note: SteerNote, turn_id: str, **fields) -> dict:

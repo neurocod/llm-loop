@@ -113,6 +113,9 @@ class SubAgentWait:
     # The worker report to put back once the server is stopped
     # (`_sub_agent_turn`), as (path, bytes or None for "absent").
     report_restore: Optional[tuple[Path, Optional[bytes]]] = None
+    # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
+    # delivered them, the line of its own end says so.
+    unread: frozenset[str] = frozenset()
 
     def log_line(self, phase: str, **fields: Any) -> None:
         self.log({"_meta": SUB_AGENTS_META, "phase": phase, "name": self.name,
@@ -559,7 +562,8 @@ def record_sub_agents(attempt: Attempt, wait: SubAgentWait) -> None:
     account = attempt.sub_agents
     # Still counting when a held server is given up without a resend.
     wait.account_time(account)
-    fates = account.late = attempt.subs.fates()
+    account.late = attempt.subs.fates()
+    fates = attempt.subs.fates(wait.unread)
 
     def listed(state: str) -> list[dict]:
         return [{"path": fate.path, "thread": fate.thread_id,
@@ -575,5 +579,6 @@ def record_sub_agents(attempt: Attempt, wait: SubAgentWait) -> None:
                           finished=listed("finished"),
                           waited_s=round(account.wait_s, 1),
                           turn=account.turn, note=account.note)
+            wait.unread = frozenset(fate.thread_id for fate in fates if not fate.told)
         except OSError:
             pass

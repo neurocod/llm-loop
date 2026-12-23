@@ -38,7 +38,8 @@ from .subagents import (
     SUB_AGENT_INTERRUPT_S, SubAgentAccount, SubAgentTracker, TurnFailure,
 )
 from .steer import (
-    SteerInbox, SteeringServer, carried_input, mark_carried, turn_id_of,
+    SteerInbox, SteeringServer, carried_input, mark_carried, mark_not_carried,
+    mark_sending, turn_id_of,
 )
 from .beacon import announce
 from .events import (
@@ -298,6 +299,8 @@ class TurnRunner:
         # Main turns that completed: a late or replayed event of one, on the
         # same server or a resumed thread, neither starts nor ends a turn.
         self._ended_turns: set[str] = set(earlier._ended_turns) if earlier else set()
+        # The turn whose completion set `done`, "" when it named none.
+        self._done_turn = ""
         self._early_messages: list[tuple[str, dict]] = []
         self._finals: dict[str, str] = {}
         self._week_used = week_used or (earlier._week_used if earlier else None)
@@ -402,12 +405,9 @@ class TurnRunner:
             started = turn_id_of(params)
             if started in self._ended_turns:
                 return
-            self.subs.main_started()
-            self.done = False
             if started and self.active_turn and started != self.active_turn:
                 self._finals.clear()
-            self.active_turn = started or self.active_turn
-            self._resolve_messages(self.active_turn)
+            self._main_turn_runs(started or self.active_turn)
         elif item is not None:
             self._on_item(item)
             if item.get("type") == "agentMessage":
@@ -458,8 +458,9 @@ class TurnRunner:
                 # the turn ended.
                 self.outcome.error_kind = error_kind(error) or self.outcome.error_kind
             self.done = True
-            if source or self.active_turn:
-                self._ended_turns.add(source or self.active_turn)
+            self._done_turn = source or self.active_turn
+            if self._done_turn:
+                self._ended_turns.add(self._done_turn)
             self.active_turn = ""
             # A silent continuation keeps the previous answer, but its first
             # message must start a fresh answer even on streams without ids.
@@ -476,10 +477,28 @@ class TurnRunner:
         """A main `turn/start` was accepted as `turn_id`: the active turn,
         unless its `turn/started` already named it or it already completed
         (both may arrive before the reply is read). The fallback for a late
-        or missing `turn/started`."""
-        if not self.done and not self.active_turn:
-            self.active_turn = turn_id
-            self._resolve_messages(turn_id)
+        or missing `turn/started`.
+
+        A turn the main thread ran by itself may have completed meanwhile: the
+        reply names the turn that took our input (Codex answers with the
+        active one's id when it joins that), so the end of any other is not
+        ours, and we go on waiting."""
+        last = self._done_turn if self.done else self.active_turn
+        if not (self.done or last):
+            self._main_turn_runs(turn_id)
+        elif last and turn_id and turn_id != last and turn_id not in self._ended_turns:
+            self._finals.clear()
+            self._main_turn_runs(turn_id)
+
+    def _main_turn_runs(self, turn_id: str) -> None:
+        """Main turn `turn_id` is under way, and the verdict of one that ended
+        before it is not its own."""
+        if self.done:
+            self.outcome.status = self.outcome.error = self.outcome.error_kind = ""
+        self.subs.main_started()
+        self.done = False
+        self.active_turn = turn_id
+        self._resolve_messages(turn_id)
 
     def _resolve_messages(self, turn_id: str) -> None:
         if not turn_id:
@@ -1038,8 +1057,13 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     if report is not None:
         _clear_report(report, log)
     attempts.append(TurnRunner(attempts[-1]))
-    _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
-                     on_thread, log, attempts[-1])
+    try:
+        _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
+                         on_thread, log, attempts[-1])
+    finally:
+        # A close that failed is tried again, as for the first turn's server
+        # (`_run_owned_turn`); after one that did not, this does nothing.
+        attempts[-1].servers.end(attempts[-1])
     followed = attempts[-1].outcome
     followed.follow_ups = done.follow_ups
     followed.expect = done.expect
@@ -1380,17 +1404,19 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             # As for the turn about the children (`subagent_wait`): a child
             # that ends before `turn/started` ends inside this turn.
             runner.subs.main_started()
+            mark_sending(carried)
             try:
                 started = steering.request(
                     M_TURN_START, turn_params, on_event=runner.on_event,
                     # The children held may reach their deadline meanwhile.
                     on_poll=lambda: enforce_deadlines(steering, runner, wait))
-            except (RuntimeError, OSError):
+            except (RuntimeError, OSError) as exc:
                 # Whether the server took it is unknown; the caller stops the
                 # server either way (`_retry_service_drops`) — unless the turn
                 # has already run to its end, which is then the outcome.
                 runner.unstarted = resent_here and not runner.done
                 if not (resent_here and runner.done):
+                    mark_not_carried(carried, exc, log)
                     raise
                 started = {}
             mark_carried(carried, turn_id_of(started), log)

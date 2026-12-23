@@ -1096,6 +1096,24 @@ def test_a_sub_agents_tokens_outlive_the_attempt_that_spawned_it(
         assert "none in the client portion" in _asked(wire.turn_starts(tmp_path)[1])
 
 
+def test_a_resend_that_delivers_a_result_corrects_the_line_that_called_it_unread(
+        tmp_path, monkeypatch, capsys):
+    """Both children ended inside the turn the service dropped, so the line of
+    its server calls them unread; the resend's text delivers them, and nothing
+    of them is news under its answer."""
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-retry", timeout=15.0,
+                                 sleep=lambda _: None, reachable=lambda: True)
+    assert outcome.status == "completed" and outcome.sub_agents.late == []
+    ends = [[(child["path"], child["told"]) for child in line["finished"]]
+            for line in _sub_agent_lines() if line["phase"] == events.SUB_AGENTS_END]
+    children = ["/root/client_review", "/root/late_check"]
+    assert ends == [[(path, False) for path in children], [(path, True) for path in children]]
+    said = [line for line in _cli(capsys, "logs", "w", "--tail", "0").splitlines()
+            if line.startswith("--- sub-agent /root/client_review ended")]
+    assert len(said) == 2 and "UNREAD" in said[0]
+    assert said[1].endswith("ended inside an earlier main turn; result passed to the main thread")
+
+
 def _sub_agent_lines(name="w"):
     return [message for message in AgentStore(name).events()
             if message.get("_meta") == events.SUB_AGENTS_META]
@@ -3933,6 +3951,20 @@ def test_late_events_of_the_dropped_turn_neither_start_nor_end_another(
     assert outcome.service_retries == 1 and len(held_turn.servers) == 1
 
 
+@pytest.mark.parametrize("scenario", ["held-self-done", "held-self-fail", "held-self-late"])
+def test_only_the_turn_the_reply_names_answers_the_resend(tmp_path, held_turn, scenario):
+    """The main thread started a turn by itself after the last look at the
+    server, and it ended before ours did (its end is read before the reply to
+    `turn/start`, with ours announced or not, or after it): its answer, or its
+    failure, was taken for the resend's."""
+    outcome = held_turn(scenario, arrives=KID_ENDED)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.message_text == "## Findings\nthe resend's own answer"
+    assert outcome.service_retries == 1 and len(held_turn.servers) == 1
+    assert len(wire.turn_starts(tmp_path)) == 2
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
 def test_a_network_timeout_with_a_live_child_goes_to_a_fresh_server(
         tmp_path, monkeypatch, network_clock, servers):
     """Its main turn is still open on the server, so the server is not held:
@@ -3966,6 +3998,37 @@ def test_a_steer_note_queued_in_the_held_pause_goes_out_with_the_resend(
     assert wire.turn_steers(tmp_path) == []
     assert wire.turn_starts(tmp_path)[1]["params"]["input"][1:] == [
         {"type": "text", "text": "mind the cache"}]
+
+
+@pytest.mark.parametrize("scenario, repeated", [
+    ("held-silent", True), ("held-exit", True), ("held-refuse", False)])
+def test_a_steer_note_of_a_start_that_was_not_answered_goes_out_marked(
+        tmp_path, monkeypatch, held_turn, scenario, repeated):
+    """The server may have read it: only its refusal says that it did not."""
+    real_pause, real_poll = turn.pump_pause, turn.enforce_deadlines
+
+    def pause(*args):
+        steer.SteerInbox("w").put("mind the cache", "th-fake")
+        real_pause(*args)
+
+    def poll(*args):
+        if (scenario == "held-silent" and not held_turn.clock.skipped
+                and len(wire.turn_starts(tmp_path)) == 2):
+            held_turn.clock.skip(protocol.STARTUP_TIMEOUT_S)
+        real_poll(*args)
+
+    monkeypatch.setattr(turn, "pump_pause", pause)
+    monkeypatch.setattr(turn, "enforce_deadlines", poll)
+    outcome = held_turn(scenario)
+    assert outcome.status == "completed" and outcome.steer_left == []
+    sent = [start["params"]["input"][1:] for start in wire.turn_starts(tmp_path)]
+    again = (steer.REPEAT_PREFIX if repeated else "") + "mind the cache"
+    assert sent == [[], [{"type": "text", "text": "mind the cache"}],
+                    [{"type": "text", "text": again}]]
+    phases = [(line["phase"], line.get("repeat", False)) for line in AgentStore("w").events()
+              if line.get("_meta") == events.STEER_META]
+    assert phases == ([(events.STEER_UNKNOWN, False)] if repeated else []) + [
+        (events.STEER_CARRIED, repeated)]
 
 
 @pytest.mark.parametrize("module, name, calls_before", [
@@ -4058,6 +4121,24 @@ def test_a_close_that_fails_is_tried_again_and_does_not_hide_a_ctrl_c(
     with pytest.raises(raised):
         wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-fail")
     assert left == [] and len(servers) == 1
+    assert AgentStore("w").last_turn().ended
+
+
+def test_a_follow_up_s_close_that_fails_is_tried_again(tmp_path, monkeypatch, servers):
+    """Its server was outside the guard over the first turn's: one failed close
+    left it running (`servers` checks that it is not)."""
+    real, calls = turn.AppServer.close, []
+
+    def close(server):
+        calls.append(server)
+        if len(calls) == 2:
+            raise OSError("the close failed")
+        real(server)
+
+    monkeypatch.setattr(turn.AppServer, "close", close)
+    with pytest.raises(OSError, match="the close failed"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "partial", expect="^## Coverage")
+    assert len(servers) == 2 and calls[1] is calls[2] and len(calls) == 3
     assert AgentStore("w").last_turn().ended
 
 

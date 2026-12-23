@@ -488,6 +488,7 @@ def held_child_turn():
     whichever server it reaches; one a scenario says nothing about answers with
     what its prompt carried (`wrapper_turn`). No step waits by the clock: the
     client reads the lines in the order they are written here."""
+    global PENDING_START
     attempt = turns_asked()
     turn_id = f"t-main{attempt}"
     if attempt == 1:
@@ -506,7 +507,8 @@ def held_child_turn():
         if SCENARIO == "held-die":
             child_done("th-a", "t-a", "A's result")
             sys.exit(1)
-        if SCENARIO in ("held-done", "held-twice", "held-new-child", "held-again"):
+        if SCENARIO in ("held-done", "held-twice", "held-new-child", "held-again",
+                        "held-self-done", "held-self-fail", "held-self-late"):
             child_done("th-kid", "t-kid", "the kid's result")
         elif SCENARIO == "held-ended-first":
             child_done("th-b", "t-b", "B's result")
@@ -570,6 +572,25 @@ def held_child_turn():
         if SCENARIO == "held-limit":
             root_turn(turn_id)
             fail("You've hit your usage limit.", "usageLimitExceeded")
+            return
+        if SCENARIO.startswith("held-self-"):
+            # The main thread has run a turn of its own that the client could
+            # not have seen when it asked: it began before the reply.
+            request_id, PENDING_START = PENDING_START, None
+            root_turn("t-self")
+            root_says("noted")
+            if SCENARIO == "held-self-done":
+                root_done("t-self")
+            elif SCENARIO == "held-self-fail":
+                fail("You've hit your usage limit.", "usageLimitExceeded")
+                root_turn(turn_id)  # ours is announced before the reply too
+            PENDING_START = request_id
+            accept(turn_id)
+            if SCENARIO == "held-self-late":
+                root_done("t-self")
+            root_turn(turn_id)
+            root_says("## Findings\nthe resend's own answer")
+            root_done(turn_id)
             return
         if SCENARIO == "held-delayed":
             # Before the reply to `turn/start` and after it.

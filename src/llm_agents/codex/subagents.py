@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Collection, Optional
 
 from ..answer_contract import LIMIT_ADVICE
 from .service import error_kind, usage_limited
@@ -819,11 +819,11 @@ class SubAgentTracker:
                          f"Files it changed: {files}\n{label}\n{quote}\n")
         return "\n".join(parts)
 
-    def fates(self) -> list[SubAgentFate]:
+    def fates(self, named: Collection[str] = ()) -> list[SubAgentFate]:
         """Every result still owed, whenever it ended, and the last one of each
-        child that outlived a main turn, was cut, or was restarted after a cut;
-        in spawn order. One that ran and ended inside one main turn that
-        answered is not news."""
+        child that outlived a main turn, was cut, was restarted after a cut, or
+        is among the threads `named`; in spawn order. One that ran and ended
+        inside one main turn that answered is not news."""
         return [SubAgentFate(path=child.path, thread_id=child.thread,
                              state="cut" if result.cut else "finished",
                              files=list(child.files), told=result.end_told,
@@ -838,7 +838,8 @@ class SubAgentTracker:
                 for child in self._children.values()
                 for result in child.results
                 if result.owed or (result is child.last and (
-                    result.late or result.cut or child.restarted))]
+                    result.late or result.cut or child.restarted
+                    or child.thread in named))]
 
 
 def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
