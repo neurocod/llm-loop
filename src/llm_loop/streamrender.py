@@ -28,7 +28,8 @@ import json
 import sys
 from typing import Optional
 
-from . import compactline, console, costlog, ctrlc, projectroot, statusline, wire
+from . import (compactline, console, costlog, ctrlc, operator, projectroot,
+               statusline, wire)
 from .console import (
     LINES,
     MarkdownStream,
@@ -87,23 +88,6 @@ def last_rate_limit_event() -> Optional[RateLimitEvent]:
     """The rate-limit verdict of the most recent run_claude_streaming call (None
     if that run streamed no rate_limit_event)."""
     return _last_rate_limit_event
-
-
-def _claim_notes(ev: dict, provider: str, mailbox) -> list:
-    """The operator notes whose receipt `ev` is, claimed from `mailbox`."""
-    if mailbox is None:
-        return []
-    et = wire.event_type(ev)
-    if provider == "claude":
-        texts = [wire.block_text(block) for block in wire.message_blocks(ev)
-                 if wire.block_type(block) == wire.BLOCK_TEXT] if et == wire.USER else []
-    else:
-        item = wire.codex_item(ev)
-        texts = ([wire.codex_user_message_text(item)]
-                 if et == wire.ITEM_COMPLETED
-                 and wire.codex_item_type(item) == wire.USER_MESSAGE else [])
-    claimed = [mailbox.claim_echo(text) for text in texts]
-    return [note for note in claimed if note is not None]
 
 
 def _render_claude_event(ev: dict, partial: bool, mailbox=None) -> None:
@@ -167,7 +151,7 @@ def _render_claude_event(ev: dict, partial: bool, mailbox=None) -> None:
         return
 
     if et == wire.USER:
-        for note in _claim_notes(ev, "claude", mailbox):
+        for note in operator.claim_notes(ev, "claude", mailbox):
             print_note(note)
         for block in wire.message_blocks(ev):
             if wire.block_type(block) != wire.BLOCK_TOOL_RESULT:
@@ -218,7 +202,7 @@ def _render_codex_event(ev: dict, mailbox=None) -> None:
         return
 
     if event_type == wire.ITEM_COMPLETED and item_type == wire.USER_MESSAGE:
-        for note in _claim_notes(ev, "codex", mailbox):
+        for note in operator.claim_notes(ev, "codex", mailbox):
             print_note(note)
         return
 
@@ -338,7 +322,7 @@ def run_agent_streaming(cmd: list, provider: str, raw: bool,
                     channel.close()
                 if raw:
                     # The line below is the receipt's own display.
-                    _claim_notes(ev, provider, mailbox)
+                    operator.claim_notes(ev, provider, mailbox)
                     print(line if line is not None
                           else json.dumps(ev, ensure_ascii=True))
                     continue

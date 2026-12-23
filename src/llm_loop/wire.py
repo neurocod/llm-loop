@@ -431,6 +431,11 @@ def codex_message_text(item: dict) -> str:
     return str(item.get(BLOCK_TEXT) or "")
 
 
+def codex_user_message_id(item: dict) -> str:
+    """The id its sender gave the message (`codex_app_turn_steer`)."""
+    return str(item.get("clientId") or "")
+
+
 def codex_user_message_text(item: dict) -> str:
     """Text replayed by an app-server ``userMessage`` item."""
     return str(item.get(BLOCK_TEXT) or "")
@@ -571,11 +576,12 @@ def codex_app_turn_start(request_id: Optional[int], thread_id: str,
 
 
 def codex_app_turn_steer(request_id: Optional[int], thread_id: str,
-                         turn_id: str, text: str) -> dict:
+                         turn_id: str, text: str, message_id: str = "") -> dict:
     return _rpc(APP_TURN_STEER, request_id, {
         "threadId": thread_id,
         "expectedTurnId": turn_id,
         "input": [{"type": BLOCK_TEXT, "text": text}],
+        **({"clientUserMessageId": message_id} if message_id else {}),
     })
 
 
@@ -830,8 +836,15 @@ def codex_app_event(message: dict, usage: Optional[dict] = None) -> Optional[dic
 
 # --- writing one event ----------------------------------------------------
 
-def user_message(text: str) -> dict:
-    """One `--input-format stream-json` user message, as a dict.
+def user_message_id(ev: dict) -> str:
+    """The id of a `user` event: its sender's, in a replay of `user_message`
+    (seen with Claude Code 2.1.356)."""
+    return str(ev.get("uuid") or "")
+
+
+def user_message(text: str, message_id: str = "") -> dict:
+    """One `--input-format stream-json` user message, as a dict. `message_id`
+    has to be a UUID.
 
     The WRITE half of the `user` event `message_blocks` reads back: a note typed
     at the console goes out in this shape and the CLI replays it in that one, so
@@ -841,4 +854,5 @@ def user_message(text: str) -> dict:
         "type": USER,
         "message": {"role": "user",
                     "content": [{"type": BLOCK_TEXT, "text": text}]},
+        **({"uuid": message_id} if message_id else {}),
     }

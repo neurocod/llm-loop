@@ -117,8 +117,8 @@ class _CodexSteerStream:
     def closed(self) -> bool:
         return self._owner.input_closed
 
-    def send_user_message(self, text: str) -> None:
-        self._owner.steer(text)
+    def send_user_message(self, text: str, message_id: str = "") -> None:
+        self._owner.steer(text, message_id)
 
     def close(self) -> None:
         self._owner.close_input()
@@ -266,7 +266,7 @@ class _CodexAppProcess:
     def kill(self):
         return self._proc.kill()
 
-    def steer(self, text: str) -> None:
+    def steer(self, text: str, message_id: str = "") -> None:
         """Send a note into the running turn; `OSError` when it did not land.
 
         Sent from the console's thread while the renderer reads: the
@@ -274,7 +274,7 @@ class _CodexAppProcess:
         connection = self.connection
         try:
             pending = connection.start_request(wire.codex_app_turn_steer(
-                None, self.thread_id, self.turn_id, text))
+                None, self.thread_id, self.turn_id, text, message_id))
         except appserver.InputClosed:
             raise OSError("the turn is over") from None
         if not pending.wait(APP_SERVER_RESPONSE_TIMEOUT):
@@ -596,7 +596,10 @@ class TurnStream:
         For inside the `ended_on_press` block: a CLI may close its stdout and
         stay alive, and then only the press's hook ends this wait. The caller
         closes the note channel first (`note_channel`). A CLI that exits 0 has
-        finished its turn, press or no press."""
+        finished its turn, press or no press. One that had failed by itself,
+        its output still being read when the press came, also answers None: a
+        press during the start hands over a CLI it has already ended
+        (`start_agent_process`), so an exit found at the press proves nothing."""
         if self.pressed:
             return None
         returncode = self._proc.wait()

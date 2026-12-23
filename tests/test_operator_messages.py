@@ -16,6 +16,7 @@ Two deliveries and one hazard, and every test here is about one of the three:
 import json
 import queue
 import threading
+import uuid
 
 import pytest
 
@@ -194,6 +195,7 @@ class _SteeringAppServerInput(_Sink):
             self.output.put({
                 "method": "item/completed",
                 "params": {"item": {"id": "note-1", "type": "userMessage",
+                                    "clientId": request["params"]["clientUserMessageId"],
                                     "content": [{"type": "text", "text": text}]},
                            "threadId": "thread-1", "turnId": "turn-1",
                            "completedAtMs": 1},
@@ -488,6 +490,148 @@ def test_a_raw_run_counts_the_receipt_of_a_note_too(monkeypatch, raw):
     streamrender.run_agent_streaming(["claude", "-p"], "claude", raw,
                                      prompt="task", mailbox=mailbox)
     assert mailbox.take_pending() == ([], [], 0)
+
+
+class _Turn:
+    """A turn whose acknowledgements are the test's: `lost` ones fail the
+    delivery though the provider may have read the note."""
+
+    def __init__(self, mailbox, lost=False):
+        self.mailbox, self.lost, self.sent = mailbox, lost, []
+        mailbox.attach(self)
+
+    def send(self, text, message_id):
+        self.sent.append((text, message_id))
+        if self.lost:
+            raise operator.ChannelError("not acknowledged")
+
+    def echo(self, index, provider="claude", with_id=True):
+        """The replay of note `index`, as `provider` writes it."""
+        text, message_id = self.sent[index]
+        content = [{"type": "text", "text": text}]
+        if provider == "claude":
+            event = {"type": "user", "message": {"role": "user", "content": content},
+                     "uuid": message_id if with_id else "of-its-own"}
+        else:
+            event = wire.codex_app_event({"method": "item/completed", "params": {"item": {
+                "type": "userMessage", "id": "item-1", "content": content,
+                "clientId": message_id if with_id else None}}})
+        return operator.claim_notes(event, provider, self.mailbox)
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("failed_first", [True, False])
+def test_the_echo_of_one_note_is_not_the_receipt_of_its_twin(provider, failed_first):
+    """Typed twice, delivered once: by text alone the echo of the note that
+    arrived took the other one out of the queue."""
+    mailbox = operator.Mailbox()
+    turn = _Turn(mailbox, lost=failed_first)
+    mailbox.submit("again")
+    turn.lost = not failed_first
+    mailbox.submit("again")
+    arrived, lost = (1, 0) if failed_first else (0, 1)
+    assert turn.echo(arrived, provider) == ["again"]
+    assert turn.echo(arrived, provider) == [], "one receipt, however often it is replayed"
+    assert mailbox.queued_count == 1
+    assert turn.echo(lost, provider) == ["again"]
+    assert mailbox.take_pending() == ([], [], 0)
+
+
+@pytest.mark.parametrize("failed_first", [True, False])
+def test_an_echo_without_our_id_leaves_the_queued_twin(failed_first):
+    """Nothing tells whose it is: the queued note may go twice, never not at all."""
+    mailbox = operator.Mailbox()
+    turn = _Turn(mailbox, lost=failed_first)
+    mailbox.submit("again")
+    turn.lost = not failed_first
+    mailbox.submit("again")
+    assert turn.echo(0, with_id=False) == ["again"]
+    assert mailbox.queued_count == 1
+    assert turn.echo(1, with_id=False) == ["again"]
+    assert mailbox.take_pending() == ([], [], 0)
+
+
+def test_an_echo_without_our_id_does_not_vouch_for_a_write_that_fails():
+    """The twin typed later is taken and echoed while the first is still being
+    written: were the echo the first one's, its failure would lose it."""
+    mailbox, echoed = operator.Mailbox(), []
+
+    class Overtaken(_Turn):
+        def send(self, text, message_id):
+            super().send(text, message_id)
+            if len(self.sent) == 1:
+                assert self.mailbox.submit("again").live
+                echoed.append(self.echo(1, with_id=False))
+                raise operator.ChannelError("broken")
+
+    Overtaken(mailbox)
+    assert not mailbox.submit("again").live
+    assert echoed == [["again"]]
+    assert mailbox.take_pending() == (["again"], [], 0)
+
+
+@pytest.mark.parametrize("with_id", [True, False])
+def test_a_note_of_an_earlier_turn_does_not_take_a_later_one_s_receipt(with_id):
+    """The first turn ended without replaying its note; the second one's echo
+    is of the note typed in it, which must not go out again."""
+    mailbox = operator.Mailbox()
+    _Turn(mailbox)
+    assert mailbox.submit("again").live
+    mailbox.detach()
+    turn = _Turn(mailbox, lost=True)
+    assert not mailbox.submit("again").live
+    mailbox.detach()        # a raw stream's echo may come after the result
+    assert turn.echo(0, with_id=with_id) == ["again"]
+    assert mailbox.take_pending() == ([], ["again"], 0)
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+@pytest.mark.parametrize("with_id", [True, False])
+def test_a_multi_line_note_is_receipted(provider, with_id):
+    text = "first line\n\n  - indented\nlast"
+    mailbox = operator.Mailbox()
+    turn = _Turn(mailbox, lost=True)
+    mailbox.submit(text)
+    assert turn.echo(0, provider, with_id) == [text]
+    assert mailbox.take_pending() == ([], [], 0)
+
+
+def test_two_notes_in_one_replayed_message_are_both_receipted():
+    mailbox = operator.Mailbox()
+    turn = _Turn(mailbox, lost=True)
+    mailbox.submit("one")
+    mailbox.submit("two")
+    event = {"type": "user", "uuid": turn.sent[1][1], "message": {"role": "user", "content": [
+        {"type": "text", "text": text} for text, _id in turn.sent]}}
+    assert operator.claim_notes(event, "claude", mailbox) == ["one", "two"]
+    assert mailbox.take_pending() == ([], [], 0)
+
+
+def test_a_queued_note_is_receipted_however_many_followed_it():
+    """The receipt window dropped its record while its copy stayed queued, and
+    the late echo then left it there to go out again."""
+    count = operator.MAX_AWAITING_ECHO + 5
+    mailbox = operator.Mailbox()
+    turn = _Turn(mailbox, lost=True)
+    for index in range(count):
+        mailbox.submit(f"failed {index}")
+    turn.lost = False
+    for index in range(count):
+        mailbox.submit(f"taken {index}")
+    assert mailbox.queued_count == count
+    assert [turn.echo(index) for index in range(count)] == [
+        [f"failed {index}"] for index in range(count)]
+    queued, unconfirmed, forgotten = mailbox.take_pending()
+    assert (queued, len(unconfirmed), forgotten) == ([], operator.MAX_AWAITING_ECHO, 5)
+
+
+def test_a_note_s_id_goes_out_as_the_uuid_its_replay_hands_back():
+    sink, mailbox = _Sink(), operator.Mailbox()
+    operator.AgentChannel(sink, mailbox)
+    mailbox.submit("mind the bevels")
+    sent = json.loads(sink.text)
+    assert str(uuid.UUID(sent["uuid"])) == sent["uuid"]
+    assert operator.claim_notes(sent, "claude", mailbox) == ["mind the bevels"]
 
 
 def test_a_failed_write_leaves_the_pipe_for_close_to_close():
@@ -1282,7 +1426,7 @@ def test_concurrent_inflight_eviction_is_not_double_reported(capsys):
     release = threading.Event()
 
     class _BlockingChannel:
-        def send(self, _text):
+        def send(self, _text, _message_id):
             nonlocal entered
             with entered_lock:
                 entered += 1

@@ -606,12 +606,8 @@ def run_job(job_id: int, command: AgentCommand, mailbox=None) -> tuple:
                     if et == wire.ITEM_COMPLETED and item_type == wire.AGENT_MESSAGE:
                         for text in wire.codex_message_text(item).splitlines():
                             out.line(f"💬 {text}")
-                    elif (et == wire.ITEM_COMPLETED
-                          and item_type == wire.USER_MESSAGE
-                          and mailbox is not None):
-                        note = mailbox.claim_echo(
-                            wire.codex_user_message_text(item))
-                        if note is not None:
+                    elif et == wire.ITEM_COMPLETED and item_type == wire.USER_MESSAGE:
+                        for note in operator.claim_notes(ev, provider, mailbox):
                             emit_note(out, note)
                     elif et == wire.ITEM_STARTED and item_type == wire.COMMAND_EXECUTION:
                         out.fitted("💻 ", wire.codex_command(item))
@@ -643,12 +639,9 @@ def run_job(job_id: int, command: AgentCommand, mailbox=None) -> tuple:
                     # noise at high concurrency. An operator note replayed back to us
                     # is the exception: it is the receipt for something a human
                     # typed, and it belongs in the log next to the turn it landed in.
+                    for note in operator.claim_notes(ev, provider, mailbox):
+                        emit_note(out, note)
                     for block in wire.message_blocks(ev):
-                        if (wire.block_type(block) == wire.BLOCK_TEXT
-                                and mailbox is not None):
-                            note = mailbox.claim_echo(wire.block_text(block))
-                            if note is not None:
-                                emit_note(out, note)
                         if (wire.block_type(block) == wire.BLOCK_TOOL_RESULT
                                 and wire.tool_result_failed(block)):
                             out.fitted("  ✗ ", wire.tool_result_text(block), "red")

@@ -37,7 +37,9 @@ speaking and how much authority the sentence carries.
 
 import json
 import threading
-from typing import Dict, Iterable, List, NamedTuple, Optional, Tuple
+import uuid
+from dataclasses import dataclass, field
+from typing import Dict, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from . import wire
 from .console import print_error
@@ -50,15 +52,17 @@ __all__ = [
     "MailboxSet",
     "NullChannel",
     "append_notes",
+    "claim_notes",
     "frame_live",
     "report_undelivered_notes",
     "user_message_line",
 ]
 
 
-# How many delivered-but-unacknowledged notes are remembered for the replay echo
-# (see Mailbox.claim_echo). A bound, because a provider that never replays would
-# otherwise grow the list for the length of an eight-hour run.
+# How many notes a turn has taken are remembered for the replay echo (see
+# Mailbox.claim_echo). A bound, because a provider that never replays would
+# otherwise grow the list for the length of an eight-hour run. A note still
+# being sent, or queued after its delivery failed, is outside it.
 MAX_AWAITING_ECHO = 20
 
 
@@ -102,7 +106,7 @@ def append_notes(prompt: str, notes: List[str]) -> str:
     return f"{prompt.rstrip()}\n\n{QUEUED_NOTES_HEADER}\n\n{body}\n"
 
 
-def user_message_line(text: str) -> str:
+def user_message_line(text: str, message_id: str = "") -> str:
     """One `--input-format stream-json` user message, newline-terminated.
 
     The wire format the provider CLI reads: one JSON object per line, shaped
@@ -113,7 +117,30 @@ def user_message_line(text: str) -> str:
     back on the stream the renderers read, where `Mailbox.claim_echo` has to
     recognise it again — one fact with two ends, so one home.
     """
-    return json.dumps(wire.user_message(text)) + "\n"
+    return json.dumps(wire.user_message(text, message_id)) + "\n"
+
+
+def claim_notes(ev: dict, provider: str, mailbox: Optional["Mailbox"]) -> List[str]:
+    """The operator notes whose receipt the event `ev` is, claimed from
+    `mailbox`: one reading of the replay for both renderers."""
+    if mailbox is None:
+        return []
+    kind = wire.event_type(ev)
+    if provider == "codex":
+        item = wire.codex_item(ev)
+        if (kind != wire.ITEM_COMPLETED
+                or wire.codex_item_type(item) != wire.USER_MESSAGE):
+            return []
+        echo_id = wire.codex_user_message_id(item)
+        texts = [wire.codex_user_message_text(item)]
+    else:
+        if kind != wire.USER:
+            return []
+        echo_id = wire.user_message_id(ev)
+        texts = [wire.block_text(block) for block in wire.message_blocks(ev)
+                 if wire.block_type(block) == wire.BLOCK_TEXT]
+    claimed = [mailbox.claim_echo(text, echo_id) for text in texts]
+    return [note for note in claimed if note is not None]
 
 
 class ChannelError(RuntimeError):
@@ -158,13 +185,14 @@ class AgentChannel:
         with self._lock:
             return self._refusing
 
-    def send(self, text: str) -> None:
-        """Write one user message. Raises ChannelError if it did not go out."""
+    def send(self, text: str, message_id: str = "") -> None:
+        """Write one user message, which its replay names by `message_id`.
+        Raises ChannelError if it did not go out."""
         if self.closed:
             raise ChannelError("the turn is over")
         deliver = getattr(self._stream, "send_user_message", self._write)
         try:
-            deliver(text)
+            deliver(text, message_id)
         except (OSError, ValueError) as exc:
             # ValueError: the file object was closed under us. Both mean the
             # same thing to the caller - the note did not reach the agent.
@@ -172,7 +200,7 @@ class AgentChannel:
                 self._refusing = True
             raise ChannelError(str(exc)) from exc
 
-    def _write(self, text: str) -> None:
+    def _write(self, text: str, message_id: str) -> None:
         """Write one message to a plain pipe, and close the pipe after it when
         `close` came meanwhile."""
         with self._write_order:
@@ -181,7 +209,7 @@ class AgentChannel:
                     raise OSError("the turn is over")
                 self._writing = True
             try:
-                self._stream.write(user_message_line(text))
+                self._stream.write(user_message_line(text, message_id))
                 self._stream.flush()
             finally:
                 with self._lock:
@@ -232,7 +260,7 @@ class NullChannel:
 
     closed = True
 
-    def send(self, text: str) -> None:
+    def send(self, text: str, message_id: str = "") -> None:
         raise ChannelError("this run has no live channel")
 
     def close(self) -> None:
@@ -260,6 +288,15 @@ class Delivery(NamedTuple):
         return f"queued for the next iteration ({self.queued} waiting)"
 
 
+@dataclass(eq=False)
+class _Note:
+    """One submitted note: two with the same text are two notes."""
+    text: str                       # what the human typed
+    channel: object = None          # the turn it was sent into, None for none
+    framed: str = ""                # what was written there
+    id: str = field(default_factory=lambda: str(uuid.uuid4()))
+
+
 class Mailbox:
     """Where a note waits: in the running turn if there is one, else in the queue.
 
@@ -270,35 +307,36 @@ class Mailbox:
 
     def __init__(self):
         self._lock = threading.Lock()
-        # (submission identity, text).
-        self._queued: List[Tuple[object, str]] = []
+        self._queued: List[_Note] = []
         self._channel: Optional[AgentChannel] = None
-        # (what was written, what the human typed, submission identity) for notes
-        # whose replay echo has not come back yet - see claim_echo. A note whose
-        # delivery failed is here and in `_queued` both: the agent may have it.
-        self._awaiting: List[Tuple[str, str, object]] = []
+        # The channel attached last: replays come from its turn alone, also
+        # after it was detached.
+        self._replaying: Optional[AgentChannel] = None
+        # Written notes whose replay echo has not come back yet - see
+        # claim_echo. One whose delivery failed is here and in `_queued` both,
+        # for as long as it is queued: the agent may have it.
+        self._awaiting: List[_Note] = []
         # Registered at the first locked step of a live submit, before framing,
         # so the closing report cannot pass through a pre-write gap and miss it.
-        # The replay echo takes the entry out: a submit that finds its own gone
+        # The replay echo takes the note out: a submit that finds its own gone
         # was received, whatever became of its acknowledgement.
-        self._sending: Dict[object, str] = {}
-        # Tokens captured by the closing report while their write was blocked.
+        self._sending: List[_Note] = []
+        # Notes captured by the closing report while their write was blocked.
         # A later ChannelError must not queue the same already-reported note.
-        self._reported_sends = set()
+        self._reported_sends: Set[_Note] = set()
         # Receipt matching remains bounded; the closing report makes any
         # evictions observable instead of pretending its snapshot was complete.
         self._forgotten_receipts = 0
-        # An entry can age out while a concurrent submit still owns its write.
-        # Account for it only when that write finishes; shutdown may instead
-        # report its text explicitly from `_sending`.
-        self._evicted_sends = set()
+        # Every id given out, with what was written under it: an echo of both
+        # is no other note's receipt.
+        self._ids: Dict[str, str] = {}
 
     # --- the runner's side -------------------------------------------------
 
     def attach(self, channel: AgentChannel) -> None:
         """A turn is in flight and takes live notes."""
         with self._lock:
-            self._channel = channel
+            self._channel = self._replaying = channel
 
     def detach(self) -> None:
         """The turn is over; further notes go to the queue."""
@@ -314,9 +352,8 @@ class Mailbox:
         """The queued texts, no longer awaited as echoes either: the turn that
         could have echoed them is over (called under `_lock`)."""
         queued, self._queued = self._queued, []
-        tokens = {token for token, _text in queued}
-        self._awaiting = [pair for pair in self._awaiting if pair[2] not in tokens]
-        return [text for _token, text in queued]
+        self._awaiting = [note for note in self._awaiting if note not in queued]
+        return [note.text for note in queued]
 
     def splice(self, prompt: str) -> Tuple[str, List[str]]:
         """(`prompt` with the queued notes in it, the notes that went in).
@@ -331,7 +368,7 @@ class Mailbox:
         notes = self.take_queued()
         return append_notes(prompt, notes), notes
 
-    def claim_echo(self, replayed: str) -> Optional[str]:
+    def claim_echo(self, replayed: str, echo_id: str = "") -> Optional[str]:
         """The human's text for a replayed user message, or None if it is not ours.
 
         `--replay-user-messages` sends every message we write back on the event
@@ -342,16 +379,27 @@ class Mailbox:
 
         The echo is the proof of receipt, however late: a note queued because
         its acknowledgement did not come in time leaves the queue here.
+
+        `echo_id` says which note it is, for a provider that hands our id back
+        (both do). For one that does not, the text decides, among the notes of
+        the turn that replays. Two of them with one text cannot be told apart;
+        the echo then goes to one the turn has taken, else to one still being
+        sent, and last to a queued one: what may be undelivered stays to be
+        sent, so the agent may hear a note twice, but none is lost.
         """
         with self._lock:
-            for index, (framed, original, token) in enumerate(self._awaiting):
-                if framed == replayed:
-                    del self._awaiting[index]
-                    self._sending.pop(token, None)
-                    self._queued = [entry for entry in self._queued
-                                    if entry[0] is not token]
-                    return original
-            return None
+            named = [note for note in self._awaiting if note.id == echo_id]
+            alike = [note for note in self._awaiting if note.framed == replayed
+                     and note.channel is self._replaying]
+            found = (named if self._ids.get(echo_id) == replayed
+                     else alike or named)
+            if not found:
+                return None
+            note = min(found, key=lambda one: (one in self._queued, one in self._sending))
+            for held in (self._awaiting, self._sending, self._queued):
+                if note in held:
+                    held.remove(note)
+            return note.text
 
     # --- the console's side ------------------------------------------------
 
@@ -368,24 +416,23 @@ class Mailbox:
         text = (text or "").strip()
         if not text:
             return None
-        token = object()
+        note = _Note(text)
         with self._lock:
             channel = self._channel
             if channel is None:
-                self._queued.append((token, text))
+                self._queued.append(note)
                 return Delivery(live=False, queued=len(self._queued))
-            self._sending[token] = text
+            self._sending.append(note)
         try:
             framed = frame_live(text)
         except BaseException:
             with self._lock:
-                self._sending.pop(token, None)
+                self._sending.remove(note)
             raise
-        pair = (framed, text, token)
         with self._lock:
-            if token in self._reported_sends:
-                self._reported_sends.discard(token)
-                self._sending.pop(token, None)
+            if note in self._reported_sends:
+                self._reported_sends.discard(note)
+                self._sending.remove(note)
                 return Delivery(live=False, queued=0,
                                 error="run ended before the write",
                                 reported=True)
@@ -394,46 +441,44 @@ class Mailbox:
             # between two statements: an echo that arrives before its entry
             # exists matches nothing and is dropped, so the note lands and the
             # log never says so.
-            self._awaiting.append(pair)
-            # Keep the newest: a mailbox this far behind is one whose replays
-            # are not coming back at all. Count what ages out so shutdown states
-            # that its bounded receipt window is incomplete.
-            overflow = max(0, len(self._awaiting) - MAX_AWAITING_ECHO)
-            if overflow:
-                evicted = self._awaiting[:overflow]
-                del self._awaiting[:overflow]
-                waiting = {queued_token for queued_token, _text in self._queued}
-                for _framed, _original, evicted_token in evicted:
-                    if evicted_token in self._sending:
-                        self._evicted_sends.add(evicted_token)
-                    elif evicted_token not in waiting:
-                        self._forgotten_receipts += 1
+            note.framed, note.channel = framed, channel
+            self._ids[note.id] = framed
+            self._awaiting.append(note)
         try:
-            channel.send(framed)
+            channel.send(framed, note.id)
         except ChannelError as exc:
             with self._lock:
-                received = self._sending.pop(token, None) is None
-                self._evicted_sends.discard(token)
-                if received:
+                if note not in self._sending:
                     # The turn ended between the echo and the acknowledgement:
                     # queued, the note would reach the agent a second time.
                     return Delivery(live=True, queued=0)
-                reported = token in self._reported_sends
-                self._reported_sends.discard(token)
+                self._sending.remove(note)
+                reported = note in self._reported_sends
+                self._reported_sends.discard(note)
                 if not reported:
                     # Its entry in `_awaiting` stays: the failure may be only a
                     # late acknowledgement (see claim_echo).
-                    self._queued.append((token, text))
+                    self._queued.append(note)
                 queued = len(self._queued)
             return Delivery(live=False, queued=queued, error=str(exc),
                             reported=reported)
         with self._lock:
-            self._sending.pop(token, None)
-            self._reported_sends.discard(token)
-            if token in self._evicted_sends:
-                self._evicted_sends.remove(token)
-                self._forgotten_receipts += 1
+            if note in self._sending:
+                self._sending.remove(note)
+            self._reported_sends.discard(note)
+            self._forget_oldest()
         return Delivery(live=True, queued=0)
+
+    def _forget_oldest(self) -> None:
+        """Keep the newest receipts awaited (called under `_lock`): a mailbox
+        this far behind is one whose replays are not coming back at all. What
+        ages out is counted, so shutdown states that its bounded receipt window
+        is incomplete."""
+        taken = [note for note in self._awaiting
+                 if note not in self._queued and note not in self._sending]
+        for note in taken[:-MAX_AWAITING_ECHO]:
+            self._awaiting.remove(note)
+            self._forgotten_receipts += 1
 
     def take_pending(self) -> Tuple[List[str], List[str], int]:
         """Drain queued/unconfirmed notes and the aged-out receipt count.
@@ -447,16 +492,10 @@ class Mailbox:
         """
         with self._lock:
             queued = self._drain_queue()
-            unconfirmed = [original for _framed, original, _token
-                           in self._awaiting]
-            awaiting_tokens = {token for _framed, _original, token
-                               in self._awaiting}
-            unconfirmed.extend(text for token, text in self._sending.items()
-                               if token not in awaiting_tokens)
+            unconfirmed = [note.text for note in self._awaiting]
+            unconfirmed.extend(note.text for note in self._sending
+                               if note not in self._awaiting)
             self._reported_sends.update(self._sending)
-            # These writes are represented by their text in `unconfirmed`, so
-            # counting their evicted receipt slots too would double-account.
-            self._evicted_sends.difference_update(self._sending)
             self._awaiting = []
             forgotten, self._forgotten_receipts = self._forgotten_receipts, 0
             return queued, unconfirmed, forgotten
