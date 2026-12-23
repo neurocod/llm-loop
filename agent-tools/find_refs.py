@@ -314,11 +314,15 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     else:
         # PCRE takes the first alternative that matches, and -w only judges
         # what it took: `foo|fooBar` would miss fooBar. With the edges inside
-        # the pattern it goes on to the longer one.
+        # the pattern it goes on to the longer one. An edge stands only beside
+        # a word character of the match (`name\(` has none at its end), and
+        # `\w` would count letters of any script, which -w does not.
         inside = dialect == "-P" and not substring
+        before, after = "(?<![A-Za-z0-9_])", "(?![A-Za-z0-9_])"
         pattern_args = [dialect] if dialect else []
         pattern_args += [arg for name in names
-                         for arg in ("-e", rf"(?<!\w)(?:{name})(?!\w)" if inside else name)]
+                         for arg in ("-e", f"(?:{before}|{after})(?:{name})(?:{after}|{before})"
+                                     if inside else name)]
         substring = substring or inside
     word = [] if substring else ["-w"]
     # Pathspecs go after the `--` separator, so a name and a path can never be

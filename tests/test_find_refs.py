@@ -117,6 +117,17 @@ def test_a_pattern_finds_the_whole_word_and_only_whole_words(repo, pattern):
     assert "live.txt" not in _gate("--regex", pattern, cwd=repo).stdout
 
 
+@pytest.mark.parametrize("pattern, line", [
+    ("stale|staleName", "staleName\u043e\u043c"),  # a Cyrillic ending: no word character to -w
+    (r"staleName\(", "staleName(value)"),
+    (r"\.staleName", "mod.staleName"),
+])
+def test_the_edge_of_a_word_is_the_one_of_the_literal_search(repo, pattern, line):
+    (repo / "live.txt").write_text(line + "\n", encoding="utf-8")
+    done = _gate("--regex", pattern, cwd=repo)
+    assert done.returncode == 1 and "live.txt:1:" in done.stdout, done.stdout + done.stderr
+
+
 def test_a_pattern_reaches_inside_a_word_with_substring(repo):
     (repo / "live.txt").write_text("unstaleName\n", encoding="utf-8")
     done = _gate("--regex", "--substring", r"stale\w", cwd=repo)
