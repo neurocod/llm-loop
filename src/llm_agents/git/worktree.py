@@ -51,7 +51,7 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import Callable, Mapping, Optional, Sequence
 
 from ..gitlib import (Fail, PUSH_TIMEOUT_S, SKIP_SUBMODULES, Pinned, Repository, git,
                       trusted_git)
@@ -123,9 +123,11 @@ class PoolHost:
     # (`gate_landing`): (slot tree, main branch commit it lands onto, slot
     # commit that would land) -> None when the tree may land, else the
     # refusal text -- which checks went red and the command that repeats them.
-    # Or a `(refusal, not_run)` pair: `not_run` names the checks that exited
-    # green having judged nothing, and a green land says them on its last line
-    # and in the landing log instead of a bare "green" (`gate_verdict`).
+    # Or `(refusal, not_run)` or `(refusal, not_run, repeated)`: `not_run`
+    # names the checks that exited green having judged nothing, `repeated` the
+    # ones that were run a second time because the machine was busy, and a
+    # green land says both on its last line and in the landing log instead of
+    # a bare "green" (`gate_verdict`, `landing_verdict`).
     # None: no gate, `land` fast-forwards whatever the slot holds.
     landing_gate: Optional[Callable[[Path, str, str], object]] = None
 
@@ -2016,20 +2018,25 @@ def refuse_main_overlap(main: str, base: str, head: str) -> None:
                    f"there first, then land again. The landing gate did not run.")
 
 
-def gate_verdict(result: object) -> tuple[Optional[str], list[str]]:
-    """(refusal, checks that judged nothing) from what `PoolHost.landing_gate`
-    returned: None, a refusal text, or a `(refusal, not_run)` pair."""
+def gate_verdict(result: object) -> tuple[Optional[str], list[str], list[str]]:
+    """(refusal, checks that judged nothing, checks run twice) from what
+    `PoolHost.landing_gate` returned: None, a refusal text, or a
+    `(refusal, not_run[, repeated])` tuple."""
     if result is None or isinstance(result, str):
-        return result, []
-    refusal, not_run = result
-    return refusal, [str(name) for name in not_run]
+        return result, [], []
+    refusal, not_run, *rest = result
+    repeated, = rest or ((),)
+    return refusal, [str(name) for name in not_run], [str(name) for name in repeated]
 
 
-def landing_verdict(not_run: list[str]) -> str:
+def landing_verdict(not_run: list[str], repeated: Sequence[str] = ()) -> str:
     """A green gate's verdict word, for `land`'s last line and the landing
-    log: the checks that judged nothing named, never a bare "green" over them.
-    The one place this text is made; a host's own gate CLI reads it here."""
-    return f"green, NOT_RUN: {', '.join(not_run)}" if not_run else "green"
+    log: the checks that judged nothing named, never a bare "green" over them,
+    then the ones a busy machine had run twice. The one place this text is
+    made; a host's own gate CLI reads it here. A host that may meet an older
+    kit tells one that takes `repeated` by this signature."""
+    return ("green" + (f", NOT_RUN: {', '.join(not_run)}" if not_run else "")
+            + (f", run twice (busy machine): {', '.join(repeated)}" if repeated else ""))
 
 
 def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> tuple[str, Optional[str]]:
@@ -2075,7 +2082,7 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> tuple[str, 
                    f"(or `land {slot.name} --skip-landing-gate \"<reason>\"`).")
     print(f"landing gate: {slot.name} {head[:10]} onto {main} {base[:10]}", flush=True)
     started = time.monotonic()
-    refusal, not_run = gate_verdict(HOST.landing_gate(slot.path, base, head))
+    refusal, not_run, repeated = gate_verdict(HOST.landing_gate(slot.path, base, head))
     seconds = f"{time.monotonic() - started:.0f} s"
     now = git(["rev-parse", slot.branch], cwd=main_dir()).stdout.strip()
     if refusal is None and now != head:
@@ -2086,7 +2093,7 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> tuple[str, 
                    f"{refusal.rstrip()}\n"
                    f"Fix it in the slot and land again, or land anyway: "
                    f"`land {slot.name} --skip-landing-gate \"<reason>\"`.")
-    verdict = landing_verdict(not_run)
+    verdict = landing_verdict(not_run, repeated)
     log_landing(slot, head, base, verdict, seconds)
     return head, f"landing gate: {verdict} in {seconds}"
 

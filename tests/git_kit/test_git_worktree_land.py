@@ -686,6 +686,23 @@ def test_a_green_gate_with_checks_that_judged_nothing_says_so_last_and_lands(rep
     assert run(main, "rev-parse", "main") == head
 
 
+@pytest.mark.parametrize("not_run, repeated, verdict", [
+    ([], ["build"], "green, run twice (busy machine): build"),
+    (["lint"], ["build", "unit"], "green, NOT_RUN: lint, run twice (busy machine): build, unit"),
+    ([], [], "green"),
+])
+def test_a_green_gate_names_the_checks_it_ran_twice(repos, monkeypatch, capsys, not_run, repeated, verdict):
+    """The third field of a host's answer, optional (`gate_verdict`)."""
+    main, slot, _ = repos
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: (None, not_run, repeated)))
+    base = run(main, "rev-parse", "main")
+    head = commit_file(slot, "one.txt", "first")
+    land()
+    last = capsys.readouterr().out.splitlines()[-1]
+    assert re.fullmatch(rf"landing gate: {re.escape(verdict)} in \d+ s", last)
+    assert re.search(rf"wt2 {head[:10]} onto {base[:10]} {re.escape(verdict)} \d+ s", landing_log(main))
+
+
 def test_a_green_gate_whose_fast_forward_fails_logs_that_nothing_landed(repos, monkeypatch):
     main, slot, _ = repos
     monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: commit_file(main, "x.txt", "moved") and None))
