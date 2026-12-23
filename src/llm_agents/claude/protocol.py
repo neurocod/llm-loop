@@ -181,8 +181,13 @@ def child_environment(*, review: bool = False) -> dict[str, str]:
     return env
 
 
-def _start_child(argv, **options):
-    """Start the CLI child: `(proc, job, session)`.
+# Whether the CLI child leads a session of its own, ended by `killpg`
+# (`_start_child`, `_end_child`).
+_LEADS_SESSION = os.name != "nt" and not procend.POSIX_GROUPS
+
+
+def _start_child(argv, launch: procend.Launch, **options):
+    """Start the CLI child: `(proc, job)`.
 
     Windows: in a `ChildJob`, off the console (CREATE_NO_WINDOW). POSIX:
     `procend.start_tree`'s kept process group, which ends the tree by the
@@ -192,29 +197,30 @@ def _start_child(argv, **options):
     leader's pid, which named a group that the leader's reaping had already
     released. The kept group is off the terminal's foreground group the same
     way, and the worker runs in its own session anyway (`worker.launch`).
-    `session` is True only on a Python without kept groups
-    (`procend.POSIX_GROUPS`, before 3.11), where the old session start and
-    its `killpg` remain, with that race (`_end_child`)."""
+    A Python without kept groups (`procend.POSIX_GROUPS`, before 3.11) keeps
+    the old session start (`_LEADS_SESSION`) and its `killpg`, with that race
+    (`_end_child`). `launch` is the caller's hold on a POSIX child whatever
+    interrupts this call, its return included."""
     if os.name == "nt":
         job = ChildJob()
         return (job.start(argv, creationflags=subprocess.CREATE_NO_WINDOW, **options),
-                job, False)
-    if not procend.POSIX_GROUPS:
-        return subprocess.Popen(argv, start_new_session=True, **options), None, True
-    return procend.start_tree(argv, **options), None, False
+                job)
+    if _LEADS_SESSION:
+        options["start_new_session"] = True
+    return procend.start_tree(argv, launch=launch, **options), None
 
 
-def _end_child(proc: subprocess.Popen, session: bool = False) -> None:
+def _end_child(proc: subprocess.Popen) -> None:
     """End the CLI child owned by this live Popen, never a persisted PID:
     bounded and never raising (`finally` blocks call it), safe to call
     again. An owned tree (`procend.start_tree`) is ended by identity — a tool
     holding stdout after its leader exited included — through
     `procend.end_unless_exited`. On Windows the job object (`ChildJob`)
-    ends the descendants. `session` (`_start_child`): the pre-3.11 POSIX
-    child leads a session, and `killpg` by its pid reaches the group — but
+    ends the descendants. The pre-3.11 POSIX child leads a session
+    (`_LEADS_SESSION`), and `killpg` by its pid reaches the group — but
     only while no process has the leader's pid as its group id afresh, which
     an earlier reaping of the leader no longer guarantees."""
-    if session:
+    if _LEADS_SESSION:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except OSError:
@@ -313,7 +319,7 @@ def run_turn(agent: dict, turn: dict, directory: Path,
     writer = None
     write_errors = []
     job = None
-    session = False
+    launch = procend.Launch()
     events: queue.Queue = queue.Queue()
     context = ContextTracker(agent.get("context"))
     denials = Denials()
@@ -326,8 +332,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
         try:
             if opts.get("profile", "review") == "review":
                 verify_review_gate()
-            proc, job, session = _start_child(
-                command(agent, turn["resume"]), cwd=agent["cwd"],
+            proc, job = _start_child(
+                command(agent, turn["resume"]), launch, cwd=agent["cwd"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
                 env=child_environment(review=opts.get("profile", "review") == "review"))
@@ -364,7 +370,7 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                     # A finished CLI can leave a tool holding stdout open.
                     # Release descendants before waiting for the reader's EOF,
                     # otherwise the default unlimited turn never completes.
-                    _end_child(proc, session)
+                    _end_child(proc)
                     if job:
                         job.close()
                     reaped_descendants = True
@@ -423,8 +429,10 @@ def run_turn(agent: dict, turn: dict, directory: Path,
         except Exception as exc:
             failure = f"{type(exc).__name__}: {exc}"
         finally:
+            proc = proc or launch.proc  # interrupted on its way here
             if proc is not None:
-                _end_child(proc, session)
+                _end_child(proc)
+                launch.end()  # a tree the start did not get to tie to `proc`
                 if job:
                     job.close()
                 if writer:
@@ -434,8 +442,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                 for stream in (proc.stdin, proc.stdout):
                     if stream and not stream.closed:
                         stream.close()
-            elif job:
-                job.close()
+            else:
+                launch.end()
     if result_errors:
         failure = "\n".join(filter(None, [failure, *result_errors]))
     answer = "\n\n".join(answer_parts) if answer_parts else (result or {}).get("result", "")

@@ -456,6 +456,27 @@ def test_a_reaped_leader_s_descendants_end_without_a_group_number(fake_cli, monk
     assert outcome["status"] == "completed", outcome
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the POSIX start; Windows has the job")
+def test_an_interrupt_before_the_child_is_known_ends_it(fake_cli, monkeypatch):
+    """A Ctrl+C on the way out of the launch; `started` keeps the process from
+    the collector, as the interrupt's traceback does."""
+    run, _, _ = fake_cli
+    started, real = [], procend.start_tree
+
+    def interrupted(*args, **kwargs):
+        started.append(real(*args, **kwargs))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(procend, "start_tree", interrupted)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            run("interrupt")
+        started[0].wait(timeout=30)
+    finally:
+        for proc in started:
+            proc.kill()
+
+
 def test_interrupt_can_cancel_a_large_prompt_before_stdin_drains(fake_cli):
     run, root, agent = fake_cli
     # Same fake process startup measurement as the inherited-stdout test.
