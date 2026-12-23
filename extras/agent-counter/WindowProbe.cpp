@@ -376,11 +376,13 @@ int runWindowProbe() {
 	SetLayeredWindowAttributes(solid, 0, 255, LWA_ALPHA);
 	check(solid && above(solid, own) && !shownAt(&badge, middle),
 	      "the hover does not react under an opaque window, though the mouse passes through it");
-	// ... also from under an overlay the hover ignores ...
-	const HWND upper = unclearWindow(around, WS_EX_TRANSPARENT);
-	check(upper && above(upper, solid) && !shownAt(&badge, middle),
-	      "a click-through overlay does not hide the opaque window below it from the hover test");
-	DestroyWindow(upper);
+	// ... also from above an overlay the hover ignores: the walk goes up from
+	// the badge, so it meets the overlay first ...
+	const HWND between = unclearWindow(around, WS_EX_TRANSPARENT);
+	showOnTop(solid, WS_EX_TOPMOST);
+	check(between && above(solid, between) && above(between, own) && !shownAt(&badge, middle),
+	      "an ignored overlay does not end the search: an opaque window above it still blocks the hover");
+	DestroyWindow(between);
 	DestroyWindow(solid);
 	// ... and an unclear one alone, as a desktop-wide overlay is, does not.
 	const HWND overlay = unclearWindow(around, WS_EX_TRANSPARENT);

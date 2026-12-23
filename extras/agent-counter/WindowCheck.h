@@ -6,7 +6,8 @@
 //
 // Read by `--check-visible` (through the running counter, op `visibility`),
 // by the badge's own watchdog (Badge::watchVisibility) and by the hover poll,
-// which must not react to a cursor over a badge that some window hides.
+// which must not react to a cursor over a badge that some window hides, as
+// far as `shownAt` can tell.
 // Windows only; elsewhere the checks know the window's own visibility alone.
 // ---------------------------------------------------------------------------
 #pragma once

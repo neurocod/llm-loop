@@ -185,8 +185,8 @@ namespace {
 // Popup padding around the text, logical px.
 constexpr int kPopupPad = 8;
 // How often the cursor is read: 10 Hz makes the 500 ms open delay land
-// within a tenth of a second of its mark. A tick costs one cheap call, and a
-// walk of the windows above only while the cursor is over the badge or popup.
+// within a tenth of a second of its mark. A tick reads the cursor and
+// a rectangle or two, and walks the windows above only while it is inside one.
 constexpr int kHoverPollMs = 100;
 // An open popup's text is rebuilt this often: its waits and ages count in
 // whole seconds.
