@@ -30,7 +30,9 @@ spelling (measured 2026-09-14 in one repository: `stand` 3699 hits,
 `makeDriver` 29, and in neither run was one of them the symbol that had just
 moved). The other is a name surviving only in prose that describes the rename.
 Both are answered the same way: say in the commit or the handoff which hits are
-which. Committing after exit 1 is allowed only when every remaining hit has
+which. A name MOVED to another file is a third: name that file with --defined-in,
+and its hits are listed apart, after the others, and do not block. A file
+without a hit is refused. Committing after exit 1 is allowed only when every remaining hit has
 been established as intentional or unrelated to the renamed symbol; fix
 genuine surviving uses and rerun the gate first. Where the old name was a
 FILE-LOCAL binding, no other file could reach it by any spelling, so the run
@@ -38,14 +40,30 @@ that carries the verdict is `find_refs.py -g <the files you changed>` and the
 wide gate is there for the record. Never land on a listing nobody read: a
 genuine string-borne hit hides in noise exactly as well as noise does.
 
+A NAME is literal text: the dot of `mod.name` matches a dot, not the slash of
+`mod/name`. --regex reads the names as `git grep -E` patterns instead, and a NAME
+that can only be a pattern is refused without it: searched literally it would be
+found nowhere and pass for a clean rename.
+
 Usage:
   python rename_gate.py oldFunctionName
+  python rename_gate.py --defined-in src/new.py movedName   # after a move between files
   python rename_gate.py --substring OLD_PREFIX_
   python rename_gate.py nameA nameB
 """
 import importlib.util
+import re
 import sys
 from pathlib import Path
+
+
+# What no name holds: a backslash before punctuation, a repeated `\w`, `\d` or
+# `\s`, `.*`, `.+`, an alternation of words, and a `\b` at an end with no other
+# backslash. The other backslashes may be a path's (`tools\build.py`), and the
+# punctuation of `operator()` or `rows$` is a name's.
+_PATTERN = re.compile(r"\\[.()|\[*+$^]|\\[wds][*+]|\.[*+]|\w\|\w|^\\b[^\\]*(?:\\b)?$|^[^\\]*\\b$")
+# What a pattern may hold: a clean literal search for it says how it searched.
+_DOUBTFUL = re.compile(r"[\\^$*+?\[\](){}|]")
 
 
 def _find_refs():
@@ -65,10 +83,22 @@ def main() -> int:
         "see this file's docstring for exit codes and intentional hits.",
         with_glob=False,
     )
+    parser.add_argument("--regex", action="store_true",
+                        help="read each NAME as an extended regular expression (default: literal text)")
+    parser.add_argument("--defined-in", action="append", default=[], metavar="FILE",
+                        help="repeatable: a file a name has moved to; its hits are listed apart and "
+                             "do not raise the exit code. Refused when it holds none")
     options = parser.parse_args()
-    return find_refs.run(options.names, options.substring, options.all, [],
+    if not options.regex and (pattern := next(filter(_PATTERN.search, options.names), None)):
+        parser.error(f"'{pattern}' is a pattern, and names are searched literally: add --regex "
+                     "(extended: a|b, not a\\|b), or write a path with /")
+    code = find_refs.run(options.names, options.substring, options.all, [],
                          gate=True, repo=options.repo, asides=options.aside,
-                         excludes=options.exclude)
+                         excludes=options.exclude, dialect="-E" if options.regex else "-F",
+                         moved_to=options.defined_in)
+    if code == 0 and not options.regex and any(map(_DOUBTFUL.search, options.names)):
+        print("(the names were searched literally; --regex reads them as patterns)")
+    return code
 
 
 if __name__ == "__main__":

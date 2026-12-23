@@ -43,6 +43,9 @@ Usage:
   python find_refs.py nameA nameB            # union of several names
   python find_refs.py -g src/render drawCar  # narrow to a subtree
   python find_refs.py -g '*.ts' handleWheel  # ... or to a file type
+
+A NAME is a pattern of git grep's configured dialect here, so the dot of
+`mod.name` matches any character; the gate reads it literally.
 """
 from __future__ import annotations
 
@@ -275,7 +278,10 @@ def _batch(commands, root, spools):
 
 def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         repo: str | None = None, asides: Sequence[tuple[str, str]] = (),
-        excludes: Sequence[str] = ()) -> int:
+        excludes: Sequence[str] = (), dialect: str | None = None,
+        moved_to: Sequence[str] = ()) -> int:
+    """`dialect`: git grep's `-F` or `-E`, None for the configured one.
+    `moved_to`: files whose hits are listed apart and never block."""
     # A hit in a document may be in any script, and a Windows console defaults
     # stdout to a code page that cannot encode most of them: UnicodeEncodeError
     # mid-listing, measured on Cyrillic hits under cp1252.
@@ -288,6 +294,12 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
     root = repo_top(repo)
     if root is None:
         return NO_REPO_EXIT
+    places = {}
+    for path in moved_to:
+        if (name := _listed_name(path, root)) is None:
+            print(f"--defined-in {path}: no such file in {root}", file=sys.stderr)
+            return 2
+        places[name] = path
 
     # With separate -e patterns, git grep's lookahead can search the entire
     # remaining file for every absent name again at each candidate line.
@@ -300,7 +312,8 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
             and all(re.fullmatch(r"[A-Za-z0-9_]+", n) for n in names)):
         pattern_args = ["-E", "-e", "|".join(names)]
     else:
-        pattern_args = [arg for name in names for arg in ("-e", name)]
+        pattern_args = [dialect] if dialect else []
+        pattern_args += [arg for name in names for arg in ("-e", name)]
     word = [] if substring else ["-w"]
     # Pathspecs go after the `--` separator, so a name and a path can never be
     # confused for one another.
@@ -337,20 +350,36 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
                     return status
                 seen = {path: None for index in indexes for path in index}
                 matched = seen if matched is None else {p: None for p in matched if p in seen}
-            return _report(matched, indexes, spools, asides, list_all, globs, gate)
+            return _report(matched, indexes, spools, asides, list_all, globs, gate, places)
     except (OSError, ValueError) as exc:
         print(f"git grep search failed: {exc}", file=sys.stderr)
         # Closing a spool may retry a failed flush during the return above.
         return status or 2
 
 
-def _report(matched, indexes, spools, asides, list_all, globs, gate):
+def _listed_name(path: str, root: str) -> str | None:
+    """How the listing spells the file `path`, given from the current directory
+    or from `root`; None when neither holds it."""
+    top = Path(root).resolve()
+    for file in (Path(path).resolve(), (top / path).resolve()):
+        if file.is_file() and file.is_relative_to(top):
+            return file.relative_to(top).as_posix()
+    return None
+
+
+def _report(matched, indexes, spools, asides, list_all, globs, gate, places):
     live = []
+    moved = []
     aside_hits = {aside: [] for aside in asides}
     for path in matched:
         name = path.decode("utf-8", "replace")
-        target = next((aside_hits[a] for a in asides if name.startswith(a[0])), live)
+        target = next((aside_hits[a] for a in asides if name.startswith(a[0])),
+                      moved if name in places else live)
         target.append((path, name))
+    if empty := places.keys() - {name for _, name in moved}:
+        print(f"--defined-in {places[min(empty)]}: the file holds no searched hit, so no name moved there",
+              file=sys.stderr)
+        return 2
 
     def hits(files):
         for path, name in files:
@@ -365,6 +394,10 @@ def _report(matched, indexes, spools, asides, list_all, globs, gate):
     for name, record in hits(live):
         display(name, record)
         total += 1
+    if moved:
+        print(f"\n{sum(1 for _ in hits(moved))} hit(s) where --defined-in says the name is now -- not blocking:")
+        for name, record in hits(moved):
+            display(name, record, "  ")
     for (prefix, what), files in aside_hits.items():
         if not files:
             continue
@@ -379,7 +412,8 @@ def _report(matched, indexes, spools, asides, list_all, globs, gate):
 
     scope = f" within {' '.join(globs)}" if globs else ""
     if not live:
-        aside = [what for (_, what), lines in aside_hits.items() if lines]
+        aside = ["the files of --defined-in"] if moved else []
+        aside += [what for (_, what), lines in aside_hits.items() if lines]
         if aside:
             print(f"\nclean{scope}: nothing outside {' and '.join(aside)}")
         else:

@@ -75,9 +75,92 @@ def test_common_identifiers_share_one_lookahead(repo, monkeypatch, capsys, subst
 def test_multiple_patterns_still_honor_the_configured_dialect(repo):
     subprocess.run(["git", "config", "grep.patternType", "fixed"], cwd=repo, check=True)
     (repo / "pattern").write_bytes(b"id.\nid2\nidX\nage\n")
-    done = _gate("id.", "age", cwd=repo)
-    assert done.returncode == 1 and "2 live hit(s)" in done.stdout, done.stderr
+    done = subprocess.run([sys.executable, str(TOOLS / "find_refs.py"), "id.", "age"], cwd=repo,
+                          capture_output=True, text=True, encoding="utf-8", check=False, timeout=CAP_S)
+    assert done.returncode == 0 and "2 hit(s)" in done.stdout, done.stderr
     assert "pattern:1:id." in done.stdout and "pattern:4:age" in done.stdout
+
+
+@pytest.mark.parametrize("names", [["mod.staleName"], ["mod.staleName", "absent"]])
+def test_the_gate_reads_a_name_literally_and_a_pattern_by_flag(repo, names):
+    (repo / "live.txt").write_text('from "mod/staleName"\n', encoding="utf-8")
+    done = _gate(*names, cwd=repo)
+    assert done.returncode == 0 and "clean:" in done.stdout, done.stdout + done.stderr
+    assert "--regex" not in done.stdout  # a dotted name is a name, not a pattern
+    done = _gate("--regex", *names, cwd=repo)
+    assert done.returncode == 1 and 'live.txt:1:from "mod/staleName"' in done.stdout
+    (repo / "live.txt").write_text("mod.staleName()\n", encoding="utf-8")
+    assert _gate(*names, cwd=repo).returncode == 1
+
+
+@pytest.mark.parametrize("pattern, line", [
+    ("stale.*Name", "stale old Name"), ("staleName|other", "other"), ("stale.+", "stale one"),
+    (r"\bstaleName", "staleName"), (r"staleName\b", "staleName"),
+    (r"\bstale\.Name\b", "stale.Name"), (r"stale\(\)", "stale()"), (r"stale\w+", "staleName"), (r"stale\s*Name", "stale Name"),
+    (r"stale\[0\]", "stale[0]"), (r"stale\$", "stale$"),
+])
+def test_a_pattern_is_refused_without_the_flag_and_found_with_it(repo, pattern, line):
+    (repo / "live.txt").write_text(f"first\n{line}\n", encoding="utf-8")
+    done = _gate("absent", pattern, cwd=repo)
+    assert done.returncode == 2 and "--regex" in done.stderr and pattern in done.stderr, done.stdout + done.stderr
+    assert not done.stdout
+    done = _gate("--regex", "absent", pattern, cwd=repo)
+    assert done.returncode == 1 and f"live.txt:2:{line}" in done.stdout, done.stdout + done.stderr
+
+
+def test_a_refused_path_is_told_of_the_forward_slash(repo):
+    done = _gate(r"tools\.cache", cwd=repo)
+    assert done.returncode == 2 and "with /" in done.stderr and not done.stdout
+
+
+def test_the_bar_of_a_basic_pattern_is_refused(repo):
+    done = _gate(r"staleName\|other", cwd=repo)
+    assert done.returncode == 2 and "a|b" in done.stderr and not done.stdout
+
+
+@pytest.mark.parametrize("name, hinted", [
+    ("operator()", True), ("operator||", True), ("operator*", True), ("stale$", True), ("a[0]", True),
+    (r"tools\webapp\old.py", True), (r"Vendor\Package\Old", True), (r"tools\build\bench.py", True),
+    ("mod.staleName", False),
+])
+def test_a_name_with_punctuation_is_searched_as_it_stands(repo, name, hinted):
+    done = _gate(name, cwd=repo)
+    assert done.returncode == 0 and ("searched literally; --regex" in done.stdout) == hinted, done.stdout + done.stderr
+    (repo / "live.txt").write_text(f"x {name} y\n", encoding="utf-8")
+    done = _gate(name, cwd=repo)
+    assert done.returncode == 1 and f"live.txt:1:x {name} y" in done.stdout
+
+
+def test_hits_where_the_caller_says_a_name_moved_are_apart_and_do_not_block(repo):
+    (repo / "live.txt").unlink()
+    (repo / "src").mkdir()
+    for name in ("new.py", "newer.py"):
+        (repo / "src" / name).write_text("def staleName():\n    return staleName\n", encoding="utf-8")
+    (repo / "user.py").write_text("old.staleName()\n", encoding="utf-8")
+    where = ("--defined-in", "src/new.py", "--defined-in", str(repo / "src" / "newer.py"))
+    quiet = ("--exclude", "copies/*", "--exclude", "notes/*")
+    done = _gate(*quiet, *where, "staleName", cwd=repo)
+    assert done.returncode == 1, done.stdout + done.stderr
+    first, apart = done.stdout.split("\n4 hit(s) where --defined-in says the name is now -- not blocking:\n")
+    assert first.splitlines() == ["user.py:1:old.staleName()"]
+    assert "src/new.py:2:    return staleName" in apart and "src/newer.py:1:def staleName():" in apart
+    assert "\n1 live hit(s) --" in apart
+    (repo / "user.py").unlink()
+    # The path may be spelled from the current directory too.
+    done = _gate(*quiet, "--defined-in", "new.py", "--defined-in", "newer.py", "staleName", cwd=repo / "src")
+    assert done.returncode == 0 and "clean: nothing outside the files of --defined-in" in done.stdout, done.stderr
+    assert "src/new.py:1:def staleName():" in done.stdout
+    # A file the caller did not name blocks, whatever it holds.
+    assert _gate(*quiet, *where[:2], "staleName", cwd=repo).returncode == 1
+
+
+@pytest.mark.parametrize("path, said", [("gone.py", "no such file"), ("notes", "no such file"),
+                                        ("empty.py", "holds no"), ("copies/entry.json", "holds no")])
+def test_a_place_without_the_name_is_refused(repo, path, said):
+    (repo / "empty.py").write_text("other\n", encoding="utf-8")
+    done = _gate("--exclude", "copies/*", "--defined-in", path, "staleName", cwd=repo)
+    assert done.returncode == 2 and said in done.stderr and path in done.stderr, done.stdout + done.stderr
+    assert not done.stdout
 
 
 def test_long_exclusions_leave_only_the_dangling_name(repo, tmp_path):
