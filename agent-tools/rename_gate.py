@@ -41,7 +41,7 @@ wide gate is there for the record. Never land on a listing nobody read: a
 genuine string-borne hit hides in noise exactly as well as noise does.
 
 A NAME is literal text: the dot of `mod.name` matches a dot, not the slash of
-`mod/name`. --regex reads the names as `git grep -E` patterns instead, and a NAME
+`mod/name`. --regex reads the names as `git grep -P` patterns instead, and a NAME
 that can only be a pattern is refused without it: searched literally it would be
 found nowhere and pass for a clean rename.
 
@@ -84,17 +84,19 @@ def main() -> int:
         with_glob=False,
     )
     parser.add_argument("--regex", action="store_true",
-                        help="read each NAME as an extended regular expression (default: literal text)")
+                        help="read each NAME as a Perl-compatible regular expression (default: literal text)")
     parser.add_argument("--defined-in", action="append", default=[], metavar="FILE",
                         help="repeatable: a file a name has moved to; its hits are listed apart and "
                              "do not raise the exit code. Refused when it holds none")
     options = parser.parse_args()
     if not options.regex and (pattern := next(filter(_PATTERN.search, options.names), None)):
         parser.error(f"'{pattern}' is a pattern, and names are searched literally: add --regex "
-                     "(extended: a|b, not a\\|b), or write a path with /")
+                     "(Perl-compatible: a|b, not a\\|b), or write a path with /")
     code = find_refs.run(options.names, options.substring, options.all, [],
                          gate=True, repo=options.repo, asides=options.aside,
-                         excludes=options.exclude, dialect="-E" if options.regex else "-F",
+                         # Not -E: macOS's own regex library reads `\b`, `\w` and `\s`
+                         # as plain letters there. A git built without PCRE fails.
+                         excludes=options.exclude, dialect="-P" if options.regex else "-F",
                          moved_to=options.defined_in)
     if code == 0 and not options.regex and any(map(_DOUBTFUL.search, options.names)):
         print("(the names were searched literally; --regex reads them as patterns)")

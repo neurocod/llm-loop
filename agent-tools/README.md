@@ -19,7 +19,7 @@ job without the prompt.
 | `move_lines.py` | cuts whole-line ranges out of one file and appends them to another, byte-exact |
 | `cpu_load.py` | the machine's CPU load, the heaviest processes and a process tree's own share, once or as a stream (Windows) |
 | `find_refs.py` | whole-repository text search for a name, submodules and untracked files included |
-| `rename_gate.py` | the same search as a gate after a rename: a name is searched literally (`--regex` for `git grep -E` patterns), and any hit left exits 1, except in the files a `--defined-in FILE` says the name moved to (needs `find_refs.py` beside it) |
+| `rename_gate.py` | the same search as a gate after a rename: a name is searched literally (`--regex` for `git grep -P` patterns), and any hit left exits 1, except in the files a `--defined-in FILE` says the name moved to (needs `find_refs.py` beside it) |
 | `agent_context_watch.py` | reads how full a Claude Code subagent's context is, or waits until it reaches a mark |
 | `ci_failures.py` | a commit's GitHub Actions runs (every workflow) or one run: failed jobs and their pytest failures, each once with the jobs it hit, also while a run is going (needs `gh`) |
 
