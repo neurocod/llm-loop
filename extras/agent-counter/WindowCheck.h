@@ -7,7 +7,7 @@
 // Read by `--check-visible` (through the running counter, op `visibility`),
 // by the badge's own watchdog (Badge::watchVisibility) and by the hover poll,
 // which must not react to a cursor over a badge that some window hides.
-// Windows only; elsewhere every check reports a visible badge.
+// Windows only; elsewhere the checks know the window's own visibility alone.
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -53,8 +53,8 @@ struct BadgeVisibility {
 	// Per-pixel layered windows above it that overlap it ("exe [class]"):
 	// GetLayeredWindowAttributes cannot say how much they paint (Qt's
 	// translucent background, frameless Electron windows), so they decide no
-	// raise, block the hover where they are unless the mouse passes through
-	// them, and are logged by name.
+	// raise, block the hover where they are unless they are click-through
+	// (WS_EX_TRANSPARENT), and are logged by name.
 	QStringList unclearCovers;
 
 	bool ok() const { return state == QLatin1String("idle") || state == QLatin1String("visible"); }
@@ -78,10 +78,10 @@ BadgeVisibility checkVisibility(const QWidget* window, bool needed);
 // topmost band, focus untouched. False if the call failed.
 bool raiseTopmost(const QWidget* window);
 
-// Whether `window` is what one sees at `physical` (device pixels, the
-// coordinates of GetCursorPos): shown, not minimized or cloaked, inside its
+// Whether `window` is taken to be what one sees at `physical` (device pixels,
+// the coordinates of GetCursorPos): shown, not minimized or cloaked, inside its
 // rectangle, and no window above it paints the point — an opaque one, or an
-// unclear one that takes the mouse.
+// unclear one that is not click-through (WS_EX_TRANSPARENT).
 bool shownAt(const QWidget* window, const QPoint& physical);
 // The cursor, in the device pixels `shownAt` takes; none when it cannot be
 // read (a secure desktop has the input).

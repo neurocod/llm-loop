@@ -36,8 +36,9 @@ QString coresText(const CoreSummary& cores);
 // When the hover popup is open, from the polled cursor alone: the badge is
 // click-through (WindowTransparentForInput), so it gets no enter/leave events
 // and the cursor's position is read on a timer instead. "Over the badge" is
-// what one SEES under the cursor (`shownAt`), not its rectangle: a badge that
-// an opaque window hides does not open its popup. Opens once the
+// what one SEES under the cursor as far as `shownAt` can tell, not its
+// rectangle: a badge that an opaque window hides does not open its popup.
+// Opens once the
 // cursor has stayed over the badge kOpenMs — a pass across the top of the
 // screen to a tab or a title bar must not flash a window; stays open while
 // the cursor is over the badge or the popup; closes the moment it is over

@@ -74,7 +74,8 @@ HWND testWindow(const RECT& rect, DWORD exStyle, const wchar_t* title) {
 
 // A topmost per-pixel layered window (UpdateLayeredWindow), every pixel
 // fully opaque: solid on screen, yet GetLayeredWindowAttributes cannot say so.
-// `extraStyle` WS_EX_TRANSPARENT lets the mouse through it.
+// `extraStyle` WS_EX_TRANSPARENT lets the mouse through it. Null when it could
+// not be painted: an unpainted window would prove nothing.
 HWND unclearWindow(const RECT& rect, DWORD extraStyle = 0) {
 	const HWND window = create(rect, WS_EX_TOPMOST | WS_EX_LAYERED | extraStyle, L"probe unclear");
 	if (!window)
@@ -92,6 +93,7 @@ HWND unclearWindow(const RECT& rect, DWORD extraStyle = 0) {
 	const HDC memory = CreateCompatibleDC(screen);
 	void* bits = nullptr;
 	const HBITMAP bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+	bool painted = false;
 	if (bitmap && bits) {
 		auto* pixels = static_cast<DWORD*>(bits);
 		for (int i = 0; i < width * height; ++i)
@@ -101,12 +103,16 @@ HWND unclearWindow(const RECT& rect, DWORD extraStyle = 0) {
 		SIZE size{width, height};
 		POINT source{0, 0};
 		BLENDFUNCTION blend{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
-		UpdateLayeredWindow(window, screen, &target, &size, memory, &source, 0, &blend, ULW_ALPHA);
+		painted = UpdateLayeredWindow(window, screen, &target, &size, memory, &source, 0, &blend, ULW_ALPHA);
 		SelectObject(memory, old);
 		DeleteObject(bitmap);
 	}
 	DeleteDC(memory);
 	ReleaseDC(nullptr, screen);
+	if (!painted) {
+		DestroyWindow(window);
+		return nullptr;
+	}
 	showOnTop(window, WS_EX_TOPMOST);
 	return window;
 }
@@ -365,7 +371,18 @@ int runWindowProbe() {
 	check(!shownAt(&badge, middle), "the hover does not react under an unclear window");
 	DestroyWindow(unclear);
 
-	// The full-screen overlay case: unclear too, but the mouse passes through.
+	// Click-through covers. One known to be opaque still blocks the hover ...
+	const HWND solid = testWindow(around, WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT, L"probe solid");
+	SetLayeredWindowAttributes(solid, 0, 255, LWA_ALPHA);
+	check(solid && above(solid, own) && !shownAt(&badge, middle),
+	      "the hover does not react under an opaque window, though the mouse passes through it");
+	// ... also from under an overlay the hover ignores ...
+	const HWND upper = unclearWindow(around, WS_EX_TRANSPARENT);
+	check(upper && above(upper, solid) && !shownAt(&badge, middle),
+	      "a click-through overlay does not hide the opaque window below it from the hover test");
+	DestroyWindow(upper);
+	DestroyWindow(solid);
+	// ... and an unclear one alone, as a desktop-wide overlay is, does not.
 	const HWND overlay = unclearWindow(around, WS_EX_TRANSPARENT);
 	seen = badge.visibility();
 	check(overlay && above(overlay, own)

@@ -127,8 +127,10 @@ Paint paintOf(HWND window) {
 	return (flags & LWA_COLORKEY) || ((flags & LWA_ALPHA) && alpha < 255) ? Paint::Translucent : Paint::Opaque;
 }
 
-// The mouse goes to whatever is under this LAYERED window: on a window that
-// is not layered WS_EX_TRANSPARENT is about paint order only.
+// The mouse goes to whatever is under this window, wherever it is: a LAYERED
+// one with WS_EX_TRANSPARENT (on others that style is about paint order only).
+// Without the style a layered window still passes the mouse where its pixels
+// have alpha 0; that is not read here.
 bool clickThrough(HWND window) {
 	constexpr LONG_PTR kBoth = WS_EX_LAYERED | WS_EX_TRANSPARENT;
 	return (GetWindowLongPtrW(window, GWL_EXSTYLE) & kBoth) == kBoth;
@@ -333,9 +335,11 @@ bool shownAt(const QWidget* window, const QPoint& physical) {
 			continue;
 		const Paint paint = paintOf(above);
 		// An unclear window may be solid where the cursor is: no hover there.
-		// Unless the mouse passes through it: that is an overlay, usually
-		// see-through, and one that stays over the whole screen (the Windows
-		// handwriting canvas of TabTip.exe) would switch the hover off for good.
+		// Unless it is click-through: that is an overlay, usually see-through,
+		// and one that stays over the whole screen (the Windows handwriting
+		// canvas of TabTip.exe) would switch the hover off for good. The price,
+		// accepted: under a click-through overlay that IS solid there the popup
+		// opens for a badge nobody sees.
 		if (paint == Paint::Translucent || (paint == Paint::Unclear && clickThrough(above)))
 			continue;
 		if (paintedRegion(above).contains(physical))
