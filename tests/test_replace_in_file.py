@@ -73,6 +73,29 @@ def test_an_empty_new_is_refused_naming_remove(tmp_path, new):
                     "use --remove TEXT")
 
 
+# --- --file FILE, the spelling of try_patch ---------------------------------------
+
+@pytest.mark.parametrize("words", [["--file", "{}", "--remove", " guard();"],
+                                   ["--file={}", "--remove", " guard();"],
+                                   ["--remove", " guard();", "--file", "{}"],
+                                   ["{}", "--remove", " guard();"],
+                                   ["--remove", " guard();", "{}"]],
+                         ids=["flag", "equals", "flag-last", "positional", "positional-last"])
+def test_the_file_is_named_by_flag_or_position(tmp_path, words):
+    victim = _victim(tmp_path)
+    _assert_wrote(_run(*(word.format(victim) for word in words), "--count", "2"), victim, DELETED)
+
+
+@pytest.mark.parametrize("words, names", [
+    (["--file", "{}", "{}"], "unrecognized arguments"),
+    (["--file", "{}", "--file", "{}"], "--file given 2 times"),
+    ([], "FILE"),
+], ids=["both", "twice", "none"])
+def test_one_file_is_named_once(tmp_path, words, names):
+    victim = _victim(tmp_path)
+    _assert_refused(_run(*(word.format(victim) for word in words), "--remove", "a = 1;"), victim, names)
+
+
 # --- --remove says the operation by name -----------------------------------------
 
 def test_remove_deletes(tmp_path):

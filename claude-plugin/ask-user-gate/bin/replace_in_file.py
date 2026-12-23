@@ -28,6 +28,7 @@ knows how they spelled it; argparse says the same by printing `%(prog)s`.
 
 Usage:
   python replace_in_file.py FILE --old TEXT --new TEXT
+  python replace_in_file.py --file FILE --old TEXT --new TEXT   # as try_patch.py spells it
   python replace_in_file.py FILE --old X --new Y --count 3   # expect 3
   python replace_in_file.py FILE --old X --new Y --count any # any number
   python replace_in_file.py FILE --regex --old '^const A = 1;$' --new 'const A = 0;'
@@ -281,6 +282,7 @@ def main() -> int:
                     "surprising number of matches.",
         epilog="examples:\n"
                "  python %(prog)s FILE --old TEXT --new TEXT\n"
+               "  python %(prog)s --file FILE --old TEXT --new TEXT   # the same\n"
                "  python %(prog)s FILE --old X --new Y --count 3   # expect 3\n"
                "  python %(prog)s FILE --old X --new Y --count any # any number\n"
                "  python %(prog)s FILE --regex --old '^const A = 1;$' "
@@ -289,25 +291,36 @@ def main() -> int:
                "  python %(prog)s FILE --remove 'guard();'          "
                "# delete it\n",
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("file", type=Path, metavar="FILE")
+    # One of the two spellings is the parser's, chosen by the command line: a
+    # positional of nargs="?" beside options is consumed empty before the FILE
+    # that follows them, so `--old X --new Y FILE` would stop working. A FILE
+    # beside --file is then an unrecognized argument, not a guess.
+    if any(word == "--file" or word.startswith("--file=") for word in sys.argv[1:]):
+        parser.add_argument("--file", type=Path, metavar="FILE", action="append", required=True)
+    else:
+        parser.add_argument("file", type=Path, metavar="FILE", nargs=1,
+                            help="the file to edit; --file FILE names it too")
     add_edit_arguments(parser)
     parser.add_argument("--dry-run", action="store_true",
                         help="report what would change, write nothing")
     options = parser.parse_args()
     old, new = resolve_edit(parser, options)
+    if len(options.file) > 1:
+        parser.error(f"--file given {len(options.file)} times; one file per run")
+    file = options.file[0]
 
     try:
-        before, crlf = read_text(options.file)
+        before, crlf = read_text(file)
         after, hits = apply_replacement(before, old, new,
                                         options.regex, options.count, crlf)
         if not options.dry_run:
-            write_text(options.file, after)
+            write_text(file, after)
     except EditError as exc:
         print(f"replace_in_file: {exc}", file=sys.stderr)
         return 1
 
     verb = "would change" if options.dry_run else "changed"
-    print(f"{options.file}: {verb} {hits} occurrence(s)")
+    print(f"{file}: {verb} {hits} occurrence(s)")
     for line in changed_lines(before, after):
         print(line)
     return 0
