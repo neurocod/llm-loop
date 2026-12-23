@@ -108,6 +108,31 @@ def test_a_pattern_is_refused_without_the_flag_and_found_with_it(repo, pattern, 
     assert done.returncode == 1 and f"live.txt:2:{line}" in done.stdout, done.stdout + done.stderr
 
 
+@pytest.mark.parametrize("pattern", ["stale|staleName", r"stale\w+?", r"\bstale(?:Name)?"])
+def test_a_pattern_finds_the_whole_word_and_only_whole_words(repo, pattern):
+    (repo / "live.txt").write_text("staleName()\n", encoding="utf-8")
+    done = _gate("--regex", pattern, cwd=repo)
+    assert done.returncode == 1 and "live.txt:1:staleName()" in done.stdout, done.stdout + done.stderr
+    (repo / "live.txt").write_text("unstale\n", encoding="utf-8")
+    assert "live.txt" not in _gate("--regex", pattern, cwd=repo).stdout
+
+
+def test_a_pattern_reaches_inside_a_word_with_substring(repo):
+    (repo / "live.txt").write_text("unstaleName\n", encoding="utf-8")
+    done = _gate("--regex", "--substring", r"stale\w", cwd=repo)
+    assert done.returncode == 1 and "live.txt:1:unstaleName" in done.stdout, done.stdout + done.stderr
+
+
+def test_the_word_edges_of_posix_are_refused(repo):
+    done = _gate("--regex", r"\<staleName\>", cwd=repo)
+    assert done.returncode == 2 and r"\b" in done.stderr and not done.stdout
+
+
+def test_a_broken_pattern_is_not_clean(repo):
+    done = _gate("--regex", "stale(", cwd=repo)
+    assert done.returncode not in (0, 1) and "clean" not in done.stdout, done.stdout + done.stderr
+
+
 def test_a_refused_path_is_told_of_the_forward_slash(repo):
     done = _gate(r"tools\.cache", cwd=repo)
     assert done.returncode == 2 and "with /" in done.stderr and not done.stdout

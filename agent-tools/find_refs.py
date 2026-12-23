@@ -280,7 +280,7 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
         repo: str | None = None, asides: Sequence[tuple[str, str]] = (),
         excludes: Sequence[str] = (), dialect: str | None = None,
         moved_to: Sequence[str] = ()) -> int:
-    """`dialect`: git grep's `-F` or `-E`, None for the configured one.
+    """`dialect`: git grep's `-F` or `-P`, None for the configured one.
     `moved_to`: files whose hits are listed apart and never block."""
     # A hit in a document may be in any script, and a Windows console defaults
     # stdout to a code page that cannot encode most of them: UnicodeEncodeError
@@ -312,8 +312,14 @@ def run(names, substring: bool, list_all: bool, globs, gate: bool, *,
             and all(re.fullmatch(r"[A-Za-z0-9_]+", n) for n in names)):
         pattern_args = ["-E", "-e", "|".join(names)]
     else:
+        # PCRE takes the first alternative that matches, and -w only judges
+        # what it took: `foo|fooBar` would miss fooBar. With the edges inside
+        # the pattern it goes on to the longer one.
+        inside = dialect == "-P" and not substring
         pattern_args = [dialect] if dialect else []
-        pattern_args += [arg for name in names for arg in ("-e", name)]
+        pattern_args += [arg for name in names
+                         for arg in ("-e", rf"(?<!\w)(?:{name})(?!\w)" if inside else name)]
+        substring = substring or inside
     word = [] if substring else ["-w"]
     # Pathspecs go after the `--` separator, so a name and a path can never be
     # confused for one another.

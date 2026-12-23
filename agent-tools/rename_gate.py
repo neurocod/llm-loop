@@ -92,6 +92,8 @@ def main() -> int:
     if not options.regex and (pattern := next(filter(_PATTERN.search, options.names), None)):
         parser.error(f"'{pattern}' is a pattern, and names are searched literally: add --regex "
                      "(Perl-compatible: a|b, not a\\|b), or write a path with /")
+    if options.regex and (pattern := next((n for n in options.names if r"\<" in n or r"\>" in n), None)):
+        parser.error(f"'{pattern}': \\< and \\> are plain characters here, a word's edge is \\b")
     code = find_refs.run(options.names, options.substring, options.all, [],
                          gate=True, repo=options.repo, asides=options.aside,
                          # Not -E: macOS's own regex library reads `\b`, `\w` and `\s`
