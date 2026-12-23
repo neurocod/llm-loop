@@ -240,6 +240,17 @@ python -m pytest -q tests/git_kit --ignore=tests/git_kit/test_git_worktree_submo
 python -m pytest -q tests/git_kit/test_git_worktree_submodules.py tests/git_kit/test_git_worktree_exclusion.py
 ```
 
+Those run from this checkout. From anywhere else — a host project's root, where
+a `cd` chain may be refused — name the configuration and every path absolutely:
+without `-c`, pytest takes the host's. `KIT` stands for the submodule's absolute
+path (`/work/project/tools/llm-loop`):
+
+```bash
+python -m pytest -q -c KIT/pyproject.toml KIT/tests --ignore=KIT/tests/git_kit
+python -m pytest -q -c KIT/pyproject.toml KIT/tests/git_kit --ignore=KIT/tests/git_kit/test_git_worktree_submodules.py --ignore=KIT/tests/git_kit/test_git_worktree_exclusion.py
+python -m pytest -q -c KIT/pyproject.toml KIT/tests/git_kit/test_git_worktree_submodules.py KIT/tests/git_kit/test_git_worktree_exclusion.py
+```
+
 ## Layout
 
 ```
