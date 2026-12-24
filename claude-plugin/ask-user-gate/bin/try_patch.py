@@ -631,6 +631,8 @@ NODE_BARE = frozenset((
     "-c", "--check", "--no-warnings", "--no-cache", "--expose-gc", "--inspect",
     "--inspect-brk", "--enable-source-maps", "--trace-warnings",
     "--trace-uncaught", "--trace-deprecation", "--throw-deprecation"))
+# Node runs what these hold: the next word is an argument, no script.
+NODE_INLINE = ("--eval", "--print", "--run")
 
 
 def missing_script(command: list[str], cwd: Path) -> "str | None":
@@ -653,7 +655,13 @@ def missing_script(command: list[str], cwd: Path) -> "str | None":
         return None
     words = iter(rest)
     for word in words:
-        if word == "-" or word == "--":
+        if word == "--":
+            # The end of the options: the next word is the script, or stdin.
+            word = next(words, "-")
+            if word == "-":
+                return None
+            break
+        if word == "-":
             return None
         if not word.startswith("-"):
             break
@@ -670,8 +678,10 @@ def missing_script(command: list[str], cwd: Path) -> "str | None":
                     next(words, None)
         elif word in NODE_VALUED:
             next(words, None)
-        elif word not in NODE_BARE and not (word.startswith("--") and "=" in word):
-            return None
+        elif word not in NODE_BARE:
+            option, valued, _ = word.partition("=")
+            if not (valued and option.startswith("--")) or option in NODE_INLINE:
+                return None
     else:
         return None
     # `tsx watch x.ts`: a word with no extension may be a subcommand, and
@@ -1485,6 +1495,10 @@ def _case_only_a_script_named_for_certain_is_looked_for(work: Path) -> None:
             (["python3.13", "-Im", "gone"], None),
             (["python", "-c", "gone.py"], None),
             (["python", "-"], None),
+            (["python", "--", "gone.py"], "gone.py"),
+            (["python", "-B", "--", "-gone.py"], "-gone.py"),
+            (["python", "--", "-"], None),
+            (["python", "--"], None),
             (["python", "-Xutf8", "-W", "error", "gone.py"], "gone.py"),
             (["python", "--check-hash-based-pycs", "never", "gone.py"], "gone.py"),
             (["py", "-3.13", "gone.py"], "gone.py"),
@@ -1493,7 +1507,12 @@ def _case_only_a_script_named_for_certain_is_looked_for(work: Path) -> None:
             (["node", "here"], None),
             (["node", "--import", "tsx", "--no-warnings", "gone.mjs"], "gone.mjs"),
             (["node", "--import=tsx", "gone.mjs"], "gone.mjs"),
+            (["node", "--", "gone.mjs"], "gone.mjs"),
+            (["node", "--", "here.js"], None),
             (["node", "-e", "gone.mjs"], None),
+            (["node", "--eval=check()", "gone.mjs"], None),
+            (["node", "--print=1", "gone.mjs"], None),
+            (["node", "--run=check", "gone.mjs"], None),
             (["node", "--some-new-option", "value", "gone.mjs"], None),
             (["npx", "tsx", "gone.mjs"], "gone.mjs"),
             (["npx.cmd", "tsx", "--tsconfig", "t.json", "gone.mjs"], "gone.mjs"),
