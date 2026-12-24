@@ -80,12 +80,15 @@ a command's 6 is also refused, so nested runs cannot count it as a caught mutati
 a command's 75 (EX_TEMPFAIL, e.g. a probe that found the machine busy) is
 passed through as "judged nothing, rerun", never counted as the pin firing;
 and a command that wrote a line into the file $TRY_PATCH_VOID_FILE names (see
-VOID_FILE_ENV) judged nothing whatever it exited: 6, with that line.
+VOID_FILE_ENV) judged nothing whatever it exited: 6, with that line. 127 is a
+command that never started: no such program, or an interpreter given a script
+that is not there (missing_script; refused before anything is mutated).
 """
 
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import subprocess
@@ -371,6 +374,15 @@ def main() -> int:
         return {key: Path(inherited_void) for key in keys
                 if (inherited_void := os.environ.get(key))}
 
+    gone = missing_script(command, options.cwd or Path.cwd())
+    if gone is not None:
+        where = f" in {options.cwd}" if options.cwd else ""
+        reason = (f"the command never RAN: its script {gone} does not exist"
+                  f"{where}, so it proves nothing about the pin")
+        print(f"try_patch: {reason}; nothing was mutated", file=sys.stderr)
+        _propagate_void(reason, None, dict.fromkeys(inherited_paths().values(), 0))
+        return 127
+
     # Claim, then scan (RunJournal.claim says why), and both before any original
     # is snapshotted: a killed run's mutation recovered AFTER this run read the
     # file would become this run's "original".
@@ -607,6 +619,66 @@ def _propagate_void(text: str, path: "Path | None", inherited: dict[Path, int]) 
         except OSError as write_error:
             print(f"try_patch: cannot propagate refusal to {target}: {write_error}",
                   file=sys.stderr)
+
+
+# The options missing_script() can step over. An option of node named in neither
+# set may take the next word as its value, so it ends the search.
+PYTHON_VALUED = ("--check-hash-based-pycs",)
+NODE_VALUED = frozenset((
+    "-r", "--require", "--import", "--loader", "--experimental-loader",
+    "-C", "--conditions", "--tsconfig"))
+NODE_BARE = frozenset((
+    "-c", "--check", "--no-warnings", "--no-cache", "--expose-gc", "--inspect",
+    "--inspect-brk", "--enable-source-maps", "--trace-warnings",
+    "--trace-uncaught", "--trace-deprecation", "--throw-deprecation"))
+
+
+def missing_script(command: list[str], cwd: Path) -> "str | None":
+    """The script `command` hands to Python, node or tsx when no such file is
+    there, else None.
+
+    The interpreter starts and refuses, so the OSError guard in main() does not
+    see it, and its exit code cannot tell: Python's 2 and node's 1 are also what
+    a check says when it catches the mutation. Hence the file is looked for up
+    front, and only when the command line names it beyond doubt -- a wrong
+    refusal costs a true proof. A script behind a runner (npm, a wrapper) is the
+    runner's to report, through VOID_FILE_ENV.
+    """
+    program, *rest = command
+    name = re.sub(r"\.(exe|cmd)$", "", re.split(r"[\\/]", program)[-1].lower())
+    if name == "npx" and rest:
+        name, *rest = rest
+    python = re.fullmatch(r"py|python[\d.]*", name) is not None
+    if not python and name not in ("node", "tsx"):
+        return None
+    words = iter(rest)
+    for word in words:
+        if word == "-" or word == "--":
+            return None
+        if not word.startswith("-"):
+            break
+        if python:
+            if word in PYTHON_VALUED:
+                next(words, None)
+            elif not word.startswith("--") and not (
+                    name == "py" and re.match(r"-(\d|V:)", word)):
+                # A cluster of letters: -Im is -I -m, and -Werror is -W error.
+                taking = re.search(r"[cmWX]", word)
+                if taking and taking.group() in "cm":
+                    return None
+                if taking and taking.end() == len(word):
+                    next(words, None)
+        elif word in NODE_VALUED:
+            next(words, None)
+        elif word not in NODE_BARE and not (word.startswith("--") and "=" in word):
+            return None
+    else:
+        return None
+    # `tsx watch x.ts`: a word with no extension may be a subcommand, and
+    # node finds `x` as x.js.
+    if not python and (not re.search(r"\.[cm]?[jt]sx?$", word) or "://" in word):
+        return None
+    return None if (cwd / word).exists() else word
 
 
 def resolve_program(name: str) -> str:
@@ -1358,6 +1430,81 @@ def _case_expect_fail_rejects_an_unrunnable_command(work: Path) -> None:
     _expect_bytes(victim, GUARDS, result)
 
 
+def _case_a_missing_script_is_not_a_fired_pin(work: Path) -> None:
+    """`python gone.py` exits 2, a code gates use for their own red, and
+    `node gone.mjs` exits 1: both read as the mutation caught. The file is
+    looked for where the command would look, before anything is mutated; a
+    script that is there may still fail by exit 2, and that is the pin firing.
+    """
+    victim = _victim(work)
+    elsewhere = work / "elsewhere"
+    elsewhere.mkdir()
+    (elsewhere / "gate.py").write_text("raise SystemExit(2)\n", encoding="utf-8")
+    for flags, command in (
+            (["--expect-fail"], ["gate.py"]),
+            ([], ["gate.py"]),
+            (["--expect-fail"], ["-X", "utf8", "-Wignore", "gate.py", "a.py"]),
+            (["--expect-fail", "--cwd", "elsewhere"], ["elsewhere/gate.py"])):
+        result = _run(work, *flags, *_flip("guardA"), "--", sys.executable, *command)
+        shown = f"{command}: exit {result.returncode}\n{result.stdout}{result.stderr}"
+        _expect(result.returncode == 127, f"not refused -- {shown}")
+        _expect("try_patch: running" not in result.stdout, f"the command ran -- {shown}")
+        _expect("does not exist" in result.stderr and "gate.py" in result.stderr,
+                f"the reason is not named -- {shown}")
+        _expect_bytes(victim, GUARDS, result)
+        _expect_no_journal(work)
+    result = _run(work, "--expect-fail", "--cwd", "elsewhere", *_flip("guardA"),
+                  "--", sys.executable, "gate.py")
+    _expect(result.returncode == 0,
+            f"a check's own exit 2 was not counted: exit {result.returncode}\n"
+            f"{result.stdout}{result.stderr}")
+    _expect_bytes(victim, GUARDS, result)
+
+
+def _case_a_nested_missing_script_voids_the_outer_proof(work: Path) -> None:
+    """A runner between the two turns the inner 127 into its own 1."""
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    inner = [sys.executable, str(Path(__file__).resolve()), "--expect-fail",
+             "--file", str(other), "--old", "guardB = true;", "--new", "guardB = false;",
+             "--", sys.executable, "gone.py"]
+    result = _run(work, "--expect-fail", *_flip("guardA"), "--", sys.executable, "-c",
+                  f"import subprocess; raise SystemExit(bool(subprocess.call({inner!r})))")
+    shown = f"exit {result.returncode}\n{result.stdout}{result.stderr}"
+    _expect(result.returncode == EXIT_GATE_REFUSED, f"counted -- {shown}")
+    _expect_bytes(victim, GUARDS, result)
+    _expect_bytes(other, GUARDS, result)
+
+
+def _case_only_a_script_named_for_certain_is_looked_for(work: Path) -> None:
+    """A wrong refusal costs a true proof, so any doubt answers None."""
+    (work / "here.js").write_text("", encoding="utf-8")
+    for command, expected in (
+            (["python", "gone.py"], "gone.py"),
+            (["python3.13", "-Im", "gone"], None),
+            (["python", "-c", "gone.py"], None),
+            (["python", "-"], None),
+            (["python", "-Xutf8", "-W", "error", "gone.py"], "gone.py"),
+            (["python", "--check-hash-based-pycs", "never", "gone.py"], "gone.py"),
+            (["py", "-3.13", "gone.py"], "gone.py"),
+            (["C:/Python/python.exe", "gone.py"], "gone.py"),
+            (["node", "gone.mjs"], "gone.mjs"),
+            (["node", "here"], None),
+            (["node", "--import", "tsx", "--no-warnings", "gone.mjs"], "gone.mjs"),
+            (["node", "--import=tsx", "gone.mjs"], "gone.mjs"),
+            (["node", "-e", "gone.mjs"], None),
+            (["node", "--some-new-option", "value", "gone.mjs"], None),
+            (["npx", "tsx", "gone.mjs"], "gone.mjs"),
+            (["npx.cmd", "tsx", "--tsconfig", "t.json", "gone.mjs"], "gone.mjs"),
+            (["tsx", "watch", "gone.mjs"], None),
+            (["npx", "vitest", "run", "gone.test.ts"], None),
+            (["npm", "test", "--", "gone.test.ts"], None),
+            (["bash", "gone.sh"], None)):
+        _expect(missing_script(command, work) == expected,
+                f"{command}: {missing_script(command, work)!r}, expected {expected!r}")
+
+
 def _case_pathext_shim_runs_by_its_bare_name(work: Path) -> None:
     """`-- npx vitest run` must work, and must not pick the bash shim.
 
@@ -1649,6 +1796,9 @@ SELFTEST_CASES = (
     _case_expect_fail_accepts_a_failing_command,
     _case_expect_fail_rejects_a_passing_command,
     _case_expect_fail_rejects_an_unrunnable_command,
+    _case_a_missing_script_is_not_a_fired_pin,
+    _case_a_nested_missing_script_voids_the_outer_proof,
+    _case_only_a_script_named_for_certain_is_looked_for,
     _case_reject_exit_voids_the_proof,
     _case_tempfail_judges_nothing_by_default,
     _case_void_file_voids_the_proof,
