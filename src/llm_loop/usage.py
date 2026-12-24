@@ -68,10 +68,10 @@ HTTP_ATTEMPTS = 2        # one retry: a dropped connection shouldn't blind the g
 # Inside an ending the whole read is bounded by its budget instead
 # (`UsageSource.query_usage_json`).
 
-# The reading is cheap (no tokens, ~0.3s), so the cache exists only to collapse
-# the several reads that happen at one instant (limit check + log snapshot) into
-# one request, not to ration the query.
-USAGE_CACHE_TTL = 30  # seconds
+# The least time between two requests, whoever reads and however often: the
+# endpoint answers 429 to a fleet that asks on every event (2026-12-24, 1-1.5
+# requests a minute plus retries).
+USAGE_CACHE_TTL = 70  # seconds
 
 # How long the endpoint is left alone after a 429 that names no usable
 # Retry-After, and the most a named one is honoured for: a wrong header must not
@@ -379,20 +379,32 @@ def parse_usage(data: dict) -> Usage:
                       for quota in QUOTAS})
 
 
+class _CacheEntry(NamedTuple):
+    """One answer of the endpoint, replaced whole: readers on other threads
+    must not pair one answer's figures with another's time."""
+    usage: Usage
+    read_at: float      # epoch seconds
+
+
 class UsageSource:
     """Queries and caches the usage endpoint; hands out parsed Usage snapshots.
 
     The read-only counterpart to a LimitPolicy: the policy asks this for the
-    current figures and decides what to do. One response is cached for
-    `cache_ttl` seconds and reused by every reader (the limit check and the
-    bookend snapshots share it).
+    current figures and decides what to do. The clock alone decides when the
+    endpoint is asked: the first read `cache_ttl` seconds after the previous
+    request makes the next one, failed or not, and every other read is answered
+    from the cache.
     """
 
     def __init__(self, cache_ttl: float = USAGE_CACHE_TTL):
         self.cache_ttl = cache_ttl
-        self._cached: Optional[Usage] = None
-        self._cached_ts: float = 0.0
-        # time.monotonic() before which a 429 forbids the next request.
+        self._cached: Optional[_CacheEntry] = None
+        self._failed = False                    # did the last request fail...
+        self._failure: Optional[str] = None     # ...and the line saying why
+        # Both on time.monotonic(), under _pace_lock. A 429's pause is kept
+        # apart because `invalidate` lifts the pacing but not the pause.
+        self._pace_lock = threading.Lock()
+        self._next_request_at: float = 0.0
         self._throttled_until: float = 0.0
 
     def _url(self) -> str:
@@ -406,12 +418,7 @@ class UsageSource:
         writing the credentials file from under a running CLI is not worth the
         race, and every `claude` run the loop makes refreshes it anyway, so the
         next check picks the new token up by itself.
-
-        While a 429's pause runs no request is made, and nothing is printed:
-        the line that reported the 429 named the pause.
         """
-        if time.monotonic() < self._throttled_until:
-            return None
         token = oauth_token()
         if not token:
             return None
@@ -443,14 +450,32 @@ class UsageSource:
                 None, self._no_answer(f"no answer within the stop budget's "
                                       f"{remaining:.3g} s"))
         if failure is not None:
-            if self._cached is not None:
-                failure += (" — keeping the figures read at "
-                            f"{fmt_clock(self._cached_ts)}")
             print_line(failure)
+        self._failure = failure
         return data
 
     def _no_answer(self, last: str) -> str:
         return f"  · no usage figures: {self._url()} did not answer ({last})"
+
+    def _throttled(self, retry_after: Optional[str]) -> float:
+        """Start a 429's pause (one already running is never shortened) and
+        return the epoch time it ends."""
+        now = time.monotonic()
+        with self._pace_lock:
+            self._throttled_until = max(self._throttled_until,
+                                        now + _throttle_pause(retry_after))
+            self._next_request_at = max(self._next_request_at,
+                                        self._throttled_until)
+            return time.time() + self._throttled_until - now
+
+    def _claim_request(self) -> bool:
+        """Is a request due? True for one caller only: it must make it."""
+        now = time.monotonic()
+        with self._pace_lock:
+            if now < self._next_request_at:
+                return False
+            self._next_request_at = now + self.cache_ttl
+            return True
 
     def _fetch(self, request) -> Tuple[Optional[dict], Optional[str]]:
         """Every attempt at `request`, each on its own limits: `(data, None)`,
@@ -468,10 +493,9 @@ class UsageSource:
                                   "next `claude` run.")
                 last = f"HTTP {e.code} {e.reason}"
                 if e.code == 429:       # an immediate retry only feeds the throttle
-                    pause = _throttle_pause(e.headers.get("Retry-After"))
-                    self._throttled_until = time.monotonic() + pause
+                    ends = self._throttled(e.headers.get("Retry-After"))
                     return None, self._no_answer(
-                        f"{last}; next request in {pause:.0f} s")
+                        f"{last}; next request after {fmt_clock(ends)}")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
                 last = str(e)
             if attempt + 1 < HTTP_ATTEMPTS:
@@ -479,31 +503,38 @@ class UsageSource:
         return None, self._no_answer(last)
 
     def get_usage(self, cache_value: bool = True) -> Usage:
-        """Return the current Usage snapshot, reusing a cached reading when fresh.
+        """The current Usage snapshot, from the endpoint when a request is due.
 
-        With `cache_value` True (default) a snapshot younger than `cache_ttl` is
-        returned without a new request; otherwise (or once stale) the endpoint is
-        queried and the result cached. Pass `cache_value=False` to force a fresh
-        reading. A failed query answers with the last figures whose windows are
-        still open (`_still_open`) and is not cached, so the next call asks again.
+        `cache_value` belongs to the interface shared with `CodexUsageSource`
+        and changes nothing here: no reader outruns the pacing. After a failed
+        request every read answers with the last figures whose windows are still
+        open (`_still_open`) and repeats why they are not newer.
         """
-        now = time.time()
+        if self._claim_request():
+            now = time.time()
+            data = self.query_usage_json()
+            self._failed = data is None
+            if data is not None:
+                self._cached = _CacheEntry(parse_usage(data), now)
+        elif self._failed and self._failure is not None:
+            print_line(self._failure)
         cached = self._cached
-        if (cache_value and cached is not None
-                and now - self._cached_ts < self.cache_ttl):
-            return cached
-        data = self.query_usage_json()
-        if data is None:
-            # Read again: `invalidate` may have dropped it during the query.
-            cached = self._cached
-            return EMPTY_USAGE if cached is None else _still_open(cached, time.time())
-        usage = parse_usage(data)
-        self._cached = usage
-        self._cached_ts = now
-        return usage
+        if cached is None:
+            return EMPTY_USAGE
+        if not self._failed:
+            return cached.usage
+        kept = _still_open(cached.usage, time.time())
+        if kept.summary_lines:
+            print_line("  · keeping the usage figures read at "
+                       f"{fmt_clock(cached.read_at)}")
+        return kept
 
     def invalidate(self) -> None:
-        """Drop the cached snapshot (e.g. after waiting out a window, when the old
-        percentages are no longer meaningful)."""
-        self._cached = None
-        self._cached_ts = 0.0
+        """Make the next read ask the endpoint, a 429's pause permitting (e.g.
+        after waiting out a window).
+
+        The figures stay as the fallback of a failed query: one window's reset
+        says nothing about the others, and forgetting a week over its ceiling
+        because the session reset would release the run."""
+        with self._pace_lock:
+            self._next_request_at = self._throttled_until

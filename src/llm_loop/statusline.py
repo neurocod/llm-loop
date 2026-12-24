@@ -121,9 +121,10 @@ NOTE_TTL = 8.0
 # `stop`).
 PAINTER_JOIN_SECONDS = 1.0
 
-# Quota refresh cadence. Claude's UsageSource is one cached HTTP GET (~0.3 s);
-# the codex source shells out to its app-server, so it gets a longer interval.
-CLAUDE_QUOTA_REFRESH = 120.0
+# How often the background poll reads the source. Claude's UsageSource paces its
+# own requests (`usage.USAGE_CACHE_TTL`), so its tick only bounds how late a due
+# one is noticed; the codex source queries on every poll, hence the long interval.
+CLAUDE_QUOTA_REFRESH = 10.0
 CODEX_QUOTA_REFRESH = 300.0
 
 # Shown wherever a pending stop is announced — the phase glyph and the pending
