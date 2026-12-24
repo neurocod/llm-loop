@@ -21,6 +21,7 @@ the log corrupt the run record `--cost` parses), and `ctrlc.deliver`, where a
 Ctrl+C read as a key goes.
 """
 
+import base64
 import os
 import shutil
 import sys
@@ -48,6 +49,7 @@ __all__ = [
     "TerminalInput",
     "WINDOWS_KEYS",
     "decode_escape",
+    "max_reserved_rows",
     "terminal_for",
 ]
 
@@ -68,6 +70,15 @@ TITLE_SET = "\x1b]0;{}\x07"
 # the usual POSIX emulators) fall back to the profile's own title, which is
 # nearer to "as we found it" than any string we could invent.
 TITLE_RESET = TITLE_SET.format("")
+
+# OSC 52: the terminal puts base64 text on the clipboard of the machine it runs
+# on, which over ssh is the reader's own.
+CLIPBOARD_SET = "\x1b]52;c;{}\x07"
+
+
+def max_reserved_rows(lines: int) -> int:
+    """The tallest region a screen of `lines` gives up (`Terminal.reserve`)."""
+    return lines - 2
 
 
 # --- terminal ------------------------------------------------------------------
@@ -141,7 +152,7 @@ class Terminal:
         if self.failed or rows <= 0:
             return False
         columns, lines = self.size()
-        if columns < MIN_COLUMNS or lines < MIN_LINES or rows >= lines - 1:
+        if columns < MIN_COLUMNS or lines < MIN_LINES or rows > max_reserved_rows(lines):
             return False
         with self._lock:
             # Pinning rows is a run starting here, so the title ban lifts: a
@@ -193,6 +204,21 @@ class Terminal:
                 return False
             self._title = text
             return self._write(TITLE_SET.format(text))
+
+    def copy(self, text: str) -> bool:
+        """Put `text` on the clipboard. False when it is known not to have
+        worked; off Windows a terminal that ignores OSC 52 is not noticed."""
+        if os.name == "nt":
+            try:
+                from . import winclipboard
+                return winclipboard.copy(text)
+            except Exception as exc:
+                # Raised further, it would disable the whole status line.
+                diaglog.record("clipboard copy raised", exc=exc)
+                return False
+        payload = base64.b64encode(text.encode("utf-8", "replace")).decode("ascii")
+        with self._lock:
+            return self._write(CLIPBOARD_SET.format(payload))
 
     def paint(self, lines: Sequence[str], *, reassert: bool = False) -> bool:
         if not self.active:
@@ -261,6 +287,9 @@ class NullTerminal(Terminal):
         return False
 
     def set_title(self, text, *, reassert=False):
+        return False
+
+    def copy(self, text):
         return False
 
     def paint(self, lines, *, reassert=False):

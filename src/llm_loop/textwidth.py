@@ -16,6 +16,7 @@ Two kinds of thing live here, and they are not the same question:
 """
 
 import shutil
+from typing import List
 
 __all__ = [
     "LEGACY_LINE_COLUMNS",
@@ -27,6 +28,7 @@ __all__ = [
     "pad",
     "screen_width",
     "terminal_columns",
+    "wrap",
 ]
 
 
@@ -93,6 +95,20 @@ def fit_tail(text: str, width: int) -> str:
         out.append(ch)
         used += w
     return "…" + "".join(reversed(out))
+
+
+def wrap(text: str, width: int) -> List[str]:
+    """`text` in pieces of at most `width` columns, cut anywhere: joined back
+    they are `text` exactly, which a cut at a space would not promise."""
+    pieces, piece, used = [], [], 0
+    for ch in text:
+        w = cell_width(ch)
+        if piece and used + w > width:
+            pieces.append("".join(piece))
+            piece, used = [], 0
+        piece.append(ch)
+        used += w
+    return pieces + ["".join(piece)] if piece else pieces
 
 
 def pad(text: str, width: int) -> str:

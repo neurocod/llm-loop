@@ -55,6 +55,7 @@ __all__ = [
     "Action",
     "ElapsedSegment",
     "HelpAction",
+    "HelpMode",
     "IterationSegment",
     "Job",
     "JobCountSegment",
@@ -91,6 +92,7 @@ __all__ = [
     "StateOwner",
     "StopAction",
     "StopSegment",
+    "TextRow",
     "colorize",
     "describing",
     "format_elapsed",
@@ -1365,24 +1367,14 @@ class PauseAction(Action):
 
 
 class HelpAction(Action):
+    """`h` — open the panel with the command this run was started with."""
+
     key = "h"
     keys = ("h", "?")
     help = "help"
 
     def run(self, app):
-        parts = [f"{'/'.join(a.all_keys())} {a.help_text(app)}"
-                 for a in app.actions if a.available(app)]
-        app.note("keys — " + SEPARATOR.join(parts))
-        try:
-            command = cmdline.render(
-                sys.argv[1:], {}, executable=sys.executable,
-                script=os.path.abspath(sys.argv[0]),
-                aliases=app.flag_aliases)
-        except cmdline.NotPasteable as exc:
-            console.print_operator_line(f"Cannot render restart command: {exc}")
-            return
-        # The note row clips at terminal width; keep the full command in scrollback.
-        console.print_operator_line("Restart command:\n" + command)
+        app.push_mode(HelpMode(app))
 
 
 class Mode:
@@ -1426,6 +1418,74 @@ class NormalMode(Mode):
         if event.char.isprintable() and event.char.strip():
             self.app.note(f"unknown key {event.char!r} — press h for help")
         return True
+
+
+class TextRow(Row):
+    """A line already cut by whoever made it."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def render(self, status, width, now=None):
+        return textwidth.fit(self.text, width)
+
+
+class HelpMode(Mode):
+    """The restart command, pinned until closed, and a key that copies it.
+
+    Pinned rather than printed: a parallel run scrolls a printed line away
+    within seconds. The copy key exists because a command wrapped over several
+    rows cannot be selected with the mouse as one line.
+
+    Keys it has no use for fall through, so `s` still stops the run.
+    """
+
+    name = "help"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.command = ""
+        try:
+            self.command = self.text = cmdline.render(
+                sys.argv[1:], {}, executable=sys.executable,
+                script=os.path.abspath(sys.argv[0]), aliases=app.flag_aliases)
+        except cmdline.NotPasteable as exc:
+            self.text = f"Cannot render restart command: {exc}"
+
+    def rows(self, status):
+        """The text at the terminal's width, in as many rows as the screen has
+        left: the terminal refuses a region that does not fit, and a refusal on
+        resize ends the status line for good (`Painter._resize`)."""
+        columns, lines = self.app.terminal.size()
+        parts = textwidth.wrap(
+            self.text, (columns or 100) - textwidth.LINE_RIGHT_MARGIN)
+        if lines:
+            room = max(0, termio.max_reserved_rows(lines)
+                       - len(self.app.layout.rows(status)))
+            if len(parts) > room:
+                parts = parts[:room]
+                if parts:
+                    parts[-1] = parts[-1][:-1] + "…"
+        return [TextRow(part) for part in parts]
+
+    def legend(self):
+        own = [("c", "copy command")] if self.command else []
+        return own + [("h/Esc", "close")] + [
+            entry for entry in self.app.action_entries()
+            if entry[0] != HelpAction.key]
+
+    def handle(self, event):
+        if not isinstance(event, termio.Key):
+            return False
+        if event.char == "\x1b" or event.char in HelpAction.keys:
+            self.app.pop_mode()
+            return True
+        if event.char == "c" and self.command:
+            self.app.note("command copied to the clipboard"
+                          if self.app.terminal.copy(self.command)
+                          else "could not copy the command to the clipboard")
+            return True
+        return False
 
 
 # --- typing a note to the running agent ----------------------------------------
@@ -2473,7 +2533,7 @@ class StatusApp:
         # The copy every reader gets (`snapshot`), replaced after each batch of
         # state calls and never changed in place.
         self._snapshot = self._status.snapshot()
-        # What the restart command is rewritten with (`HelpAction`): the
+        # What the restart command is rewritten with (`HelpMode`): the
         # engine's rows plus the host's recorded flags (`clispec.flag_aliases`).
         self.flag_aliases = (cmdline.FLAG_ALIASES if flag_aliases is None
                              else flag_aliases)
@@ -2885,8 +2945,10 @@ class StatusApp:
         holds every key, the Actions are not reachable and must not be offered.
         """
         own = self.mode.legend()
-        if own is not None:
-            return list(own)
+        return self.action_entries() if own is None else list(own)
+
+    def action_entries(self) -> List[Tuple[str, str]]:
+        """(key, label) per available Action, whatever the Mode."""
         return [(a.key or (a.all_keys() or ("",))[0], a.help_text(self))
                 for a in self.actions if a.available(self)]
 

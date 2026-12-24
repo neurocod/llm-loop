@@ -213,6 +213,7 @@ src/
     statusline.py    the status area pinned under a run: its rows, and the keys
     termio.py        the terminal underneath: reserved region, window title, keys
     textwidth.py     how wide terminal text is, and how much a line may hold
+    winclipboard.py  text onto the Windows clipboard
     compactline.py   the one-event-one-line shapes both runners print
     clispec.py       every option the family's command lines carry, declared
                      once: both parsers and cmdline's alias table come from it
@@ -554,10 +555,11 @@ provider meters is shown, the policy half only where a rule watches
  └── the provider ──┘└─ policy ─┘└─ the provider ─┘
 ```
 
-The keys (`h` or `?` lists them), each with the symbol that holds its rule:
+The keys, each with the symbol that holds its rule:
 
 | Key | Does | Rule |
 |---|---|---|
+| `h` / `?` | shows the command that started this run, pinned until `h` or Esc; `c` copies it | `statusline.HelpMode` |
 | `s` | stops **this** run; `s` again during the 5 s countdown cancels | `statusline.StopAction`, `stopchannel.confirm_stop_request` |
 | `p` | holds the run at the next iteration boundary; `p` again lets it go | `statusline.PauseAction`, `stopchannel.wait_while_paused` |
 | `m` | a note to the running agent (in a fleet, to one job of it) | `statusline.MessageAction`, `llm_loop.operator` |

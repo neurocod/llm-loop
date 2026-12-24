@@ -29,7 +29,7 @@ from llm_loop.agentwork import Driver
 from llm_loop import termio as tio
 
 from _runfixtures import capture_run_context, isolated_run, seq_args
-from _termfixtures import LiveTerminal
+from _termfixtures import LiveTerminal, RecordingTerminal
 
 
 @pytest.fixture(autouse=True)
@@ -372,34 +372,74 @@ def test_an_unavailable_action_leaves_the_legend():
     app.handle_event(tio.Key("z"))   # dispatch must not reach it either
 
 
-@pytest.mark.parametrize("key", ["h", "?"])
-@pytest.mark.parametrize("shell", [sl.cmdline.POSIX, sl.cmdline.POWERSHELL])
-def test_help_key_shows_keys_and_prints_the_restart_command(monkeypatch, capsys,
-                                                          key, shell):
-    argv = [os.path.join("some folder", "runCycle.py"), "--max-runs", "7",
-            "--wrapper-option", "a b;$value", "--", "x" * 300]
+def _help_app(monkeypatch, argv, **size):
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: shell)
-    app = sl.StatusApp(enabled=False)
+    monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: sl.cmdline.POSIX)
+    terminal = RecordingTerminal(**size)
+    copied = []
+    monkeypatch.setattr(terminal, "copy",
+                        lambda text: copied.append(text) or True)
+    app = sl.StatusApp(terminal=terminal, input_source=tio.NullInputSource())
+    command = sl.cmdline.quote(
+        [sys.executable, os.path.abspath(argv[0]), *argv[1:]], sl.cmdline.POSIX)
+    return app, command, copied
+
+
+@pytest.mark.parametrize("key", ["h", "?"])
+def test_help_key_pins_the_whole_restart_command_until_closed(
+        monkeypatch, capsys, key):
+    app, command, _ = _help_app(
+        monkeypatch, ["runCycle.py", "--max-runs", "7", "--", "x" * 200])
+    closed = app.render(width=79, now=NOW)
 
     app.handle_event(tio.Key(key))
 
-    assert "s stop" in app.snapshot().note and "h/? help" in app.snapshot().note
-    expected = sl.cmdline.quote(
-        [sys.executable, os.path.abspath(argv[0]), *argv[1:]], shell)
-    assert capsys.readouterr().out == "Restart command:\n" + expected + "\n"
+    rows = app.render(width=79, now=NOW)
+    assert "".join(rows[len(closed):]) == command
+    legend = next(row for row in rows if row.startswith(" keys:"))
+    assert "c copy command" in legend and "s stop" in legend
+    assert app.snapshot().note == "" and capsys.readouterr().out == ""
+    app.handle_event(tio.Key(key))
+    assert app.render(width=79, now=NOW) == closed
 
 
-def test_help_keeps_working_when_a_restart_argument_is_not_pasteable(monkeypatch,
-                                                                   capsys):
+def test_help_copies_the_command_and_lets_other_keys_through(monkeypatch):
+    app, command, copied = _help_app(monkeypatch, ["runCycle.py", "x" * 200])
+    app.handle_event(tio.Key("h"))
+
+    app.handle_event(tio.Key("c"))
+    assert copied == [command] and "copied" in app.snapshot().note
+
+    app.handle_event(tio.Key("s"))
+    assert app.stop_requested_here and app.mode.name == "help"
+    app.handle_event(tio.Key("\x1b"))
+    assert app.mode.name == "normal"
+
+
+def test_help_longer_than_the_screen_keeps_the_region_through_a_resize(
+        monkeypatch):
+    app, command, copied = _help_app(
+        monkeypatch, ["runCycle.py", "x" * 3000], columns=60, lines=12)
+    with app:
+        app.handle_event(tio.Key("h"))
+        frame = app.terminal.wait_for_frame(lambda f: f[-1].endswith("x…"))
+        assert len(frame) == tio.max_reserved_rows(12)
+        app.terminal.lines = 9
+        app.handle_event(tio.Resize(60, 9))
+        assert app.enabled
+        app.handle_event(tio.Key("c"))
+    assert copied == [command]
+
+
+def test_help_says_so_when_a_restart_argument_is_not_pasteable(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["runCycle.py", "line\nbreak"])
     app = sl.StatusApp(enabled=False)
 
     app.handle_event(tio.Key("h"))
 
-    assert "h/? help" in app.snapshot().note
-    assert "Cannot render restart command:" in capsys.readouterr().out
-    assert isinstance(app.painter.terminal, tio.NullTerminal)
+    text = "\n".join(app.render(width=200, now=NOW))
+    assert "Cannot render restart command:" in text
+    assert "copy command" not in text
 
 
 def test_an_unknown_key_points_at_the_help_key():
@@ -1623,7 +1663,7 @@ def test_a_later_runner_call_opens_on_how_far_the_queue_got(tmp_path):
 
 
 def test_the_restart_command_rewrites_with_the_hosts_switches(monkeypatch,
-                                                              capsys, tmp_path):
+                                                              tmp_path):
     """The run's own vocabulary reaches the help key: a host's value switch
     given empty comes out as `--folder=`, the one spelling PowerShell 5.1
     delivers, instead of an unpasteable `--folder ""` (`cmdline._empty_value`).
@@ -1641,12 +1681,10 @@ def test_the_restart_command_rewrites_with_the_hosts_switches(monkeypatch,
                                    messages=None)
     monkeypatch.setattr(sys, "argv", ["runHost.py", *argv])
     monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: sl.cmdline.POWERSHELL)
-    capsys.readouterr()
 
     app.handle_event(tio.Key("h"))
 
-    out = capsys.readouterr().out
-    assert out.startswith("Restart command:\n") and " --folder= " in out, out
+    assert " --folder= " in app.mode.command
 
 
 def test_a_paused_loop_holds_before_it_asks_the_driver_for_work(monkeypatch,
