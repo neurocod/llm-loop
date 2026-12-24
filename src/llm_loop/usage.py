@@ -37,6 +37,7 @@ here for the same reason `CLAUDE_SESSION_DURATION` is.
 tests/test_package_privacy.py.
 """
 
+import http.client
 import json
 import os
 import threading
@@ -44,7 +45,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timezone
-from typing import NamedTuple, Optional, Tuple
+from typing import Callable, NamedTuple, Optional, Tuple
 
 # The one thing this module prints rather than computes: a reset MOMENT in the
 # same wording every other line of the run uses for one. `_fmt_reset` below is
@@ -64,13 +65,12 @@ USAGE_URL_PATH = "/api/oauth/usage"
 DEFAULT_BASE_URL = "https://api.anthropic.com"
 CREDENTIALS_FILENAME = ".credentials.json"
 HTTP_TIMEOUT = 10        # seconds — the CLI uses 5s; a little slack for a busy box
-HTTP_ATTEMPTS = 2        # one retry: a dropped connection shouldn't blind the gate
 # Inside an ending the whole read is bounded by its budget instead
-# (`UsageSource.query_usage_json`).
+# (`UsageSource._ask`).
 
-# The least time between two requests, whoever reads and however often: the
-# endpoint answers 429 to a fleet that asks on every event (2026-12-24, 1-1.5
-# requests a minute plus retries).
+# The least time between two requests of one source, whoever reads it and however
+# often: the endpoint answers 429 to a fleet that asks on every event (2026-12-24,
+# 1-1.5 requests a minute plus retries).
 USAGE_CACHE_TTL = 70  # seconds
 
 # How long the endpoint is left alone after a 429 that names no usable
@@ -225,6 +225,9 @@ class Usage(NamedTuple):
       * week_all    — the weekly all-models window ("seven_day").
       * week_sonnet — the weekly Sonnet-only window ("seven_day_sonnet").
 
+    `stale` is "" while the last request succeeded, else since when the figures
+    are and why there are no newer ones; whoever LOGS a figure logs it too.
+
     `summary_lines` keeps the historical "Current session: 9% used · resets …"
     wording: LimitPolicy.log_snapshot picks the lines it wants by matching a
     rule's `label` against their start, so the labels are a contract, not prose.
@@ -233,6 +236,7 @@ class Usage(NamedTuple):
     week_all: UsageReading
     week_sonnet: UsageReading
     summary_lines: list
+    stale: str = ""
 
     def readings(self) -> tuple:
         """((Quota, UsageReading), …) for every quota, in report order.
@@ -261,25 +265,30 @@ def oauth_token() -> Optional[str]:
     file whenever it refreshes the token, and this loop runs the CLI constantly —
     so re-reading is what keeps a long run authenticated for free.
     """
+    token, failure = _read_token()
+    if failure:
+        print_line(f"  · no usage figures: {failure}")
+    return token
+
+
+def _read_token() -> Tuple[Optional[str], str]:
+    """`(token, "")`, or `(None, why there is none)`."""
     env = os.environ.get("CLAUDE_CODE_OAUTH_TOKEN")
     if env:
-        return env.strip()
+        return env.strip(), ""
     path = os.path.join(_config_dir(), CREDENTIALS_FILENAME)
     try:
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
     except FileNotFoundError:
-        print_line(f"  · no usage figures: {path} not found (is this machine "
-                   f"signed in with an OAuth login?)")
-        return None
+        return None, (f"{path} not found (is this machine signed in with an "
+                      f"OAuth login?)")
     except (OSError, ValueError) as e:
-        print_line(f"  · no usage figures: could not read {path} ({e})")
-        return None
+        return None, f"could not read {path} ({e})"
     token = (data.get("claudeAiOauth") or {}).get("accessToken")
     if not token:
-        print_line(f"  · no usage figures: no OAuth access token in {path}")
-        return None
-    return token
+        return None, f"no OAuth access token in {path}"
+    return token, ""
 
 
 def _iso_to_ts(value) -> Optional[float]:
@@ -353,17 +362,20 @@ def _usage_of(readings: dict) -> Usage:
         if readings[quota.field].percent is not None])
 
 
-def _still_open(usage: Usage, now: float) -> Usage:
-    """`usage` without the windows that may have reset by `now`.
+def _still_open(usage: Usage, now: float, stale: str) -> Usage:
+    """`usage` as it may be read at `now`: without the windows that have reset.
 
     Utilisation only grows until its window resets, so an old reading of a
-    window still open is a lower bound worth showing and gating on. Past the
-    reset, or with no reset time to judge by, it says nothing.
+    window still open is a lower bound worth showing and gating on; past the
+    reset it says nothing. A `stale` reading with no reset time says nothing
+    either: there is no telling whether its window is still open.
     """
+    def open_(reading):
+        return (not stale if reading.reset_ts is None
+                else now < reading.reset_ts)
     return _usage_of({
-        quota.field: (reading if reading.reset_ts is not None
-                      and now < reading.reset_ts else EMPTY_READING)
-        for quota, reading in usage.readings()})
+        quota.field: reading if open_(reading) else EMPTY_READING
+        for quota, reading in usage.readings()})._replace(stale=stale)
 
 
 def parse_usage(data: dict) -> Usage:
@@ -379,49 +391,103 @@ def parse_usage(data: dict) -> Usage:
                       for quota in QUOTAS})
 
 
-class _CacheEntry(NamedTuple):
-    """One answer of the endpoint, replaced whole: readers on other threads
-    must not pair one answer's figures with another's time."""
-    usage: Usage
-    read_at: float      # epoch seconds
+class Answer(NamedTuple):
+    """What one request for the figures brought: them, or why there are none."""
+    usage: Optional[Usage] = None
+    failure: str = ""
+    pause: float = 0.0      # seconds the provider wants to be left alone for
+
+
+class UsageCache:
+    """When a provider is asked for its figures, and what a read says meanwhile.
+
+    The rules both sources share. The clock alone decides when to ask: the first
+    read `ttl` seconds after the previous request makes the next one, whether
+    that one failed or not, and every other read is answered from here. A failed
+    request leaves the last figures standing (`_still_open`).
+
+    No lock of its own: the owning source serialises `read` and `expire` with
+    the lock its requests need anyway, so two requests never overlap and an
+    older answer cannot replace a newer one.
+    """
+
+    def __init__(self, ttl: float, name: str):
+        self._ttl = ttl
+        self._name = name           # what the diagnostics call the figures
+        self._usage: Optional[Usage] = None
+        self._read_at = 0.0         # epoch seconds
+        self._failure = ""          # why the last request brought nothing
+        # On time.monotonic(). A provider's pause is kept apart because `expire`
+        # lifts the pacing but not the pause.
+        self._next_request_at = 0.0
+        self._paused_until = 0.0
+
+    def read(self, ask: Callable[[], Answer]) -> Usage:
+        """The current figures, through `ask` when a request is due.
+
+        A spent ending makes no request and uses up no turn."""
+        if time.monotonic() >= self._next_request_at and not stopclock.spent():
+            self._request(ask)
+        return self.figures()
+
+    def _request(self, ask: Callable[[], Answer]) -> None:
+        read_at = time.time()
+        self._next_request_at = time.monotonic() + self._ttl
+        self._failure = "the request broke off"     # stands only if `ask` raises
+        answer = ask()
+        if answer.usage is not None:
+            self._usage, self._read_at, self._failure = answer.usage, read_at, ""
+            return
+        self._failure = answer.failure or "no answer"
+        self._paused_until = time.monotonic() + answer.pause
+        self._next_request_at = max(self._next_request_at, self._paused_until)
+        print_line(f"  · no {self._name} figures: {self._failure}")
+
+    def figures(self) -> Usage:
+        """What is known without asking."""
+        if self._usage is None:
+            return EMPTY_USAGE._replace(stale=self._failure)
+        stale = (f"as of {fmt_clock(self._read_at)}; {self._failure}"
+                 if self._failure else "")
+        return _still_open(self._usage, time.time(), stale)
+
+    def expire(self) -> None:
+        """Make the next read ask, the provider's own pause permitting (e.g.
+        after waiting out a window).
+
+        The figures stay: one window's reset says nothing about the others, and
+        forgetting a week over its ceiling because the session reset would
+        release the run."""
+        self._next_request_at = self._paused_until
 
 
 class UsageSource:
-    """Queries and caches the usage endpoint; hands out parsed Usage snapshots.
+    """Reads the usage endpoint; hands out parsed Usage snapshots.
 
     The read-only counterpart to a LimitPolicy: the policy asks this for the
-    current figures and decides what to do. The clock alone decides when the
-    endpoint is asked: the first read `cache_ttl` seconds after the previous
-    request makes the next one, failed or not, and every other read is answered
-    from the cache.
+    current figures and decides what to do. `UsageCache` decides when the
+    endpoint is asked.
     """
 
     def __init__(self, cache_ttl: float = USAGE_CACHE_TTL):
-        self.cache_ttl = cache_ttl
-        self._cached: Optional[_CacheEntry] = None
-        self._failed = False                    # did the last request fail...
-        self._failure: Optional[str] = None     # ...and the line saying why
-        # Both on time.monotonic(), under _pace_lock. A 429's pause is kept
-        # apart because `invalidate` lifts the pacing but not the pause.
-        self._pace_lock = threading.Lock()
-        self._next_request_at: float = 0.0
-        self._throttled_until: float = 0.0
+        self._cache = UsageCache(cache_ttl, "usage")
+        self._lock = threading.Lock()
 
     def _url(self) -> str:
         base = os.environ.get("ANTHROPIC_BASE_URL") or DEFAULT_BASE_URL
         return base.rstrip("/") + USAGE_URL_PATH
 
-    def query_usage_json(self) -> Optional[dict]:
-        """GET the usage report, or None (with a printed reason) on failure.
+    def _ask(self) -> Answer:
+        """GET the usage report.
 
         A 401 means the stored token went stale; no refresh is attempted here —
         writing the credentials file from under a running CLI is not worth the
         race, and every `claude` run the loop makes refreshes it anyway, so the
-        next check picks the new token up by itself.
+        next request picks the new token up by itself.
         """
-        token = oauth_token()
+        token, failure = _read_token()
         if not token:
-            return None
+            return Answer(failure=failure)
         request = urllib.request.Request(self._url(), headers={
             "Authorization": f"Bearer {token}",
             "Content-Type": "application/json",
@@ -430,111 +496,58 @@ class UsageSource:
         })
         remaining = stopclock.left()
         if remaining is None:
-            data, failure = self._fetch(request)
-        elif remaining <= 0:
-            data, failure = None, self._no_answer("the stop budget is spent")
-        else:
-            # Inside an ending the WHOLE read is bounded, not each socket
-            # operation: `urlopen`'s timeout restarts at every connect, header
-            # and body chunk, and does not cover the DNS lookup at all. The
-            # read runs on a daemon worker joined for what is left; one that
-            # outlives the join is abandoned and ends on its own limits
-            # (a socket timeout, the resolver's retries), its result unread.
-            box = []
-            worker = threading.Thread(
-                target=lambda: box.append(self._fetch(request)),
-                name="usage-read", daemon=True)
-            worker.start()
-            worker.join(remaining)
-            data, failure = box[0] if box else (
-                None, self._no_answer(f"no answer within the stop budget's "
-                                      f"{remaining:.3g} s"))
-        if failure is not None:
-            print_line(failure)
-        self._failure = failure
-        return data
+            return self._fetch(request)
+        # Inside an ending the WHOLE read is bounded, not each socket
+        # operation: `urlopen`'s timeout restarts at every connect, header
+        # and body chunk, and does not cover the DNS lookup at all. The
+        # read runs on a daemon worker joined for what is left; one that
+        # outlives the join is abandoned and ends on its own limits
+        # (a socket timeout, the resolver's retries), its result unread.
+        box = []
+        worker = threading.Thread(target=lambda: box.append(self._fetch(request)),
+                                  name="usage-read", daemon=True)
+        worker.start()
+        worker.join(max(0.0, remaining))
+        return box[0] if box else self._no_answer(
+            f"no answer within the stop budget's {remaining:.3g} s")
 
-    def _no_answer(self, last: str) -> str:
-        return f"  · no usage figures: {self._url()} did not answer ({last})"
+    def _no_answer(self, why: str, pause: float = 0.0) -> Answer:
+        return Answer(failure=f"{self._url()} did not answer ({why})", pause=pause)
 
-    def _throttled(self, retry_after: Optional[str]) -> float:
-        """Start a 429's pause (one already running is never shortened) and
-        return the epoch time it ends."""
-        now = time.monotonic()
-        with self._pace_lock:
-            self._throttled_until = max(self._throttled_until,
-                                        now + _throttle_pause(retry_after))
-            self._next_request_at = max(self._next_request_at,
-                                        self._throttled_until)
-            return time.time() + self._throttled_until - now
-
-    def _claim_request(self) -> bool:
-        """Is a request due? True for one caller only: it must make it."""
-        now = time.monotonic()
-        with self._pace_lock:
-            if now < self._next_request_at:
-                return False
-            self._next_request_at = now + self.cache_ttl
-            return True
-
-    def _fetch(self, request) -> Tuple[Optional[dict], Optional[str]]:
-        """Every attempt at `request`, each on its own limits: `(data, None)`,
-        or `(None, the line saying why not)` — returned, not printed, so a
-        read the ending gave up on says nothing after it."""
-        last = ""
-        for attempt in range(HTTP_ATTEMPTS):
-            try:
-                with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp:
-                    return json.loads(resp.read().decode("utf-8")), None
-            except urllib.error.HTTPError as e:
-                if e.code == 401:
-                    return None, ("  · no usage figures: the stored OAuth token "
-                                  "was rejected (401) — it should refresh on the "
-                                  "next `claude` run.")
-                last = f"HTTP {e.code} {e.reason}"
-                if e.code == 429:       # an immediate retry only feeds the throttle
-                    ends = self._throttled(e.headers.get("Retry-After"))
-                    return None, self._no_answer(
-                        f"{last}; next request after {fmt_clock(ends)}")
-            except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
-                last = str(e)
-            if attempt + 1 < HTTP_ATTEMPTS:
-                time.sleep(1)
-        return None, self._no_answer(last)
+    def _fetch(self, request) -> Answer:
+        """One attempt: the next one is `UsageCache`'s to time."""
+        try:
+            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT) as resp:
+                return Answer(parse_usage(json.loads(resp.read().decode("utf-8"))))
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                return Answer(failure="the stored OAuth token was rejected (401) — "
+                                      "it should refresh on the next `claude` run.")
+            why = f"HTTP {e.code} {e.reason}"
+            if e.code != 429:
+                return self._no_answer(why)
+            pause = _throttle_pause(e.headers.get("Retry-After"))
+            return self._no_answer(
+                f"{why}; next request after {fmt_clock(time.time() + pause)}", pause)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            return self._no_answer(str(e) or type(e).__name__)
 
     def get_usage(self, cache_value: bool = True) -> Usage:
-        """The current Usage snapshot, from the endpoint when a request is due.
+        """The current Usage snapshot (see `UsageCache.read`).
 
-        `cache_value` belongs to the interface shared with `CodexUsageSource`
-        and changes nothing here: no reader outruns the pacing. After a failed
-        request every read answers with the last figures whose windows are still
-        open (`_still_open`) and repeats why they are not newer.
+        `cache_value` is accepted and ignored: no reader outruns the pacing.
         """
-        if self._claim_request():
-            now = time.time()
-            data = self.query_usage_json()
-            self._failed = data is None
-            if data is not None:
-                self._cached = _CacheEntry(parse_usage(data), now)
-        elif self._failed and self._failure is not None:
-            print_line(self._failure)
-        cached = self._cached
-        if cached is None:
-            return EMPTY_USAGE
-        if not self._failed:
-            return cached.usage
-        kept = _still_open(cached.usage, time.time())
-        if kept.summary_lines:
-            print_line("  · keeping the usage figures read at "
-                       f"{fmt_clock(cached.read_at)}")
-        return kept
+        # Waiting here is waiting for a request in flight on another thread
+        # (the status line's refresher); an ending waits what it has left.
+        wait = stopclock.within(None)
+        if not self._lock.acquire(timeout=-1 if wait is None else wait):
+            return self._cache.figures()
+        try:
+            return self._cache.read(self._ask)
+        finally:
+            self._lock.release()
 
     def invalidate(self) -> None:
-        """Make the next read ask the endpoint, a 429's pause permitting (e.g.
-        after waiting out a window).
-
-        The figures stay as the fallback of a failed query: one window's reset
-        says nothing about the others, and forgetting a week over its ceiling
-        because the session reset would release the run."""
-        with self._pace_lock:
-            self._next_request_at = self._throttled_until
+        """Ask on the next read: see `UsageCache.expire`."""
+        with self._lock:
+            self._cache.expire()

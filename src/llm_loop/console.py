@@ -510,7 +510,7 @@ class _ThreadScopedCapture:
     """A `sys.stdout` stand-in that diverts ONE thread's writes into a buffer.
 
     Needed because the status line's background quota poll reaches
-    `usage.query_usage_json`, which prints its diagnostics ("no usage
+    `usage.UsageCache`, which prints its diagnostics ("no usage
     figures: … 401 …"). Printed from a daemon thread they land at an arbitrary
     point of the scrolling output — possibly mid-token inside a rich `Live`
     block — and in the mirror log that `--cost` parses. Replacing `sys.stdout`

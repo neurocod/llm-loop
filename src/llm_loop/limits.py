@@ -322,6 +322,8 @@ class LimitPolicy:
         usage = source.get_usage(cache_value)
         now = time.time()
         status = self._status(usage, now)
+        if usage.stale:
+            note += f" [{usage.stale}]"
 
         if report_status:
             for r, rd, c in status:
@@ -359,6 +361,9 @@ class LimitPolicy:
         its own stop channels and the run's Interrupt for that.
         """
         usage = source.get_usage()  # snapshot, frozen until a window refreshes
+        # When to re-check figures that name no reset. Fixed per snapshot: worked
+        # out anew every minute it would never arrive.
+        fallback_reset = time.time() + CLAUDE_SESSION_DURATION
         labels = ", ".join(r.label for r, _, _ in
                            self._violations(self._status(usage, time.time())))
         print_line(f"  ⏳ Over usage limit on: {labels} — holding until it "
@@ -386,7 +391,7 @@ class LimitPolicy:
             # full session-window wait.
             resets = [rd.reset_ts for _, rd, _ in violated
                       if rd.reset_ts is not None]
-            next_reset = min(resets) if resets else now + CLAUDE_SESSION_DURATION
+            next_reset = min(resets) if resets else fallback_reset
 
             if now >= next_reset:
                 # A window refreshed — the frozen percentages are stale.
@@ -399,6 +404,7 @@ class LimitPolicy:
                     session_start = now
                 source.invalidate()
                 usage = source.get_usage()
+                fallback_reset = now + CLAUDE_SESSION_DURATION
                 continue
 
             over = ", ".join(
@@ -419,6 +425,8 @@ class LimitPolicy:
         """
         usage = source.get_usage(cache_value)
         head = f"  · usage {label}".rstrip() + ":"
+        if usage.stale:
+            head += f" [{usage.stale}]"
         wanted = {r.label.lower() for r in self.rules}
         lines = [ln for ln in usage.summary_lines
                  if any(ln.lower().startswith(w) for w in wanted)]

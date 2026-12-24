@@ -12,6 +12,7 @@ only ever runs when the budget is already spent, i.e. the one nobody exercises b
 hand, so it is pinned with a fake run instead.
 """
 
+import http.client
 import time
 import urllib.error
 from datetime import datetime, timezone
@@ -175,45 +176,83 @@ def mono(monkeypatch):
     return clock
 
 
-def _answering(monkeypatch, *answers):
-    """A source whose requests take `answers` in turn; the list left is returned."""
-    left = list(answers)
-    source = usage.UsageSource()
-    monkeypatch.setattr(source, "query_usage_json", lambda: left.pop(0))
-    return source, left
+def _report(session=None, week=None, session_left=3600, week_left=86400):
+    """A good answer; a None figure is a window the plan does not have."""
+    def entry(percent, left):
+        return None if percent is None else {"utilization": percent,
+                                             "resets_at": _iso_in(left)}
+    return usage.Answer(usage.parse_usage({"five_hour": entry(session, session_left),
+                                           "seven_day": entry(week, week_left)}))
 
 
-def test_only_the_clock_decides_when_the_endpoint_is_asked(monkeypatch, mono):
+class _Asked:
+    """A provider giving its answers in turn, the last one for ever."""
+
+    def __init__(self, *answers):
+        self.answers = list(answers)
+        self.count = 0
+
+    def __call__(self):
+        self.count += 1
+        return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+
+
+REFUSED = usage.Answer(failure="staged: refused")
+
+
+@pytest.fixture(params=["claude", "codex"])
+def sourced(request, monkeypatch):
+    """`sourced(*answers)` -> (a provider's real source, its _Asked)."""
+    made = []
+
+    def make(*answers):
+        source = providers.usage_source_for(request.param)
+        made.append(source)
+        asked = _Asked(*answers)
+        monkeypatch.setattr(
+            source, "_ask" if request.param == "claude" else "_query_locked", asked)
+        return source, asked
+
+    yield make
+    for source in made:
+        getattr(source, "close", lambda: None)()
+
+
+def test_only_the_clock_decides_when_the_provider_is_asked(sourced, mono):
     """Every worker's gate, the status line and the bookends read the source;
     a request per event is what got the endpoint to answer 429."""
-    source, left = _answering(monkeypatch, SAMPLE, {"five_hour": {"utilization": 10.0}})
+    source, asked = sourced(_report(9.0), _report(10.0))
     for cache_value in (True, False, False, True):
         assert source.get_usage(cache_value).session.percent == 9.0
     mono[0] += usage.USAGE_CACHE_TTL - 1
     assert source.get_usage(False).session.percent == 9.0
-    assert len(left) == 1
+    assert asked.count == 1
     mono[0] += 1
     assert source.get_usage().session.percent == 10.0
 
 
-def test_a_failed_request_is_paced_and_does_not_stick(monkeypatch, mono):
-    source, left = _answering(monkeypatch, None, SAMPLE)
-    assert source.get_usage() == source.get_usage() == usage.EMPTY_USAGE
-    assert len(left) == 1
+def test_a_failed_request_is_paced_and_does_not_stick(sourced, mono):
+    source, asked = sourced(REFUSED, _report(9.0))
+    for _ in range(2):
+        assert source.get_usage() == usage.EMPTY_USAGE._replace(
+            stale="staged: refused")
+    assert asked.count == 1
     mono[0] += usage.USAGE_CACHE_TTL
     assert source.get_usage().session.percent == 9.0
+    assert source.get_usage().stale == ""
 
 
-def test_a_failed_query_keeps_the_figures_of_windows_still_open(
-        monkeypatch, mono, capsys):
+def test_a_failed_request_keeps_the_figures_of_windows_still_open(sourced, mono):
     """A refused refresh used to blank the status line ("week n/a") and the
     gate; a window that has reset since must still read as no figure."""
-    source, left = _answering(monkeypatch, {
+    source, _ = sourced(usage.Answer(usage.parse_usage({
         "five_hour": {"utilization": 9.0, "resets_at": _iso_in(-1)},
         "seven_day": {"utilization": 57.0, "resets_at": _iso_in(86400)},
-        "seven_day_sonnet": {"utilization": 3.0}}, None)
-    source.get_usage()
-    assert "keeping" not in capsys.readouterr().out
+        "seven_day_sonnet": {"utilization": 3.0}})), REFUSED)
+    fresh = source.get_usage()
+    assert fresh.stale == "" and fresh.week_sonnet.percent == 3.0
+    # A window past its reset is no figure even in a fresh answer.
+    assert fresh.session == usage.EMPTY_READING
 
     mono[0] += usage.USAGE_CACHE_TTL
     for _ in range(2):          # the refused request, then a read between two
@@ -222,31 +261,102 @@ def test_a_failed_query_keeps_the_figures_of_windows_still_open(
         assert kept.session == kept.week_sonnet == usage.EMPTY_READING
         assert [ln.split(":")[0] for ln in kept.summary_lines] == [
             "Current week (all models)"]
-        assert "keeping the usage figures read at" in capsys.readouterr().out
-    assert left == []
+        assert kept.stale.startswith("as of ")
+        assert kept.stale.endswith("; staged: refused")
 
 
-def test_a_session_reset_does_not_forget_a_week_over_its_ceiling(monkeypatch):
+def test_a_request_that_raises_leaves_a_reason(sourced, mono, monkeypatch):
+    source, asked = sourced(_report(week=57.0))
+    source.get_usage()
+    mono[0] += usage.USAGE_CACHE_TTL
+    asked.answers = [None]      # not an Answer: the cache fails on it
+    with pytest.raises(AttributeError):
+        source.get_usage()
+    assert "broke off" in source.get_usage().stale
+
+
+def test_kept_figures_are_logged_as_old(sourced, mono, capsys):
+    source, _ = sourced(_report(9.0, 57.0), REFUSED)
+    policy = LimitPolicy([SessionLimit(80), WeeklyLimit(90)])
+    policy.check_and_wait(source, time.time())
+    assert "as of" not in capsys.readouterr().out
+    mono[0] += usage.USAGE_CACHE_TTL
+    source.get_usage()                      # e.g. the refresher's
+    capsys.readouterr()
+
+    policy.check_and_wait(source, time.time())
+    policy.log_snapshot(source, "at end")
+    out = " ".join(capsys.readouterr().out.split())     # the console wraps lines
+    assert out.count("; staged: refused]") == 3         # two rules and the snapshot
+    assert "no usage figures" not in out and "no Codex usage figures" not in out
+
+
+class _HeldClocks:
+    """Both clocks moved together by the hold's own sleep, and only by it."""
+
+    def __init__(self, monkeypatch):
+        self.start = self.now = time.time()
+        self.sleeps = 0
+        monkeypatch.setattr(usage.time, "time", lambda: self.now)
+        monkeypatch.setattr(usage.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr("llm_loop.limits.sleep_unless", self._sleep)
+
+    def _sleep(self, seconds, should_stop):
+        self.sleeps += 1
+        assert self.sleeps < 1000, "the hold never ends"
+        self.now += seconds
+
+    @property
+    def passed(self):
+        return self.now - self.start
+
+
+def test_a_session_reset_in_a_pause_does_not_forget_the_week(sourced, monkeypatch):
     """The re-read at the reset is refused: the hold must go on for the week."""
-    now = time.time()
-    clock = [now]
+    clocks = _HeldClocks(monkeypatch)
+    source, asked = sourced(
+        _report(96.0, 98.0, session_left=90, week_left=600),
+        usage.Answer(failure="429", pause=900.0))
+    policy = LimitPolicy([SessionLimit(80), WeeklyLimit(90)])
 
-    def iso(ts):
-        return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+    assert policy.check_and_wait(source, clocks.now)[0]
+    assert clocks.passed == pytest.approx(600, abs=2)
+    # One at the start and one at the session's reset; the pause covers the week's.
+    assert asked.count == 2
 
-    answers = [{"five_hour": {"utilization": 96.0, "resets_at": iso(now + 90)},
-                "seven_day": {"utilization": 98.0, "resets_at": iso(now + 600)}}]
-    source = usage.UsageSource()
-    monkeypatch.setattr(source, "query_usage_json",
-                        lambda: answers.pop(0) if answers else None)
-    monkeypatch.setattr(usage.time, "time", lambda: clock[0])
-    monkeypatch.setattr("llm_loop.limits.sleep_unless",
-                        lambda seconds, should_stop: clock.__setitem__(
-                            0, clock[0] + max(seconds, 1)))
 
-    paused, _ = LimitPolicy([SessionLimit(80), WeeklyLimit(90)]).check_and_wait(
-        source, now)
-    assert paused and clock[0] >= now + 600
+def test_a_window_served_past_its_reset_makes_no_burst_of_requests(
+        sourced, monkeypatch):
+    """The hold wakes at the reset; a provider still serving the old window was
+    asked again and again without a pause."""
+    clocks = _HeldClocks(monkeypatch)
+    source, asked = sourced(_report(96.0, session_left=90))
+    assert LimitPolicy([SessionLimit(80)]).check_and_wait(source, clocks.now)[0]
+    assert clocks.passed == pytest.approx(90, abs=2)
+    assert asked.count == 2
+
+
+def test_a_hold_on_a_figure_without_a_reset_rechecks_after_a_window(
+        sourced, monkeypatch):
+    clocks = _HeldClocks(monkeypatch)
+    full = usage.Answer(usage.parse_usage({"five_hour": {"utilization": 96.0}}))
+    source, asked = sourced(full, _report(9.0))
+    assert LimitPolicy([SessionLimit(80)]).check_and_wait(source, clocks.now)[0]
+    assert clocks.passed == pytest.approx(usage.CLAUDE_SESSION_DURATION, abs=2)
+    assert asked.count == 2
+
+
+def _staged_http(monkeypatch, mono, error):
+    """A source over an endpoint raising `error(request)`; and when it was asked."""
+    requests = []
+
+    def raising(request, timeout):
+        requests.append(mono[0])
+        raise error(request)
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token")
+    monkeypatch.setattr(usage.urllib.request, "urlopen", raising)
+    return usage.UsageSource(), requests
 
 
 @pytest.mark.parametrize("retry_after,pause", [
@@ -255,41 +365,35 @@ def test_a_session_reset_does_not_forget_a_week_over_its_ceiling(monkeypatch):
     ("86400", usage.THROTTLE_PAUSE_MAX)])
 def test_a_429_is_not_retried_until_its_pause_is_over(
         monkeypatch, mono, capsys, retry_after, pause):
-    requests = []
-
-    def throttled(request, timeout):
-        requests.append(mono[0])
-        headers = {} if retry_after is None else {"Retry-After": retry_after}
-        raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests",
-                                     headers, None)
-
-    monkeypatch.setattr(usage, "oauth_token", lambda: "token")
-    monkeypatch.setattr(usage.urllib.request, "urlopen", throttled)
-    source = usage.UsageSource()
+    source, requests = _staged_http(
+        monkeypatch, mono, lambda request: urllib.error.HTTPError(
+            request.full_url, 429, "Too Many Requests",
+            {} if retry_after is None else {"Retry-After": retry_after}, None))
 
     source.get_usage()
-    first = capsys.readouterr().out
-    assert "429" in first and "next request after " in first
+    out = capsys.readouterr().out
+    assert "no usage figures" in out and "429" in out and "next request after " in out
     mono[0] += pause - 1
     source.invalidate()                     # lifts the pacing, not the pause
     source.get_usage()
     assert requests == [1000.0]
-    # The same line: the status line's refresher notes each message once.
-    assert capsys.readouterr().out == first
+    assert capsys.readouterr().out == ""    # said once, by the read that asked
 
     mono[0] += 1
     source.get_usage()
     assert requests == [1000.0, 1000.0 + pause]
 
 
-def test_a_running_pause_is_never_shortened(mono):
-    source = usage.UsageSource()
-    source._throttled("900")
-    source._throttled(None)
-    mono[0] += 899
-    assert not source._claim_request()
-    mono[0] += 1
-    assert source._claim_request()
+@pytest.mark.parametrize("error", [
+    lambda request: http.client.IncompleteRead(b"{"),
+    lambda request: urllib.error.URLError("staged: no route"),
+    lambda request: urllib.error.HTTPError(request.full_url, 503, "Busy", {}, None)])
+def test_a_failed_request_is_neither_retried_at_once_nor_raised(
+        monkeypatch, mono, error):
+    source, requests = _staged_http(monkeypatch, mono, error)
+    assert "did not answer" in source.get_usage().stale
+    source.get_usage()
+    assert requests == [1000.0]
 
 
 @pytest.mark.parametrize("seconds,expected", [

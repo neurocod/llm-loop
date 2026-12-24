@@ -162,7 +162,7 @@ def test_codex_usage_source_uses_app_server_and_caches(monkeypatch):
             {"id": 1, "result": {"rateLimits": {
                 "primary": {"usedPercent": 16,
                             "windowDurationMins": 10080,
-                            "resetsAt": 1787231258},
+                            "resetsAt": time.time() + 86400},
                 "secondary": None,
             }}},
         )

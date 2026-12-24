@@ -1346,7 +1346,7 @@ def run_parallel(driver: ListFileDriver, args: argparse.Namespace,
             # nothing polls.
             statusline.push_quotas(app, source, policy)
             app.add_service(statusline.QuotaRefresher(
-                app, source, policy, provider=provider))
+                app, source, policy))
         # A press before the fleet starts (the preparation, the opening
         # snapshot, the region's own start) starts none of it.
         if not interrupt.requested:

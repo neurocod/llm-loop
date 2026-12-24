@@ -2037,25 +2037,19 @@ def test_a_setting_flag_is_checked_against_the_command_line_table():
 # --- the background refresher stays out of the stream --------------------------
 
 
-@pytest.mark.parametrize("interval", [None, 0.25])
-def test_quota_refresher_switches_source_policy_and_default_cadence(interval):
+def test_quota_refresher_switches_source_and_policy():
     old_source, new_source = object(), object()
     old_policy, new_policy = object(), object()
-    refresher = sl.QuotaRefresher(_FakeApp(), old_source, old_policy,
-                                  provider="codex", interval=interval)
-    assert refresher.interval == (sl.CODEX_QUOTA_REFRESH
-                                  if interval is None else interval)
+    refresher = sl.QuotaRefresher(_FakeApp(), old_source, old_policy)
 
     refresher.set_source(new_source, new_policy)
 
     assert refresher.usage_source is new_source
     assert refresher.limit_policy is new_policy
-    assert refresher.interval == (sl.CLAUDE_QUOTA_REFRESH
-                                  if interval is None else interval)
 
 
 def test_quota_retarget_restarts_cadence_without_an_immediate_query(monkeypatch):
-    refresher = sl.QuotaRefresher(_FakeApp(), object(), provider="claude")
+    refresher = sl.QuotaRefresher(_FakeApp(), object())
     intervals = []
 
     class Wake:
@@ -2073,14 +2067,14 @@ def test_quota_retarget_restarts_cadence_without_an_immediate_query(monkeypatch)
         def wait(self, interval):
             intervals.append(interval)
             if len(intervals) == 1:
-                refresher.set_source(object(), provider="codex")
+                refresher.set_source(object())
             else:
                 refresher._stop.set()
 
     monkeypatch.setattr(refresher, "_wake", Wake())
     monkeypatch.setattr(sl, "quota_rows", lambda *a, **k: pytest.fail("eager poll"))
     refresher._run()
-    assert intervals == [sl.CLAUDE_QUOTA_REFRESH, sl.CODEX_QUOTA_REFRESH]
+    assert intervals == [sl.QUOTA_REFRESH] * 2
 
 
 def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
@@ -2097,8 +2091,8 @@ def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
     new_rows = [sl.QuotaRow("new", 20, None)]
     wait_seconds = 5  # 0.16 s measured 2026-09-13 for all three refresher tests.
 
-    def query(source, policy, *, cache_value):
-        calls.append((source, policy, cache_value))
+    def query(source, policy):
+        calls.append((source, policy))
         if source is old_source:
             old_started.set()
             assert release_old.wait(wait_seconds)
@@ -2124,7 +2118,7 @@ def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
     refresher = sl.QuotaRefresher(app, old_source, old_policy, interval=0)
 
     def switch():
-        refresher.set_source(new_source, new_policy, provider="codex")
+        refresher.set_source(new_source, new_policy)
         # The runner may already have published the new provider's cached rows.
         app.fields["quotas"] = new_rows
         switched.set()
@@ -2144,8 +2138,7 @@ def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
             setter.join(wait_seconds)
         refresher.stop()
 
-    assert calls == [(old_source, old_policy, False),
-                     (new_source, new_policy, False)]
+    assert calls == [(old_source, old_policy), (new_source, new_policy)]
     assert publications == [new_rows]
     assert app.fields["quotas"] == new_rows
     assert app.notes == ["quota refresh: new provider diagnostic"]
