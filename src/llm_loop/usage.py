@@ -51,7 +51,7 @@ from typing import NamedTuple, Optional, Tuple
 # not that wording — it is the "Aug 15, 6:19pm" of the usage summary lines, whose
 # exact text is a contract with LimitPolicy.log_snapshot — so the verdict's
 # `describe()` borrows the console's spelling rather than growing a third.
-from .console import fmt_moment, print_line
+from .console import fmt_clock, fmt_moment, print_line
 # One event of the provider stream reaches this module — the rate-limit verdict —
 # and the word the stream calls it by lives with the rest of that vocabulary.
 from . import wire
@@ -72,6 +72,13 @@ HTTP_ATTEMPTS = 2        # one retry: a dropped connection shouldn't blind the g
 # the several reads that happen at one instant (limit check + log snapshot) into
 # one request, not to ration the query.
 USAGE_CACHE_TTL = 30  # seconds
+
+# How long the endpoint is left alone after a 429 that names no usable
+# Retry-After, and the most a named one is honoured for: a wrong header must not
+# blind the gate for hours. The default is a guess: with a fleet asking about
+# once a minute, 429s came in clusters of minutes (2026-12-24).
+THROTTLE_PAUSE = 120       # seconds
+THROTTLE_PAUSE_MAX = 900   # seconds
 
 # How long a Claude session window lasts. The one number both users of it need:
 # a run that hit a token limit waits out that window before retrying, and a
@@ -330,6 +337,35 @@ def summary_line(label: str, reading: UsageReading) -> str:
     return line
 
 
+def _throttle_pause(retry_after: Optional[str]) -> float:
+    """Seconds to leave the endpoint alone after a 429 with this Retry-After."""
+    try:
+        seconds = int(retry_after)
+    except (TypeError, ValueError):     # absent, or the HTTP-date form
+        return THROTTLE_PAUSE
+    return min(seconds, THROTTLE_PAUSE_MAX) if seconds > 0 else THROTTLE_PAUSE
+
+
+def _usage_of(readings: dict) -> Usage:
+    """The snapshot of {quota field: reading}, its summary lines rendered."""
+    return Usage(**readings, summary_lines=[
+        summary_line(quota.label, readings[quota.field]) for quota in QUOTAS
+        if readings[quota.field].percent is not None])
+
+
+def _still_open(usage: Usage, now: float) -> Usage:
+    """`usage` without the windows that may have reset by `now`.
+
+    Utilisation only grows until its window resets, so an old reading of a
+    window still open is a lower bound worth showing and gating on. Past the
+    reset, or with no reset time to judge by, it says nothing.
+    """
+    return _usage_of({
+        quota.field: (reading if reading.reset_ts is not None
+                      and now < reading.reset_ts else EMPTY_READING)
+        for quota, reading in usage.readings()})
+
+
 def parse_usage(data: dict) -> Usage:
     """Turn a raw /api/oauth/usage response into a Usage snapshot.
 
@@ -339,15 +375,8 @@ def parse_usage(data: dict) -> Usage:
     """
     if not isinstance(data, dict):
         return EMPTY_USAGE
-    readings = {}
-    summary = []
-    for quota in QUOTAS:
-        reading = _reading_from(data.get(quota.key))
-        readings[quota.field] = reading
-        if reading.percent is not None:
-            summary.append(summary_line(quota.label, reading))
-    return Usage(readings["session"], readings["week_all"],
-                 readings["week_sonnet"], summary)
+    return _usage_of({quota.field: _reading_from(data.get(quota.key))
+                      for quota in QUOTAS})
 
 
 class UsageSource:
@@ -363,6 +392,8 @@ class UsageSource:
         self.cache_ttl = cache_ttl
         self._cached: Optional[Usage] = None
         self._cached_ts: float = 0.0
+        # time.monotonic() before which a 429 forbids the next request.
+        self._throttled_until: float = 0.0
 
     def _url(self) -> str:
         base = os.environ.get("ANTHROPIC_BASE_URL") or DEFAULT_BASE_URL
@@ -375,7 +406,12 @@ class UsageSource:
         writing the credentials file from under a running CLI is not worth the
         race, and every `claude` run the loop makes refreshes it anyway, so the
         next check picks the new token up by itself.
+
+        While a 429's pause runs no request is made, and nothing is printed:
+        the line that reported the 429 named the pause.
         """
+        if time.monotonic() < self._throttled_until:
+            return None
         token = oauth_token()
         if not token:
             return None
@@ -407,6 +443,9 @@ class UsageSource:
                 None, self._no_answer(f"no answer within the stop budget's "
                                       f"{remaining:.3g} s"))
         if failure is not None:
+            if self._cached is not None:
+                failure += (" — keeping the figures read at "
+                            f"{fmt_clock(self._cached_ts)}")
             print_line(failure)
         return data
 
@@ -428,6 +467,11 @@ class UsageSource:
                                   "was rejected (401) — it should refresh on the "
                                   "next `claude` run.")
                 last = f"HTTP {e.code} {e.reason}"
+                if e.code == 429:       # an immediate retry only feeds the throttle
+                    pause = _throttle_pause(e.headers.get("Retry-After"))
+                    self._throttled_until = time.monotonic() + pause
+                    return None, self._no_answer(
+                        f"{last}; next request in {pause:.0f} s")
             except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
                 last = str(e)
             if attempt + 1 < HTTP_ATTEMPTS:
@@ -440,16 +484,19 @@ class UsageSource:
         With `cache_value` True (default) a snapshot younger than `cache_ttl` is
         returned without a new request; otherwise (or once stale) the endpoint is
         queried and the result cached. Pass `cache_value=False` to force a fresh
-        reading. A failed query is not cached, so the next call retries instead of
-        being stuck on an all-None snapshot.
+        reading. A failed query answers with the last figures whose windows are
+        still open (`_still_open`) and is not cached, so the next call asks again.
         """
         now = time.time()
-        if (cache_value and self._cached is not None
+        cached = self._cached
+        if (cache_value and cached is not None
                 and now - self._cached_ts < self.cache_ttl):
-            return self._cached
+            return cached
         data = self.query_usage_json()
         if data is None:
-            return EMPTY_USAGE
+            # Read again: `invalidate` may have dropped it during the query.
+            cached = self._cached
+            return EMPTY_USAGE if cached is None else _still_open(cached, time.time())
         usage = parse_usage(data)
         self._cached = usage
         self._cached_ts = now

@@ -13,6 +13,7 @@ hand, so it is pinned with a fake run instead.
 """
 
 import time
+import urllib.error
 from datetime import datetime, timezone
 
 import pytest
@@ -175,6 +176,59 @@ def test_a_failed_query_is_not_cached(monkeypatch):
     assert source.get_usage().session.percent is None
     assert source.get_usage().session.percent == 9.0
     assert answers == []
+
+
+def test_a_failed_query_keeps_the_figures_of_windows_still_open(monkeypatch):
+    """A refused refresh used to blank the status line ("week n/a") and the
+    gate; a window that has reset since must still read as no figure."""
+    answers = [{"five_hour": {"utilization": 9.0, "resets_at": _iso_in(-1)},
+                "seven_day": {"utilization": 57.0, "resets_at": _iso_in(86400)},
+                "seven_day_sonnet": {"utilization": 3.0}}, None, None]
+    source = usage.UsageSource()
+    monkeypatch.setattr(source, "query_usage_json", lambda: answers.pop(0))
+    source.get_usage()
+
+    kept = source.get_usage(cache_value=False)
+    assert kept.week_all.percent == 57.0
+    assert kept.session == kept.week_sonnet == usage.EMPTY_READING
+    assert [ln.split(":")[0] for ln in kept.summary_lines] == [
+        "Current week (all models)"]
+
+    source.invalidate()
+    assert source.get_usage() == usage.EMPTY_USAGE
+    assert answers == []
+
+
+@pytest.mark.parametrize("retry_after,pause", [
+    ("30", 30), (None, usage.THROTTLE_PAUSE), ("0", usage.THROTTLE_PAUSE),
+    ("Thu, 24 Dec 2026 22:00:00 GMT", usage.THROTTLE_PAUSE),
+    ("86400", usage.THROTTLE_PAUSE_MAX)])
+def test_a_429_is_not_retried_until_its_pause_is_over(
+        monkeypatch, capsys, retry_after, pause):
+    requests = []
+    clock = [1000.0]
+
+    def throttled(request, timeout):
+        requests.append(clock[0])
+        headers = {} if retry_after is None else {"Retry-After": retry_after}
+        raise urllib.error.HTTPError(request.full_url, 429, "Too Many Requests",
+                                     headers, None)
+
+    monkeypatch.setattr(usage, "oauth_token", lambda: "token")
+    monkeypatch.setattr(usage.urllib.request, "urlopen", throttled)
+    monkeypatch.setattr(usage.time, "monotonic", lambda: clock[0])
+    source = usage.UsageSource()
+
+    source.get_usage(cache_value=False)
+    clock[0] += pause - 1
+    source.get_usage(cache_value=False)
+    assert requests == [1000.0]
+    out = capsys.readouterr().out
+    assert out.count("429") == 1 and f"next request in {pause} s" in out
+
+    clock[0] += 1
+    source.get_usage(cache_value=False)
+    assert requests == [1000.0, 1000.0 + pause]
 
 
 @pytest.mark.parametrize("seconds,expected", [
