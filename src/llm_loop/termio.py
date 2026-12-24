@@ -177,7 +177,9 @@ class Terminal:
             # so neither the old rows nor the cursor are known to be where they
             # were left.
             in_place = self._rows > 0 and (columns, lines) == self._size
-            cleared = max(rows, self._rows) if in_place else rows
+            # Rows we give up still show what was pinned there; on a screen of
+            # another height they are not where they were painted.
+            cleared = max(rows, self._rows) if lines == self._size[1] else rows
             self._rows = rows
             self._size = (columns, lines)
             scroll = "\n" * grown
@@ -191,7 +193,7 @@ class Terminal:
                 + f"\x1b[{lines - cleared + 1};1H\x1b[0J"  # clear old and new rows
                 + f"\x1b[1;{lines - rows}r"        # DECSTBM: shrink the scroll area
                 + ("\x1b8" if in_place
-                   else f"\x1b[{lines - rows};1H"))  # park at the bottom of it
+                   else f"\x1b[{lines - cleared};1H"))  # park below the output
 
     def set_title(self, text: str, *, reassert: bool = False) -> bool:
         """Name the window/tab. Repeats are dropped, so this is cheap to call

@@ -154,8 +154,14 @@ def test_a_region_on_a_resized_screen_parks_at_its_bottom(monkeypatch):
     terminal = tio.Terminal(screen)
     size = [80, 30]
     monkeypatch.setattr(terminal, "size", lambda: tuple(size))
-    _pin(terminal, 5)
+    _pin(terminal, 9)
     size[0] = 60
     screen.row = 27
-    _pin(terminal, 5)
-    assert (screen.row, screen.col) == (24, 0)
+    _pin(terminal, 9)
+    assert (screen.row, screen.col) == (20, 0)
+
+    # Wider, so a wrapped panel needs fewer rows: the others are not output.
+    size[0] = 160
+    _pin(terminal, 7)
+    assert not any(screen.rows[:23])
+    assert (screen.row, screen.col) == (20, 0)
