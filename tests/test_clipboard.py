@@ -35,17 +35,28 @@ user32.SetThreadDesktop.argtypes = [wintypes.HANDLE]
 user32.GetClipboardData.restype = wintypes.HANDLE
 kernel32.GlobalLock.restype = wintypes.LPVOID
 kernel32.GlobalLock.argtypes = [wintypes.HANDLE]
+# An unnamed station is one per logon, so two suites running at once share it.
+kernel32.CreateMutexW.restype = wintypes.HANDLE
+kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL,
+                                  wintypes.LPCWSTR]
+kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+mutex = kernel32.CreateMutexW(None, False, "Local\\\\llm-loop-test-clipboard")
+if kernel32.WaitForSingleObject(mutex, 30000) not in (0, 0x80):
+    sys.exit("another suite held the clipboard for 30 s")
 station = user32.CreateWindowStationW(None, 0, 0x37F, None)
 if not station or not user32.SetProcessWindowStation(station):
     raise ctypes.WinError(ctypes.get_last_error())
 desktop = user32.CreateDesktopW("clip", None, None, 0, 0x1FF, None)
 if not desktop or not user32.SetThreadDesktop(desktop):
     raise ctypes.WinError(ctypes.get_last_error())
-assert winclipboard.copy("replaced by the next copy")
-assert winclipboard.copy(sys.argv[2])
-assert user32.OpenClipboard(None)
-address = kernel32.GlobalLock(user32.GetClipboardData(13))
-assert ctypes.wstring_at(address) == sys.argv[2]
+for text in ("replaced by the next copy", sys.argv[2]):
+    if not winclipboard.copy(text):
+        sys.exit("copy failed")
+if not user32.OpenClipboard(None):
+    raise ctypes.WinError(ctypes.get_last_error())
+got = ctypes.wstring_at(kernel32.GlobalLock(user32.GetClipboardData(13)))
+if got != sys.argv[2]:
+    sys.exit(f"clipboard holds {got!a}")
 """
 
 
@@ -59,11 +70,11 @@ def test_windows_copy_lands_on_the_clipboard():
 @pytest.mark.skipif(os.name == "nt", reason="Windows does not use OSC 52")
 def test_posix_copy_hands_the_terminal_an_osc_52():
     stream = io.StringIO()
-    assert termio.Terminal(stream).copy(TEXT)
+    assert termio.Terminal(stream).copy(TEXT) is termio.CopyResult.SENT
     head, tail = termio.CLIPBOARD_SET.split("{}")
     payload = stream.getvalue().removeprefix(head).removesuffix(tail)
     assert base64.b64decode(payload).decode("utf-8") == TEXT
 
 
 def test_a_null_terminal_copies_nothing():
-    assert termio.NullTerminal().copy(TEXT) is False
+    assert termio.NullTerminal().copy(TEXT) is termio.CopyResult.FAILED

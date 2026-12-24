@@ -272,6 +272,11 @@ _STYLED_RE = re.compile(
     rf"|(?P<chrome>{re.escape(RULE_CHAR)}{{2,}}|\|)")
 
 
+class Literal(str):
+    """A rendered row that is somebody's text, not status data: `colorize`
+    leaves it alone, whatever percentages or pipes it holds."""
+
+
 def colorize(line: str) -> str:
     """Colour a rendered row: percentages on the usage scale, the git-push value
     green, chrome muted.
@@ -303,7 +308,8 @@ def colorize(line: str) -> str:
     """
     # Editor text is literal: its pipe is the insertion caret (or typed text),
     # never muted toolbar chrome, and a typed percentage is not a quota reading.
-    if line.startswith((" ✉ ", WeeklyLimitRow.prefix)):
+    if isinstance(line, Literal) or line.startswith(
+            (" ✉ ", WeeklyLimitRow.prefix)):
         return line
     out = []
     last = 0
@@ -1389,6 +1395,10 @@ class Mode:
     def rows(self, status: LoopStatus) -> List[Row]:
         return []
 
+    def compose(self, base: List[Row], status: LoopStatus) -> List[Row]:
+        """The whole pinned area: the Layout's rows, then this Mode's."""
+        return base + self.rows(status)
+
     def legend(self) -> Optional[Sequence[Tuple[str, str]]]:
         """(key, label) pairs to show INSTEAD of the Actions', or None.
 
@@ -1421,13 +1431,13 @@ class NormalMode(Mode):
 
 
 class TextRow(Row):
-    """A line already cut by whoever made it."""
+    """A line of literal text, already cut by whoever made it."""
 
     def __init__(self, text: str):
         self.text = text
 
     def render(self, status, width, now=None):
-        return textwidth.fit(self.text, width)
+        return Literal(textwidth.fit(self.text, width))
 
 
 class HelpMode(Mode):
@@ -1442,6 +1452,13 @@ class HelpMode(Mode):
 
     name = "help"
 
+    COPY_NOTES = {
+        termio.CopyResult.COPIED: "command copied to the clipboard",
+        termio.CopyResult.SENT: "command sent to the terminal's clipboard "
+                                "(some terminals ignore this)",
+        termio.CopyResult.FAILED: "could not copy the command to the clipboard",
+    }
+
     def __init__(self, app):
         super().__init__(app)
         self.command = ""
@@ -1452,21 +1469,30 @@ class HelpMode(Mode):
         except cmdline.NotPasteable as exc:
             self.text = f"Cannot render restart command: {exc}"
 
-    def rows(self, status):
-        """The text at the terminal's width, in as many rows as the screen has
-        left: the terminal refuses a region that does not fit, and a refusal on
-        resize ends the status line for good (`Painter._resize`)."""
+    def compose(self, base, status):
+        """The text at the terminal's width, never taller than the screen: the
+        terminal refuses a region that does not fit, and a refusal on resize
+        ends the status line for good (`Painter._resize`).
+
+        Where a fleet's job rows leave too little room they give way, last
+        first, while the panel is open; only then is the text itself cut."""
         columns, lines = self.app.terminal.size()
         parts = textwidth.wrap(
             self.text, (columns or 100) - textwidth.LINE_RIGHT_MARGIN)
         if lines:
-            room = max(0, termio.max_reserved_rows(lines)
-                       - len(self.app.layout.rows(status)))
+            limit = termio.max_reserved_rows(lines)
+            base = list(base)
+            for row in reversed(base[:]):
+                if len(base) + len(parts) <= limit:
+                    break
+                if isinstance(row, JobRow):
+                    base.remove(row)
+            room = max(0, limit - len(base))
             if len(parts) > room:
                 parts = parts[:room]
                 if parts:
                     parts[-1] = parts[-1][:-1] + "…"
-        return [TextRow(part) for part in parts]
+        return base + [TextRow(part) for part in parts]
 
     def legend(self):
         own = [("c", "copy command")] if self.command else []
@@ -1481,9 +1507,7 @@ class HelpMode(Mode):
             self.app.pop_mode()
             return True
         if event.char == "c" and self.command:
-            self.app.note("command copied to the clipboard"
-                          if self.app.terminal.copy(self.command)
-                          else "could not copy the command to the clipboard")
+            self.app.note(self.COPY_NOTES[self.app.terminal.copy(self.command)])
             return True
         return False
 
@@ -3019,8 +3043,10 @@ class StatusApp:
     # --- rendering ---------------------------------------------------------
 
     def rows(self) -> List[Row]:
-        snapshot = self.snapshot()
-        return self.layout.rows(snapshot) + self.mode.rows(snapshot)
+        return self._rows(self.snapshot())
+
+    def _rows(self, snapshot: LoopStatus) -> List[Row]:
+        return self.mode.compose(self.layout.rows(snapshot), snapshot)
 
     def render(self, width: Optional[int] = None,
                now: Optional[float] = None) -> List[str]:
@@ -3028,8 +3054,7 @@ class StatusApp:
         if width is None:
             width = self.terminal.size()[0] or 100
         snapshot = self.snapshot()
-        rows = self.layout.rows(snapshot) + self.mode.rows(snapshot)
-        return [row.render(snapshot, width, now) for row in rows]
+        return [row.render(snapshot, width, now) for row in self._rows(snapshot)]
 
     def _tick(self, count: int) -> None:
         """(painter) The app's checks that ride on the periodic frame

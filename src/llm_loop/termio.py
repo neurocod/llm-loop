@@ -22,6 +22,7 @@ Ctrl+C read as a key goes.
 """
 
 import base64
+import enum
 import os
 import shutil
 import sys
@@ -33,6 +34,7 @@ from . import console, ctrlc, diaglog, stopclock
 
 __all__ = [
     "CSI_KEYS",
+    "CopyResult",
     "ENV_FLAG",
     "InputEvent",
     "InputSource",
@@ -74,6 +76,14 @@ TITLE_RESET = TITLE_SET.format("")
 # OSC 52: the terminal puts base64 text on the clipboard of the machine it runs
 # on, which over ssh is the reader's own.
 CLIPBOARD_SET = "\x1b]52;c;{}\x07"
+
+
+class CopyResult(enum.Enum):
+    """What `Terminal.copy` knows about where the text went."""
+
+    COPIED = "copied"       # the clipboard holds it
+    SENT = "sent"           # OSC 52 written; a terminal does not answer it
+    FAILED = "failed"
 
 
 def max_reserved_rows(lines: int) -> int:
@@ -161,14 +171,18 @@ class Terminal:
             # Scroll only for the rows we are *adding*: re-establishing the
             # region on every resize must not walk the output up the screen.
             grown = max(0, rows - self._rows)
+            # Rows we give up still show what was pinned there, and the output
+            # continues right below what precedes them. On a screen of another
+            # height the old rows are not where they were painted.
+            cleared = (max(rows, self._rows) if lines == self._size[1] else rows)
             self._rows = rows
             self._size = (columns, lines)
-            first = lines - rows + 1
+            above = lines - cleared
             return self._write(
                 "\n" * grown
-                + f"\x1b[{first};1H\x1b[0J"        # clear the whole reserved area
+                + f"\x1b[{above + 1};1H\x1b[0J"    # clear the whole reserved area
                 + f"\x1b[1;{lines - rows}r"        # DECSTBM: shrink the scroll area
-                + f"\x1b[{lines - rows};1H")       # park at the bottom of it
+                + f"\x1b[{above};1H")              # park below the output
 
     def set_title(self, text: str, *, reassert: bool = False) -> bool:
         """Name the window/tab. Repeats are dropped, so this is cheap to call
@@ -205,20 +219,21 @@ class Terminal:
             self._title = text
             return self._write(TITLE_SET.format(text))
 
-    def copy(self, text: str) -> bool:
-        """Put `text` on the clipboard. False when it is known not to have
-        worked; off Windows a terminal that ignores OSC 52 is not noticed."""
+    def copy(self, text: str) -> CopyResult:
+        """Put `text` on the clipboard."""
         if os.name == "nt":
             try:
                 from . import winclipboard
-                return winclipboard.copy(text)
+                copied = winclipboard.copy(text)
             except Exception as exc:
                 # Raised further, it would disable the whole status line.
                 diaglog.record("clipboard copy raised", exc=exc)
-                return False
+                copied = False
+            return CopyResult.COPIED if copied else CopyResult.FAILED
         payload = base64.b64encode(text.encode("utf-8", "replace")).decode("ascii")
         with self._lock:
-            return self._write(CLIPBOARD_SET.format(payload))
+            sent = self._write(CLIPBOARD_SET.format(payload))
+        return CopyResult.SENT if sent else CopyResult.FAILED
 
     def paint(self, lines: Sequence[str], *, reassert: bool = False) -> bool:
         if not self.active:
@@ -290,7 +305,7 @@ class NullTerminal(Terminal):
         return False
 
     def copy(self, text):
-        return False
+        return CopyResult.FAILED
 
     def paint(self, lines, *, reassert=False):
         return False

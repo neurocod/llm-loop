@@ -61,3 +61,17 @@ def test_escape_decoder_drops_sequences_nothing_understands():
         events = decoder.feed(char)
 
     assert events == []
+
+
+def test_a_shrinking_region_clears_the_rows_it_gives_up():
+    """Closing a panel must not leave its rows in the scrolling output."""
+    from _termfixtures import RecordingTerminal
+
+    terminal = RecordingTerminal(lines=30)
+    assert terminal.reserve(9)
+    terminal._stream.truncate(0)
+    assert terminal.reserve(5)
+    written = terminal._stream.getvalue()
+    # 30 - 9 = 21 rows of output stay; the scroll area grows back to 25.
+    assert "\x1b[22;1H\x1b[0J" in written and "\x1b[1;25r" in written
+    assert written.endswith("\x1b[21;1H")

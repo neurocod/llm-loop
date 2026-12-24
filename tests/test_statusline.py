@@ -372,43 +372,55 @@ def test_an_unavailable_action_leaves_the_legend():
     app.handle_event(tio.Key("z"))   # dispatch must not reach it either
 
 
-def _help_app(monkeypatch, argv, **size):
+def _help_app(monkeypatch, argv, *, shell=sl.cmdline.POSIX, status=None, **size):
     monkeypatch.setattr(sys, "argv", argv)
-    monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: sl.cmdline.POSIX)
-    terminal = RecordingTerminal(**size)
-    copied = []
-    monkeypatch.setattr(terminal, "copy",
-                        lambda text: copied.append(text) or True)
-    app = sl.StatusApp(terminal=terminal, input_source=tio.NullInputSource())
+    monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: shell)
+    app = sl.StatusApp(terminal=RecordingTerminal(**size), status=status,
+                       input_source=tio.NullInputSource())
     command = sl.cmdline.quote(
-        [sys.executable, os.path.abspath(argv[0]), *argv[1:]], sl.cmdline.POSIX)
-    return app, command, copied
+        [sys.executable, os.path.abspath(argv[0]), *argv[1:]], shell)
+    return app, command
 
 
 @pytest.mark.parametrize("key", ["h", "?"])
+@pytest.mark.parametrize("shell", [sl.cmdline.POSIX, sl.cmdline.POWERSHELL])
 def test_help_key_pins_the_whole_restart_command_until_closed(
-        monkeypatch, capsys, key):
-    app, command, _ = _help_app(
-        monkeypatch, ["runCycle.py", "--max-runs", "7", "--", "x" * 200])
+        monkeypatch, capsys, key, shell):
+    app, command = _help_app(
+        monkeypatch, [os.path.join("some folder", "runCycle.py"), "--max-runs",
+                      "7", "--wrapper-option", "a b;$value 95% | x", "--",
+                      "x" * 200], shell=shell)
     closed = app.render(width=79, now=NOW)
 
     app.handle_event(tio.Key(key))
 
     rows = app.render(width=79, now=NOW)
-    assert "".join(rows[len(closed):]) == command
+    panel = rows[len(closed):]
+    assert "".join(panel) == command
+    assert [sl.colorize(row) for row in panel] == panel
     legend = next(row for row in rows if row.startswith(" keys:"))
     assert "c copy command" in legend and "s stop" in legend
     assert app.snapshot().note == "" and capsys.readouterr().out == ""
-    app.handle_event(tio.Key(key))
-    assert app.render(width=79, now=NOW) == closed
-
-
-def test_help_copies_the_command_and_lets_other_keys_through(monkeypatch):
-    app, command, copied = _help_app(monkeypatch, ["runCycle.py", "x" * 200])
-    app.handle_event(tio.Key("h"))
-
     app.handle_event(tio.Key("c"))
-    assert copied == [command] and "copied" in app.snapshot().note
+    assert app.terminal.copied == [command]
+    assert "copied" in app.snapshot().note
+    app.handle_event(tio.Key(key))
+    assert len(app.rows()) == len(closed)
+
+
+@pytest.mark.parametrize("result", list(tio.CopyResult))
+def test_help_claims_a_copy_only_when_it_is_known(monkeypatch, result):
+    app, _ = _help_app(monkeypatch, ["runCycle.py"])
+    monkeypatch.setattr(app.terminal, "copy", lambda text: result)
+    app.handle_event(tio.Key("h"))
+    app.handle_event(tio.Key("c"))
+    assert (("command copied" in app.snapshot().note)
+            == (result is tio.CopyResult.COPIED))
+
+
+def test_help_lets_other_keys_through(monkeypatch):
+    app, _ = _help_app(monkeypatch, ["runCycle.py"])
+    app.handle_event(tio.Key("h"))
 
     app.handle_event(tio.Key("s"))
     assert app.stop_requested_here and app.mode.name == "help"
@@ -418,17 +430,39 @@ def test_help_copies_the_command_and_lets_other_keys_through(monkeypatch):
 
 def test_help_longer_than_the_screen_keeps_the_region_through_a_resize(
         monkeypatch):
-    app, command, copied = _help_app(
+    app, command = _help_app(
         monkeypatch, ["runCycle.py", "x" * 3000], columns=60, lines=12)
+
+    def cut_to(rows):
+        return lambda f: len(f) == rows and f[-1].endswith("x…")
+
     with app:
         app.handle_event(tio.Key("h"))
-        frame = app.terminal.wait_for_frame(lambda f: f[-1].endswith("x…"))
-        assert len(frame) == tio.max_reserved_rows(12)
+        app.terminal.wait_for_frame(cut_to(tio.max_reserved_rows(12)))
         app.terminal.lines = 9
         app.handle_event(tio.Resize(60, 9))
-        assert app.enabled
+        app.terminal.wait_for_frame(cut_to(tio.max_reserved_rows(9)))
         app.handle_event(tio.Key("c"))
-    assert copied == [command]
+    assert app.terminal.copied == [command]
+    assert set(app.terminal.writers) == {sl.PAINTER_THREAD_NAME}
+
+
+def test_job_rows_give_way_to_the_help_and_come_back(monkeypatch):
+    """Six jobs fill a 12-line screen: the command must still show."""
+    status = sl.LoopStatus(jobs=[sl.Job(job_id=i) for i in range(1, 7)])
+    app, command = _help_app(monkeypatch, ["runCycle.py"], status=status,
+                             columns=300, lines=12)
+    closed = app.render(width=299, now=NOW)
+    assert len(closed) == tio.max_reserved_rows(12)
+
+    app.handle_event(tio.Key("h"))
+    rows = app.render(width=299, now=NOW)
+    assert rows[-1] == command and len(rows) == len(closed)
+    assert any("job 5" in row for row in rows)
+    assert not any("job 6" in row for row in rows)
+
+    app.handle_event(tio.Key("h"))
+    assert app.render(width=299, now=NOW) == closed
 
 
 def test_help_says_so_when_a_restart_argument_is_not_pasteable(monkeypatch):
