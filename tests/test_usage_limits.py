@@ -13,14 +13,15 @@ hand, so it is pinned with a fake run instead.
 """
 
 import http.client
+import threading
 import time
 import urllib.error
 from datetime import datetime, timezone
 
 import pytest
 
-from llm_loop import (console, cyclecore, parallel, providers, runlifecycle,
-                      streamrender, usage)
+from llm_loop import (codex_usage, console, cyclecore, parallel, providers,
+                      runlifecycle, stopclock, streamrender, usage)
 from llm_loop.usage import RateLimitEvent
 from llm_loop.agentwork import ClaudeCommand, Driver
 from llm_loop.limits import DayNightLimit, LimitPolicy, SessionLimit, WeeklyLimit
@@ -194,6 +195,9 @@ class _Asked:
 
     def __call__(self):
         self.count += 1
+        assert self.count < 1000, "the provider is asked without end"
+        if isinstance(self.answers[0], Exception):
+            raise self.answers[0]
         return self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
 
 
@@ -266,13 +270,79 @@ def test_a_failed_request_keeps_the_figures_of_windows_still_open(sourced, mono)
 
 
 def test_a_request_that_raises_leaves_a_reason(sourced, mono, monkeypatch):
-    source, asked = sourced(_report(week=57.0))
+    source, _ = sourced(_report(week=57.0), RuntimeError("staged"))
     source.get_usage()
     mono[0] += usage.USAGE_CACHE_TTL
-    asked.answers = [None]      # not an Answer: the cache fails on it
-    with pytest.raises(AttributeError):
+    with pytest.raises(RuntimeError, match="staged"):
         source.get_usage()
-    assert "broke off" in source.get_usage().stale
+    kept = source.get_usage()
+    assert "broke off" in kept.stale and kept.week_all.percent == 57.0
+
+
+def test_an_answer_naming_no_quota_is_a_failure(sourced, mono):
+    assert usage.parse_usage({"error": "busy"}) is usage.EMPTY_USAGE
+    assert codex_usage.parse_rate_limits({"error": "busy"}) is usage.EMPTY_USAGE
+    source, _ = sourced(_report(week=98.0), usage.Answer(usage.EMPTY_USAGE))
+    source.get_usage()
+    mono[0] += usage.USAGE_CACHE_TTL
+    kept = source.get_usage()
+    assert kept.week_all.percent == 98.0 and "named no quota" in kept.stale
+
+
+def test_one_outage_is_printed_once(sourced, mono, capsys):
+    source, asked = sourced(REFUSED, REFUSED, _report(9.0), REFUSED)
+    for count, printed in enumerate((1, 0, 0, 1), start=1):
+        source.get_usage()
+        assert asked.count == count
+        assert capsys.readouterr().out.count("staged: refused") == printed
+        mono[0] += usage.USAGE_CACHE_TTL
+
+
+def test_figures_a_spent_ending_could_not_renew_say_how_old_they_are(
+        sourced, monkeypatch):
+    clocks = _HeldClocks(monkeypatch)
+    source, asked = sourced(_report(20.0, session_left=5 * 3600))
+    assert source.get_usage().stale == ""
+    clocks.now += 3 * 3600
+    with stopclock.ending(clocks.now):
+        old = source.get_usage()
+    assert old.session.percent == 20.0 and old.stale.startswith("as of ")
+    assert asked.count == 1
+    # The spent ending used up no turn.
+    source.get_usage()
+    assert asked.count == 2
+
+
+def test_requests_of_one_source_never_overlap(sourced, monkeypatch):
+    """An older request finishing last used to replace the newer figures."""
+    source, asked = sourced(_report(10.0), _report(20.0))
+    name = "_ask" if hasattr(source, "_ask") else "_query_locked"
+    first_in, let_first_go = threading.Event(), threading.Event()
+
+    def slow_first():
+        answer = asked()
+        if asked.count == 1:
+            first_in.set()
+            assert let_first_go.wait(5)
+        return answer
+
+    monkeypatch.setattr(source, name, slow_first)
+
+    def renewed():
+        source.invalidate()
+        source.get_usage()
+
+    threads = [threading.Thread(target=source.get_usage, daemon=True),
+               threading.Thread(target=renewed, daemon=True)]
+    threads[0].start()
+    assert first_in.wait(5)
+    threads[1].start()
+    threads[1].join(0.2)
+    assert asked.count == 1, "a second request went out over the first"
+    let_first_go.set()
+    for thread in threads:
+        thread.join(5)
+    assert source.get_usage().session.percent == 20.0
 
 
 def test_kept_figures_are_logged_as_old(sourced, mono, capsys):
@@ -333,7 +403,22 @@ def test_a_window_served_past_its_reset_makes_no_burst_of_requests(
     source, asked = sourced(_report(96.0, session_left=90))
     assert LimitPolicy([SessionLimit(80)]).check_and_wait(source, clocks.now)[0]
     assert clocks.passed == pytest.approx(90, abs=2)
+    source.get_usage()                      # the caller's status line
     assert asked.count == 2
+
+
+def test_a_hold_is_not_released_against_newer_figures(sourced, monkeypatch):
+    """Turns already running go on spending while the gate holds."""
+    clocks = _HeldClocks(monkeypatch)
+    source, _ = sourced(_report(96.0, session_left=3600),
+                        _report(100.0, session_left=3600))
+
+    class Climbing(SessionLimit):
+        def ceiling(self, reading, now):
+            return 95 if now < clocks.start + 600 else 99
+
+    assert LimitPolicy([Climbing(95)]).check_and_wait(source, clocks.now)[0]
+    assert clocks.passed == pytest.approx(3600, abs=2)
 
 
 def test_a_hold_on_a_figure_without_a_reset_rechecks_after_a_window(

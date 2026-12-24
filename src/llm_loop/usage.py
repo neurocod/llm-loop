@@ -225,8 +225,8 @@ class Usage(NamedTuple):
       * week_all    — the weekly all-models window ("seven_day").
       * week_sonnet — the weekly Sonnet-only window ("seven_day_sonnet").
 
-    `stale` is "" while the last request succeeded, else since when the figures
-    are and why there are no newer ones; whoever LOGS a figure logs it too.
+    `stale` is "" for current figures, else since when they are and, after a
+    failed request, why there are no newer ones; whoever LOGS a figure logs it too.
 
     `summary_lines` keeps the historical "Current session: 9% used · resets …"
     wording: LimitPolicy.log_snapshot picks the lines it wants by matching a
@@ -362,20 +362,20 @@ def _usage_of(readings: dict) -> Usage:
         if readings[quota.field].percent is not None])
 
 
-def _still_open(usage: Usage, now: float, stale: str) -> Usage:
+def _still_open(usage: Usage, now: float, failed: bool) -> Usage:
     """`usage` as it may be read at `now`: without the windows that have reset.
 
     Utilisation only grows until its window resets, so an old reading of a
     window still open is a lower bound worth showing and gating on; past the
-    reset it says nothing. A `stale` reading with no reset time says nothing
-    either: there is no telling whether its window is still open.
+    reset it says nothing. With no reset time it says nothing either once a
+    newer request has `failed`: there is no telling whether the window is open.
     """
     def open_(reading):
-        return (not stale if reading.reset_ts is None
+        return (not failed if reading.reset_ts is None
                 else now < reading.reset_ts)
     return _usage_of({
         quota.field: reading if open_(reading) else EMPTY_READING
-        for quota, reading in usage.readings()})._replace(stale=stale)
+        for quota, reading in usage.readings()})
 
 
 def parse_usage(data: dict) -> Usage:
@@ -383,9 +383,10 @@ def parse_usage(data: dict) -> Usage:
 
     Quotas that are absent or null come back as all-None readings and contribute
     no summary line, so a plan without a Sonnet-only week simply has nothing to
-    say about it (and a rule watching it never fires).
+    say about it (and a rule watching it never fires). A response naming no
+    quota at all is not a report: EMPTY_USAGE itself.
     """
-    if not isinstance(data, dict):
+    if not isinstance(data, dict) or not any(q.key in data for q in QUOTAS):
         return EMPTY_USAGE
     return _usage_of({quota.field: _reading_from(data.get(quota.key))
                       for quota in QUOTAS})
@@ -396,6 +397,14 @@ class Answer(NamedTuple):
     usage: Optional[Usage] = None
     failure: str = ""
     pause: float = 0.0      # seconds the provider wants to be left alone for
+
+
+class _Known(NamedTuple):
+    """What the finished requests left, replaced whole: a reader that could not
+    wait for the lock (`UsageSource.get_usage`) sees one state or the next."""
+    usage: Optional[Usage] = None
+    read_at: float = 0.0    # epoch seconds
+    failure: str = ""       # why the last request brought nothing
 
 
 class UsageCache:
@@ -414,9 +423,7 @@ class UsageCache:
     def __init__(self, ttl: float, name: str):
         self._ttl = ttl
         self._name = name           # what the diagnostics call the figures
-        self._usage: Optional[Usage] = None
-        self._read_at = 0.0         # epoch seconds
-        self._failure = ""          # why the last request brought nothing
+        self._known = _Known()
         # On time.monotonic(). A provider's pause is kept apart because `expire`
         # lifts the pacing but not the pause.
         self._next_request_at = 0.0
@@ -433,23 +440,35 @@ class UsageCache:
     def _request(self, ask: Callable[[], Answer]) -> None:
         read_at = time.time()
         self._next_request_at = time.monotonic() + self._ttl
-        self._failure = "the request broke off"     # stands only if `ask` raises
-        answer = ask()
+        try:
+            answer = ask()
+        except BaseException:
+            self._known = self._known._replace(failure="the request broke off")
+            raise
+        if answer.usage is EMPTY_USAGE:     # not a report (`parse_usage`)
+            answer = Answer(failure="the answer named no quota")
         if answer.usage is not None:
-            self._usage, self._read_at, self._failure = answer.usage, read_at, ""
+            self._known = _Known(answer.usage, read_at)
             return
-        self._failure = answer.failure or "no answer"
+        failure = answer.failure or "no answer"
         self._paused_until = time.monotonic() + answer.pause
         self._next_request_at = max(self._next_request_at, self._paused_until)
-        print_line(f"  · no {self._name} figures: {self._failure}")
+        if failure != self._known.failure:      # one outage, one line
+            print_line(f"  · no {self._name} figures: {failure}")
+        self._known = self._known._replace(failure=failure)
 
     def figures(self) -> Usage:
         """What is known without asking."""
-        if self._usage is None:
-            return EMPTY_USAGE._replace(stale=self._failure)
-        stale = (f"as of {fmt_clock(self._read_at)}; {self._failure}"
-                 if self._failure else "")
-        return _still_open(self._usage, time.time(), stale)
+        usage, read_at, failure = self._known
+        if usage is None:
+            return EMPTY_USAGE._replace(stale=failure)
+        now = time.time()
+        stale = ""
+        # Twice the interval: a due request is made by the next read, not on the
+        # tick. Past that nobody read, or a spent ending could not ask.
+        if failure or now - read_at > 2 * self._ttl:
+            stale = f"as of {fmt_moment(read_at)}" + (f"; {failure}" if failure else "")
+        return _still_open(usage, now, bool(failure))._replace(stale=stale)
 
     def expire(self) -> None:
         """Make the next read ask, the provider's own pause permitting (e.g.
@@ -497,6 +516,8 @@ class UsageSource:
         remaining = stopclock.left()
         if remaining is None:
             return self._fetch(request)
+        if remaining <= 0:      # spent while the token was read
+            return self._no_answer("the stop budget is spent")
         # Inside an ending the WHOLE read is bounded, not each socket
         # operation: `urlopen`'s timeout restarts at every connect, header
         # and body chunk, and does not cover the DNS lookup at all. The
@@ -507,7 +528,7 @@ class UsageSource:
         worker = threading.Thread(target=lambda: box.append(self._fetch(request)),
                                   name="usage-read", daemon=True)
         worker.start()
-        worker.join(max(0.0, remaining))
+        worker.join(remaining)
         return box[0] if box else self._no_answer(
             f"no answer within the stop budget's {remaining:.3g} s")
 

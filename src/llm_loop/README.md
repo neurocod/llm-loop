@@ -490,11 +490,11 @@ weekly-only plans where Codex reports the seven-day window as `primary`.
 
 The Claude endpoint is undocumented, and either provider query can fail because
 of a temporary network, CLI, or authentication problem. A failure is therefore
-treated as "no figures" rather than a fatal error. Claude also has a reactive
+not a fatal error: the last figures stand until their window resets, and the log
+says how old they are. `usage.UsageCache` paces the requests of both. Claude also has a reactive
 backstop: every run streams its own `rate_limit_event` verdict, and a `rejected`
 makes the loop wait out exactly the quota that refused it
-(`usage.RateLimitEvent`). A failed Codex turn forces a fresh app-server
-reading before the bounded retry path continues.
+(`usage.RateLimitEvent`).
 
 ## Command-line options
 

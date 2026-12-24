@@ -346,11 +346,10 @@ class LimitPolicy:
     def _wait(self, source, session_start: float, should_stop=None) -> tuple:
         """Hold while any rule is over its ceiling.
 
-        The usage percentages are frozen for the duration (we are not burning
-        tokens while paused), so we keep the snapshot taken on entry and only
-        re-query after a window resets. Each minute the clock advances, which
-        lets a DayNightLimit ceiling climb; we resume the moment no rule is
-        violated, re-reading fresh figures whenever a window refreshes.
+        The snapshot taken on entry is kept until a window resets or it no longer
+        violates a rule: each minute the clock advances, which lets a
+        DayNightLimit ceiling climb. Before resuming, the source's current
+        figures must agree: turns already running go on spending meanwhile.
 
         Returns (True, session_start): session_start bumped to now if the session
         window reset during the wait, else unchanged.
@@ -380,8 +379,11 @@ class LimitPolicy:
             status = self._status(usage, now)
             violated = self._violations(status)
             if not violated:
-                # About to resume; force a fresh reading on the next check.
-                source.invalidate()
+                newest = source.get_usage()
+                if self._violations(self._status(newest, now)):
+                    usage = newest
+                    fallback_reset = now + CLAUDE_SESSION_DURATION
+                    continue
                 print_line(f"  ▶ Back under all usage limits "
                            f"(now {fmt_clock(now)}) — resuming.")
                 return True, session_start
