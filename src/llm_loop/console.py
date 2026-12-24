@@ -850,9 +850,9 @@ def fmt_left(seconds: float) -> str:
 
 
 def fmt_moment(ts: float) -> str:
-    """Like fmt_clock, but names the day too once the moment is far enough away
+    """Like fmt_clock, but names the day too once the moment, to come or past, is far enough away
     that a bare clock reading would be ambiguous — a weekly quota resets days out,
     and "12:59:59" alone reads as "in a few hours"."""
-    if ts - time.time() < 18 * 3600:
+    if abs(ts - time.time()) < 18 * 3600:
         return fmt_clock(ts)
     return datetime.fromtimestamp(ts).strftime("%b %d, %H:%M")

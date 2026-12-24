@@ -82,8 +82,11 @@ def parse_rate_limits(data: dict) -> Usage:
     if not isinstance(data, dict):
         return EMPTY_USAGE
     bucket = data.get("rateLimits")
-    if not isinstance(bucket, dict):
-        return EMPTY_USAGE
+    if not isinstance(bucket, dict) or not (
+            bucket.get("spendControlReached")
+            or any(isinstance(bucket.get(name), dict)
+                   for name in ("primary", "secondary"))):
+        return EMPTY_USAGE      # no quota named: see `usage.parse_usage`
 
     reached_type = str(bucket.get("rateLimitReachedType") or "").lower()
     session = EMPTY_READING

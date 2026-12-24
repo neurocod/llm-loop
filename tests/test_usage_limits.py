@@ -281,7 +281,11 @@ def test_a_request_that_raises_leaves_a_reason(sourced, mono, monkeypatch):
 
 def test_an_answer_naming_no_quota_is_a_failure(sourced, mono):
     assert usage.parse_usage({"error": "busy"}) is usage.EMPTY_USAGE
-    assert codex_usage.parse_rate_limits({"error": "busy"}) is usage.EMPTY_USAGE
+    for answer in ({"error": "busy"}, {"rateLimits": {}},
+                   {"rateLimits": {"primary": None, "secondary": None}}):
+        assert codex_usage.parse_rate_limits(answer) is usage.EMPTY_USAGE
+    assert codex_usage.parse_rate_limits(
+        {"rateLimits": {"spendControlReached": True}}).session.percent == 100
     source, _ = sourced(_report(week=98.0), usage.Answer(usage.EMPTY_USAGE))
     source.get_usage()
     mono[0] += usage.USAGE_CACHE_TTL
@@ -339,6 +343,9 @@ def test_requests_of_one_source_never_overlap(sourced, monkeypatch):
     threads[1].start()
     threads[1].join(0.2)
     assert asked.count == 1, "a second request went out over the first"
+    # An ending that cannot wait sees the last finished state, not a failure.
+    with stopclock.ending(time.monotonic()):
+        assert source.get_usage() == usage.EMPTY_USAGE
     let_first_go.set()
     for thread in threads:
         thread.join(5)
@@ -359,6 +366,50 @@ def test_kept_figures_are_logged_as_old(sourced, mono, capsys):
     out = " ".join(capsys.readouterr().out.split())     # the console wraps lines
     assert out.count("; staged: refused]") == 3         # two rules and the snapshot
     assert "no usage figures" not in out and "no Codex usage figures" not in out
+
+
+def test_the_gate_logs_an_outage_the_status_line_met(sourced, mono, capsys):
+    """Once per outage, on the checks that report no figures too."""
+    source, _ = sourced(_report(9.0), REFUSED, REFUSED, _report(9.0))
+    policy = LimitPolicy([SessionLimit(80)])
+
+    def logged():
+        with console.capture_stdout_here():
+            source.get_usage()              # the refresher's read
+        policy.check_and_wait(source, time.time(), report_status=False)
+        out = capsys.readouterr().out
+        mono[0] += usage.USAGE_CACHE_TTL
+        return out.count("staged: refused")
+
+    assert [logged() for _ in range(4)] == [0, 1, 0, 0]
+
+
+def test_old_figures_name_their_day():
+    now = time.time()
+    assert console.fmt_moment(now - 30 * 3600) == datetime.fromtimestamp(
+        now - 30 * 3600).strftime("%b %d, %H:%M")
+    assert console.fmt_moment(now - 3600) == console.fmt_clock(now - 3600)
+
+
+def test_a_session_reset_during_the_release_read_restarts_its_clock(
+        sourced, monkeypatch):
+    clocks = _HeldClocks(monkeypatch)
+    source, _ = sourced(_report(96.0, session_left=605))
+
+    class Climbing(SessionLimit):
+        def ceiling(self, reading, now):
+            return 95 if now < clocks.start + 600 else 99
+
+    real = source.get_usage
+
+    def slow():
+        if clocks.passed >= 600:
+            clocks.now = clocks.start + 610
+        return real()
+
+    policy = LimitPolicy([Climbing(95)])
+    monkeypatch.setattr(source, "get_usage", lambda cache_value=True: slow())
+    assert policy.check_and_wait(source, clocks.start) == (True, clocks.start + 610)
 
 
 class _HeldClocks:
@@ -457,7 +508,7 @@ def test_a_429_is_not_retried_until_its_pause_is_over(
 
     source.get_usage()
     out = capsys.readouterr().out
-    assert "no usage figures" in out and "429" in out and "next request after " in out
+    assert "no usage figures" in out and "429" in out and f"for {pause} s" in out
     mono[0] += pause - 1
     source.invalidate()                     # lifts the pacing, not the pause
     source.get_usage()
@@ -467,6 +518,7 @@ def test_a_429_is_not_retried_until_its_pause_is_over(
     mono[0] += 1
     source.get_usage()
     assert requests == [1000.0, 1000.0 + pause]
+    assert capsys.readouterr().out == ""    # still the same outage
 
 
 @pytest.mark.parametrize("error", [

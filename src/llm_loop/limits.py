@@ -256,6 +256,7 @@ class LimitPolicy:
 
     def __init__(self, rules):
         self.rules = list(rules)
+        self._stale_logged = ""     # the last `Usage.stale` the gate saw
 
     def describe(self) -> str:
         """Human summary of every rule, joined for the loop preamble. The loop
@@ -324,6 +325,11 @@ class LimitPolicy:
         status = self._status(usage, now)
         if usage.stale:
             note += f" [{usage.stale}]"
+            # The read that met the failure may have been the status line's, whose
+            # output is captured: the log hears of an outage from the gate.
+            if not report_status and usage.stale != self._stale_logged:
+                print_line(f"  · usage figures{note}")
+        self._stale_logged = usage.stale
 
         if report_status:
             for r, rd, c in status:
@@ -380,6 +386,10 @@ class LimitPolicy:
             violated = self._violations(status)
             if not violated:
                 newest = source.get_usage()
+                now = time.time()       # the read may have crossed a reset
+                if (usage.session.reset_ts is not None
+                        and now >= usage.session.reset_ts):
+                    session_start = now
                 if self._violations(self._status(newest, now)):
                     usage = newest
                     fallback_reset = now + CLAUDE_SESSION_DURATION

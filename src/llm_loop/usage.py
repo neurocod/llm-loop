@@ -52,7 +52,7 @@ from typing import Callable, NamedTuple, Optional, Tuple
 # not that wording — it is the "Aug 15, 6:19pm" of the usage summary lines, whose
 # exact text is a contract with LimitPolicy.log_snapshot — so the verdict's
 # `describe()` borrows the console's spelling rather than growing a third.
-from .console import fmt_clock, fmt_moment, print_line
+from .console import fmt_moment, print_line
 # One event of the provider stream reaches this module — the rate-limit verdict —
 # and the word the stream calls it by lives with the rest of that vocabulary.
 from . import wire
@@ -548,8 +548,9 @@ class UsageSource:
             if e.code != 429:
                 return self._no_answer(why)
             pause = _throttle_pause(e.headers.get("Retry-After"))
-            return self._no_answer(
-                f"{why}; next request after {fmt_clock(time.time() + pause)}", pause)
+            # A length, not a clock time: the text names the outage, and one
+            # that changed with every refusal would be printed every time.
+            return self._no_answer(f"{why}; paused for {pause:.0f} s", pause)
         except (OSError, ValueError, http.client.HTTPException) as e:
             return self._no_answer(str(e) or type(e).__name__)
 
