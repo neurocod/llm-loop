@@ -7,6 +7,10 @@ What the OUT half writes is still asserted over there, where a pinned region and
 a run to pin it under are already staged.
 """
 
+import re
+
+import pytest
+
 from llm_loop import termio as tio
 
 
@@ -63,15 +67,78 @@ def test_escape_decoder_drops_sequences_nothing_understands():
     assert events == []
 
 
-def test_a_shrinking_region_clears_the_rows_it_gives_up():
-    """Closing a panel must not leave its rows in the scrolling output."""
-    from _termfixtures import RecordingTerminal
+class _Screen:
+    """Just enough of a terminal to read what `Terminal.reserve` leaves on it."""
 
-    terminal = RecordingTerminal(lines=30)
-    assert terminal.reserve(9)
-    terminal._stream.truncate(0)
-    assert terminal.reserve(5)
-    written = terminal._stream.getvalue()
-    # 30 - 9 = 21 rows of output stay; the scroll area grows back to 25.
-    assert "\x1b[22;1H\x1b[0J" in written and "\x1b[1;25r" in written
-    assert written.endswith("\x1b[21;1H")
+    _TOKEN = re.compile(r"\x1b\[([\d;]*)([A-Za-z])|\x1b([78])|(\n)|([^\x1b\n]+)")
+
+    def __init__(self, lines):
+        self.rows = [""] * lines
+        self.row = self.col = 0
+        self.bottom = lines - 1
+        self.saved = (0, 0)
+
+    def write(self, text):
+        for args, final, save, newline, chars in self._TOKEN.findall(text):
+            numbers = [int(n) for n in args.split(";") if n]
+            if newline:
+                self.col = 0
+                if self.row == self.bottom:
+                    self.rows.insert(self.bottom + 1, "")
+                    del self.rows[0]
+                else:
+                    self.row += 1
+            elif chars:
+                line = self.rows[self.row].ljust(self.col)
+                self.rows[self.row] = (line[:self.col] + chars
+                                       + line[self.col + len(chars):])
+                self.col += len(chars)
+            elif save == "7":
+                self.saved = (self.row, self.col)
+            elif save == "8":
+                self.row, self.col = self.saved
+            elif final == "H":
+                self.row, self.col = numbers[0] - 1, numbers[1] - 1
+            elif final == "A":
+                self.row = max(0, self.row - numbers[0])
+            elif final == "J":
+                self.rows[self.row:] = [""] * (len(self.rows) - self.row)
+            elif final == "K":
+                self.rows[self.row] = ""
+            elif final == "r":
+                self.bottom, self.row, self.col = numbers[1] - 1, 0, 0
+            else:
+                raise AssertionError(f"unknown escape {final!r}")
+
+    def flush(self):
+        pass
+
+
+def _pin(terminal, rows):
+    assert terminal.reserve(rows)
+    assert terminal.paint([f"pinned {i}" for i in range(rows)])
+
+
+@pytest.mark.parametrize("heights", [(9, 5), (9, 5, 5), (9, 7, 5), (9, 5, 7, 5)])
+def test_recutting_the_region_leaves_the_output_whole(monkeypatch, heights):
+    """A panel that opens and closes in the middle of the output: no stale row
+    of it stays behind, and no line of output is lost, gapped or overwritten."""
+    screen = _Screen(30)
+    terminal = tio.Terminal(screen)
+    monkeypatch.setattr(terminal, "size", lambda: (80, 30))
+    _pin(terminal, 5)
+    screen.write("\n".join(f"line {i}" for i in range(40)))
+    screen.write(", more")
+
+    for rows in heights:
+        _pin(terminal, rows)
+        assert screen.rows[-rows:] == [f"pinned {i}" for i in range(rows)]
+        shown = [row for row in screen.rows[:-rows] if row]
+        assert shown[-1] == "line 39, more"
+        assert shown == [f"line {i}" for i in range(40 - len(shown), 39)] + [
+            "line 39, more"]
+        assert screen.rows[screen.row] == "line 39, more"
+
+    screen.write("\nnext")
+    at = screen.rows.index("line 39, more")
+    assert screen.rows[at + 1] == "next"

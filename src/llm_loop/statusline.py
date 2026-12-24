@@ -1397,7 +1397,24 @@ class Mode:
 
     def compose(self, base: List[Row], status: LoopStatus) -> List[Row]:
         """The whole pinned area: the Layout's rows, then this Mode's."""
-        return base + self.rows(status)
+        own = self.rows(status)
+        return self.make_room(base, len(own)) + own
+
+    def make_room(self, base: List[Row], extra: int) -> List[Row]:
+        """`base` without the job rows, last first, that would make it and
+        `extra` more rows taller than the screen gives up: the terminal refuses
+        a region that does not fit, and a refusal on resize ends the status
+        line for good (`Painter._resize`)."""
+        lines = self.app.terminal.size()[1]
+        over = (len(base) + extra - termio.max_reserved_rows(lines)
+                if lines else 0)
+        kept = []
+        for row in reversed(base):
+            if over > 0 and isinstance(row, JobRow):
+                over -= 1
+            else:
+                kept.append(row)
+        return kept[::-1]
 
     def legend(self) -> Optional[Sequence[Tuple[str, str]]]:
         """(key, label) pairs to show INSTEAD of the Actions', or None.
@@ -1470,24 +1487,14 @@ class HelpMode(Mode):
             self.text = f"Cannot render restart command: {exc}"
 
     def compose(self, base, status):
-        """The text at the terminal's width, never taller than the screen: the
-        terminal refuses a region that does not fit, and a refusal on resize
-        ends the status line for good (`Painter._resize`).
-
-        Where a fleet's job rows leave too little room they give way, last
-        first, while the panel is open; only then is the text itself cut."""
+        """The text at the terminal's width; cut only where even hiding every
+        job row leaves it too little room."""
         columns, lines = self.app.terminal.size()
         parts = textwidth.wrap(
             self.text, (columns or 100) - textwidth.LINE_RIGHT_MARGIN)
+        base = self.make_room(base, len(parts))
         if lines:
-            limit = termio.max_reserved_rows(lines)
-            base = list(base)
-            for row in reversed(base[:]):
-                if len(base) + len(parts) <= limit:
-                    break
-                if isinstance(row, JobRow):
-                    base.remove(row)
-            room = max(0, limit - len(base))
+            room = max(0, termio.max_reserved_rows(lines) - len(base))
             if len(parts) > room:
                 parts = parts[:room]
                 if parts:

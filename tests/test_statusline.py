@@ -408,14 +408,16 @@ def test_help_key_pins_the_whole_restart_command_until_closed(
     assert len(app.rows()) == len(closed)
 
 
-@pytest.mark.parametrize("result", list(tio.CopyResult))
-def test_help_claims_a_copy_only_when_it_is_known(monkeypatch, result):
+@pytest.mark.parametrize("result, says", [
+    (tio.CopyResult.COPIED, "command copied"),
+    (tio.CopyResult.SENT, "command sent"),
+    (tio.CopyResult.FAILED, "could not copy")])
+def test_help_claims_a_copy_only_when_it_is_known(monkeypatch, result, says):
     app, _ = _help_app(monkeypatch, ["runCycle.py"])
     monkeypatch.setattr(app.terminal, "copy", lambda text: result)
     app.handle_event(tio.Key("h"))
     app.handle_event(tio.Key("c"))
-    assert (("command copied" in app.snapshot().note)
-            == (result is tio.CopyResult.COPIED))
+    assert app.snapshot().note.startswith(says)
 
 
 def test_help_lets_other_keys_through(monkeypatch):
@@ -451,18 +453,36 @@ def test_job_rows_give_way_to_the_help_and_come_back(monkeypatch):
     """Six jobs fill a 12-line screen: the command must still show."""
     status = sl.LoopStatus(jobs=[sl.Job(job_id=i) for i in range(1, 7)])
     app, command = _help_app(monkeypatch, ["runCycle.py"], status=status,
-                             columns=300, lines=12)
-    closed = app.render(width=299, now=NOW)
+                             lines=12)
+    # One row for the command, however deep the checkout is.
+    app.terminal.columns = max(300, len(command) + 1)
+    width = app.terminal.columns - 1
+    closed = app.render(width=width, now=NOW)
     assert len(closed) == tio.max_reserved_rows(12)
 
     app.handle_event(tio.Key("h"))
-    rows = app.render(width=299, now=NOW)
+    rows = app.render(width=width, now=NOW)
     assert rows[-1] == command and len(rows) == len(closed)
     assert any("job 5" in row for row in rows)
     assert not any("job 6" in row for row in rows)
 
     app.handle_event(tio.Key("h"))
-    assert app.render(width=299, now=NOW) == closed
+    assert app.render(width=width, now=NOW) == closed
+
+
+def test_help_closes_on_a_screen_that_shrank_below_the_fleet(monkeypatch):
+    """Ten rows of layout no longer fit nine lines: a refused region would
+    leave the closed panel on the screen."""
+    status = sl.LoopStatus(jobs=[sl.Job(job_id=i) for i in range(1, 7)])
+    app, _ = _help_app(monkeypatch, ["runCycle.py"], status=status, lines=12)
+    with app:
+        app.handle_event(tio.Key("h"))
+        app.terminal.lines = 9
+        app.handle_event(tio.Resize(80, 9))
+        app.handle_event(tio.Key("h"))
+        app.terminal.wait_for_frame(
+            lambda f: len(f) == tio.max_reserved_rows(9)
+            and any("h help" in row for row in f))
 
 
 def test_help_says_so_when_a_restart_argument_is_not_pasteable(monkeypatch):

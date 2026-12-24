@@ -171,18 +171,22 @@ class Terminal:
             # Scroll only for the rows we are *adding*: re-establishing the
             # region on every resize must not walk the output up the screen.
             grown = max(0, rows - self._rows)
-            # Rows we give up still show what was pinned there, and the output
-            # continues right below what precedes them. On a screen of another
-            # height the old rows are not where they were painted.
-            cleared = (max(rows, self._rows) if lines == self._size[1] else rows)
+            # Re-cut in place: the cursor is somewhere in the scroll area, on a
+            # line the output may not have finished, and stays on that line.
+            # Not on a screen of another height, where neither the old rows nor
+            # the cursor are known to be where they were left.
+            in_place = self._rows > 0 and lines == self._size[1]
+            cleared = max(rows, self._rows) if in_place else rows
             self._rows = rows
             self._size = (columns, lines)
-            above = lines - cleared
+            up = f"\x1b[{grown}A" if grown else ""
             return self._write(
                 "\n" * grown
-                + f"\x1b[{above + 1};1H\x1b[0J"    # clear the whole reserved area
+                + (up + "\x1b7" if in_place else "")
+                + f"\x1b[{lines - cleared + 1};1H\x1b[0J"  # clear old and new rows
                 + f"\x1b[1;{lines - rows}r"        # DECSTBM: shrink the scroll area
-                + f"\x1b[{above};1H")              # park below the output
+                + ("\x1b8" if in_place
+                   else f"\x1b[{lines - rows};1H"))  # park at the bottom of it
 
     def set_title(self, text: str, *, reassert: bool = False) -> bool:
         """Name the window/tab. Repeats are dropped, so this is cheap to call
