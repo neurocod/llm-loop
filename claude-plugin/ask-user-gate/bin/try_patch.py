@@ -628,7 +628,7 @@ NODE_VALUED = frozenset((
     "-r", "--require", "--import", "--loader", "--experimental-loader",
     "-C", "--conditions", "--tsconfig"))
 NODE_BARE = frozenset((
-    "-c", "--check", "--no-warnings", "--no-cache", "--expose-gc", "--inspect",
+    "-c", "--check", "--no-warnings", "--no-deprecation", "--no-cache", "--expose-gc", "--inspect",
     "--inspect-brk", "--enable-source-maps", "--trace-warnings",
     "--trace-uncaught", "--trace-deprecation", "--throw-deprecation"))
 # Node runs what these hold: the next word is an argument, no script.
@@ -1507,6 +1507,7 @@ def _case_only_a_script_named_for_certain_is_looked_for(work: Path) -> None:
             (["node", "here"], None),
             (["node", "--import", "tsx", "--no-warnings", "gone.mjs"], "gone.mjs"),
             (["node", "--import=tsx", "gone.mjs"], "gone.mjs"),
+            (["node", "--no-deprecation", "gone.mjs"], "gone.mjs"),
             (["node", "--", "gone.mjs"], "gone.mjs"),
             (["node", "--", "here.js"], None),
             (["node", "-e", "gone.mjs"], None),
