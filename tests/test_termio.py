@@ -101,6 +101,8 @@ class _Screen:
                 self.row, self.col = numbers[0] - 1, numbers[1] - 1
             elif final == "A":
                 self.row = max(0, self.row - numbers[0])
+            elif final == "B":
+                self.row = min(self.bottom, self.row + numbers[0])
             elif final == "J":
                 self.rows[self.row:] = [""] * (len(self.rows) - self.row)
             elif final == "K":
@@ -128,17 +130,32 @@ def test_recutting_the_region_leaves_the_output_whole(monkeypatch, heights):
     monkeypatch.setattr(terminal, "size", lambda: (80, 30))
     _pin(terminal, 5)
     screen.write("\n".join(f"line {i}" for i in range(40)))
-    screen.write(", more")
+    last = "line 39"
 
     for rows in heights:
         _pin(terminal, rows)
         assert screen.rows[-rows:] == [f"pinned {i}" for i in range(rows)]
-        shown = [row for row in screen.rows[:-rows] if row]
-        assert shown[-1] == "line 39, more"
-        assert shown == [f"line {i}" for i in range(40 - len(shown), 39)] + [
-            "line 39, more"]
-        assert screen.rows[screen.row] == "line 39, more"
+        assert screen.bottom == 29 - rows
+        # Opening nine rows scrolled the output to row 20; nothing after it
+        # needs more room, so there it stays.
+        screen.write("+")
+        last += "+"
+        assert screen.rows[:21] == [f"line {i}" for i in range(19, 39)] + [last]
+        assert not any(screen.rows[21:30 - rows])
 
     screen.write("\nnext")
-    at = screen.rows.index("line 39, more")
-    assert screen.rows[at + 1] == "next"
+    assert screen.rows[20:22] == [last, "next"]
+
+
+def test_a_region_on_a_resized_screen_parks_at_its_bottom(monkeypatch):
+    """The text may have been reflowed: a cursor put back where it was could
+    stand among the old pinned rows, or inside the new region."""
+    screen = _Screen(30)
+    terminal = tio.Terminal(screen)
+    size = [80, 30]
+    monkeypatch.setattr(terminal, "size", lambda: tuple(size))
+    _pin(terminal, 5)
+    size[0] = 60
+    screen.row = 27
+    _pin(terminal, 5)
+    assert (screen.row, screen.col) == (24, 0)

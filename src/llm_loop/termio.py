@@ -173,16 +173,21 @@ class Terminal:
             grown = max(0, rows - self._rows)
             # Re-cut in place: the cursor is somewhere in the scroll area, on a
             # line the output may not have finished, and stays on that line.
-            # Not on a screen of another height, where neither the old rows nor
-            # the cursor are known to be where they were left.
-            in_place = self._rows > 0 and lines == self._size[1]
+            # Not on a screen of another size: a terminal may reflow its text,
+            # so neither the old rows nor the cursor are known to be where they
+            # were left.
+            in_place = self._rows > 0 and (columns, lines) == self._size
             cleared = max(rows, self._rows) if in_place else rows
             self._rows = rows
             self._size = (columns, lines)
-            up = f"\x1b[{grown}A" if grown else ""
+            scroll = "\n" * grown
+            if in_place and grown:
+                # A newline loses the column. Down stops at the old region, so
+                # down and up again lands on the line wherever it scrolled to.
+                scroll = f"\x1b7{scroll}\x1b8\x1b[{grown}B\x1b[{grown}A"
             return self._write(
-                "\n" * grown
-                + (up + "\x1b7" if in_place else "")
+                scroll
+                + ("\x1b7" if in_place else "")
                 + f"\x1b[{lines - cleared + 1};1H\x1b[0J"  # clear old and new rows
                 + f"\x1b[1;{lines - rows}r"        # DECSTBM: shrink the scroll area
                 + ("\x1b8" if in_place

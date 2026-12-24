@@ -455,7 +455,8 @@ def test_job_rows_give_way_to_the_help_and_come_back(monkeypatch):
     app, command = _help_app(monkeypatch, ["runCycle.py"], status=status,
                              lines=12)
     # One row for the command, however deep the checkout is.
-    app.terminal.columns = max(300, len(command) + 1)
+    app.terminal.columns = max(
+        300, sl.textwidth.cell_width(command) + 1)
     width = app.terminal.columns - 1
     closed = app.render(width=width, now=NOW)
     assert len(closed) == tio.max_reserved_rows(12)
