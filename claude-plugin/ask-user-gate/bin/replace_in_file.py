@@ -237,6 +237,13 @@ def lost_a_slash(text: str) -> bool:
             and "MSYS_NO_PATHCONV" not in os.environ)
 
 
+def refuse_lost_slash(parser: argparse.ArgumentParser, *texts: str) -> None:
+    if any(lost_a_slash(text) for text in texts):
+        parser.error("a TEXT starts with one `/`: Git Bash hands a native program "
+                     "`// x` as `/ x`, so the edit is not the one typed; put "
+                     "MSYS_NO_PATHCONV=1 before the command")
+
+
 def resolve_edit(parser: argparse.ArgumentParser,
                  options: argparse.Namespace) -> "tuple[str, str]":
     """(old, new) from either spelling, or a usage error (exit 2).
@@ -273,10 +280,7 @@ def resolve_edit(parser: argparse.ArgumentParser,
     if not old:
         parser.error(f"--{'remove' if remove is not None else 'old'} got no "
                      "text; an empty pattern matches everywhere")
-    if any(lost_a_slash(text) for text in (old, new)):
-        parser.error("a TEXT starts with one `/`: Git Bash hands a native program "
-                     "`// x` as `/ x`, so the edit is not the one typed; put "
-                     "MSYS_NO_PATHCONV=1 before the command")
+    refuse_lost_slash(parser, old, new)
     return old, new
 
 

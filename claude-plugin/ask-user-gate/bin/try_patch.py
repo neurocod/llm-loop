@@ -102,7 +102,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from replace_in_file import (  # noqa: E402  (needs the path line above)
     EditError, apply_replacement, changed_lines, is_uniform_crlf, parse_count,
-    read_text, write_text,
+    read_text, refuse_lost_slash, write_text,
 )
 # The journal is its own module because commit.py reads it without this CLI;
 # the selftest below reaches its private helpers through the module name.
@@ -185,6 +185,8 @@ class Triple(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         order = getattr(namespace, "_order")
         key = option_string.lstrip("-")
+        if key != "file" and values:
+            refuse_lost_slash(parser, values)
         if key == "remove":
             # `--remove X` is filed as the pair (X, "") so the zip in
             # collect_edits keeps pairing by position -- the one way an empty
@@ -918,6 +920,26 @@ def _case_a_dash_new_value_names_the_equals_spelling(work: Path) -> None:
         work, victim,
         ["--file", "victim.cpp", "--old", "guardA = true;", "--new", "-x"],
         "a value starting with '-' needs --new=TEXT")
+
+
+def _case_a_text_git_bash_took_a_slash_off_is_refused(work: Path) -> None:
+    """`--remove "// x"` arrives from Git Bash as `/ x`, matches inside the comment
+    and leaves a lone slash: the command breaks, and that is no caught mutation.
+    """
+    victim = _victim(work)
+    edit = ["--file", "victim.cpp"]
+    kept = {name: os.environ.pop(name, None) for name in ("MSYSTEM", "MSYS_NO_PATHCONV")}
+    try:
+        os.environ["MSYSTEM"] = "MINGW64"
+        for args in ([*edit, "--remove", "/ note"],
+                     [*edit, "--old", "/ note", "--new", "X"],
+                     [*edit, "--old", "guardA = true;", "--new", "/ guardA"]):
+            _expect_refused_unrun(work, victim, args, "MSYS_NO_PATHCONV=1")
+    finally:
+        for name, value in kept.items():
+            os.environ.pop(name, None)
+            if value is not None:
+                os.environ[name] = value
 
 
 def _case_an_empty_old_is_refused(work: Path) -> None:
@@ -1809,6 +1831,7 @@ SELFTEST_CASES = (
     _case_same_file_spelled_two_ways,
     _case_an_empty_new_is_refused,
     _case_a_dash_new_value_names_the_equals_spelling,
+    _case_a_text_git_bash_took_a_slash_off_is_refused,
     _case_an_empty_old_is_refused,
     _case_a_regex_residue_of_a_lost_value_is_refused,
     _case_remove_pairs_with_its_own_file,
