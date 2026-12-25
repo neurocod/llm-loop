@@ -68,6 +68,23 @@ time.sleep(30)
     # expires inside Popen must not kill a suspended Windows child before
     # AssignProcessToJobObject, or the assignment itself fails (WinError 5).
     providers.appserver.start_tree = providers.start_tree = spawn
+    send = providers.appserver.Connection.send
+
+    def send_during_stall(connection, body, *args, **kwargs):
+        try:
+            return send(connection, body, *args, **kwargs)
+        except OSError as exc:
+            # Rescue can break the initial write before we see EOF. As in
+            # subprocess.Popen._stdin_write, Windows also reports EINVAL.
+            if body.get('method') != 'initialize' or not (
+                    isinstance(exc, BrokenPipeError)
+                    or (os.name == 'nt' and exc.errno == errno.EINVAL)):
+                raise
+            raise providers.appserver.Closed('initialize pipe closed') from exc
+
+    if stalled:
+        providers.appserver.Connection.send = send_during_stall
+
     original_print = print
 
     def output(*args, **kwargs):
@@ -103,13 +120,9 @@ time.sleep(30)
             assert interrupt.presses == 1
     except SystemExit as exc:
         assert exc.code == ctrlc.EXIT_CODE
-    except (providers.appserver.Closed, OSError) as exc:
-        # Rescue can close the pipe during the first write. As in
-        # subprocess.Popen._stdin_write, Windows also reports EINVAL.
-        disconnected = (isinstance(exc, (providers.appserver.Closed, BrokenPipeError))
-                        or (os.name == 'nt' and exc.errno == errno.EINVAL))
+    except providers.appserver.Closed:
         with spawn_lock:
-            if not (stalled and stamps.get('rescued') and disconnected):
+            if not (stalled and stamps.get('rescued')):
                 raise
     finally:
         stamps['exit'] = time.monotonic()
