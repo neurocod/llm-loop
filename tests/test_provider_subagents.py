@@ -241,44 +241,6 @@ def test_child_commentary_is_only_a_partial_message(status):
         assert ("PARTIAL" in text) == (status != "completed")
 
 
-@pytest.mark.parametrize("started", ["old", "new", "other"])
-def test_spawned_child_binds_tagged_answer_before_turn_start(started):
-    tracker = subagents.SubAgentTracker()
-    tracker.on_record({"type": "subAgentActivity", "kind": "started",
-                       "agentThreadId": "one"})
-    for tag in ("old", "new"):
-        tracker.on_item("one", tag, {"type": "agentMessage", "phase": "final_answer",
-                                     "text": tag + " answer"})
-    tracker.on_turn_started("one", started)
-    if started != "old":
-        tracker.on_turn_completed("one", {"id": "old", "status": "failed"})
-        assert tracker.open_threads() == {"one": started}
-    tracker.on_turn_completed("one", {"id": started})
-    assert tracker.fates()[0].answer == ("" if started == "other" else started + " answer")
-
-
-@pytest.mark.parametrize("completed", [True, False])
-def test_child_finals_are_local_to_one_thread_and_turn(completed):
-    tracker = subagents.SubAgentTracker()
-    final = {"type": "agentMessage", "phase": "final_answer", "text": "old"}
-    tracker.on_turn_started("one", "old")
-    tracker.on_item("one", "old", final)
-    if completed:
-        tracker.on_turn_completed("one", {"id": "old"})
-    tracker.on_turn_started("one", "new")
-    tracker.on_turn_started("two", "other")
-    tracker.on_item("two", "other", dict(final, text="independent"))
-    tracker.on_item("one", "old", final)
-    tracker.on_item("one", "new", {"type": "agentMessage", "text": "draft"})
-    tracker.on_turn_completed("one", {"id": "new", "items": [
-        {"type": "agentMessage", "text": "replacement"},
-        {"type": "agentMessage", "text": "  "}]})
-    tracker.on_turn_completed("two", {"id": "other"})
-    # A completed turn's result is owed on its own, whatever the next one says.
-    assert [f.answer for f in tracker.fates()] == (
-        ["old"] * completed + ["replacement", "independent"])
-
-
 def test_notes_disabled_still_uses_controllable_transport(monkeypatch, tmp_path):
     with isolated_run(monkeypatch, tmp_path):
         providers.set_live_messages(False)

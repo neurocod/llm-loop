@@ -1,0 +1,889 @@
+"""A dropped Codex turn keeps its server while its children run."""
+
+import re
+import time
+
+import pytest
+
+from llm_agents.codex import (
+    events, paths, protocol, service, steer, subagent_wait, subagents, turn,
+)
+from llm_agents.codex.store import AgentStore
+from llm_agents.codex.testing import wire
+from llm_agents.codex.testing.fixtures import no_badge  # noqa: F401
+from llm_agents.codex.testing.wire import LOGGED_DROP
+from llm_agents.codex.turn import TurnRunner
+from llm_loop import appserver
+from codex_wire_support import (
+    _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines,
+    network_clock, network_clock_base, servers,
+)
+
+
+class _Clock:
+    """The real clock plus what a test skipped, for every module that compares
+    deadlines. Production windows are then waited out in no time, and no test
+    depends on how fast the machine is. Past `HANG_S` of real time every
+    deadline has passed, and `held_turn` fails the test: the slowest one took
+    1.3 s (measured 2026-12-22)."""
+    HANG_S = 60.0
+
+    def __init__(self):
+        self.began, self.skipped = time.monotonic(), 0.0
+
+    @property
+    def hung(self):
+        return time.monotonic() > self.began + self.HANG_S
+
+    def monotonic(self):
+        return time.monotonic() + self.skipped + (1e6 if self.hung else 0)
+
+    def skip(self, seconds):
+        self.skipped += seconds
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
+@pytest.fixture
+def held_turn(tmp_path, monkeypatch, servers):
+    """Runs a "held-*" scenario of the stand-in under a `_Clock` (`run.clock`).
+
+    `arrives`: accepts a message that has to have reached this process before
+    a reachability check ends — the pauses are 0 s, so that is what is read
+    between a drop and its resend. `run.when(event, act)`: calls `act` once,
+    when the attempt running has handled a message `event` accepts."""
+    clock = _Clock()
+    for module in (turn, appserver, subagent_wait, steer):
+        monkeypatch.setattr(module, "time", clock)
+    connections, acts = [], []
+    real_init, real_event = appserver.Connection.__init__, TurnRunner.on_event
+
+    def init(connection, *args, **kwargs):
+        connections.append(connection)
+        real_init(connection, *args, **kwargs)
+
+    def on_event(runner, message):
+        real_event(runner, message)
+        for act in [act for act in acts if act[0](message)]:
+            acts.remove(act)
+            act[1]()
+
+    monkeypatch.setattr(appserver.Connection, "__init__", init)
+    monkeypatch.setattr(TurnRunner, "on_event", on_event)
+
+    def arrived(event):
+        waiting = [message for connection in connections
+                   for message in list(connection._inbox.queue)
+                   if isinstance(message, dict)]
+        return any(map(event, waiting + list(AgentStore("w").events())))
+
+    def run(scenario, *, pauses=(0.0, 0.0), arrives=None, reachable=lambda: True,
+            **kwargs):
+        def check():
+            while arrives is not None and not arrived(arrives):
+                assert not clock.hung, "never arrived"
+                time.sleep(0.005)
+            return reachable()
+
+        monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", pauses)
+        kwargs.setdefault("sleep", clock.skip)
+        return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                                  timeout=turn.DEFAULT_TURN_TIMEOUT_S,
+                                  reachable=check, **kwargs)
+
+    run.clock, run.servers = clock, servers
+    run.when = lambda event, act: acts.append((event, act))
+    yield run
+    assert not clock.hung, "waited for something that never came"
+
+
+def _turn_event(method, turn_id):
+    """Accepts the `method` notification of turn `turn_id`."""
+    return lambda message: (message.get("method") == method and (
+        message["params"].get("turn") or {}).get("id") == turn_id)
+
+
+def _sent(tmp_path, method):
+    return [message for message in wire.received(tmp_path)
+            if message.get("method") == method]
+
+
+KID_ENDED = _turn_event(protocol.N_TURN_COMPLETED, "t-kid")
+KID_INTERRUPTED = [{"threadId": "th-kid", "turnId": "t-kid"}]
+
+
+def test_a_dropped_turn_keeps_its_server_and_child_for_the_resend(
+        tmp_path, held_turn, capsys):
+    """The service drops the main turn with a child running: the child's
+    result, finished inside the pause, reaches the main thread in the text of
+    the resend, a `turn/start` on the SAME server. Stopping the server at the
+    drop killed the child and lost its findings."""
+    pauses = turn.SERVICE_RETRY_PAUSES_S
+    held_turn.when(KID_ENDED, lambda: held_turn.clock.skip(pauses[0]))
+    outcome = held_turn("held-done", pauses=pauses)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.service_retries == 1
+    assert len(held_turn.servers) == 1
+    assert _sent(tmp_path, "thread/resume") == []
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2 and starts[1]["params"]["threadId"] == "th-fake"
+    asked = _asked(starts[1])
+    assert asked.startswith(turn.SERVICE_RETRY_PROMPT)
+    assert "the kid's result" in asked and "still running" not in asked
+    assert outcome.message_text == "## Findings\nsaw: the kid's result, kid.py, restart it"
+    assert _interrupts(tmp_path) == []
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+    assert outcome.file_changes == 1
+    assert outcome.sub_agents.turn == ""
+    # Differences of clock readings round in the last digits.
+    assert outcome.sub_agents.wait_s >= pauses[0] - 1e-6
+    assert ("- /root/kid: finished after a main turn had ended; its result was "
+            "passed to the main thread; touched kid.py.") in outcome.text
+    lines = _sub_agent_lines()
+    assert [line["phase"] for line in lines] == [
+        events.SUB_AGENTS_WAITING, events.SUB_AGENTS_FOLLOW_UP,
+        events.SUB_AGENTS_END]
+    assert (lines[1]["kind"], lines[1]["finished"], lines[1]["open"]) == (
+        subagents.RETRY_TURN, ["/root/kid"], [])
+    trace = AgentStore("w").last_turn()
+    assert trace.ended and trace.status == "completed" and trace.retries == 1
+    printed = _cli(capsys, "logs", "w", "--tail", "0")
+    assert "running after the service dropped the main turn: /root/kid" in printed
+    assert ("--- resending the dropped turn with its sub-agents: finished "
+            "/root/kid; interrupted none; running none") in printed
+
+
+def test_a_child_ending_during_the_reachability_check_is_in_the_resend(
+        tmp_path, held_turn):
+    """The check reads nothing from the server; what arrived meanwhile is read
+    before the resend is written."""
+    def arrives(message):
+        (tmp_path / "checking").touch()  # the child ends only now
+        return KID_ENDED(message)
+
+    outcome = held_turn("held-check", arrives=arrives)
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "the kid's result" in asked and "still running" not in asked
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_child_running_past_the_resend_keeps_the_one_window(
+        tmp_path, held_turn):
+    """The resend names the child as still running, and once it is answered
+    the child is waited for on what is LEFT of the window opened at the drop;
+    then the one turn about it is sent as after any answer."""
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap2"),
+                   lambda: held_turn.clock.skip(100.0))
+    outcome = held_turn("held-open")
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 3
+    asked = _asked(starts[1])
+    left = re.search(r"still running: /root/kid \(about (\d+) s left\)\. Do not start",
+                     asked)
+    # The clock also runs by itself, for less than `HANG_S`.
+    assert 600 - held_turn.clock.HANG_S <= int(left[1]) <= 600
+    assert "ended before this message" not in asked
+    assert "the kid's result" in _asked(starts[2])
+    assert outcome.sub_agents.turn == subagents.DONE_TURN
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+    waits = [line["grace_s"] for line in _sub_agent_lines()
+             if line["phase"] == events.SUB_AGENTS_WAITING]
+    assert len(waits) == 2 and waits[0] == 600.0 and 0 < waits[1] <= 500.0
+
+
+def test_a_child_ending_inside_a_completed_resend_is_not_called_unread(
+        tmp_path, held_turn, capsys):
+    """The resend told the main thread to wait for the child, and it did: the
+    account said "finished after the main answer, UNREAD". The wrapper does
+    not see what `wait_agent` returned, so it says what it knows; the answer
+    stays quoted in case it was not read."""
+    outcome = held_turn("held-ends-in-resend")
+    assert outcome.message_text == "## Findings\nwaited for the kid"
+    assert len(wire.turn_starts(tmp_path)) == 2
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], False)]
+    printed = _cli(capsys, "logs", "w", "--tail", "0")
+    for said in (outcome.text, AgentStore("w").read_answer(), printed):
+        assert ("/root/kid" in said and "ended inside a later main turn, which "
+                "may have read its result") in said
+        assert "UNREAD" not in said and "after the main answer" not in said
+    assert "> the kid's result" in outcome.text
+
+
+@pytest.mark.parametrize("scenario, child, servers_used, arrives, fate", [
+    ("held-ends-in-dropped", "the kid's result", 2, None,
+     ("/root/kid", "finished", ["kid.py"], True)),
+    ("held-ended-first", "A's result", 1,
+     _turn_event(protocol.N_TURN_COMPLETED, "t-b"),
+     ("/root/b", "finished", ["b.py"], True)),
+])
+def test_a_result_that_only_a_dropped_turn_saw_reaches_the_next_prompt(
+        tmp_path, held_turn, scenario, child, servers_used, arrives, fate):
+    """A child that ended inside a main turn counts as read by it only if that
+    turn completed. One that ended inside a resend dropped too was in no later
+    prompt, nor was one that ended inside the first dropped turn. With no
+    child left to run there is nothing to hold a server for: the text carries
+    the result to a fresh one."""
+    outcome = held_turn(scenario, arrives=arrives)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    starts = wire.turn_starts(tmp_path)
+    assert child in _asked(starts[-1])
+    assert len(starts) == outcome.service_retries + 1
+    assert len(held_turn.servers) == servers_used
+    assert _fates(outcome) == [fate]
+
+
+def test_a_held_child_is_cut_when_the_window_ends_inside_the_pause(
+        tmp_path, monkeypatch, held_turn):
+    """The window is not extended to the end of the pause; the resend says
+    whose work was cut, so no second turn about it is sent."""
+    real_pause = turn.pump_pause
+
+    def pause(*args):
+        held_turn.clock.skip(subagents.SUB_AGENT_GRACE_S)
+        real_pause(*args)
+
+    monkeypatch.setattr(turn, "pump_pause", pause)
+    # The pause ends once the interrupted child has answered.
+    held_turn.when(KID_ENDED, lambda: held_turn.clock.skip(1000.0))
+    outcome = held_turn("held-stuck", pauses=(1000.0, 1000.0))
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2
+    assert "### Interrupted: /root/kid" in _asked(starts[1])
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], True)]
+
+
+def test_a_window_ending_during_the_reachability_check_is_enforced_before_the_text(
+        tmp_path, held_turn):
+    """The check may take longer than the window has left: the child was named
+    as running, about to be interrupted in 0 s."""
+    def slow_check():
+        held_turn.clock.skip(subagents.SUB_AGENT_GRACE_S)
+        return True
+
+    outcome = held_turn("held-stuck", reachable=slow_check)
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "### Interrupted: /root/kid" in asked and "still running" not in asked
+
+
+def test_a_window_ending_while_the_resend_awaits_its_reply_is_enforced(
+        tmp_path, monkeypatch, held_turn):
+    """`turn/start` may take up to a minute to be answered; the stand-in
+    answers it only once the child is interrupted. The main turn it starts
+    did not hear of the cut from its text, so the restart turn follows."""
+    left = protocol.STARTUP_TIMEOUT_S / 2
+    real, waited = turn.enforce_deadlines, []
+
+    def poll(*args):
+        if len(wire.turn_starts(tmp_path)) == 2 and not waited:
+            waited.append(held_turn.clock.skip(left))
+        real(*args)
+
+    def slow_check():
+        held_turn.clock.skip(subagents.SUB_AGENT_GRACE_S - left)
+        return True
+
+    monkeypatch.setattr(turn, "enforce_deadlines", poll)
+    outcome = held_turn("held-slow-start", reachable=slow_check)
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    assert outcome.sub_agents.turn == subagents.RESTART_TURN
+
+
+def test_a_window_ending_inside_the_resend_is_followed_by_the_restart_turn(
+        tmp_path, held_turn):
+    """The resend named the child as running; its deadline passes while the
+    resend works. It is interrupted then, and once the resend is answered the
+    main thread is told, in the one turn about the children."""
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"),
+                   lambda: held_turn.clock.skip(subagents.SUB_AGENT_GRACE_S))
+    outcome = held_turn("held-overdue")
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 3
+    assert "still running: /root/kid" in _asked(starts[1])
+    assert "### Interrupted: /root/kid" in _asked(starts[2])
+    assert outcome.sub_agents.turn == subagents.RESTART_TURN
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], True)]
+
+
+def test_a_child_the_resend_starts_gets_a_window_of_its_own(tmp_path, held_turn):
+    """The window opened at the drop binds the children alive then. The resend
+    works past it, starts a child and answers: that child had 0 s."""
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"),
+                   lambda: held_turn.clock.skip(subagents.SUB_AGENT_GRACE_S))
+    outcome = held_turn("held-new-child", arrives=KID_ENDED)
+    assert outcome.status == "completed" and _interrupts(tmp_path) == []
+    waits = [(line["open"], line["grace_s"]) for line in _sub_agent_lines()
+             if line["phase"] == events.SUB_AGENTS_WAITING]
+    assert waits == [(["/root/kid"], 600.0), (["/root/new"], 600.0)]
+    assert "the new one's result" in _asked(wire.turn_starts(tmp_path)[2])
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True),
+                               ("/root/new", "finished", [], True)]
+
+
+def test_a_childs_result_is_repeated_until_a_resend_completes(
+        tmp_path, held_turn):
+    """The resend that carried the result is dropped too: whether the main
+    thread read it is unknown, so the next one carries it again."""
+    outcome = held_turn("held-twice", arrives=KID_ENDED)
+    assert outcome.status == "completed" and outcome.service_retries == 2
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 3
+    assert all("the kid's result" in _asked(start) for start in starts[1:])
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_quoted_result_survives_its_childs_next_turn_and_another_drop(
+        tmp_path, held_turn):
+    """Finished, quoted, restarted, dropped again: the child's new turn erased
+    the result no completed turn had read. The resend after it quotes it once
+    more, beside the child running again; the turn about the child then
+    carries the second result alone."""
+    outcome = held_turn("held-again", arrives=KID_ENDED)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.service_retries == 2 and len(held_turn.servers) == 1
+    starts = [_asked(start) for start in wire.turn_starts(tmp_path)]
+    assert len(starts) == 4
+    assert "the kid's result" in starts[1] and "still running" not in starts[1]
+    assert "### Finished: /root/kid (it was given another turn since)" in starts[2]
+    assert "the kid's result" in starts[2]
+    assert "still running: /root/kid" in starts[2]
+    assert "a second result" in starts[3] and "the kid's result" not in starts[3]
+    assert _interrupts(tmp_path) == []
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_child_ending_inside_a_main_turn_of_its_own_is_owed(tmp_path, held_turn):
+    """The main thread woke by itself in the pause, and the child ended inside
+    that turn. It completed, so the result was taken as read, though what
+    answers the task is the resend, and its text said nothing of the child."""
+    outcome = held_turn("held-wakes-first", arrives=_turn_event(
+        protocol.N_TURN_COMPLETED, "t-self"))
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2 and "the kid's result" in _asked(starts[1])
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_failed_log_line_does_not_name_a_dead_servers_child_as_running(
+        tmp_path, monkeypatch, held_turn):
+    real = subagent_wait.SubAgentWait.log_line
+
+    def log_line(wait, phase, **fields):
+        if phase == events.SUB_AGENTS_CUT:
+            raise OSError("no space left on device")
+        real(wait, phase, **fields)
+
+    monkeypatch.setattr(subagent_wait.SubAgentWait, "log_line", log_line)
+    outcome = held_turn("held-die")
+    assert outcome.status == "completed" and len(held_turn.servers) == 2
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "### Interrupted: /root/b" in asked and "still running" not in asked
+
+
+def test_the_last_failed_resend_cuts_the_held_child(tmp_path, held_turn):
+    """Every resend is dropped: the retry limit holds on the held server too,
+    and nothing is held after the last one."""
+    outcome = held_turn("held-always")
+    assert outcome.status == "failed" and "stream disconnected" in outcome.error
+    assert outcome.service_retries == turn.MAX_SERVICE_RETRIES
+    assert service.retried_note(turn.MAX_SERVICE_RETRIES) in outcome.error
+    assert len(wire.turn_starts(tmp_path)) == turn.MAX_SERVICE_RETRIES + 1
+    assert len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], False)]
+
+
+def test_a_resend_refused_for_good_cuts_the_held_child_at_once(
+        tmp_path, held_turn):
+    """A usage limit on the resend will not be retried: no second pause."""
+    outcome = held_turn("held-limit")
+    assert outcome.error_kind == "usageLimitExceeded"
+    assert outcome.service_retries == 1 and len(wire.turn_starts(tmp_path)) == 2
+    assert len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    assert [fate.path for fate in outcome.sub_agents.cut] == ["/root/kid"]
+
+
+def test_an_unreachable_api_gives_up_the_held_server(tmp_path, held_turn):
+    """The reachability check applies to the held server as well: both slots
+    are spent on it, nothing is resent, and the child is cut and named."""
+    checked = []
+    outcome = held_turn("held-always",
+                        reachable=lambda: checked.append(True))
+    assert len(checked) == turn.MAX_SERVICE_RETRIES
+    assert outcome.status == "failed" and outcome.service_retries == 0
+    assert len(wire.turn_starts(tmp_path)) == 1 and len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], False)]
+
+
+def test_a_held_server_that_dies_leaves_the_resend_to_a_fresh_one(
+        tmp_path, held_turn):
+    """The rest of the pause is slept, the thread is resumed on a fresh server
+    as for any drop, and the resend still says what the children came to: one
+    had finished, the other died with the server."""
+    slept = []
+    outcome = held_turn("held-die", pauses=(60.0, 180.0), sleep=slept.append)
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    assert len(slept) == 1 and 0 < slept[0] <= 60.0 + 1e-6
+    assert len(held_turn.servers) == 2
+    resumed = _sent(tmp_path, "thread/resume")
+    assert [message["params"]["threadId"] for message in resumed] == ["th-fake"]
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert "A's result" in asked and "### Interrupted: /root/b" in asked
+    assert _interrupts(tmp_path) == []
+    assert _fates(outcome) == [("/root/a", "finished", ["a.py"], True),
+                               ("/root/b", "cut", ["b.py"], True)]
+
+
+def _second_start_fails(monkeypatch, error):
+    """From here on only the first app-server can be started."""
+    real, starts = appserver.spawn, []
+
+    def spawn(*args, **kwargs):
+        starts.append(1)
+        if len(starts) > 1:
+            raise error
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(appserver, "spawn", spawn)
+
+
+@pytest.mark.parametrize("error", [
+    OSError("no more processes"), SystemExit("codex CLI not found on PATH")])
+def test_a_resend_whose_server_does_not_start_still_hands_over_the_children(
+        tmp_path, monkeypatch, held_turn, error):
+    """The exception left the whole call: the caller got no result at all, and
+    what the children had found was gone."""
+    _second_start_fails(monkeypatch, error)
+    outcome = held_turn("held-die")
+    assert outcome.status == "failed" and str(error) in outcome.error
+    assert outcome.thread_id == "th-fake" and len(held_turn.servers) == 1
+    assert _fates(outcome) == [("/root/a", "finished", ["a.py"], False),
+                               ("/root/b", "cut", ["b.py"], False)]
+    # The main thread never answered, so the account is not under an answer.
+    assert "> A's result" in outcome.sub_agents.block and outcome.text == ""
+    assert outcome.file_changes == 2
+    trace = AgentStore("w").last_turn()
+    assert trace.ended and trace.status == "failed"
+    assert trace.cut_sub_agents == ("/root/b",)
+
+
+def test_a_follow_up_whose_server_does_not_start_keeps_the_first_answer(
+        tmp_path, monkeypatch, servers):
+    _second_start_fails(monkeypatch, OSError("no more processes"))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "partial",
+                                 expect="^## Coverage")
+    assert "no more processes" in outcome.error
+    assert "## Findings\n1. one thing" in outcome.text
+
+
+def test_a_first_server_that_does_not_start_is_raised(tmp_path, monkeypatch):
+    """No earlier attempt, nothing to hand over: the caller hears the cause."""
+    def refuse(*args, **kwargs):
+        raise OSError("no more processes")
+
+    monkeypatch.setattr(appserver, "spawn", refuse)
+    with pytest.raises(OSError, match="no more processes"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "ok")
+
+
+@pytest.mark.parametrize("scenario", ["held-refuse", "held-exit", "held-silent"])
+def test_a_held_server_that_does_not_take_the_resend_is_replaced(
+        tmp_path, monkeypatch, held_turn, scenario):
+    """Rejected, dead after the last look at it, or silent for the request's
+    whole bound: the turn failed for good though a fresh server would have
+    taken it. The held server is stopped BEFORE the thread is resumed on the
+    fresh one — a silent one may have taken the turn. No retry slot is spent."""
+    real_poll, real_spawn = turn.enforce_deadlines, appserver.spawn
+    alive = []
+
+    def poll(*args):
+        if (scenario == "held-silent" and not held_turn.clock.skipped
+                and len(wire.turn_starts(tmp_path)) == 2):
+            held_turn.clock.skip(protocol.STARTUP_TIMEOUT_S)
+        real_poll(*args)
+
+    def spawn(*args, **kwargs):
+        alive.append([server.poll() is None for server in held_turn.servers])
+        return real_spawn(*args, **kwargs)
+
+    monkeypatch.setattr(turn, "enforce_deadlines", poll)
+    monkeypatch.setattr(appserver, "spawn", spawn)
+    outcome = held_turn(scenario)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.service_retries == 1
+    assert alive == [[], [False]]
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 3 and len(_sent(tmp_path, "thread/resume")) == 1
+    assert "still running: /root/kid" in _asked(starts[1])
+    asked = _asked(starts[2])
+    assert asked.startswith(turn.SERVICE_RETRY_PROMPT)
+    assert "### Interrupted: /root/kid" in asked and "still running" not in asked
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], True)]
+    assert AgentStore("w").last_turn().cut_sub_agents == ("/root/kid",)
+
+
+def test_a_main_turn_that_starts_by_itself_is_waited_out_before_the_resend(
+        tmp_path, monkeypatch, held_turn):
+    """The child's end wakes the main thread, whose turn is still open when
+    the reachability check is over. It was dropped unread, and the resend sent
+    a second `turn/start` into it. The stand-in ends that turn only once the
+    wrapper is seen waiting for it."""
+    real = subagent_wait._pump_held
+
+    def pump(server, attempt, deadline):
+        if attempt.subs.main_running and deadline > held_turn.clock.monotonic():
+            assert len(wire.turn_starts(tmp_path)) == 1
+            (tmp_path / "checked").touch()
+        return real(server, attempt, deadline)
+
+    monkeypatch.setattr(subagent_wait, "_pump_held", pump)
+    outcome = held_turn("held-wakes", arrives=_turn_event(
+        protocol.N_TURN_STARTED, "t-self"))
+    assert (tmp_path / "checked").exists()
+    assert outcome.status == "completed" and len(held_turn.servers) == 1
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2
+    # Still the resend: "noted" answers the child, not the task; and the child
+    # ended before that turn, so nothing says it was read.
+    assert _asked(starts[1]).startswith(turn.SERVICE_RETRY_PROMPT)
+    assert "the kid's result" in _asked(starts[1])
+    assert outcome.message_text.startswith("## Findings\nsaw: ")
+
+
+def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop():
+    """Its answer is kept for a resend that says nothing, but as the attempt's
+    verdict it would end the retries with half a task."""
+    runner = TurnRunner()
+    runner.outcome.thread_id = "th-main"
+
+    def main_turn(turn_id, text, status, **fields):
+        yield _event(protocol.N_TURN_STARTED, {"threadId": "th-main", "turn": {"id": turn_id}})
+        yield _event(protocol.N_ITEM_COMPLETED, {
+            "threadId": "th-main", "turnId": turn_id,
+            "item": {"type": "agentMessage", "phase": "final_answer", "text": text}})
+        yield _event(protocol.N_TURN_COMPLETED, {"threadId": "th-main", "turn": {
+            "id": turn_id, "status": status, **fields}})
+
+    for message in main_turn("t-1", "half", "failed", error=LOGGED_DROP["params"]["error"]):
+        runner.on_event(message)
+    verdict = runner.main_verdict()
+    assert turn._service_drop(runner.outcome) and not runner.subs.main_running
+    running = []
+    for message in main_turn("t-2", "noted", "completed"):
+        runner.on_held_event(message)
+        running.append(runner.subs.main_running)
+        assert runner.main_verdict() == verdict and turn._service_drop(runner.outcome)
+    assert running == [True, True, False] and runner.outcome.text == "noted"
+
+
+def test_a_main_turn_of_its_own_that_never_ends_gives_up_the_held_server(
+        tmp_path, monkeypatch, held_turn):
+    real = subagent_wait._pump_held
+
+    def pump(server, attempt, deadline):
+        if attempt.subs.main_running and deadline > held_turn.clock.monotonic():
+            held_turn.clock.skip(turn.DEFAULT_TURN_TIMEOUT_S)
+        return real(server, attempt, deadline)
+
+    monkeypatch.setattr(subagent_wait, "_pump_held", pump)
+    outcome = held_turn("held-wakes-stuck", arrives=_turn_event(
+        protocol.N_TURN_STARTED, "t-self"))
+    assert outcome.status == "completed" and len(held_turn.servers) == 2
+    starts = wire.turn_starts(tmp_path)
+    assert len(starts) == 2 and "### Interrupted: /root/kid" in _asked(starts[1])
+
+
+def test_late_events_of_the_dropped_turn_neither_start_nor_end_another(
+        tmp_path, held_turn):
+    """The dropped turn's own `turn/started` and `turn/completed` arrive again
+    in the pause, before the reply to the resend and after it: read as a new
+    turn, they were waited for, and then ended the resend."""
+    outcome = held_turn("held-delayed", arrives=KID_ENDED)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.message_text == "## Findings\nthe resend's own answer"
+    assert outcome.service_retries == 1 and len(held_turn.servers) == 1
+
+
+@pytest.mark.parametrize("scenario", [
+    # Its end is read before the reply to `turn/start`, with ours announced or
+    # not; after the reply; and it runs on when ours ends, before the reply or
+    # after it.
+    "held-self-done", "held-self-fail", "held-self-late", "held-self-late-fail",
+    "held-self-between", "held-self-after"])
+def test_only_the_turn_the_reply_names_answers_the_resend(tmp_path, held_turn, scenario):
+    """The main thread started a turn by itself after the last look at the
+    server: its answer, or its failure, was taken for the resend's, or the end
+    of ours was missed."""
+    outcome = held_turn(scenario, arrives=KID_ENDED)
+    assert (outcome.status, outcome.error) == ("completed", "")
+    assert outcome.message_text == "## Findings\nthe resend's own answer"
+    assert outcome.service_retries == 1 and len(held_turn.servers) == 1
+    assert len(wire.turn_starts(tmp_path)) == 2
+    assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+def test_a_network_timeout_with_a_live_child_goes_to_a_fresh_server(
+        tmp_path, monkeypatch, network_clock, servers):
+    """Its main turn is still open on the server, so the server is not held:
+    the child is cut and named to the caller — and to the main thread, in the
+    resend's text, which said nothing of it."""
+    outcome = wire.run_fake_turn(
+        tmp_path, monkeypatch, "network-live-child", timeout=100,
+        reachable=lambda: True, sleep=lambda _: None)
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    assert len(servers) == 2 and len(_sent(tmp_path, "thread/resume")) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    asked = _asked(wire.turn_starts(tmp_path)[1])
+    assert asked.startswith(turn.NETWORK_RETRY_PROMPT)
+    assert "### Interrupted: /root/kid" in asked
+    assert _fates(outcome) == [("/root/kid", "cut", ["kid.py"], True)]
+
+
+def test_a_steer_note_queued_in_the_held_pause_goes_out_with_the_resend(
+        tmp_path, monkeypatch, held_turn):
+    """No main turn is active in the pause, so there is nothing to steer: the
+    note stays queued and is the resend's input, once and unmarked."""
+    real_pause = turn.pump_pause
+
+    def pause(*args):
+        steer.SteerInbox("w").put("mind the cache", "th-fake")
+        real_pause(*args)
+
+    monkeypatch.setattr(turn, "pump_pause", pause)
+    outcome = held_turn("held-done", arrives=KID_ENDED)
+    assert outcome.status == "completed" and outcome.steer_left == []
+    assert wire.turn_steers(tmp_path) == []
+    assert wire.turn_starts(tmp_path)[1]["params"]["input"][1:] == [
+        {"type": "text", "text": "mind the cache"}]
+
+
+@pytest.mark.parametrize("scenario, repeated", [
+    ("held-silent", True), ("held-exit", True), ("held-refuse", False),
+    ("held-self-silent", True), ("held-self-exit", True), ("held-self-refused", False)])
+def test_a_steer_note_of_a_start_that_was_not_answered_goes_out_marked(
+        tmp_path, monkeypatch, held_turn, scenario, repeated):
+    """The server may have read it: only its refusal says that it did not. A
+    turn the main thread ran by itself meanwhile ("-self-") is no answer to
+    the start: taken for one, it ended the resend and the note was deleted."""
+    real_pause, real_poll = turn.pump_pause, turn.enforce_deadlines
+
+    def pause(*args):
+        steer.SteerInbox("w").put("mind the cache", "th-fake")
+        real_pause(*args)
+
+    def poll(*args):
+        if (scenario == "held-silent" and not held_turn.clock.skipped
+                and len(wire.turn_starts(tmp_path)) == 2):
+            held_turn.clock.skip(protocol.STARTUP_TIMEOUT_S)
+        real_poll(*args)
+
+    monkeypatch.setattr(turn, "pump_pause", pause)
+    monkeypatch.setattr(turn, "enforce_deadlines", poll)
+    if scenario == "held-self-silent":
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                       lambda: held_turn.clock.skip(protocol.STARTUP_TIMEOUT_S))
+    outcome = held_turn(scenario, arrives=KID_ENDED if "-self-" in scenario else None)
+    assert outcome.status == "completed" and outcome.steer_left == []
+    assert outcome.message_text.startswith("## Findings\nsaw: ")
+    assert outcome.service_retries == 1 and len(held_turn.servers) == 2
+    sent = [start["params"]["input"][1:] for start in wire.turn_starts(tmp_path)]
+    again = (steer.REPEAT_PREFIX if repeated else "") + "mind the cache"
+    assert sent == [[], [{"type": "text", "text": "mind the cache"}],
+                    [{"type": "text", "text": again}]]
+    phases = [(line["phase"], line.get("repeat", False)) for line in AgentStore("w").events()
+              if line.get("_meta") == events.STEER_META]
+    assert phases == ([(events.STEER_UNKNOWN, False)] if repeated else []) + [
+        (events.STEER_CARRIED, repeated)]
+
+
+@pytest.mark.parametrize("error, sent", [
+    (appserver.RpcError("turn/start", "no"), ("", "t-old")),
+    (TimeoutError("late"), (steer.UNNAMED_TURN, "t-old"))])
+def test_a_refused_start_gives_its_notes_their_earlier_marking_back(
+        tmp_path, monkeypatch, error, sent):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    inbox = steer.SteerInbox("w")
+    inbox.put("new")
+    inbox.put("sent before").write("t-old")
+    notes = inbox.pending()
+    steer.mark_sending(notes)
+    assert [note.sent for note in inbox.pending()] == [steer.UNNAMED_TURN, "t-old"]
+    steer.mark_not_carried(notes, error, lambda _line: None)
+    assert tuple(note.sent for note in inbox.pending()) == sent
+
+
+def test_a_main_turn_that_runs_on_after_ours_is_still_running():
+    """Ours ended while a turn of the main thread's own was under way: its end
+    is ours to report, and the main thread is not idle for a next `turn/start`.
+    What the other says later changes nothing."""
+    runner = TurnRunner()
+    runner.outcome.thread_id = "th-main"
+
+    def tell(method, turn_id, **fields):
+        runner.on_event(_event(method, {"threadId": "th-main", "turn": {
+            "id": turn_id, **fields}}))
+
+    runner.turn_start_sent()
+    runner.turn_start_answered("t-ours")
+    tell(protocol.N_TURN_STARTED, "t-own")
+    assert not runner.done and runner.active_turn == "t-own"
+    tell(protocol.N_TURN_COMPLETED, "t-ours", status="completed")
+    assert runner.done and runner.outcome.status == "completed"
+    assert runner.subs.main_running and runner.active_turn == "t-own"
+    tell(protocol.N_TURN_COMPLETED, "t-own", status="failed", error={"message": "its own"})
+    assert runner.done and (runner.outcome.status, runner.outcome.error) == ("completed", "")
+    assert not runner.subs.main_running and runner.active_turn == ""
+
+
+@pytest.mark.parametrize("module, name, calls_before", [
+    (turn, "pump_pause", 0),
+    (turn, "ready_for_resend", 0),
+    # Between the dropped attempt and the one that takes the server over ...
+    (turn, "resend_text", 0),
+    # ... and in the new one before its request, the second such call.
+    (turn, "carried_input", 1),
+])
+def test_an_operator_interrupt_anywhere_up_to_the_resend_stops_the_held_server(
+        tmp_path, monkeypatch, held_turn, module, name, calls_before):
+    """Ctrl+C: the child is interrupted and named, the server stopped by the
+    wrapper (`servers` checks it), and the turn closes its log entry."""
+    real, calls = getattr(module, name), []
+
+    def interrupted(*args):
+        calls.append(name)
+        if len(calls) > calls_before:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(module, name, interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        held_turn("held-stuck")
+    assert len(held_turn.servers) == 1
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
+    lines = _sub_agent_lines()
+    assert lines[-1]["phase"] == events.SUB_AGENTS_END
+    assert [child["path"] for child in lines[-1]["cut"]] == ["/root/kid"]
+    assert AgentStore("w").last_turn().ended
+
+
+@pytest.mark.parametrize("scenario, expect, closes_before", [
+    ("sub-agent-fail", "", 0),
+    # A follow-up's server, stopped outside the guard over the first turn's.
+    ("partial", "^## Coverage", 1),
+])
+def test_an_operator_interrupt_inside_the_close_does_not_leave_it_half_done(
+        tmp_path, monkeypatch, servers, scenario, expect, closes_before):
+    """Ctrl+C twice while the server's process is being ended: the guard around
+    the turn settled the children and closed again, and a follow-up, outside
+    it, was not closed at all. Now the close itself is started over until the
+    process is gone (`servers`), and the children are settled once."""
+    real, calls = appserver.end_unless_exited, []
+
+    def interrupted(proc):
+        calls.append(proc)
+        if closes_before < len(calls) <= closes_before + 2:
+            raise KeyboardInterrupt
+        real(proc)
+
+    monkeypatch.setattr(appserver, "end_unless_exited", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        wire.run_fake_turn(tmp_path, monkeypatch, scenario, expect=expect)
+    assert len(servers) == closes_before + 1
+    assert calls == servers[:-1] + [servers[-1]] * 3
+    ends = [line for line in _sub_agent_lines()
+            if line["phase"] == events.SUB_AGENTS_END]
+    assert len(ends) == (1 if scenario == "sub-agent-fail" else 0)
+    assert AgentStore("w").last_turn().ended
+
+
+@pytest.mark.parametrize("before, errors, raised", [
+    ("", [OSError], OSError),
+    ("", [KeyboardInterrupt, OSError], KeyboardInterrupt),
+    ("the turn", [OSError], KeyboardInterrupt),
+    ("the drain", [OSError], KeyboardInterrupt),
+])
+def test_a_close_that_fails_is_tried_again_and_does_not_hide_a_ctrl_c(
+        tmp_path, monkeypatch, servers, before, errors, raised):
+    """The session was given up with the server still running (`servers` checks
+    that it is not), and the error replaced a Ctrl+C from inside the close,
+    or from the turn or the drain `before` it."""
+    real, left = turn.AppServer.close, list(errors)
+
+    def close(server):
+        if left:
+            raise left.pop(0)("the close failed")
+        real(server)
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(turn.AppServer, "close", close)
+    if before == "the turn":
+        monkeypatch.setattr(turn, "await_main_and_sub_agents", interrupted)
+    elif before == "the drain":
+        monkeypatch.setattr(TurnRunner, "on_sub_agent_event", interrupted)
+    with pytest.raises(raised):
+        wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-fail")
+    assert left == [] and len(servers) == 1
+    assert AgentStore("w").last_turn().ended
+
+
+def test_a_follow_up_s_close_that_fails_is_tried_again(tmp_path, monkeypatch, servers):
+    """Its server was outside the guard over the first turn's: one failed close
+    left it running (`servers` checks that it is not)."""
+    real, calls = turn.AppServer.close, []
+
+    def close(server):
+        calls.append(server)
+        if len(calls) == 2:
+            raise OSError("the close failed")
+        real(server)
+
+    monkeypatch.setattr(turn.AppServer, "close", close)
+    with pytest.raises(OSError, match="the close failed"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "partial", expect="^## Coverage")
+    assert len(servers) == 2 and calls[1] is calls[2] and len(calls) == 3
+    assert AgentStore("w").last_turn().ended
+
+
+def test_an_operator_interrupt_in_the_drain_still_names_the_child(
+        tmp_path, monkeypatch, servers):
+    """The second Ctrl+C lands while the interrupted child is waited for."""
+    def interrupted(runner, message):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(TurnRunner, "on_sub_agent_event", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-fail")
+    line = _sub_agent_lines()[-1]
+    assert line["phase"] == events.SUB_AGENTS_END
+    assert [child["path"] for child in line["cut"]] == ["/root/kid"]
+
+
+def test_a_marker_the_stand_in_waits_for_in_vain_fails_the_test(
+        tmp_path, monkeypatch):
+    monkeypatch.setenv("FAKE_MARKER_WAIT_S", "0")  # expired from the start
+    monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", (0.0, 0.0))
+    with pytest.raises(AssertionError, match="in vain for the marker 'checking'"):
+        # The check returns once the stand-in has given up.
+        wire.run_fake_turn(
+            tmp_path, monkeypatch, "held-check",
+            reachable=lambda: _until((tmp_path / "marker_never_came.txt").exists))
+
+
+def _until(condition):
+    deadline = time.monotonic() + 30.0
+    while not condition():
+        assert time.monotonic() < deadline, "never happened"
+        time.sleep(0.005)
+    return True
