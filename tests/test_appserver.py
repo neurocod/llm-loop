@@ -168,6 +168,9 @@ def test_a_write_its_sender_gave_up_on_is_still_timed(monkeypatch):
             connection.request(_LONG, 0.0)
         with pytest.raises(appserver.Closed, match="stopped reading its input"):
             connection.take(time.monotonic() + 2.0 + _ENDING_S, "turn")
+        # EOF can precede the end of the watchdog's wait for the process.
+        assert connection._stall_over.wait(_ENDING_S)
+        assert connection.proc.poll() is not None
         connection._writer.join(_ENDING_S)
         assert not connection._writer.is_alive()
     finally:
@@ -335,6 +338,7 @@ def test_close_ends_a_live_child_through_procend(monkeypatch):
             child.wait()
 
 
+@pytest.mark.usefixtures("windows_reap_budget")
 @pytest.mark.parametrize("job", [None, WorkerJob.create, WorkerJob],
                          ids=["no job", "platform job", "no job object"])
 @pytest.mark.parametrize("failure", [RuntimeError, KeyboardInterrupt])
@@ -451,7 +455,7 @@ def test_a_program_is_looked_for_from_the_child_s_directory(
 
 
 @pytest.fixture
-def interrupted_connect(monkeypatch):
+def interrupted_connect(monkeypatch, windows_reap_budget):
     """A Ctrl+C on the way out of `appserver.connect`: the server runs, its
     readers hold it, and the caller has no connection. Yields the connections;
     each process must have been ended by then."""
@@ -561,6 +565,7 @@ def test_the_loop_opens_its_turn_and_streams_it(loop_server, tmp_path, scenario)
         "initialize", "initialized", "thread/start", "turn/start"]
 
 
+@pytest.mark.usefixtures("windows_reap_budget")
 @pytest.mark.parametrize("scenario,reads", [("die", True), ("loop-turn", False)],
                          ids=["the server exits", "the reader gives up"])
 def test_a_turn_cut_short_without_live_notes_lets_its_writer_go(

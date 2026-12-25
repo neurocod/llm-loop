@@ -1127,20 +1127,25 @@ _SILENT_APP_SERVER = (
 
 # How long a pressed startup may take: the grace twice over (the press's own
 # escalation, the connection's close) and 10 s for a loaded machine.
-_PRESSED_S = 2 * procend.REAP_GRACE_S + 10
+def _press_budget():
+    return 2 * procend.REAP_GRACE_S + 10
+
+
+_PRESSED_S = _press_budget()
 
 
 @pytest.fixture
-def silent_startup(monkeypatch, tmp_path):
+def silent_startup(monkeypatch, tmp_path, windows_reap_budget):
     """`start(last, reply)` makes the next Codex turn meet `_SILENT_APP_SERVER`;
     `at(moment, act)` runs `act` on another thread once `moment(connection)`
     holds after the server fell silent, and notes when. The bounds of the
-    startup itself are far past `_PRESSED_S`, and finite, so that a lost press
+    startup itself are far past `pressed_s`, and finite, so that a lost press
     fails instead of hanging the suite."""
     from types import SimpleNamespace
 
     marker, made, real = tmp_path / "silent", [], appserver.connect
-    limit = 2 * _PRESSED_S
+    pressed_s = _press_budget()
+    limit = 2 * pressed_s
     monkeypatch.setattr(appserver, "THREAD_OPEN_TIMEOUT_S", limit)
     monkeypatch.setattr(appserver, "STARTUP_TIMEOUT_S", limit)
     monkeypatch.setattr(appserver, "WRITE_TIMEOUT_S", limit)
@@ -1150,7 +1155,7 @@ def silent_startup(monkeypatch, tmp_path):
         return made[-1]
 
     monkeypatch.setattr(appserver, "connect", connect)
-    kit = SimpleNamespace(made=made, acted=[])
+    kit = SimpleNamespace(made=made, acted=[], pressed_s=pressed_s)
 
     def start(last, reply=""):
         monkeypatch.setattr(providers, "runtime_argv", lambda *_: [
@@ -1190,7 +1195,7 @@ def test_a_press_while_the_thread_is_opened_ends_the_turn(
             silent_startup.at(lambda connection: True, interrupt.press)
             assert _run_codex_turn(runner) == ctrlc.EXIT_CODE
             took = time.monotonic() - silent_startup.acted[0]
-    assert took < _PRESSED_S
+    assert took < silent_startup.pressed_s
     assert silent_startup.made[0].proc.poll() is not None
     assert "nterrupted" in capsys.readouterr().out
 
@@ -1210,7 +1215,7 @@ def test_a_press_frees_a_startup_blocked_in_its_write(silent_startup):
             silent_startup.at(blocked, interrupt.press)
             assert _run_codex_turn("sequential", "x" * 1_000_000) == ctrlc.EXIT_CODE
             took = time.monotonic() - silent_startup.acted[0]
-    assert took < _PRESSED_S
+    assert took < silent_startup.pressed_s
 
 
 def test_a_press_is_noticed_though_the_server_s_stdout_stays_open(
@@ -1226,7 +1231,7 @@ def test_a_press_is_noticed_though_the_server_s_stdout_stays_open(
             silent_startup.at(lambda connection: True, interrupt.press)
             assert _run_codex_turn("sequential") == ctrlc.EXIT_CODE
             took = time.monotonic() - silent_startup.acted[0]
-    assert asked and took < _PRESSED_S
+    assert asked and took < silent_startup.pressed_s
 
 
 def test_a_startup_ended_before_its_press_is_counted_is_not_a_failure(
