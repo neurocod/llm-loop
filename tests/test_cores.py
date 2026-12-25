@@ -74,6 +74,60 @@ def _grant(cores_, total=16, **extra):
 
 
 @windows_only
+@pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer"])
+def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
+    from functools import partial
+
+    import _pytest_lease
+
+    # Run a copy of the actual suite entry point. Neither attach this test
+    # process permanently to a second job nor touch the user's pipe.
+    pytester.makeconftest(Path(__file__).with_name("conftest.py").read_text(encoding="utf-8"))
+    monkeypatch.setattr(_pytest_lease, "_measurement", lambda stack: "suite-job")
+    monkeypatch.setattr(_pytest_lease, "_host", lambda: (("bin/counter.exe",), "sample"))
+    counter = FakeCounter(_grant(1))
+    options = wire["options"](counter)
+    if outcome == "outer":
+        monkeypatch.setenv(cores.LEASE_ENV, "3")
+        options["connect"] = lambda complain: pytest.fail("a second lease")
+    elif outcome == "unbuilt":
+        monkeypatch.setattr(agent_counter, "_connect", lambda: None)
+        monkeypatch.delenv(agent_counter.EXE_ENV, raising=False)
+        options.pop("connect")
+    monkeypatch.setattr(cores, "lease", partial(cores.lease, **options))
+    expected = {"outer": "3", "unbuilt": None}.get(outcome, "1")
+    body = {"fail": "raise AssertionError('deliberate failure')",
+            "interrupt": "raise KeyboardInterrupt"}.get(outcome, "pass")
+    pytester.makepyfile(f"""
+        import os
+        import subprocess
+        import sys
+        from llm_agents import host_policy
+
+        assert os.environ.get("LLM_CORES") == {expected!r}
+        assert host_policy.active() is host_policy.EMPTY
+
+        def test_child():
+            code = "import os; print(os.environ.get('LLM_CORES'))"
+            assert subprocess.check_output([sys.executable, "-c", code], text=True).strip() == "{expected}"
+            {body}
+    """)
+    result = pytester.runpytest_inprocess("-q", no_reraise_ctrlc=True)
+    assert result.ret == {"fail": 1, "interrupt": 2}.get(outcome, 0)
+    if outcome == "fail":
+        result.stdout.fnmatch_lines(["*AssertionError: deliberate failure*"])
+    if outcome == "unbuilt":
+        assert "counter.exe is not built" in wire["lines"][0]
+    assert os.environ.get(cores.LEASE_ENV) == ("3" if outcome == "outer" else None)
+    if outcome in ("outer", "unbuilt"):
+        assert not counter.sent
+    else:
+        assert counter.closed
+        assert counter.sent == [dict(op="lease", want=1, min=1, wait_s=cores.DEFAULT_WAIT_S,
+                                     slot="sample", label="llm-loop pytest", job="suite-job")]
+
+
+@windows_only
 def test_a_grant_reaches_the_child_and_its_exit_code_comes_back(wire, tmp_path):
     counter = FakeCounter(None, _grant(6))
     seen = tmp_path / "seen"
