@@ -1111,7 +1111,8 @@ def test_a_second_press_inside_the_first_one_s_handler_does_not_block(monkeypatc
 
 # An app-server that answers until the method in argv[2], which it answers only
 # with argv[3] == "answered"; then it creates the file argv[1] and neither reads
-# nor writes any more.
+# nor writes any more. Double the old 60 s sleep so a natural exit
+# outlasts the 30 s watcher delay plus the 34 s Windows press budget.
 _SILENT_APP_SERVER = (
     "import json, sys, time\n"
     "for line in sys.stdin:\n"
@@ -1123,7 +1124,7 @@ _SILENT_APP_SERVER = (
     "    if last:\n"
     "        open(sys.argv[1], 'w').close()\n"
     "        break\n"
-    "time.sleep(60)\n")
+    "time.sleep(120)\n")
 
 # How long a pressed startup may take: the grace twice over (the press's own
 # escalation, the connection's close) and 10 s for a loaded machine.
