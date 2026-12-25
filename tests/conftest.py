@@ -15,7 +15,7 @@ from _runfixtures import finish_record, isolated_launch_locks
 # `pytester` is what pins the guard below (test_leak_guard): the guard is only
 # worth its name if a test that leaks is shown failing under it.
 # `pool_support` (`git_kit/`) holds the worktree pool's fixtures.
-pytest_plugins = ["pytester", "pool_support", "_pytest_lease"]
+pytest_plugins = ["pytester", "pool_support", "_pytest_lease", "_pytest_watchdog"]
 
 _BEFORE = pytest.StashKey()
 

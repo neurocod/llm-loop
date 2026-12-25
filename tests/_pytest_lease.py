@@ -14,6 +14,16 @@ from llm_agents import agent_counter, cores, host_policy
 from llm_loop import win_job
 
 _active = False
+_JOB = pytest.StashKey()
+
+
+def session_job(config):
+    """Share the same job with the watchdog even without a broker grant."""
+    if _JOB not in config.stash:
+        stack = ExitStack()
+        config.add_cleanup(stack.close)
+        config.stash[_JOB] = _measurement(stack)
+    return config.stash[_JOB]
 
 
 def _host():
@@ -68,7 +78,7 @@ def pytest_sessionstart(session):
     with host_policy.installed(host_policy.HostPolicy(counter_exes=paths), Path.cwd()):
         # 21.1 CPU seconds in 51.8 s with Git and agent children, 2026-12-26.
         grant = stack.enter_context(cores.lease(
-            1, label="llm-loop pytest", job=_measurement(stack),
+            1, label="llm-loop pytest", job=session_job(session.config),
             slot=os.environ.get(cores.SLOT_ENV) or slot))
     if grant is not None:
         patch = stack.enter_context(pytest.MonkeyPatch.context())
