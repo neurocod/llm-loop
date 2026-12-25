@@ -346,6 +346,10 @@ def main(argv=None, *, policy=None, root=None, entry=None, review_hint=None) -> 
 
 
 def _check_profile(profile: str, state: Path, cwd: Path | None, review_hint) -> None:
+    """Fail before waiting for input and recheck before writing the queue.
+
+    Gate sources can change while the caller is still writing to stdin.
+    """
     if profile != "review":
         return
     try:
@@ -378,8 +382,9 @@ def _run(args, review_hint=None) -> int:
                 raise ValueError(f"Not a directory: {cwd}")
             options = {key: getattr(args, key) for key in
                        ("model", "effort", "profile", "turn_timeout")}
-            agent = store.create(args.name, str(cwd), options, message,
-                                 expected_answer(args.profile, args.expect, message))
+            expected = expected_answer(args.profile, args.expect, message)
+            _check_profile(args.profile, state, cwd, review_hint)
+            agent = store.create(args.name, str(cwd), options, message, expected)
             launch(store, agent["name"])
             if args.wait is not None:
                 result = wait_result(store, agent["name"], agent["turn"], args.wait)
@@ -389,8 +394,9 @@ def _run(args, review_hint=None) -> int:
             profile = store.get(args.name)["options"].get("profile", "review")
             _check_profile(profile, store.root, None, review_hint)
             message = read_message(args)
-            turn = store.enqueue(args.name, message,
-                                 expected_answer(profile, args.expect, message))
+            expected = expected_answer(profile, args.expect, message)
+            _check_profile(profile, store.root, None, review_hint)
+            turn = store.enqueue(args.name, message, expected)
             launch(store, args.name)
             if args.wait is not None:
                 result = wait_result(store, args.name, turn, args.wait)

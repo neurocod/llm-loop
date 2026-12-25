@@ -9,7 +9,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from llm_agents import agent_counter, host_policy, ownership_lock
 from llm_agents.answer_contract import EXPECT_FOLLOWUP_PROMPT, coverage_expect
@@ -100,11 +100,11 @@ class CliWorkerTests(unittest.TestCase):
         self.worker_launch = self.enter(patch.object(worker, "launch"))
         self.run_turn = self.enter(patch.object(follow_up, "run_turn", side_effect=AssertionError("Unconfigured fake turn")))
 
-    def invoke(self, *args):
+    def invoke(self, *args, review_hint=None):
         stdout, stderr = io.StringIO(), io.StringIO()
         with redirect_stdout(stdout), redirect_stderr(stderr):
             code = cli.main(["--state-dir", str(self.root), *args],
-                            policy=TEST_HOST, root=self.cwd)
+                            policy=TEST_HOST, root=self.cwd, review_hint=review_hint)
         return code, stdout.getvalue(), stderr.getvalue()
 
     def spawn(self, name="review", command="spawn", message="private prompt"):
@@ -160,24 +160,48 @@ class CliWorkerTests(unittest.TestCase):
         self.assertIn("Tool requests denied: 1", output)
         self.assertNotIn("PRIVATE", output)
 
-    def test_stale_gate_leaves_spawn_name_available(self):
-        os.utime(self.exe, (1, 1))
-        code, output, _ = self.spawn()
+    def assert_stale_gate_refusal(self, action, *, during_read):
+        def change_source():
+            newer = self.exe.stat().st_mtime + 60
+            os.utime(self.exe.with_suffix(".py"), (newer, newer))
+            return "next"
+
+        if action == "send":
+            self.assertEqual(self.spawn()[0], 0)
+            before = self.store.get("review")
+            self.launch.reset_mock()
+        if not during_read:
+            change_source()
+        hint = Mock(return_value=". Retry from the main checkout.")
+        cwd = self.cwd if action == "spawn" else None
+        options = ["--cwd", str(cwd)] if cwd else []
+        with patch.object(sys, "stdin") as stdin:
+            stdin.read.side_effect = change_source
+            code, output, error = self.invoke(action, "review", *options, "--message", "-",
+                                              review_hint=hint)
+            self.assertEqual(stdin.read.call_count, 1 if during_read else 0)
         self.assertEqual(code, 1)
-        self.assertIn("older than its source", json.loads(output)["error"])
-        self.assertEqual(self.store.list(), [])
+        self.assertEqual(output, "")
+        self.assertIn("older than its source", error)
+        hint.assert_called_once_with(self.root, cwd)
+        self.assertIn(hint.return_value, error)
+        if action == "spawn":
+            self.assertEqual(self.store.list(), [])
+        else:
+            self.assertEqual(self.store.get("review"), before)
         self.launch.assert_not_called()
 
+    def test_stale_gate_leaves_spawn_name_available(self):
+        self.assert_stale_gate_refusal("spawn", during_read=False)
+
     def test_stale_gate_leaves_send_queue_unchanged(self):
-        self.assertEqual(self.spawn()[0], 0)
-        before = self.store.get("review")
-        self.launch.reset_mock()
-        os.utime(self.exe, (1, 1))
-        code, _, error = self.invoke("send", "review", "--message", "next")
-        self.assertEqual(code, 1)
-        self.assertIn("older than its source", error)
-        self.assertEqual(self.store.get("review"), before)
-        self.launch.assert_not_called()
+        self.assert_stale_gate_refusal("send", during_read=False)
+
+    def test_gate_becoming_stale_during_spawn_input_leaves_name_available(self):
+        self.assert_stale_gate_refusal("spawn", during_read=True)
+
+    def test_gate_becoming_stale_during_send_input_leaves_queue_unchanged(self):
+        self.assert_stale_gate_refusal("send", during_read=True)
 
     def test_spawn_alias_launches_and_returns_before_provider_runs(self):
         code, output, _ = self.spawn(command="spawn_agent")
