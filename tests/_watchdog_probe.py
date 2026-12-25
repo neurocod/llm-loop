@@ -1,0 +1,127 @@
+"""Disposable pytest process for test_pytest_watchdog. Run only via run_probe."""
+
+import functools
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+if __name__ != "__main__":
+    raise RuntimeError("run only as a subprocess")
+
+os.chdir(sys.argv[1])
+phase = sys.argv[2]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+os.environ.update(AGENT_COUNTER_ENABLED="1", PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
+                  PYTEST_ADDOPTS="")
+os.environ.pop("CI", None)
+if phase != "setup" or os.name != "nt":
+    os.environ.pop("LLM_CORES", None)
+import pytest
+import _pytest_watchdog, _pytest_lease
+from llm_agents import cores, agent_counter
+
+# Never discover or contact a real broker. The disposable server inherits
+# the probe's output so communicate waits for its EOF acknowledgement.
+_pytest_lease._host = lambda: ((), None)
+agent_counter._open_or_start = lambda complain: sys.exit("unexpected broker discovery")
+broker = '''
+import json, sys
+from pathlib import Path
+request = json.loads(sys.stdin.readline())
+assert request["op"] == "lease"
+Path("acquired").write_text(str(request.get("job")))
+print(json.dumps(dict(op="grant", cores=request["want"])), flush=True)
+assert sys.stdin.read() == ""
+assert Path(sys.argv[1]).stat().st_size
+Path("released").touch()
+'''
+original = os.dup(1)
+log = "custom.log" if phase == "finish" else ".pytest_cache/timeouts.log"
+
+
+class Counter:
+    def __init__(self, handle):
+        self.proc = subprocess.Popen(
+            [sys.executable, "-c", broker, log], text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=original)
+
+    def send(self, message):
+        print(json.dumps(message), file=self.proc.stdin, flush=True)
+
+    def poll(self):
+        return json.loads(self.proc.stdout.readline())
+
+    def close(self):
+        self.proc.stdin.close()
+
+
+def connect(complain):
+    Path("connected").touch()
+    if phase == "collection":
+        return None
+    return object()
+
+
+cores.lease = functools.partial(cores.lease, connect=connect, transport_of=Counter)
+if phase == "setup" and os.name == "nt" and len(sys.argv) == 3:
+    # Only the owner can release this connection. Keep it through the
+    # monitored child's death and check that the broker is still there.
+    outer = Counter(None)
+    outer.send({"op": "lease", "want": 3})
+    os.environ["LLM_CORES"] = str(outer.poll()["cores"])
+    status = subprocess.call([sys.executable, *sys.argv, "inherited"])
+    assert outer.proc.poll() is None
+    outer.close()
+    assert outer.proc.wait() == 0
+    sys.exit(status)
+if phase == "setup" and os.name != "nt":
+    os.environ["LLM_CORES"] = "3"
+if phase == "teardown":
+    def denied(job):
+        raise OSError("assignment denied")
+    _pytest_lease.win_job.assign_current = denied
+if phase == "blocked":
+    reader, writer = os.pipe()
+    os.dup2(writer, 2)
+if phase == "session":
+    _pytest_watchdog._SESSION_S = 2
+if phase == "startup":
+    _pytest_watchdog._START_S = 2
+
+target = "call" if phase == "blocked" else phase
+if phase == "finish":
+    target = "session finish and cleanup"
+report = _pytest_watchdog._Stages.report
+
+
+def targeted(self, name):
+    if name == target or name.endswith("(" + target + ")"):
+        self.limit = 2
+        self.started = time.monotonic()
+        if phase == "blocked":
+            # Exceed the capacity of an undrained stderr pipe.
+            name += "x" * 2000000
+    report(self, name)
+
+
+_pytest_watchdog._Stages.report = targeted
+
+
+class Stall:
+    def pytest_sessionstart(self):
+        if phase in ("startup", "session"):
+            time.sleep(60)
+
+    def pytest_sessionfinish(self):
+        if phase == "finish":
+            time.sleep(60)
+
+
+os.environ["ORIGINAL_OUT"] = str(original)
+args = ["-q", "--capture=fd", "--basetemp=tmp", "test_delay.py"]
+if phase == "finish":
+    args.append("--log-file=" + log)
+sys.exit(pytest.main(args, plugins=[_pytest_watchdog, _pytest_lease, Stall()]))

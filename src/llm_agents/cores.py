@@ -351,6 +351,7 @@ def labelled_run(run: str, *, env=None,
 
 
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
+              extend_wait: bool = True,
               job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
               slot: Optional[str] = None, run: Optional[str] = None,
               run_started: Optional[float] = None, run_pid: Optional[int] = None,
@@ -362,7 +363,7 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
     counter ANSWERED that it gives none: a `try_only` request it could not
     serve at once, or a counter that predates the `reserve`/`try` asked for.
     A "queued" notice is said at once — the run is about to sit silent for
-    up to the longer of `wait_s` and the remaining patience ahead of it.
+    up to `wait_s`, extended by default to the remaining patience ahead of it.
     `job`: the name of the job object the child will run in
     (`Job`).
 
@@ -438,7 +439,8 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
             # A single enqueue snapshot, optional on older counters. Reject
             # values outside Registry.cpp's kMaxWaitS before converting to float.
             ahead_ms = message.get("ahead_ms")
-            if not try_only and type(ahead_ms) is int and 0 <= ahead_ms <= 24 * 3600 * 1000:
+            if (extend_wait and not try_only and type(ahead_ms) is int
+                    and 0 <= ahead_ms <= 24 * 3600 * 1000):
                 budget_s = max(wait_s, ahead_ms / 1000)
             say(f"waiting for {minimum} core(s) for {label} (free {message.get('free')} of "
                 f"{message.get('total')}, {message.get('ahead')} ahead), up to {budget_s:.0f} s")
@@ -477,6 +479,7 @@ def _inherited() -> Optional[int]:
 
 @contextmanager
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
+          extend_wait: bool = True,
           job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
           slot: Optional[str] = None, run: Optional[str] = None,
           run_started: Optional[float] = None, run_pid: Optional[int] = None,
@@ -492,6 +495,9 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     asked: the outer lease already counts these cores, and a second would
     count them twice. The inner run takes min(want, outer) — of the outer's
     K, shared with any inner run beside it (the module docstring).
+
+    With `extend_wait=False` a longer queue cannot extend the local wait
+    past `wait_s` plus answer slack. The request is unchanged.
 
     `job`: the job object the block's work runs in (`Job.name`), so the
     broker measures its load; without one the lease is assumed to burn all
@@ -552,6 +558,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         else:
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
+                                    extend_wait=extend_wait,
                                     reserve=reserve, try_only=try_only, now=now, slot=slot, run=run,
                                     run_started=run_started, run_pid=run_pid, say=say)
             if cores == 0:

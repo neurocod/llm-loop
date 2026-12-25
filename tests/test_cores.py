@@ -116,7 +116,13 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
         monkeypatch.setattr(agent_counter, "_connect", lambda: None)
         monkeypatch.delenv(agent_counter.EXE_ENV, raising=False)
         options.pop("connect")
-    monkeypatch.setattr(cores, "lease", partial(cores.lease, **options))
+
+    def bounded_lease(*args, **kwargs):
+        assert kwargs["extend_wait"] is False
+        return real_lease(*args, **kwargs)
+
+    real_lease = partial(cores.lease, **options)
+    monkeypatch.setattr(cores, "lease", bounded_lease)
     expected = {"outer": "3", "unbuilt": None}.get(outcome, "1")
     body = {"fail": "raise AssertionError('deliberate failure')",
             "interrupt": "raise KeyboardInterrupt"}.get(outcome, "pass")
@@ -413,6 +419,15 @@ def test_a_queued_lease_says_it_waits_then_takes_the_grant(wire):
         assert granted == 3
     assert wire["lines"][0] == "waiting for 3 core(s) for waiter (free 1 of 16, 1 ahead), up to 60 s"
     assert len(wire["lines"]) == 2
+
+
+def test_bounded_waiter_does_not_inherit_the_fifo_heads_patience():
+    counter = FakeCounter({"op": "queued", "ahead_ms": 1_800_000}, None)
+    limit = cores.DEFAULT_WAIT_S + cores.ANSWER_SLACK_S
+    ticks = iter([0, limit])
+    result = cores.negotiate(counter, 1, 1, "pytest", cores.DEFAULT_WAIT_S,
+                             extend_wait=False, clock=lambda: next(ticks))
+    assert result == (None, f"no grant within {limit:.0f} s")
 
 
 def test_short_waiter_stays_connected_for_the_fifo_head():

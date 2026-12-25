@@ -10,16 +10,17 @@ from time import monotonic
 
 import pytest
 
-import _pytest_lease
 from llm_agents import cores
+from llm_loop import win_job
 
 # Full Windows run took 954.1 s (2026-12-26).
 _SESSION_S = 2400
-# Allow two broker waits (a queued predecessor can extend ours).
-_START_S = 2 * cores.DEFAULT_WAIT_S + 60
+# Allow discovery and answer slack beyond the bounded broker queue.
+_START_S = cores.DEFAULT_WAIT_S + 60
 # Slowest phases 6.43 s (Git) and 7.70 s (other tests), 2026-12-26. Allow
-# setup and teardown on the same clock and for process tests' own waits.
-_STAGE_S = 120
+# two 120 s barriers and two 180 s joins in test_git_worktree_exclusion
+# plus setup and teardown on the same clock.
+_STAGE_S = 660
 _running = False
 
 
@@ -38,16 +39,26 @@ def _other_deadline(config):
 
 @pytest.hookimpl(trylast=True)
 def pytest_configure(config):
-    if (_running or os.environ.get("CI") or hasattr(config, "workerinput")
-            or config.getoption("usepdb", False) or config.getoption("trace", False)
-            or _other_deadline(config)):
+    if _running:
         return
 
     stack = ExitStack()
     config.add_cleanup(stack.close)
     patch = stack.enter_context(pytest.MonkeyPatch.context())
     patch.setattr(sys.modules[__name__], "_running", True)
-    job = _pytest_lease.session_job(config) if os.name == "nt" else None
+    # An in-process pytester run must respect even an outer opt-out.
+    if (os.environ.get("CI") or hasattr(config, "workerinput")
+            or config.getoption("dist", "no") != "no" or config.getoption("numprocesses", 0)
+            or config.getoption("usepdb", False) or config.getoption("trace", False)
+            or sys.gettrace() is not None or _other_deadline(config)):
+        return
+    job = None
+    if os.name == "nt":
+        try:
+            job = win_job.create(None, win_job.BREAKAWAY_OK)
+            stack.callback(win_job.kernel32().CloseHandle, job)
+        except OSError as exc:
+            cores._say(f"pytest timeout will stop only pytest ({exc})")
     log = config.getoption("log_file", None)
     if not log and config.pluginmanager.hasplugin("logging"):
         log = config.getini("log_file")
@@ -57,23 +68,58 @@ def pytest_configure(config):
     with ExitStack() as streams:
         if capture:
             streams.enter_context(capture.global_and_fixture_disabled())
+        executable = sys.executable
+        startup = None
+        process = group = 0
+        if os.name == "nt":
+            import _winapi
+
+            # Bypass venv launchers that need not relay arbitrary handles.
+            executable = sys._base_executable
+            current = _winapi.GetCurrentProcess()
+            handles = []
+
+            def inherit(handle, access):
+                copy = _winapi.DuplicateHandle(current, handle, current, access, True, 0)
+                streams.callback(_winapi.CloseHandle, copy)
+                handles.append(copy)
+                return copy
+
+            process = inherit(current, 0x0001)  # PROCESS_TERMINATE
+            if job:
+                group = inherit(job, 0x0008)  # JOB_OBJECT_TERMINATE
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": handles})
         child = subprocess.Popen(
-            [sys.executable, "-I", "-S", str(Path(__file__).with_name("_watch_pytest.py")),
-             str(os.getpid()), job or "", str(path), str(_SESSION_S)],
+            [executable, "-I", "-S", str(Path(__file__).with_name("_watch_pytest.py")),
+             str(os.getpid()), str(process), str(group), str(path), str(_SESSION_S)],
+            startupinfo=startup,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=sys.stderr,
             creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             start_new_session=os.name != "nt")
     stack.enter_context(child)
     # A fork may have inherited the writer. Do not wait for EOF from it.
     stack.callback(child.stdin.write, b"\n")
-    watch = _Stages(child.stdin)
+    watch = _Stages(child.stdin, job)
     watch.begin("session startup and core lease", _START_S)
     config.pluginmanager.register(watch)
 
 
 class _Stages:
-    def __init__(self, pipe):
+    def __init__(self, pipe, job):
         self.pipe = pipe
+        self.job = job
+        self.paused = None
+        self.pause_total = 0
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionstart(self):
+        # Discovery may have started a shared counter even if breakaway
+        # failed. Only contain work launched AFTER lease acquisition.
+        if self.job:
+            try:
+                win_job.assign_current(self.job)
+            except OSError as exc:
+                cores._say(f"pytest timeout will stop only pytest ({exc})")
 
     def begin(self, name, limit=None):
         self.started = monotonic()
@@ -81,8 +127,25 @@ class _Stages:
         self.report(name)
 
     def report(self, name):
-        self.pipe.write((json.dumps([self.started, self.limit, name]) + "\n").encode())
+        self.name = name
+        event = [self.started, self.limit, name, self.pause_total] if self.paused is None else []
+        self.pipe.write((json.dumps(event) + "\n").encode())
         self.pipe.flush()
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_enter_pdb(self):
+        if self.paused is None:
+            self.paused = monotonic()
+            self.report(self.name)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_leave_pdb(self):
+        if self.paused is not None:
+            elapsed = monotonic() - self.paused
+            self.pause_total += elapsed
+            self.started += elapsed
+            self.paused = None
+            self.report(self.name)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_collection(self):
