@@ -56,8 +56,8 @@ def runtime(monkeypatch, tmp_path):
         return app
 
     class Refresher:
-        def __init__(self, app, source, policy, *, provider):
-            self.selections = [provider]
+        def __init__(self, app, source, policy):
+            self.selections = [source.provider]
             refreshers.append(self)
 
         def start(self):
@@ -66,9 +66,9 @@ def runtime(monkeypatch, tmp_path):
         def stop(self):
             pass
 
-        def set_source(self, source, policy, *, provider):
-            assert source.provider == policy.provider == provider
-            self.selections.append(provider)
+        def set_source(self, source, policy):
+            assert source.provider == policy.provider
+            self.selections.append(source.provider)
 
     monkeypatch.setattr(runlifecycle, "usage_source_for", source_for)
     monkeypatch.setattr(runlifecycle.limits, "default_policy", lambda p: Policy(p, events, snapshots))

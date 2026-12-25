@@ -184,7 +184,7 @@ def test_the_codex_snapshot_on_a_spent_budget_starts_no_server():
     try:
         started = time.monotonic()
         with spent():
-            source.get_usage(cache_value=False)
+            source.get_usage()
         assert time.monotonic() - started < NO_WAIT_S
         assert spawned == [], "a quota server was started on a spent budget"
     finally:
@@ -198,12 +198,23 @@ def test_the_codex_snapshot_does_not_wait_for_a_query_in_flight():
         with _HeldLock(source._lock):
             started = time.monotonic()
             with spent():
-                source.get_usage(cache_value=False)
+                source.get_usage()
             elapsed = time.monotonic() - started
         assert elapsed < NO_WAIT_S, (
             f"the snapshot waited for the query in flight: {elapsed:.2f} s")
     finally:
         source.close()
+
+
+def test_the_claude_snapshot_does_not_wait_for_a_query_in_flight():
+    source = usage.UsageSource()
+    with _HeldLock(source._lock):
+        started = time.monotonic()
+        with spent():
+            source.get_usage()
+        elapsed = time.monotonic() - started
+    assert elapsed < NO_WAIT_S, (
+        f"the snapshot waited for the query in flight: {elapsed:.2f} s")
 
 
 def test_closing_the_codex_source_does_not_wait_for_a_query_in_flight():
@@ -261,10 +272,10 @@ def test_a_close_that_cannot_wait_hands_the_stop_to_the_holder(monkeypatch):
     def query():
         holding.set()
         finish.wait(timeout=30)
-        return None
+        return usage.Answer()
 
     monkeypatch.setattr(source, "_query_locked", query)
-    holder = threading.Thread(target=lambda: source.get_usage(cache_value=False),
+    holder = threading.Thread(target=lambda: source.get_usage(),
                               daemon=True)
     holder.start()
     try:
@@ -305,10 +316,10 @@ def test_a_close_during_a_holder_s_stop_waits_for_it(monkeypatch):
     def query():
         holding.set()
         finish.wait(timeout=30)
-        return None
+        return usage.Answer()
 
     monkeypatch.setattr(source, "_query_locked", query)
-    holder = threading.Thread(target=lambda: source.get_usage(cache_value=False),
+    holder = threading.Thread(target=lambda: source.get_usage(),
                               daemon=True)
     holder.start()
     closer = None
@@ -358,24 +369,27 @@ def test_the_input_reader_s_join_on_a_spent_budget_does_not_wait():
 
 
 def test_the_claude_snapshot_on_a_spent_budget_makes_no_request(monkeypatch):
-    """`usage.HTTP_TIMEOUT` x HTTP_ATTEMPTS and the pause between them."""
+    """`usage.HTTP_TIMEOUT`; nor does the refused read use up a turn."""
     requests = []
 
     def refuse(request, timeout):
         requests.append(timeout)
         raise OSError("staged: refused")
 
-    monkeypatch.setattr(usage, "oauth_token", lambda: "token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token")
     monkeypatch.setattr(usage.urllib.request, "urlopen", refuse)
+    source = usage.UsageSource()
     with spent():
-        assert usage.UsageSource().query_usage_json() is None
+        source.get_usage()
     assert requests == [], "a usage request was made on a spent budget"
+    source.get_usage()
+    assert len(requests) == 1
 
 
 class _TricklingResponse:
     """A body that arrives a byte at a time, each well inside a per-socket
-    timeout — no single operation ever times out — and then breaks off: an
-    attempt takes 1 s, both with the pause between them 3 s."""
+    timeout — no single operation ever times out — and then breaks off
+    after 1 s."""
 
     def __enter__(self):
         return self
@@ -396,29 +410,27 @@ class _TricklingResponse:
 def test_the_claude_snapshot_is_bounded_whole_not_per_socket_operation(
         monkeypatch, capsys):
     failures = []
-    monkeypatch.setattr(usage, "oauth_token", lambda: "token")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "token")
     monkeypatch.setattr(usage.urllib.request, "urlopen",
                         lambda request, timeout: _TricklingResponse(failures))
     started = time.monotonic()
     with stopclock.ending(time.monotonic() + 0.3):
-        data = usage.UsageSource().query_usage_json()
+        snapshot = usage.UsageSource().get_usage()
     elapsed = time.monotonic() - started
     assert elapsed < 0.3 + NO_WAIT_S, (
         f"the snapshot outlasted its budget on a trickling body: {elapsed:.2f} s")
-    assert data is None
+    assert snapshot.summary_lines == []
     first = capsys.readouterr()
     assert "within the stop budget" in first.out
     assert first.err == "", first.err
-    # The abandoned read goes on to fail on its own — every attempt, and the
-    # worker then ends; 3 s of it (two 1 s attempts and the 1 s pause), so
-    # 10 s is room on a loaded machine.
+    # The abandoned read goes on to fail on its own after 1 s and the worker
+    # then ends; 10 s is room on a loaded machine.
     workers = [t for t in threading.enumerate() if t.name == "usage-read"]
     assert workers, "no worker read the snapshot"
     for worker in workers:
         worker.join(timeout=10)
     assert not any(w.is_alive() for w in workers), "the late read never ended"
-    assert len(failures) == usage.HTTP_ATTEMPTS, (
-        f"the late read did not fail every attempt: {len(failures)}")
+    assert len(failures) == 1, f"the late read did not fail: {len(failures)}"
     late = capsys.readouterr()
     assert late.out == "" and late.err == "", (
         f"the abandoned read spoke up after the budget's line:\n"

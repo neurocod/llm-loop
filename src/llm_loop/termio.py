@@ -21,6 +21,8 @@ the log corrupt the run record `--cost` parses), and `ctrlc.deliver`, where a
 Ctrl+C read as a key goes.
 """
 
+import base64
+import enum
 import os
 import shutil
 import sys
@@ -32,6 +34,7 @@ from . import console, ctrlc, diaglog, stopclock
 
 __all__ = [
     "CSI_KEYS",
+    "CopyResult",
     "ENV_FLAG",
     "InputEvent",
     "InputSource",
@@ -48,6 +51,7 @@ __all__ = [
     "TerminalInput",
     "WINDOWS_KEYS",
     "decode_escape",
+    "max_reserved_rows",
     "terminal_for",
 ]
 
@@ -68,6 +72,23 @@ TITLE_SET = "\x1b]0;{}\x07"
 # the usual POSIX emulators) fall back to the profile's own title, which is
 # nearer to "as we found it" than any string we could invent.
 TITLE_RESET = TITLE_SET.format("")
+
+# OSC 52: the terminal puts base64 text on the clipboard of the machine it runs
+# on, which over ssh is the reader's own.
+CLIPBOARD_SET = "\x1b]52;c;{}\x07"
+
+
+class CopyResult(enum.Enum):
+    """What `Terminal.copy` knows about where the text went."""
+
+    COPIED = "copied"       # the clipboard holds it
+    SENT = "sent"           # OSC 52 written; a terminal does not answer it
+    FAILED = "failed"
+
+
+def max_reserved_rows(lines: int) -> int:
+    """The tallest region a screen of `lines` gives up (`Terminal.reserve`)."""
+    return lines - 2
 
 
 # --- terminal ------------------------------------------------------------------
@@ -141,7 +162,7 @@ class Terminal:
         if self.failed or rows <= 0:
             return False
         columns, lines = self.size()
-        if columns < MIN_COLUMNS or lines < MIN_LINES or rows >= lines - 1:
+        if columns < MIN_COLUMNS or lines < MIN_LINES or rows > max_reserved_rows(lines):
             return False
         with self._lock:
             # Pinning rows is a run starting here, so the title ban lifts: a
@@ -150,14 +171,29 @@ class Terminal:
             # Scroll only for the rows we are *adding*: re-establishing the
             # region on every resize must not walk the output up the screen.
             grown = max(0, rows - self._rows)
+            # Re-cut in place: the cursor is somewhere in the scroll area, on a
+            # line the output may not have finished, and stays on that line.
+            # Not on a screen of another size: a terminal may reflow its text,
+            # so neither the old rows nor the cursor are known to be where they
+            # were left.
+            in_place = self._rows > 0 and (columns, lines) == self._size
+            # Rows we give up still show what was pinned there; on a screen of
+            # another height they are not where they were painted.
+            cleared = max(rows, self._rows) if lines == self._size[1] else rows
             self._rows = rows
             self._size = (columns, lines)
-            first = lines - rows + 1
+            scroll = "\n" * grown
+            if in_place and grown:
+                # A newline loses the column. Down stops at the old region, so
+                # down and up again lands on the line wherever it scrolled to.
+                scroll = f"\x1b7{scroll}\x1b8\x1b[{grown}B\x1b[{grown}A"
             return self._write(
-                "\n" * grown
-                + f"\x1b[{first};1H\x1b[0J"        # clear the whole reserved area
+                scroll
+                + ("\x1b7" if in_place else "")
+                + f"\x1b[{lines - cleared + 1};1H\x1b[0J"  # clear old and new rows
                 + f"\x1b[1;{lines - rows}r"        # DECSTBM: shrink the scroll area
-                + f"\x1b[{lines - rows};1H")       # park at the bottom of it
+                + ("\x1b8" if in_place
+                   else f"\x1b[{lines - cleared};1H"))  # park below the output
 
     def set_title(self, text: str, *, reassert: bool = False) -> bool:
         """Name the window/tab. Repeats are dropped, so this is cheap to call
@@ -193,6 +229,22 @@ class Terminal:
                 return False
             self._title = text
             return self._write(TITLE_SET.format(text))
+
+    def copy(self, text: str) -> CopyResult:
+        """Put `text` on the clipboard."""
+        if os.name == "nt":
+            try:
+                from . import winclipboard
+                copied = winclipboard.copy(text)
+            except Exception as exc:
+                # Raised further, it would disable the whole status line.
+                diaglog.record("clipboard copy raised", exc=exc)
+                copied = False
+            return CopyResult.COPIED if copied else CopyResult.FAILED
+        payload = base64.b64encode(text.encode("utf-8", "replace")).decode("ascii")
+        with self._lock:
+            sent = self._write(CLIPBOARD_SET.format(payload))
+        return CopyResult.SENT if sent else CopyResult.FAILED
 
     def paint(self, lines: Sequence[str], *, reassert: bool = False) -> bool:
         if not self.active:
@@ -262,6 +314,9 @@ class NullTerminal(Terminal):
 
     def set_title(self, text, *, reassert=False):
         return False
+
+    def copy(self, text):
+        return CopyResult.FAILED
 
     def paint(self, lines, *, reassert=False):
         return False

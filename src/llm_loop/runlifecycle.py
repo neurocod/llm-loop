@@ -325,21 +325,19 @@ class RunUsage:
     def close(self, ending: Optional[str] = None) -> None:
         """The end-of-run snapshot answering `open`'s.
 
-        Forced fresh (cache_value=False) so it reflects the true post-run state
-        rather than a possibly-recent cached reading from the last limit check.
-        `ending` names an abnormal ending NEXT TO the usage's own name, not in
+        Up to `usage.USAGE_CACHE_TTL` old, older when requests fail (the line
+        then says so): the source's pacing holds for the bookends too. `ending` names an abnormal ending NEXT TO the usage's own name, not in
         place of it: a mixed-provider run closes one usage per account under the
         same ending, and two bare `at end (interrupted)` lines would not say
         which account each figure belongs to.
 
         A network read, so under the ending's budget: the source caps its
         waits by what is left (`stopclock`; `usage.HTTP_TIMEOUT`,
-        `codex_usage.APP_SERVER_TIMEOUT`) and, once it is spent, reads
-        nothing and says so — the line still answers `at start`.
+        `codex_usage.APP_SERVER_TIMEOUT`) and, once it is spent, makes no
+        request — the line still answers `at start`.
         """
         label = self.name if ending is None else f"{self.name}: {ending}"
-        self.policy.log_snapshot(self.source, f"at end ({label})",
-                                 cache_value=False)
+        self.policy.log_snapshot(self.source, f"at end ({label})")
 
 
 def open_usage(driver, provider: str, *, name: Optional[str] = None,

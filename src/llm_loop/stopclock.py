@@ -18,7 +18,7 @@ reach it without importing the run's lifecycle.
 
 An HTTP read, whose timeout restarts per socket operation and skips the DNS
 lookup, cannot be cut short in place: it runs whole on a daemon worker the
-ending joins for what is left (`usage.UsageSource.query_usage_json`).
+ending joins for what is left (`usage.UsageSource._ask`).
 
 What a deadline here does NOT bound:
 

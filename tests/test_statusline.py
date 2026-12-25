@@ -29,7 +29,7 @@ from llm_loop.agentwork import Driver
 from llm_loop import termio as tio
 
 from _runfixtures import capture_run_context, isolated_run, seq_args
-from _termfixtures import LiveTerminal
+from _termfixtures import LiveTerminal, RecordingTerminal
 
 
 @pytest.fixture(autouse=True)
@@ -372,34 +372,129 @@ def test_an_unavailable_action_leaves_the_legend():
     app.handle_event(tio.Key("z"))   # dispatch must not reach it either
 
 
-@pytest.mark.parametrize("key", ["h", "?"])
-@pytest.mark.parametrize("shell", [sl.cmdline.POSIX, sl.cmdline.POWERSHELL])
-def test_help_key_shows_keys_and_prints_the_restart_command(monkeypatch, capsys,
-                                                          key, shell):
-    argv = [os.path.join("some folder", "runCycle.py"), "--max-runs", "7",
-            "--wrapper-option", "a b;$value", "--", "x" * 300]
+def _help_app(monkeypatch, argv, *, shell=sl.cmdline.POSIX, status=None, **size):
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: shell)
-    app = sl.StatusApp(enabled=False)
+    app = sl.StatusApp(terminal=RecordingTerminal(**size), status=status,
+                       input_source=tio.NullInputSource())
+    command = sl.cmdline.quote(
+        [sys.executable, os.path.abspath(argv[0]), *argv[1:]], shell)
+    return app, command
+
+
+@pytest.mark.parametrize("key", ["h", "?"])
+@pytest.mark.parametrize("shell", [sl.cmdline.POSIX, sl.cmdline.POWERSHELL])
+def test_help_key_pins_the_whole_restart_command_until_closed(
+        monkeypatch, capsys, key, shell):
+    app, command = _help_app(
+        monkeypatch, [os.path.join("some folder", "runCycle.py"), "--max-runs",
+                      "7", "--wrapper-option", "a b;$value 95% | x", "--",
+                      "x" * 200], shell=shell)
+    closed = app.render(width=79, now=NOW)
 
     app.handle_event(tio.Key(key))
 
-    assert "s stop" in app.snapshot().note and "h/? help" in app.snapshot().note
-    expected = sl.cmdline.quote(
-        [sys.executable, os.path.abspath(argv[0]), *argv[1:]], shell)
-    assert capsys.readouterr().out == "Restart command:\n" + expected + "\n"
+    rows = app.render(width=79, now=NOW)
+    panel = rows[len(closed):]
+    assert "".join(panel) == command
+    assert [sl.colorize(row) for row in panel] == panel
+    legend = next(row for row in rows if row.startswith(" keys:"))
+    assert "c copy command" in legend and "s stop" in legend
+    assert app.snapshot().note == "" and capsys.readouterr().out == ""
+    app.handle_event(tio.Key("c"))
+    assert app.terminal.copied == [command]
+    assert "copied" in app.snapshot().note
+    app.handle_event(tio.Key(key))
+    assert len(app.rows()) == len(closed)
 
 
-def test_help_keeps_working_when_a_restart_argument_is_not_pasteable(monkeypatch,
-                                                                   capsys):
+@pytest.mark.parametrize("result, says", [
+    (tio.CopyResult.COPIED, "command copied"),
+    (tio.CopyResult.SENT, "command sent"),
+    (tio.CopyResult.FAILED, "could not copy")])
+def test_help_claims_a_copy_only_when_it_is_known(monkeypatch, result, says):
+    app, _ = _help_app(monkeypatch, ["runCycle.py"])
+    monkeypatch.setattr(app.terminal, "copy", lambda text: result)
+    app.handle_event(tio.Key("h"))
+    app.handle_event(tio.Key("c"))
+    assert app.snapshot().note.startswith(says)
+
+
+def test_help_lets_other_keys_through(monkeypatch):
+    app, _ = _help_app(monkeypatch, ["runCycle.py"])
+    app.handle_event(tio.Key("h"))
+
+    app.handle_event(tio.Key("s"))
+    assert app.stop_requested_here and app.mode.name == "help"
+    app.handle_event(tio.Key("\x1b"))
+    assert app.mode.name == "normal"
+
+
+def test_help_longer_than_the_screen_keeps_the_region_through_a_resize(
+        monkeypatch):
+    app, command = _help_app(
+        monkeypatch, ["runCycle.py", "x" * 3000], columns=60, lines=12)
+
+    def cut_to(rows):
+        return lambda f: len(f) == rows and f[-1].endswith("x…")
+
+    with app:
+        app.handle_event(tio.Key("h"))
+        app.terminal.wait_for_frame(cut_to(tio.max_reserved_rows(12)))
+        app.terminal.lines = 9
+        app.handle_event(tio.Resize(60, 9))
+        app.terminal.wait_for_frame(cut_to(tio.max_reserved_rows(9)))
+        app.handle_event(tio.Key("c"))
+    assert app.terminal.copied == [command]
+    assert set(app.terminal.writers) == {sl.PAINTER_THREAD_NAME}
+
+
+def test_job_rows_give_way_to_the_help_and_come_back(monkeypatch):
+    """Six jobs fill a 12-line screen: the command must still show."""
+    status = sl.LoopStatus(jobs=[sl.Job(job_id=i) for i in range(1, 7)])
+    app, command = _help_app(monkeypatch, ["runCycle.py"], status=status,
+                             lines=12)
+    # One row for the command, however deep the checkout is.
+    app.terminal.columns = max(
+        300, sl.textwidth.cell_width(command) + 1)
+    width = app.terminal.columns - 1
+    closed = app.render(width=width, now=NOW)
+    assert len(closed) == tio.max_reserved_rows(12)
+
+    app.handle_event(tio.Key("h"))
+    rows = app.render(width=width, now=NOW)
+    assert rows[-1] == command and len(rows) == len(closed)
+    assert any("job 5" in row for row in rows)
+    assert not any("job 6" in row for row in rows)
+
+    app.handle_event(tio.Key("h"))
+    assert app.render(width=width, now=NOW) == closed
+
+
+def test_help_closes_on_a_screen_that_shrank_below_the_fleet(monkeypatch):
+    """Ten rows of layout no longer fit nine lines: a refused region would
+    leave the closed panel on the screen."""
+    status = sl.LoopStatus(jobs=[sl.Job(job_id=i) for i in range(1, 7)])
+    app, _ = _help_app(monkeypatch, ["runCycle.py"], status=status, lines=12)
+    with app:
+        app.handle_event(tio.Key("h"))
+        app.terminal.lines = 9
+        app.handle_event(tio.Resize(80, 9))
+        app.handle_event(tio.Key("h"))
+        app.terminal.wait_for_frame(
+            lambda f: len(f) == tio.max_reserved_rows(9)
+            and any("h help" in row for row in f))
+
+
+def test_help_says_so_when_a_restart_argument_is_not_pasteable(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["runCycle.py", "line\nbreak"])
     app = sl.StatusApp(enabled=False)
 
     app.handle_event(tio.Key("h"))
 
-    assert "h/? help" in app.snapshot().note
-    assert "Cannot render restart command:" in capsys.readouterr().out
-    assert isinstance(app.painter.terminal, tio.NullTerminal)
+    text = "\n".join(app.render(width=200, now=NOW))
+    assert "Cannot render restart command:" in text
+    assert "copy command" not in text
 
 
 def test_an_unknown_key_points_at_the_help_key():
@@ -1623,7 +1718,7 @@ def test_a_later_runner_call_opens_on_how_far_the_queue_got(tmp_path):
 
 
 def test_the_restart_command_rewrites_with_the_hosts_switches(monkeypatch,
-                                                              capsys, tmp_path):
+                                                              tmp_path):
     """The run's own vocabulary reaches the help key: a host's value switch
     given empty comes out as `--folder=`, the one spelling PowerShell 5.1
     delivers, instead of an unpasteable `--folder ""` (`cmdline._empty_value`).
@@ -1641,12 +1736,10 @@ def test_the_restart_command_rewrites_with_the_hosts_switches(monkeypatch,
                                    messages=None)
     monkeypatch.setattr(sys, "argv", ["runHost.py", *argv])
     monkeypatch.setattr(sl.cmdline, "paste_shell", lambda: sl.cmdline.POWERSHELL)
-    capsys.readouterr()
 
     app.handle_event(tio.Key("h"))
 
-    out = capsys.readouterr().out
-    assert out.startswith("Restart command:\n") and " --folder= " in out, out
+    assert " --folder= " in app.mode.command
 
 
 def test_a_paused_loop_holds_before_it_asks_the_driver_for_work(monkeypatch,
@@ -1944,25 +2037,19 @@ def test_a_setting_flag_is_checked_against_the_command_line_table():
 # --- the background refresher stays out of the stream --------------------------
 
 
-@pytest.mark.parametrize("interval", [None, 0.25])
-def test_quota_refresher_switches_source_policy_and_default_cadence(interval):
+def test_quota_refresher_switches_source_and_policy():
     old_source, new_source = object(), object()
     old_policy, new_policy = object(), object()
-    refresher = sl.QuotaRefresher(_FakeApp(), old_source, old_policy,
-                                  provider="codex", interval=interval)
-    assert refresher.interval == (sl.CODEX_QUOTA_REFRESH
-                                  if interval is None else interval)
+    refresher = sl.QuotaRefresher(_FakeApp(), old_source, old_policy)
 
     refresher.set_source(new_source, new_policy)
 
     assert refresher.usage_source is new_source
     assert refresher.limit_policy is new_policy
-    assert refresher.interval == (sl.CLAUDE_QUOTA_REFRESH
-                                  if interval is None else interval)
 
 
 def test_quota_retarget_restarts_cadence_without_an_immediate_query(monkeypatch):
-    refresher = sl.QuotaRefresher(_FakeApp(), object(), provider="claude")
+    refresher = sl.QuotaRefresher(_FakeApp(), object())
     intervals = []
 
     class Wake:
@@ -1980,14 +2067,14 @@ def test_quota_retarget_restarts_cadence_without_an_immediate_query(monkeypatch)
         def wait(self, interval):
             intervals.append(interval)
             if len(intervals) == 1:
-                refresher.set_source(object(), provider="codex")
+                refresher.set_source(object())
             else:
                 refresher._stop.set()
 
     monkeypatch.setattr(refresher, "_wake", Wake())
     monkeypatch.setattr(sl, "quota_rows", lambda *a, **k: pytest.fail("eager poll"))
     refresher._run()
-    assert intervals == [sl.CLAUDE_QUOTA_REFRESH, sl.CODEX_QUOTA_REFRESH]
+    assert intervals == [sl.QUOTA_REFRESH] * 2
 
 
 def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
@@ -2004,8 +2091,8 @@ def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
     new_rows = [sl.QuotaRow("new", 20, None)]
     wait_seconds = 5  # 0.16 s measured 2026-09-13 for all three refresher tests.
 
-    def query(source, policy, *, cache_value):
-        calls.append((source, policy, cache_value))
+    def query(source, policy):
+        calls.append((source, policy))
         if source is old_source:
             old_started.set()
             assert release_old.wait(wait_seconds)
@@ -2031,7 +2118,7 @@ def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
     refresher = sl.QuotaRefresher(app, old_source, old_policy, interval=0)
 
     def switch():
-        refresher.set_source(new_source, new_policy, provider="codex")
+        refresher.set_source(new_source, new_policy)
         # The runner may already have published the new provider's cached rows.
         app.fields["quotas"] = new_rows
         switched.set()
@@ -2051,8 +2138,7 @@ def test_quota_refresher_discards_inflight_rows_and_diagnostics(monkeypatch,
             setter.join(wait_seconds)
         refresher.stop()
 
-    assert calls == [(old_source, old_policy, False),
-                     (new_source, new_policy, False)]
+    assert calls == [(old_source, old_policy), (new_source, new_policy)]
     assert publications == [new_rows]
     assert app.fields["quotas"] == new_rows
     assert app.notes == ["quota refresh: new provider diagnostic"]

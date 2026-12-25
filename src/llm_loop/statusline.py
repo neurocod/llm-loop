@@ -55,6 +55,7 @@ __all__ = [
     "Action",
     "ElapsedSegment",
     "HelpAction",
+    "HelpMode",
     "IterationSegment",
     "Job",
     "JobCountSegment",
@@ -91,6 +92,7 @@ __all__ = [
     "StateOwner",
     "StopAction",
     "StopSegment",
+    "TextRow",
     "colorize",
     "describing",
     "format_elapsed",
@@ -119,10 +121,9 @@ NOTE_TTL = 8.0
 # `stop`).
 PAINTER_JOIN_SECONDS = 1.0
 
-# Quota refresh cadence. Claude's UsageSource is one cached HTTP GET (~0.3 s);
-# the codex source shells out to its app-server, so it gets a longer interval.
-CLAUDE_QUOTA_REFRESH = 120.0
-CODEX_QUOTA_REFRESH = 300.0
+# How often the background poll reads the source. The source paces its own
+# requests (`usage.UsageCache`), so this only bounds how late a due one is made.
+QUOTA_REFRESH = 10.0
 
 # Shown wherever a pending stop is announced — the phase glyph and the pending
 # marker both. A stop request is the one state the user may want to undo, so it
@@ -270,6 +271,11 @@ _STYLED_RE = re.compile(
     rf"|(?P<chrome>{re.escape(RULE_CHAR)}{{2,}}|\|)")
 
 
+class Literal(str):
+    """A rendered row that is somebody's text, not status data: `colorize`
+    leaves it alone, whatever percentages or pipes it holds."""
+
+
 def colorize(line: str) -> str:
     """Colour a rendered row: percentages on the usage scale, the git-push value
     green, chrome muted.
@@ -301,7 +307,8 @@ def colorize(line: str) -> str:
     """
     # Editor text is literal: its pipe is the insertion caret (or typed text),
     # never muted toolbar chrome, and a typed percentage is not a quota reading.
-    if line.startswith((" ✉ ", WeeklyLimitRow.prefix)):
+    if isinstance(line, Literal) or line.startswith(
+            (" ✉ ", WeeklyLimitRow.prefix)):
         return line
     out = []
     last = 0
@@ -666,7 +673,7 @@ class LoopStatus:
     def refresh_quota_policy(self, rule) -> None:
         """Redraw an edited ceiling without querying usage on the input thread.
 
-        Even get_usage(cache_value=True) can fetch once its cache expires.
+        Any get_usage() makes a request once one is due.
         Preserve the displayed provider figures while replacing only our rule.
         """
         from .usage import QUOTA_BY_FIELD, UsageReading
@@ -1365,24 +1372,14 @@ class PauseAction(Action):
 
 
 class HelpAction(Action):
+    """`h` — open the panel with the command this run was started with."""
+
     key = "h"
     keys = ("h", "?")
     help = "help"
 
     def run(self, app):
-        parts = [f"{'/'.join(a.all_keys())} {a.help_text(app)}"
-                 for a in app.actions if a.available(app)]
-        app.note("keys — " + SEPARATOR.join(parts))
-        try:
-            command = cmdline.render(
-                sys.argv[1:], {}, executable=sys.executable,
-                script=os.path.abspath(sys.argv[0]),
-                aliases=app.flag_aliases)
-        except cmdline.NotPasteable as exc:
-            console.print_operator_line(f"Cannot render restart command: {exc}")
-            return
-        # The note row clips at terminal width; keep the full command in scrollback.
-        console.print_operator_line("Restart command:\n" + command)
+        app.push_mode(HelpMode(app))
 
 
 class Mode:
@@ -1396,6 +1393,27 @@ class Mode:
 
     def rows(self, status: LoopStatus) -> List[Row]:
         return []
+
+    def compose(self, base: List[Row], status: LoopStatus) -> List[Row]:
+        """The whole pinned area: the Layout's rows, then this Mode's."""
+        own = self.rows(status)
+        return self.make_room(base, len(own)) + own
+
+    def make_room(self, base: List[Row], extra: int) -> List[Row]:
+        """`base` without the job rows, last first, that would make it and
+        `extra` more rows taller than the screen gives up: the terminal refuses
+        a region that does not fit, and a refusal on resize ends the status
+        line for good (`Painter._resize`)."""
+        lines = self.app.terminal.size()[1]
+        over = (len(base) + extra - termio.max_reserved_rows(lines)
+                if lines else 0)
+        kept = []
+        for row in reversed(base):
+            if over > 0 and isinstance(row, JobRow):
+                over -= 1
+            else:
+                kept.append(row)
+        return kept[::-1]
 
     def legend(self) -> Optional[Sequence[Tuple[str, str]]]:
         """(key, label) pairs to show INSTEAD of the Actions', or None.
@@ -1426,6 +1444,78 @@ class NormalMode(Mode):
         if event.char.isprintable() and event.char.strip():
             self.app.note(f"unknown key {event.char!r} — press h for help")
         return True
+
+
+class TextRow(Row):
+    """A line of literal text, already cut by whoever made it."""
+
+    def __init__(self, text: str):
+        self.text = text
+
+    def render(self, status, width, now=None):
+        return Literal(textwidth.fit(self.text, width))
+
+
+class HelpMode(Mode):
+    """The restart command, pinned until closed, and a key that copies it.
+
+    Pinned rather than printed: a parallel run scrolls a printed line away
+    within seconds. The copy key exists because a command wrapped over several
+    rows cannot be selected with the mouse as one line.
+
+    Keys it has no use for fall through, so `s` still stops the run.
+    """
+
+    name = "help"
+
+    COPY_NOTES = {
+        termio.CopyResult.COPIED: "command copied to the clipboard",
+        termio.CopyResult.SENT: "command sent to the terminal's clipboard "
+                                "(some terminals ignore this)",
+        termio.CopyResult.FAILED: "could not copy the command to the clipboard",
+    }
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.command = ""
+        try:
+            self.command = self.text = cmdline.render(
+                sys.argv[1:], {}, executable=sys.executable,
+                script=os.path.abspath(sys.argv[0]), aliases=app.flag_aliases)
+        except cmdline.NotPasteable as exc:
+            self.text = f"Cannot render restart command: {exc}"
+
+    def compose(self, base, status):
+        """The text at the terminal's width; cut only where even hiding every
+        job row leaves it too little room."""
+        columns, lines = self.app.terminal.size()
+        parts = textwidth.wrap(
+            self.text, (columns or 100) - textwidth.LINE_RIGHT_MARGIN)
+        base = self.make_room(base, len(parts))
+        if lines:
+            room = max(0, termio.max_reserved_rows(lines) - len(base))
+            if len(parts) > room:
+                parts = parts[:room]
+                if parts:
+                    parts[-1] = parts[-1][:-1] + "…"
+        return base + [TextRow(part) for part in parts]
+
+    def legend(self):
+        own = [("c", "copy command")] if self.command else []
+        return own + [("h/Esc", "close")] + [
+            entry for entry in self.app.action_entries()
+            if entry[0] != HelpAction.key]
+
+    def handle(self, event):
+        if not isinstance(event, termio.Key):
+            return False
+        if event.char == "\x1b" or event.char in HelpAction.keys:
+            self.app.pop_mode()
+            return True
+        if event.char == "c" and self.command:
+            self.app.note(self.COPY_NOTES[self.app.terminal.copy(self.command)])
+            return True
+        return False
 
 
 # --- typing a note to the running agent ----------------------------------------
@@ -2232,22 +2322,21 @@ def push_quotas(app: "StatusApp", usage_source, limit_policy=None, *,
 
 class QuotaRefresher:
     """Low-frequency background poll so the pinned figures do not go stale while
-    a long iteration runs. Uses the shared cached source, hence the low rate."""
+    a long iteration runs, asking through the shared source's cache."""
 
     def __init__(self, app: "StatusApp", usage_source, limit_policy=None, *,
-                 provider: str = "claude", interval: Optional[float] = None):
+                 interval: float = QUOTA_REFRESH):
         self.app = app
         self._source_lock = threading.Lock()
         self._generation = 0
-        self._interval_override = interval
+        self.interval = interval
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self.set_source(usage_source, limit_policy, provider=provider)
+        self.set_source(usage_source, limit_policy)
         self._wake.clear()
 
-    def set_source(self, usage_source, limit_policy=None, *,
-                   provider: str = "claude") -> None:
+    def set_source(self, usage_source, limit_policy=None) -> None:
         """Retarget without waiting for an in-flight provider request.
 
         The generation invalidates both figures and diagnostics from that
@@ -2257,10 +2346,6 @@ class QuotaRefresher:
         with self._source_lock:
             self.usage_source = usage_source
             self.limit_policy = limit_policy
-            self.interval = (self._interval_override
-                             if self._interval_override is not None else
-                             CODEX_QUOTA_REFRESH if provider == "codex" else
-                             CLAUDE_QUOTA_REFRESH)
             self._generation += 1
             self._last_report = ""
             self._wake.set()
@@ -2284,9 +2369,7 @@ class QuotaRefresher:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            with self._source_lock:
-                interval = self.interval
-            self._wake.wait(interval)
+            self._wake.wait(self.interval)
             with self._source_lock:
                 retargeted = self._wake.is_set()
                 self._wake.clear()
@@ -2300,13 +2383,12 @@ class QuotaRefresher:
                 generation = self._generation
             if source is None or not self.app.enabled:
                 continue
-            # cache_value=False: this poll exists precisely to age out the cache.
-            # Its diagnostics are captured, never printed — see
+            # The poll's diagnostics are captured, never printed — see
             # `console.capture_stdout_here` — and surfaced on the note row
             # instead, which is the one place a background message can appear
             # without corrupting the stream or the mirror log.
             with console.capture_stdout_here() as chunks:
-                rows = quota_rows(source, policy, cache_value=False)
+                rows = quota_rows(source, policy)
             with self._source_lock:
                 if generation != self._generation or self._stop.is_set():
                     continue
@@ -2473,7 +2555,7 @@ class StatusApp:
         # The copy every reader gets (`snapshot`), replaced after each batch of
         # state calls and never changed in place.
         self._snapshot = self._status.snapshot()
-        # What the restart command is rewritten with (`HelpAction`): the
+        # What the restart command is rewritten with (`HelpMode`): the
         # engine's rows plus the host's recorded flags (`clispec.flag_aliases`).
         self.flag_aliases = (cmdline.FLAG_ALIASES if flag_aliases is None
                              else flag_aliases)
@@ -2885,8 +2967,10 @@ class StatusApp:
         holds every key, the Actions are not reachable and must not be offered.
         """
         own = self.mode.legend()
-        if own is not None:
-            return list(own)
+        return self.action_entries() if own is None else list(own)
+
+    def action_entries(self) -> List[Tuple[str, str]]:
+        """(key, label) per available Action, whatever the Mode."""
         return [(a.key or (a.all_keys() or ("",))[0], a.help_text(self))
                 for a in self.actions if a.available(self)]
 
@@ -2957,8 +3041,10 @@ class StatusApp:
     # --- rendering ---------------------------------------------------------
 
     def rows(self) -> List[Row]:
-        snapshot = self.snapshot()
-        return self.layout.rows(snapshot) + self.mode.rows(snapshot)
+        return self._rows(self.snapshot())
+
+    def _rows(self, snapshot: LoopStatus) -> List[Row]:
+        return self.mode.compose(self.layout.rows(snapshot), snapshot)
 
     def render(self, width: Optional[int] = None,
                now: Optional[float] = None) -> List[str]:
@@ -2966,8 +3052,7 @@ class StatusApp:
         if width is None:
             width = self.terminal.size()[0] or 100
         snapshot = self.snapshot()
-        rows = self.layout.rows(snapshot) + self.mode.rows(snapshot)
-        return [row.render(snapshot, width, now) for row in rows]
+        return [row.render(snapshot, width, now) for row in self._rows(snapshot)]
 
     def _tick(self, count: int) -> None:
         """(painter) The app's checks that ride on the periodic frame

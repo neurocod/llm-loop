@@ -78,7 +78,8 @@ class RecordingTerminal(termio.Terminal):
       reached a screen, so a pin must not read it as shown. A pin waits on it
       through `wait_for_frame`;
     * `painted` — the same frames as a list, for a pin reading them after;
-    * `writers` — the thread behind every reserve, release, title and paint
+    * `copied` — the texts handed to `copy`, which reaches no clipboard;
+    * `writers` — the thread behind every reserve, release, title, copy and paint
       call, refused or not, and `releases` the thread behind each release alone;
     * `arm_stall(limit)` — the painter thread's next frame hangs until `unstall`
       is set (or `limit` seconds pass, so a pin that fails by hanging still
@@ -96,6 +97,7 @@ class RecordingTerminal(termio.Terminal):
         self.lines = lines
         self.frames = queue.Queue()
         self.painted = []
+        self.copied = []
         self.writers = []
         self.releases = []
         self._stall_limit = None        # seconds; set = armed
@@ -150,6 +152,11 @@ class RecordingTerminal(termio.Terminal):
     def set_title(self, text, *, reassert=False):
         self.writers.append(threading.current_thread().name)
         return super().set_title(text, reassert=reassert)
+
+    def copy(self, text):
+        self.writers.append(threading.current_thread().name)
+        self.copied.append(text)
+        return termio.CopyResult.COPIED
 
     def paint(self, lines, *, reassert=False):
         self.writers.append(threading.current_thread().name)

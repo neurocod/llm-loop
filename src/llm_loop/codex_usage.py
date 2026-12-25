@@ -6,8 +6,8 @@ handshake, requests that report, and maps its short and long windows onto the
 shared ``Usage`` shape consumed by ``limits.py``.
 
 The app-server process uses the Codex CLI's existing authentication.  No model
-turn is started and no prompt tokens are consumed.  Query failures degrade to
-an empty snapshot so a temporary CLI/auth problem does not make the loop crash.
+turn is started and no prompt tokens are consumed.  When it is asked, and what a
+failed query leaves standing, is `usage.UsageCache`'s.
 """
 
 import atexit
@@ -18,16 +18,15 @@ import time
 from typing import Callable, List, Optional
 
 from . import appserver, stopclock, wire
-from .console import print_line
 from .procend import REAP_GRACE_S, Launch, end_process_tree, release_exited
-from .usage import EMPTY_READING, EMPTY_USAGE, Usage, UsageReading, summary_line
+from .usage import (EMPTY_READING, EMPTY_USAGE, USAGE_CACHE_TTL, Answer, Usage,
+                    UsageCache, UsageReading, summary_line)
 
 # The bound on one request — the handshake of a fresh server included. A wait
 # that runs out kills the server; the next query starts another. Inside an
 # ending it is capped by what the ending's budget has left (`stopclock`), the
 # wait for a query in flight on another thread included.
 APP_SERVER_TIMEOUT = 15.0
-USAGE_CACHE_TTL = 30.0
 LONG_WINDOW_MINUTES = 24 * 60
 # A quota server older than this is replaced at its next query, so a process
 # that has drifted (a refreshed login, a CLI upgraded underneath the run) is
@@ -83,8 +82,11 @@ def parse_rate_limits(data: dict) -> Usage:
     if not isinstance(data, dict):
         return EMPTY_USAGE
     bucket = data.get("rateLimits")
-    if not isinstance(bucket, dict):
-        return EMPTY_USAGE
+    if not isinstance(bucket, dict) or not (
+            bucket.get("spendControlReached")
+            or any(isinstance(bucket.get(name), dict)
+                   for name in ("primary", "secondary"))):
+        return EMPTY_USAGE      # no quota named: see `usage.parse_usage`
 
     reached_type = str(bucket.get("rateLimitReachedType") or "").lower()
     session = EMPTY_READING
@@ -208,8 +210,8 @@ def _close_open_sources() -> None:
             source.close()
 
 
-def _no_figures(reason) -> None:
-    print_line(f"  · no Codex usage figures: {reason}")
+def _no_figures(reason) -> Answer:
+    return Answer(failure=str(reason) or type(reason).__name__)
 
 
 def _default_argv() -> List[str]:
@@ -238,12 +240,10 @@ class CodexUsageSource:
                  timeout: float = APP_SERVER_TIMEOUT,
                  max_age: float = APP_SERVER_MAX_AGE,
                  argv: Optional[Callable[[], List[str]]] = None):
-        self.cache_ttl = cache_ttl
+        self._cache = UsageCache(cache_ttl, "Codex usage")
         self.timeout = timeout
         self.max_age = max_age
         self._argv = argv or _default_argv
-        self._cached: Optional[Usage] = None
-        self._cached_ts = 0.0
         self._lock = threading.Lock()
         # Guards the close mark against the lock's release (`_release`).
         self._handoff = threading.Lock()
@@ -293,10 +293,7 @@ class CodexUsageSource:
                 raise
         return server
 
-    def _query_locked(self) -> Optional[dict]:
-        if stopclock.spent():
-            # No time left to start a server, let alone hear it answer.
-            return _no_figures("the stop budget is spent")
+    def _query_locked(self) -> Answer:
         deadline = time.monotonic() + stopclock.within(self.timeout)
         for attempt in (1, 2):
             previous = self._server
@@ -310,8 +307,8 @@ class CodexUsageSource:
             except (OSError, RuntimeError, ValueError) as exc:
                 return _no_figures(exc)
             try:
-                return self._request(
-                    server, wire.codex_app_rate_limits_read(None), deadline)
+                return Answer(parse_rate_limits(self._request(
+                    server, wire.codex_app_rate_limits_read(None), deadline)))
             except (BrokenPipeError, _ServerClosed) as exc:
                 self._drop_server()
                 if fresh or attempt == 2:
@@ -322,7 +319,7 @@ class CodexUsageSource:
             except (OSError, ValueError) as exc:
                 self._drop_server()   # timeout or pipe trouble: restart
                 return _no_figures(exc)
-        return None
+        raise AssertionError("the second attempt always returns")
 
     def _acquire(self) -> bool:
         """Take the lock — blocking outside an ending, inside one for at most
@@ -365,32 +362,22 @@ class CodexUsageSource:
                     _open_sources.discard(self)
 
     def get_usage(self, cache_value: bool = True) -> Usage:
+        """The current snapshot; `cache_value` is ignored, as in
+        `UsageSource.get_usage`."""
         if not self._acquire():
-            _no_figures("the stop budget ran out waiting for a query in flight")
-            return self._cached or EMPTY_USAGE
+            return self._cache.figures()
         try:
-            now = time.time()
-            if (cache_value and self._cached is not None
-                    and now - self._cached_ts < self.cache_ttl):
-                return self._cached
             if self._closed:
                 # A status-line poll racing the epilogue keeps the last figures.
-                return self._cached or EMPTY_USAGE
-            data = self._query_locked()
-            if data is None:
-                return EMPTY_USAGE
-            snapshot = parse_rate_limits(data)
-            self._cached = snapshot
-            self._cached_ts = now
-            return snapshot
+                return self._cache.figures()
+            return self._cache.read(self._query_locked)
         finally:
             self._release()
 
     def invalidate(self) -> None:
         self._lock.acquire()
         try:
-            self._cached = None
-            self._cached_ts = 0.0
+            self._cache.expire()
         finally:
             self._release()
 

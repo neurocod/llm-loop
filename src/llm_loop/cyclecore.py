@@ -715,8 +715,7 @@ def run_loop(driver: Driver, args: argparse.Namespace,
                 ignore_usage_limits = (args.max is not None or usage_source is None
                                        or not spec.supports_usage_limits)
                 if quota_refresher is not None:
-                    quota_refresher.set_source(usage_source, limit_policy,
-                                               provider=provider)
+                    quota_refresher.set_source(usage_source, limit_policy)
                 app.update(provider=provider, quotas=[])
                 statusline.push_quotas(app, usage_source, limit_policy)
                 if not ignore_usage_limits:
@@ -725,7 +724,7 @@ def run_loop(driver: Driver, args: argparse.Namespace,
                                        f"{limit_policy.describe()}")
                     if not dry_run and quota_refresher is None:
                         quota_refresher = app.add_service(statusline.QuotaRefresher(
-                            app, usage_source, limit_policy, provider=provider))
+                            app, usage_source, limit_policy))
 
             # A refusal blocks this account's next command, not another
             # provider's next step. Keep the deadline if an operator interrupts

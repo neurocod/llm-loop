@@ -43,7 +43,9 @@ def _starts(pid_log) -> int:
 
 
 def _percent(source) -> float:
-    return source.get_usage(cache_value=False).week_all.percent
+    """The weekly figure of a query made now, not when one is next due."""
+    source.invalidate()
+    return source.get_usage().week_all.percent
 
 
 def test_cache_misses_reuse_one_server_with_growing_ids(pid_log):
@@ -81,13 +83,13 @@ def test_cached_read_does_not_touch_the_server(pid_log):
 
 
 def test_gate_and_refresher_reads_are_serialized(pid_log, sent):
-    source = _source(pid_log)
+    source = _source(pid_log, cache_ttl=0.0)      # every read is due
     results = []
     barrier = threading.Barrier(8)
 
     def reader():
         barrier.wait()
-        results.append(_percent(source))
+        results.append(source.get_usage().week_all.percent)
 
     threads = [threading.Thread(target=reader) for _ in range(8)]
     try:
@@ -165,14 +167,14 @@ def test_timeout_is_bounded_and_kills_the_server(pid_log, capsys):
     source = _source(pid_log, mode="hang-ignore-eof", timeout=1.0)
     try:
         started = time.monotonic()
-        assert source.get_usage(cache_value=False).week_all.percent is None
+        assert _percent(source) is None
         # 1.0 s timeout + 2 s grace on stdin EOF + the kill; the fake would
         # otherwise live 60 s.
         assert time.monotonic() - started < 10
         assert "timed out" in capsys.readouterr().out
         assert source._server is None
         assert not _alive(int(pid_log.read_text().split()[0]))
-        source.get_usage(cache_value=False)
+        _percent(source)
         assert _starts(pid_log) == 2           # restarted, not reused
     finally:
         source.close()
@@ -189,7 +191,7 @@ def test_timeout_behind_an_npm_shim_ends_the_grandchild(pid_log, tmp_path):
         argv=lambda: [str(shim), "hang-ignore-eof", str(pid_log)], timeout=1.0)
     try:
         started = time.monotonic()
-        assert source.get_usage(cache_value=False).week_all.percent is None
+        assert _percent(source) is None
         assert time.monotonic() - started < 15
         assert _ends_within(int(pid_log.read_text().split()[0]), GRANDCHILD_END_S)
     finally:
@@ -205,7 +207,7 @@ def test_eof_on_a_server_started_by_this_query_is_not_retried(pid_log, capsys):
         assert _percent(source) == 1
         # The over-age server is replaced inside this query; the replacement
         # dying is not "a reused server that died while idle".
-        assert source.get_usage(cache_value=False).week_all.percent is None
+        assert _percent(source) is None
         assert "no Codex usage figures" in capsys.readouterr().out
         assert _starts(pid_log) == 2
     finally:
@@ -230,7 +232,7 @@ def test_close_reaps_the_server_and_refuses_to_start_another(pid_log):
     assert proc.poll() is not None
     # A status-line poll racing the epilogue keeps the last figures and
     # starts nothing.
-    assert source.get_usage(cache_value=False).week_all.percent == 1
+    assert _percent(source) == 1
     assert _starts(pid_log) == 1
     source.close()                              # idempotent
 

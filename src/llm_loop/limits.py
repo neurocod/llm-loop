@@ -256,6 +256,7 @@ class LimitPolicy:
 
     def __init__(self, rules):
         self.rules = list(rules)
+        self._stale_logged = ""     # the last `Usage.stale` the gate saw
 
     def describe(self) -> str:
         """Human summary of every rule, joined for the loop preamble. The loop
@@ -322,6 +323,13 @@ class LimitPolicy:
         usage = source.get_usage(cache_value)
         now = time.time()
         status = self._status(usage, now)
+        if usage.stale:
+            note += f" [{usage.stale}]"
+            # The read that met the failure may have been the status line's, whose
+            # output is captured: the log hears of an outage from the gate.
+            if not report_status and usage.stale != self._stale_logged:
+                print_line(f"  · usage figures{note}")
+        self._stale_logged = usage.stale
 
         if report_status:
             for r, rd, c in status:
@@ -344,11 +352,10 @@ class LimitPolicy:
     def _wait(self, source, session_start: float, should_stop=None) -> tuple:
         """Hold while any rule is over its ceiling.
 
-        The usage percentages are frozen for the duration (we are not burning
-        tokens while paused), so we keep the snapshot taken on entry and only
-        re-query after a window resets. Each minute the clock advances, which
-        lets a DayNightLimit ceiling climb; we resume the moment no rule is
-        violated, re-reading fresh figures whenever a window refreshes.
+        The snapshot taken on entry is kept until a window resets or it no longer
+        violates a rule: each minute the clock advances, which lets a
+        DayNightLimit ceiling climb. Before resuming, the source's current
+        figures must agree: turns already running go on spending meanwhile.
 
         Returns (True, session_start): session_start bumped to now if the session
         window reset during the wait, else unchanged.
@@ -359,6 +366,9 @@ class LimitPolicy:
         its own stop channels and the run's Interrupt for that.
         """
         usage = source.get_usage()  # snapshot, frozen until a window refreshes
+        # When to re-check figures that name no reset. Fixed per snapshot: worked
+        # out anew every minute it would never arrive.
+        fallback_reset = time.time() + CLAUDE_SESSION_DURATION
         labels = ", ".join(r.label for r, _, _ in
                            self._violations(self._status(usage, time.time())))
         print_line(f"  ⏳ Over usage limit on: {labels} — holding until it "
@@ -375,8 +385,15 @@ class LimitPolicy:
             status = self._status(usage, now)
             violated = self._violations(status)
             if not violated:
-                # About to resume; force a fresh reading on the next check.
-                source.invalidate()
+                newest = source.get_usage()
+                now = time.time()       # the read may have crossed a reset
+                if (usage.session.reset_ts is not None
+                        and now >= usage.session.reset_ts):
+                    session_start = now
+                if self._violations(self._status(newest, now)):
+                    usage = newest
+                    fallback_reset = now + CLAUDE_SESSION_DURATION
+                    continue
                 print_line(f"  ▶ Back under all usage limits "
                            f"(now {fmt_clock(now)}) — resuming.")
                 return True, session_start
@@ -386,7 +403,7 @@ class LimitPolicy:
             # full session-window wait.
             resets = [rd.reset_ts for _, rd, _ in violated
                       if rd.reset_ts is not None]
-            next_reset = min(resets) if resets else now + CLAUDE_SESSION_DURATION
+            next_reset = min(resets) if resets else fallback_reset
 
             if now >= next_reset:
                 # A window refreshed — the frozen percentages are stale.
@@ -399,6 +416,7 @@ class LimitPolicy:
                     session_start = now
                 source.invalidate()
                 usage = source.get_usage()
+                fallback_reset = now + CLAUDE_SESSION_DURATION
                 continue
 
             over = ", ".join(
@@ -419,6 +437,8 @@ class LimitPolicy:
         """
         usage = source.get_usage(cache_value)
         head = f"  · usage {label}".rstrip() + ":"
+        if usage.stale:
+            head += f" [{usage.stale}]"
         wanted = {r.label.lower() for r in self.rules}
         lines = [ln for ln in usage.summary_lines
                  if any(ln.lower().startswith(w) for w in wanted)]

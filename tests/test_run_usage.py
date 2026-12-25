@@ -116,11 +116,10 @@ def test_the_closing_snapshot_answers_the_opening_one():
 
     assert policy.logged == [
         (source, "at start (claude)", True),
-        # Fresh, not cached: the closing figures are the post-run state.
-        (source, "at end (claude)", False),
+        (source, "at end (claude)", True),
         # The ending beside the name, not over it: closed per account, a bare
         # `at end (interrupted)` twice would not say whose figures are whose.
-        (source, "at end (claude: interrupted)", False),
+        (source, "at end (claude: interrupted)", True),
     ]
 
 
