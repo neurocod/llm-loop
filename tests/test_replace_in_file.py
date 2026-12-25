@@ -13,6 +13,8 @@ file's assumption.
 import functools
 import importlib.util
 import io
+import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +23,7 @@ import pytest
 
 from _pwsh import (TIMEOUT_S, invocation, needs_powershell, ps_quote,
                    run_powershell)
+from test_cmdline import BASH, BASH_TIMEOUT_S
 
 SCRIPT = (Path(__file__).resolve().parents[1] / "claude-plugin" / "ask-user-gate"
           / "bin" / "replace_in_file.py")
@@ -96,15 +99,21 @@ def test_one_file_is_named_once(tmp_path, words, names):
     _assert_refused(_run(*(word.format(victim) for word in words), "--remove", "a = 1;"), victim, names)
 
 
-# --- a leading `//` Git Bash shortened ----------------------------------------------
+# --- a slash Git Bash may have rewritten ---------------------------------------------
 
 @pytest.mark.parametrize("words", [["--old", "/ old", "--new", "// new\n// two"],
                                    ["--old", "old", "--new", "/ new"],
-                                   ["--remove", "/ old"]], ids=["old", "new", "remove"])
+                                   ["--old", "old", "--new", "a=/x"],
+                                   ["--old", "old", "--new", "(/x"],
+                                   ["--old", "old", "--new", "X:/"],
+                                   ["--old", "old", "--new", "/* */"],
+                                   ["--old", "old", "--new", "C:\\Program Files\\Git\\;x"],
+                                   ["--remove", "/ old"]],
+                         ids=["old", "new", "middle", "bracket", "drive", "comment", "list", "remove"])
 @pytest.mark.parametrize("env, refused", [({"MSYSTEM": "MINGW64"}, True),
                                           ({"MSYSTEM": "MINGW64", "MSYS_NO_PATHCONV": "1"}, False),
                                           ({}, False)], ids=["bash", "as-typed", "no-bash"])
-def test_a_slash_git_bash_took_is_not_written(tmp_path, monkeypatch, words, env, refused):
+def test_a_slash_git_bash_may_have_rewritten_is_not_written(tmp_path, monkeypatch, words, env, refused):
     for name in ("MSYSTEM", "MSYS_NO_PATHCONV"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
@@ -117,12 +126,32 @@ def test_a_slash_git_bash_took_is_not_written(tmp_path, monkeypatch, words, env,
     assert not refused or "MSYS_NO_PATHCONV=1" in _flat(result.stderr)
 
 
-def test_a_block_comment_is_written_from_git_bash(tmp_path, monkeypatch):
+@pytest.mark.parametrize("new", ["b", 'printf("a:\\n");', r"\d+ \w:\s"])
+def test_a_text_without_a_slash_is_written_from_git_bash(tmp_path, monkeypatch, new):
     monkeypatch.setenv("MSYSTEM", "MINGW64")
     monkeypatch.delenv("MSYS_NO_PATHCONV", raising=False)
     victim = _victim(tmp_path)
-    _assert_wrote(_run(str(victim), "--old", " guard();", "--new", "/* */", "--count", "2"), victim,
-                  TEXT.replace(" guard();", "/* */"))
+    _assert_wrote(_run(str(victim), "--old", " guard();", "--new", new, "--count", "2"), victim,
+                  TEXT.replace(" guard();", new))
+
+
+@pytest.mark.skipif(sys.platform != "win32" or BASH is None, reason="no Git Bash to type into")
+@pytest.mark.parametrize("new", ["a=//x", "(//x", "/x", "{/x", "// x", "/:/x"])
+def test_git_bash_itself_writes_the_text_typed_or_nothing(tmp_path, new):
+    victim = _victim(tmp_path)
+    env = {name: value for name, value in os.environ.items() if name not in ("MSYS_NO_PATHCONV", "MSYS2_ARG_CONV_EXCL")}
+    typed = shlex.join([Path(sys.executable).as_posix(), SCRIPT.as_posix(), victim.as_posix(),
+                        "--old", " guard();", "--new", new, "--count", "2"])
+    script = tmp_path / "typed.sh"
+
+    def bash(line):
+        # Git's bash.exe launcher sets MSYSTEM, the usr/bin one does not.
+        script.write_text(line + "\n", encoding="utf-8", newline="\n")
+        return subprocess.run([BASH, script.as_posix()], env={"MSYSTEM": "MINGW64", **env}, capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=BASH_TIMEOUT_S)
+
+    _assert_refused(bash(typed), victim, "put MSYS_NO_PATHCONV=1 before the command")
+    _assert_wrote(bash("MSYS_NO_PATHCONV=1 " + typed), victim, TEXT.replace(" guard();", new))
 
 
 # --- --remove says the operation by name -----------------------------------------

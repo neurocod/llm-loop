@@ -225,23 +225,31 @@ def add_edit_arguments(parser: argparse.ArgumentParser) -> None:
                         help="occurrences required, or 'any' (default: 1)")
 
 
-def lost_a_slash(text: str) -> bool:
-    """Whether Git Bash shortened a leading `//` of `text` on its way here.
+def path_converted(text: str) -> bool:
+    """Whether Git Bash may have rewritten a slash of `text` on its way here.
 
-    It takes one slash off `// x`, and an --old that lost it still matches the
-    `/ x` inside the comment: replaced by a --new that kept both, the line reads
-    `/// x`, exit 0 (2026-12-25). A typed `/x` never arrives as one, it becomes
-    a Windows path; `/*` arrives as typed.
+    It converts whatever looks like a POSIX path in an argument of a native
+    program, in the middle of the text too: `a=//x` arrives as `a=/x`, `{/x` as
+    `{X:/`. What arrived does not say what was typed: an --old that lost a slash
+    can still match (`// x` as `/ x`, inside the comment), and a changed --new is
+    written as it came. So any slash counts, `a/b` that was left alone included.
+
+    A path LIST (`/:/x`) arrives with backslashes instead, seen here by the folder
+    under a drive it is turned into. Not seen: a few list-like texts that arrive
+    with neither, `x/:.:` as `x\\;.;` (17 of 6000 random ones, 2026-12-25). A
+    PowerShell started FROM Git Bash inherits MSYSTEM and is judged as Git Bash.
     """
-    return (re.match(r"/(?![/*])", text) is not None and "MSYSTEM" in os.environ
-            and "MSYS_NO_PATHCONV" not in os.environ)
+    return ("MSYSTEM" in os.environ and "MSYS_NO_PATHCONV" not in os.environ
+            and re.search(r"/|\b[A-Za-z]:\\[^\\;]+\\", text) is not None)
 
 
-def refuse_lost_slash(parser: argparse.ArgumentParser, *texts: str) -> None:
-    if any(lost_a_slash(text) for text in texts):
-        parser.error("a TEXT starts with one `/`: Git Bash hands a native program "
-                     "`// x` as `/ x`, so the edit is not the one typed; put "
-                     "MSYS_NO_PATHCONV=1 before the command")
+def refuse_path_conversion(parser: argparse.ArgumentParser, *texts: str) -> None:
+    if any(path_converted(text) for text in texts):
+        parser.error("a TEXT holds a slash, and Git Bash rewrites slashes in the "
+                     "arguments of a native program (`// x` arrives as `/ x`, `/x` "
+                     "as `X:/`), so the edit may not be the one typed; put "
+                     "MSYS_NO_PATHCONV=1 before the command, and spell file paths "
+                     "C:/..., since /c/... is then not converted either")
 
 
 def resolve_edit(parser: argparse.ArgumentParser,
@@ -280,7 +288,7 @@ def resolve_edit(parser: argparse.ArgumentParser,
     if not old:
         parser.error(f"--{'remove' if remove is not None else 'old'} got no "
                      "text; an empty pattern matches everywhere")
-    refuse_lost_slash(parser, old, new)
+    refuse_path_conversion(parser, old, new)
     return old, new
 
 

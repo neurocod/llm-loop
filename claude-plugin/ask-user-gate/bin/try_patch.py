@@ -102,7 +102,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from replace_in_file import (  # noqa: E402  (needs the path line above)
     EditError, apply_replacement, changed_lines, is_uniform_crlf, parse_count,
-    read_text, refuse_lost_slash, write_text,
+    read_text, refuse_path_conversion, write_text,
 )
 # The journal is its own module because commit.py reads it without this CLI;
 # the selftest below reaches its private helpers through the module name.
@@ -186,7 +186,7 @@ class Triple(argparse.Action):
         order = getattr(namespace, "_order")
         key = option_string.lstrip("-")
         if key != "file" and values:
-            refuse_lost_slash(parser, values)
+            refuse_path_conversion(parser, values)
         if key == "remove":
             # `--remove X` is filed as the pair (X, "") so the zip in
             # collect_edits keeps pairing by position -- the one way an empty
@@ -922,9 +922,10 @@ def _case_a_dash_new_value_names_the_equals_spelling(work: Path) -> None:
         "a value starting with '-' needs --new=TEXT")
 
 
-def _case_a_text_git_bash_took_a_slash_off_is_refused(work: Path) -> None:
+def _case_a_text_git_bash_may_have_rewritten_is_refused(work: Path) -> None:
     """`--remove "// x"` arrives from Git Bash as `/ x`, matches inside the comment
     and leaves a lone slash: the command breaks, and that is no caught mutation.
+    Nor is `--new "a=//x"`, which arrives as `a=/x`. An edit with no slash runs.
     """
     victim = _victim(work)
     edit = ["--file", "victim.cpp"]
@@ -933,8 +934,11 @@ def _case_a_text_git_bash_took_a_slash_off_is_refused(work: Path) -> None:
         os.environ["MSYSTEM"] = "MINGW64"
         for args in ([*edit, "--remove", "/ note"],
                      [*edit, "--old", "/ note", "--new", "X"],
-                     [*edit, "--old", "guardA = true;", "--new", "/ guardA"]):
+                     [*edit, "--old", "guardA = true;", "--new", "/ guardA"],
+                     [*edit, "--old", "guardA = true;", "--new", "guardA =/x"]):
             _expect_refused_unrun(work, victim, args, "MSYS_NO_PATHCONV=1")
+        plain = _run(work, *_flip("guardA"), *CMD_OK)
+        _expect(plain.returncode == 0, f"exit {plain.returncode}: {plain.stderr}")
     finally:
         for name, value in kept.items():
             os.environ.pop(name, None)
@@ -1831,7 +1835,7 @@ SELFTEST_CASES = (
     _case_same_file_spelled_two_ways,
     _case_an_empty_new_is_refused,
     _case_a_dash_new_value_names_the_equals_spelling,
-    _case_a_text_git_bash_took_a_slash_off_is_refused,
+    _case_a_text_git_bash_may_have_rewritten_is_refused,
     _case_an_empty_old_is_refused,
     _case_a_regex_residue_of_a_lost_value_is_refused,
     _case_remove_pairs_with_its_own_file,
