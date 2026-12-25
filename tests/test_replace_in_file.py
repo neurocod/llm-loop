@@ -146,7 +146,7 @@ def test_git_bash_itself_writes_the_text_typed_or_nothing(tmp_path, new):
 
     def bash(line):
         # Git's bash.exe launcher sets MSYSTEM, the usr/bin one does not.
-        script.write_text(line + "\n", encoding="utf-8", newline="\n")
+        script.write_bytes((line + "\n").encode("utf-8"))
         return subprocess.run([BASH, script.as_posix()], env={"MSYSTEM": "MINGW64", **env}, capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=BASH_TIMEOUT_S)
 
