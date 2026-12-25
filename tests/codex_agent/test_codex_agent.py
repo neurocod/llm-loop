@@ -63,9 +63,8 @@ from llm_agents.codex.testing.wire import (
     LOGGED_DROP, LOGGED_NETWORK_WAIT, LOGGED_OVERLOAD, LOGGED_RECONNECT,
 )
 from core_policy import core_main
-from codex_wire_support import (
-    _cli, _completed_item, _event, network_clock, network_clock_base, servers,
-)
+from codex_wire_support import _cli, _completed_item, _event
+from codex_wire_support import network_clock, network_clock_base, servers  # noqa: F401
 
 WRITERS = 6
 

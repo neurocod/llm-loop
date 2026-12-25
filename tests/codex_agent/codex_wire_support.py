@@ -60,8 +60,9 @@ def servers(monkeypatch):
     monkeypatch.setattr(appserver.Connection, "close", close)
     yield started
     for server in started:
-        assert [gone for proc, gone in closed if proc is server] == [True], \
-            "not closed exactly once, or still running after its close"
+        observed = [gone for proc, gone in closed if proc is server]
+        assert observed == [True], (
+            f"expected one close with the server stopped, got {observed}")
 
 
 def _event(method: str, params: dict) -> dict:

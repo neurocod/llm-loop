@@ -16,8 +16,9 @@ from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F
 from llm_agents.codex.turn import TurnRunner
 from llm_loop import appserver
 from codex_wire_support import (
-    _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines, servers,
+    _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines,
 )
+from codex_wire_support import servers  # noqa: F401
 
 
 def test_a_sub_agent_finishing_first_neither_ends_the_turn_nor_answers_it(

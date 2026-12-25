@@ -16,8 +16,8 @@ from llm_agents.codex.turn import TurnRunner
 from llm_loop import appserver
 from codex_wire_support import (
     _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines,
-    network_clock, network_clock_base, servers,
 )
+from codex_wire_support import network_clock, network_clock_base, servers  # noqa: F401
 
 
 class _Clock:
