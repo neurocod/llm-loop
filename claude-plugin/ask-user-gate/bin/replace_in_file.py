@@ -41,6 +41,7 @@ interrupted.
 """
 
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -224,6 +225,18 @@ def add_edit_arguments(parser: argparse.ArgumentParser) -> None:
                         help="occurrences required, or 'any' (default: 1)")
 
 
+def lost_a_slash(text: str) -> bool:
+    """Whether Git Bash shortened a leading `//` of `text` on its way here.
+
+    It takes one slash off `// x`, and an --old that lost it still matches the
+    `/ x` inside the comment: replaced by a --new that kept both, the line reads
+    `/// x`, exit 0 (2026-12-25). A typed `/x` never arrives as one, it becomes
+    a Windows path; `/*` arrives as typed.
+    """
+    return (re.match(r"/(?![/*])", text) is not None and "MSYSTEM" in os.environ
+            and "MSYS_NO_PATHCONV" not in os.environ)
+
+
 def resolve_edit(parser: argparse.ArgumentParser,
                  options: argparse.Namespace) -> "tuple[str, str]":
     """(old, new) from either spelling, or a usage error (exit 2).
@@ -260,6 +273,10 @@ def resolve_edit(parser: argparse.ArgumentParser,
     if not old:
         parser.error(f"--{'remove' if remove is not None else 'old'} got no "
                      "text; an empty pattern matches everywhere")
+    if any(lost_a_slash(text) for text in (old, new)):
+        parser.error("a TEXT starts with one `/`: Git Bash hands a native program "
+                     "`// x` as `/ x`, so the edit is not the one typed; put "
+                     "MSYS_NO_PATHCONV=1 before the command")
     return old, new
 
 

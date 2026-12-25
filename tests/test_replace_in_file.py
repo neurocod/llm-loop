@@ -96,6 +96,35 @@ def test_one_file_is_named_once(tmp_path, words, names):
     _assert_refused(_run(*(word.format(victim) for word in words), "--remove", "a = 1;"), victim, names)
 
 
+# --- a leading `//` Git Bash shortened ----------------------------------------------
+
+@pytest.mark.parametrize("words", [["--old", "/ old", "--new", "// new\n// two"],
+                                   ["--old", "old", "--new", "/ new"],
+                                   ["--remove", "/ old"]], ids=["old", "new", "remove"])
+@pytest.mark.parametrize("env, refused", [({"MSYSTEM": "MINGW64"}, True),
+                                          ({"MSYSTEM": "MINGW64", "MSYS_NO_PATHCONV": "1"}, False),
+                                          ({}, False)], ids=["bash", "as-typed", "no-bash"])
+def test_a_slash_git_bash_took_is_not_written(tmp_path, monkeypatch, words, env, refused):
+    for name in ("MSYSTEM", "MSYS_NO_PATHCONV"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    victim = tmp_path / "victim.txt"
+    victim.write_bytes(b"// old\n")
+    result = _run(str(victim), *words)
+    assert result.returncode == (2 if refused else 0), result.stderr
+    assert (victim.read_bytes() == b"// old\n") == refused
+    assert not refused or "MSYS_NO_PATHCONV=1" in _flat(result.stderr)
+
+
+def test_a_block_comment_is_written_from_git_bash(tmp_path, monkeypatch):
+    monkeypatch.setenv("MSYSTEM", "MINGW64")
+    monkeypatch.delenv("MSYS_NO_PATHCONV", raising=False)
+    victim = _victim(tmp_path)
+    _assert_wrote(_run(str(victim), "--old", " guard();", "--new", "/* */", "--count", "2"), victim,
+                  TEXT.replace(" guard();", "/* */"))
+
+
 # --- --remove says the operation by name -----------------------------------------
 
 def test_remove_deletes(tmp_path):
