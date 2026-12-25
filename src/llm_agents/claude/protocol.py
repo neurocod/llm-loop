@@ -121,9 +121,15 @@ def review_gate_path() -> Path:
     return _root() / review_profile().gate / "hooks" / "ask_user_gate.exe"
 
 
+# PowerShell also ends single-quoted strings at smart apostrophes. Mirror
+# llm_loop.cmdline._PS_SINGLE_QUOTES without loading the loop's CLI spec.
+_PS_QUOTE_ESCAPES = str.maketrans({ch: ch * 2 for ch in "'\u2018\u2019\u201a\u201b"})
+
+
 def shell_quote(value: str) -> str:
-    # PowerShell needs literal single quotes for paths containing '$' or backticks.
-    return "'" + value.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(value)
+    if os.name == "nt":
+        return "'" + value.translate(_PS_QUOTE_ESCAPES) + "'"
+    return shlex.quote(value)
 
 
 def verify_review_gate() -> None:

@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from unittest.mock import Mock
 import uuid
 
@@ -14,6 +15,13 @@ from llm_agents import host_policy
 from llm_agents.claude import cli, denials, follow_up, protocol, review_git
 from llm_loop import procend
 from _runfixtures import DIRECT_PYTHON
+
+
+def test_shell_quote_powershell_literal(monkeypatch):
+    monkeypatch.setattr(protocol, "os", SimpleNamespace(name="nt"))
+    assert protocol.shell_quote("C:/plain") == "'C:/plain'"
+    assert protocol.shell_quote("it's $x `y \u2018a\u2019b\u201ac\u201b") == (
+        "'it''s $x `y \u2018\u2018a\u2019\u2019b\u201a\u201ac\u201b\u201b'")
 
 
 @pytest.mark.parametrize("error, answer, advise", [
