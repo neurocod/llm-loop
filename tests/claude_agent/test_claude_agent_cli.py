@@ -160,6 +160,17 @@ class CliWorkerTests(unittest.TestCase):
         self.assertIn("Tool requests denied: 1", output)
         self.assertNotIn("PRIVATE", output)
 
+    def test_stale_gate_refuses_json_spawn_without_review_hint(self):
+        os.utime(self.exe, (1, 1))
+        code, output, error = self.spawn()
+        self.assertEqual(code, 1)
+        self.assertEqual(error, "")
+        result = json.loads(output)
+        self.assertEqual(result["status"], "error")
+        self.assertIn("older than its source", result["error"])
+        self.assertEqual(self.store.list(), [])
+        self.launch.assert_not_called()
+
     def assert_stale_gate_refusal(self, action, *, during_read):
         def change_source():
             newer = self.exe.stat().st_mtime + 60
