@@ -54,7 +54,9 @@ try:
 finally:
     kernel.CloseHandle(job)
 """
-    subprocess.run([sys.executable, "-c", script, str(Path(win_job.__file__).parents[1])], check=True)
+    # Keep the script's assertions enabled even under PYTHONOPTIMIZE.
+    subprocess.run([sys.executable, "-E", "-c", script, str(Path(win_job.__file__).parents[1])],
+                   check=True)
 
 
 def test_pytest_measurement_includes_children_and_survives_cleanup(tmp_path):
@@ -77,20 +79,25 @@ def lease(want, *, job, **kwargs):
     global child
     kernel = win_job.kernel32()
     handle = kernel.OpenJobObjectW(0x0004, False, job)  # JOB_OBJECT_QUERY
-    assert handle
+    if not handle:
+        raise AssertionError("cannot open the advertised job")
     try:
-        assert win_job.in_job(kernel.GetCurrentProcess(), handle)
+        if not win_job.in_job(kernel.GetCurrentProcess(), handle):
+            raise AssertionError("pytest is outside its measurement job")
         child = subprocess.Popen([sys.executable, "-c", "print(input())"],
                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-        assert win_job.in_job(int(child._handle), handle)
+        if not win_job.in_job(int(child._handle), handle):
+            raise AssertionError("child is outside the pytest job")
     finally:
         kernel.CloseHandle(handle)
     yield 1
 
 cores.lease = lease
-assert pytest.main(["-q", "test_sample.py"], plugins=[_pytest_lease]) == 0
-assert child.communicate("alive\n")[0].strip() == "alive"
-assert child.returncode == 0
+if pytest.main(["-q", "test_sample.py"], plugins=[_pytest_lease]) != 0:
+    raise AssertionError("nested pytest failed")
+reply, _ = child.communicate("alive\n")
+if child.returncode != 0 or reply.strip() != "alive":
+    raise AssertionError("child did not survive pytest cleanup")
 print("survived")
 """
     (tmp_path / "test_sample.py").write_text("def test_sample(): pass", encoding="utf-8")

@@ -75,7 +75,7 @@ def _grant(cores_, total=16, **extra):
 
 @windows_only
 @pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer", "broken",
-                                     "malformed"])
+                                     "malformed", "unmeasured"])
 def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     from functools import partial
     from unittest.mock import Mock
@@ -90,7 +90,13 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     host = Mock(return_value=(("bin/counter.exe",), "sample"))
     if outcome == "broken":
         host.side_effect = ValueError("bad settings")
-    monkeypatch.setattr(_pytest_lease, "_measurement", measurement)
+    if outcome == "unmeasured":
+        job = Mock()
+        job.assign_current.side_effect = OSError("assignment denied")
+        monkeypatch.setattr(_pytest_lease, "win_job", job)
+        measurement = job.create
+    else:
+        monkeypatch.setattr(_pytest_lease, "_measurement", measurement)
     monkeypatch.setattr(_pytest_lease, "_host", host)
     counter = FakeCounter(_grant(1))
     options = wire["options"](counter)
@@ -125,8 +131,9 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
         assert host_policy.active() is host_policy.EMPTY
 
         def test_child():
-            if {outcome == "unbuilt"}:
-                assert pytest.main(["-q", "nested.py"]) == 0
+            if {outcome in ("unbuilt", "unmeasured")}:
+                status = pytest.main(["-q", "nested.py"])
+                assert status == 0
             code = "import os; print(os.environ.get('LLM_CORES'))"
             assert subprocess.check_output([sys.executable, "-c", code], text=True).strip() == "{expected}"
             {body}
@@ -147,7 +154,12 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
         assert discovered == [() if outcome == "broken" else ("bin/counter.exe",)]
         assert counter.closed
         message = dict(op="lease", want=1, min=1, wait_s=cores.DEFAULT_WAIT_S,
-                       label="llm-loop pytest", job="suite-job")
+                       label="llm-loop pytest")
+        if outcome == "unmeasured":
+            job.assign_current.assert_called_once_with(job.create.return_value)
+            job.kernel32.return_value.CloseHandle.assert_called_once_with(job.create.return_value)
+        else:
+            message["job"] = "suite-job"
         if outcome != "broken":
             message["slot"] = "sample"
         assert counter.sent == [message]
