@@ -1,8 +1,8 @@
 """Isolated real-transport SIGINT measurement, invoked by test_ctrlc."""
+import errno
 import json
 import os
 import signal
-import subprocess
 import sys
 import threading
 import time
@@ -41,7 +41,12 @@ time.sleep(30)
     threads = []
     spawn_lock = threading.Lock()
     expired = False
-    start = subprocess.Popen
+    start = providers.start_tree
+
+    def rescue_child(proc):
+        if proc.poll() is None:
+            proc.kill()
+            stamps['rescued'] = True
 
     def spawn(argv, **kwargs):
         proc = start(argv, **kwargs)
@@ -50,7 +55,7 @@ time.sleep(30)
         with spawn_lock:
             processes.append(proc)
             if expired:
-                proc.kill()
+                rescue_child(proc)
         def watch():
             proc.wait()
             stamps['ended'] = time.monotonic()
@@ -59,7 +64,10 @@ time.sleep(30)
         thread.start()
         return proc
 
-    subprocess.Popen = spawn
+    # Observe the child after ownership is established. A backstop that
+    # expires inside Popen must not kill a suspended Windows child before
+    # AssignProcessToJobObject, or the assignment itself fails (WinError 5).
+    providers.appserver.start_tree = providers.start_tree = spawn
     original_print = print
 
     def output(*args, **kwargs):
@@ -80,14 +88,14 @@ time.sleep(30)
     streamrender.print = output
     def rescue():
         nonlocal expired
-        stamps['rescued'] = True
         with spawn_lock:
             expired = True
             for proc in processes:
-                if proc.poll() is None:
-                    proc.kill()
+                rescue_child(proc)
     backstop = threading.Timer(bound, rescue)
     backstop.start()
+    if bound == 0:
+        backstop.join()  # Deterministically exercise expiry before launch.
     try:
         with ctrlc.captured() as interrupt:
             code = streamrender.run_agent_streaming(['fake'], provider, raw=True, prompt='test')
@@ -95,9 +103,14 @@ time.sleep(30)
             assert interrupt.presses == 1
     except SystemExit as exc:
         assert exc.code == ctrlc.EXIT_CODE
-    except providers.appserver.Closed:
-        if not stalled:
-            raise
+    except (providers.appserver.Closed, OSError) as exc:
+        # Rescue can close the pipe during the first write. As in
+        # subprocess.Popen._stdin_write, Windows also reports EINVAL.
+        disconnected = (isinstance(exc, (providers.appserver.Closed, BrokenPipeError))
+                        or (os.name == 'nt' and exc.errno == errno.EINVAL))
+        with spawn_lock:
+            if not (stalled and stamps.get('rescued') and disconnected):
+                raise
     finally:
         stamps['exit'] = time.monotonic()
         backstop.cancel()
