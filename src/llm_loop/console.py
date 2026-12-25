@@ -648,7 +648,9 @@ def route_through(owner, *, post_timeout: float):
         yield
     finally:
         with _ROUTE_LOCK:
-            _route = None
+            # A displaced context can be finalized during a later window.
+            if _route is route:
+                _route = None
             route.closed = True
             direct = route.written_directly
         if direct:

@@ -45,12 +45,12 @@ def test_replaces_stdout():
     sys.stdout = io.StringIO()
 
 
-def test_leaves_the_console_routed():
-    # Held by the module: a context manager collected unexited closes itself.
-    global _unexited
+def test_leaves_the_console_routed(pytestconfig):
+    # Keep the leak through teardown, then close it as the inner session ends.
     _unexited = console.route_through(ownership.OwnerThread("leaked-owner"),
                                       post_timeout=1.0)
     _unexited.__enter__()
+    pytestconfig.add_cleanup(lambda: _unexited.__exit__(None, None, None))
 '''
 
 

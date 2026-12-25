@@ -1183,6 +1183,27 @@ def test_a_line_written_directly_after_the_window_closed_reports_itself(
             "window closed") in capsys.readouterr().err
 
 
+def test_closing_a_stale_route_preserves_the_next_owner(monkeypatch):
+    out = _as_plain_stdout(monkeypatch, _ThreadedStdout())
+    stale = console.route_through(ownership.OwnerThread("old-console"), post_timeout=WAIT_S)
+    stale.__enter__()
+    old = console._route
+    console._route = None  # The leak guard restored the pre-test state.
+
+    owner = ownership.OwnerThread("new-console").start()
+    try:
+        with console.route_through(owner, post_timeout=WAIT_S):
+            current = console._route
+            stale.__exit__(None, None, None)
+            assert old.closed
+            assert console._route is current
+            console.print_line("still routed")
+    finally:
+        assert owner.close(WAIT_S)
+    assert out.lines() == [("new-console", "still routed")]
+    assert console._route is None
+
+
 def test_one_route_at_a_time():
     owner = ownership.OwnerThread("pin-console")
     with console.route_through(owner, post_timeout=1.0):
