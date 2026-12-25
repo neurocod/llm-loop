@@ -128,11 +128,12 @@ _LONG = {"method": "turn/start", "params": {"text": "x" * 1_000_000}}
 # Alive for longer than any bound below, and reads nothing.
 _DEAF = "import time; time.sleep(60)"
 
-# What an ending may take on a loaded machine: procend's bounded one (3 *
-# REAP_GRACE_S at worst) twice over, and far below `_DEAF`'s life.
-_ENDING_S = 15.0
+# On Windows allow twice the 2 s stdin close plus 12 s job exit
+# (windows_reap_budget), still half the stand-in's lifetime.
+_ENDING_S = 30.0 if os.name == "nt" else 15.0
 
 
+@pytest.mark.usefixtures("windows_reap_budget")
 def test_a_server_that_stops_reading_is_ended_and_the_write_given_up(monkeypatch):
     """The write into a full pipe had no bound: the sender hung for as long as
     the server lived."""
@@ -156,6 +157,7 @@ def test_a_server_that_stops_reading_is_ended_and_the_write_given_up(monkeypatch
         connection.close()
 
 
+@pytest.mark.usefixtures("windows_reap_budget")
 def test_a_write_its_sender_gave_up_on_is_still_timed(monkeypatch):
     """Only a waiting sender looked at the clock: a note given up on by its own
     deadline left a write that nobody would ever end."""
@@ -253,6 +255,7 @@ def test_a_callers_deadline_passing_in_a_write_does_not_cost_the_server(tmp_path
         connection.close()
 
 
+@pytest.mark.usefixtures("windows_reap_budget")
 def test_closing_does_not_wait_for_a_write_the_server_does_not_take():
     """The close wanted the lock the blocked write held."""
     connection = appserver.connect([sys.executable, "-c", _DEAF], owned=True)

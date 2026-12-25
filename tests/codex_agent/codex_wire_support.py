@@ -40,7 +40,7 @@ def _cli(capsys, *argv):
 
 
 @pytest.fixture
-def servers(monkeypatch):
+def servers(monkeypatch, windows_reap_budget):
     """Every app-server process started, in order; each must have been closed
     by the wrapper itself, once, and be gone when that close returns — on
     Windows the worker's job would end a leaked one later, on POSIX nothing

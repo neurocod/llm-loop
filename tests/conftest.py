@@ -198,6 +198,17 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture
+def windows_reap_budget(monkeypatch):
+    # TerminateJobObject returns before the process handle signals. Under
+    # load on 2026-12-25, poll() still returned None after a single close
+    # in both the wire and blocked-writer tests. No isolated exit timing:
+    # give _JobTree.end its 2 s plus 10 s. Keep the immediate exit checks.
+    if sys.platform == "win32":
+        from llm_loop import procend
+        monkeypatch.setattr(procend, "REAP_GRACE_S", 12.0)
+
+
+@pytest.fixture
 def status_row(monkeypatch):
     """Factory of the handle the runners bind (`StatusApp.job`), on a disabled
     app: with no painter its posts run at once, so `snapshot()` reads each
