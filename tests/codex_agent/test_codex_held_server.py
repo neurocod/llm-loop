@@ -23,7 +23,7 @@ from codex_wire_support import network_clock, network_clock_base, servers  # noq
 
 @pytest.fixture(autouse=True)
 def windows_reap_budget(monkeypatch):
-    # The turn clocks are virtual, but taskkill and process exit use real
+    # The turn clocks are virtual, but Windows job termination uses real
     # time. Under load two adjacent teardown checks failed on 2026-12-25.
     # No isolated exit timing: give each 2 s grace another 10 s here only.
     # The servers fixture still checks for exit immediately at close.
