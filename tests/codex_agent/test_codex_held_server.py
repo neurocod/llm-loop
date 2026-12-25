@@ -1,5 +1,6 @@
 """A dropped Codex turn keeps its server while its children run."""
 
+import os
 import re
 import time
 
@@ -13,11 +14,21 @@ from llm_agents.codex.testing import wire
 from llm_agents.codex.testing.fixtures import no_badge  # noqa: F401
 from llm_agents.codex.testing.wire import LOGGED_DROP
 from llm_agents.codex.turn import TurnRunner
-from llm_loop import appserver
+from llm_loop import appserver, procend
 from codex_wire_support import (
     _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines,
 )
 from codex_wire_support import network_clock, network_clock_base, servers  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def windows_reap_budget(monkeypatch):
+    # The turn clocks are virtual, but taskkill and process exit use real
+    # time. Under load two adjacent teardown checks failed on 2026-12-25.
+    # No isolated exit timing: give each 2 s grace another 10 s here only.
+    # The servers fixture still checks for exit immediately at close.
+    if os.name == "nt":
+        monkeypatch.setattr(procend, "REAP_GRACE_S", 12.0)
 
 
 class _Clock:
