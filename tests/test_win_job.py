@@ -57,6 +57,51 @@ finally:
     subprocess.run([sys.executable, "-c", script, str(Path(win_job.__file__).parents[1])], check=True)
 
 
+def test_pytest_measurement_includes_children_and_survives_cleanup(tmp_path):
+    # Membership is permanent. Run pytest in a disposable interpreter with
+    # only the broker replaced, keeping the child alive across pytest.main.
+    script = r"""
+import os, subprocess, sys
+from contextlib import contextmanager
+import pytest
+sys.path[:0] = sys.argv[1:]
+import _pytest_lease
+from llm_agents import cores, agent_counter
+from llm_loop import win_job
+
+os.environ.pop(cores.LEASE_ENV, None)
+os.environ[agent_counter.DISABLE_ENV] = "1"
+
+@contextmanager
+def lease(want, *, job, **kwargs):
+    global child
+    kernel = win_job.kernel32()
+    handle = kernel.OpenJobObjectW(0x0004, False, job)  # JOB_OBJECT_QUERY
+    assert handle
+    try:
+        assert win_job.in_job(kernel.GetCurrentProcess(), handle)
+        child = subprocess.Popen([sys.executable, "-c", "print(input())"],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert win_job.in_job(int(child._handle), handle)
+    finally:
+        kernel.CloseHandle(handle)
+    yield 1
+
+cores.lease = lease
+assert pytest.main(["-q", "test_sample.py"], plugins=[_pytest_lease]) == 0
+assert child.communicate("alive\n")[0].strip() == "alive"
+assert child.returncode == 0
+print("survived")
+"""
+    (tmp_path / "test_sample.py").write_text("def test_sample(): pass", encoding="utf-8")
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(Path(win_job.__file__).parents[1]),
+         str(Path(__file__).resolve().parent)], cwd=tmp_path, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        env=dict(os.environ, PYTEST_DISABLE_PLUGIN_AUTOLOAD="1", PYTEST_ADDOPTS=""))
+    assert result.returncode == 0 and result.stdout.strip().endswith("survived"), result.stdout
+
+
 def test_assign_current_reports_failure():
     with pytest.raises(OSError, match="AssignProcessToJobObject"):
         win_job.assign_current(0)

@@ -74,19 +74,32 @@ def _grant(cores_, total=16, **extra):
 
 
 @windows_only
-@pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer"])
+@pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer", "broken"])
 def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     from functools import partial
+    from unittest.mock import Mock
 
     import _pytest_lease
 
     # Run a copy of the actual suite entry point. Neither attach this test
     # process permanently to a second job nor touch the user's pipe.
     pytester.makeconftest(Path(__file__).with_name("conftest.py").read_text(encoding="utf-8"))
-    monkeypatch.setattr(_pytest_lease, "_measurement", lambda stack: "suite-job")
-    monkeypatch.setattr(_pytest_lease, "_host", lambda: (("bin/counter.exe",), "sample"))
+    monkeypatch.setattr(_pytest_lease, "_active", False)
+    measurement = Mock(return_value="suite-job")
+    host = Mock(return_value=(("bin/counter.exe",), "sample"))
+    if outcome == "broken":
+        host.side_effect = ValueError("bad settings")
+    monkeypatch.setattr(_pytest_lease, "_measurement", measurement)
+    monkeypatch.setattr(_pytest_lease, "_host", host)
     counter = FakeCounter(_grant(1))
     options = wire["options"](counter)
+    discovered = []
+
+    def connect(complain):
+        discovered.append(host_policy.active().counter_exes)
+        return object()
+
+    options["connect"] = connect
     if outcome == "outer":
         monkeypatch.setenv(cores.LEASE_ENV, "3")
         options["connect"] = lambda complain: pytest.fail("a second lease")
@@ -102,18 +115,24 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
         import os
         import subprocess
         import sys
+        import pytest
         from llm_agents import host_policy
 
         assert os.environ.get("LLM_CORES") == {expected!r}
         assert host_policy.active() is host_policy.EMPTY
 
         def test_child():
+            if {outcome == "unbuilt"}:
+                assert pytest.main(["-q", "nested.py"]) == 0
             code = "import os; print(os.environ.get('LLM_CORES'))"
             assert subprocess.check_output([sys.executable, "-c", code], text=True).strip() == "{expected}"
             {body}
     """)
+    pytester.makepyfile(nested="def test_nested(): pass")
     result = pytester.runpytest_inprocess("-q", no_reraise_ctrlc=True)
     assert result.ret == {"fail": 1, "interrupt": 2}.get(outcome, 0)
+    assert not _pytest_lease._active
+    assert host.call_count == measurement.call_count == int(outcome != "outer")
     if outcome == "fail":
         result.stdout.fnmatch_lines(["*AssertionError: deliberate failure*"])
     if outcome == "unbuilt":
@@ -122,9 +141,36 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     if outcome in ("outer", "unbuilt"):
         assert not counter.sent
     else:
+        assert discovered == [() if outcome == "broken" else ("bin/counter.exe",)]
         assert counter.closed
-        assert counter.sent == [dict(op="lease", want=1, min=1, wait_s=cores.DEFAULT_WAIT_S,
-                                     slot="sample", label="llm-loop pytest", job="suite-job")]
+        message = dict(op="lease", want=1, min=1, wait_s=cores.DEFAULT_WAIT_S,
+                       label="llm-loop pytest", job="suite-job")
+        if outcome != "broken":
+            message["slot"] = "sample"
+        assert counter.sent == [message]
+
+
+def test_pytest_host_only_runs_the_superproject_adapter(repos, monkeypatch):
+    import _pytest_lease
+
+    _, slot, _ = repos
+    # Both a worktree and a submodule have a .git file.
+    monkeypatch.setattr(_pytest_lease, "__file__", str(slot / "tests" / "_pytest_lease.py"))
+    (slot.parent / "llm_loop_pytest.py").write_text("raise AssertionError", encoding="utf-8")
+    assert _pytest_lease._host() == ((), None)
+
+    monkeypatch.setattr(_pytest_lease, "__file__", str(slot / "sub/tests/_pytest_lease.py"))
+    (slot / "llm_loop_pytest.py").write_text("""
+import json, sys
+assert sys.flags.isolated
+sys.path.insert(0, "host-only")
+sys.modules["host_only"] = None
+print(json.dumps({"counter_exes": ["first", "second"], "slot": "sample"}))
+""", encoding="utf-8")
+    before = sys.path.copy()
+    assert _pytest_lease._host() == (("first", "second"), "sample")
+    assert sys.path == before
+    assert "host_only" not in sys.modules
 
 
 @windows_only

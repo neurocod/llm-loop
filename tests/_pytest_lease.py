@@ -1,8 +1,9 @@
 """One optional core lease for the serial suite, including collection and teardown."""
 
+import json
 import os
-import runpy
 import subprocess
+import sys
 import uuid
 from contextlib import ExitStack
 from pathlib import Path
@@ -11,6 +12,8 @@ import pytest
 
 from llm_agents import agent_counter, cores, host_policy
 from llm_loop import win_job
+
+_active = False
 
 
 def _host():
@@ -22,8 +25,10 @@ def _host():
             ["git", "rev-parse", "--show-superproject-working-tree"], cwd=root,
             encoding="utf-8").strip()
         if parent and Path(parent).resolve() in adapter.parents:
-            settings = runpy.run_path(str(adapter))
-            return settings["counter_exes"], settings["slot"]
+            # Host imports can install their own search paths and modules.
+            settings = json.loads(subprocess.check_output(
+                [sys.executable, "-I", str(adapter)], cwd=root))
+            return tuple(settings["counter_exes"]), settings["slot"]
     return (), None
 
 
@@ -43,17 +48,21 @@ def _measurement(stack):
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_sessionstart(session):
-    if (os.name != "nt" or cores._inherited() is not None
+    if (_active or os.name != "nt" or cores._inherited() is not None
             or os.environ.get(agent_counter.DISABLE_ENV, "").strip() == "0"):
         return
+    # Even without a grant, in-process pytester sessions must not retry
+    # the broker or attach this process to yet another permanent job.
+    stack = ExitStack()
+    session.config.add_cleanup(stack.close)
+    patch = stack.enter_context(pytest.MonkeyPatch.context())
+    patch.setattr(sys.modules[__name__], "_active", True)
     try:
         paths, slot = _host()
     except Exception as exc:
         cores._say(f"cannot load pytest counter settings ({exc})")
         paths, slot = (), None
 
-    stack = ExitStack()
-    session.config.add_cleanup(stack.close)
     # Only discovery needs the host paths. Tests exercise the empty policy
     # and supply their own counters, including in a nested pytester run.
     with host_policy.installed(host_policy.HostPolicy(counter_exes=paths), Path.cwd()):
