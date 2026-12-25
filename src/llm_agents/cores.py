@@ -466,7 +466,13 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
 
 def _inherited() -> Optional[int]:
     raw = os.environ.get(LEASE_ENV, "").strip()
-    return int(raw) if raw.isdigit() and int(raw) >= 1 else None
+    if not raw.isdecimal():
+        return None
+    try:
+        limit = int(raw)
+    except ValueError:  # Beyond the interpreter's integer string length limit.
+        return None
+    return limit or None
 
 
 @contextmanager

@@ -74,7 +74,8 @@ def _grant(cores_, total=16, **extra):
 
 
 @windows_only
-@pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer", "broken"])
+@pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer", "broken",
+                                     "malformed"])
 def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     from functools import partial
     from unittest.mock import Mock
@@ -100,8 +101,10 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
         return object()
 
     options["connect"] = connect
+    inherited = {"outer": "3", "malformed": "²"}.get(outcome)
+    if inherited is not None:
+        monkeypatch.setenv(cores.LEASE_ENV, inherited)
     if outcome == "outer":
-        monkeypatch.setenv(cores.LEASE_ENV, "3")
         options["connect"] = lambda complain: pytest.fail("a second lease")
     elif outcome == "unbuilt":
         monkeypatch.setattr(agent_counter, "_connect", lambda: None)
@@ -137,7 +140,7 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
         result.stdout.fnmatch_lines(["*AssertionError: deliberate failure*"])
     if outcome == "unbuilt":
         assert "counter.exe is not built" in wire["lines"][0]
-    assert os.environ.get(cores.LEASE_ENV) == ("3" if outcome == "outer" else None)
+    assert os.environ.get(cores.LEASE_ENV) == inherited
     if outcome in ("outer", "unbuilt"):
         assert not counter.sent
     else:
@@ -569,6 +572,12 @@ def test_a_disabled_counter_never_touches_the_wire(monkeypatch):
     with cores.lease(4, 1, "off", say=lines.append, connect=explode) as granted:
         assert granted is None
     assert len(lines) == 1 and lines[0].startswith("no core broker (")
+
+
+@pytest.mark.parametrize("raw", ["²", "0", "-1", "+3", "1_2"])
+def test_invalid_inherited_limit_is_ignored(monkeypatch, raw):
+    monkeypatch.setenv(cores.LEASE_ENV, raw)
+    assert cores._inherited() is None
 
 
 def test_a_nested_run_takes_the_outer_lease_without_a_new_one(monkeypatch):
