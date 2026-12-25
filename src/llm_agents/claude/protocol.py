@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import shlex
 import shutil
 import signal
 import subprocess
@@ -120,12 +121,17 @@ def review_gate_path() -> Path:
     return _root() / review_profile().gate / "hooks" / "ask_user_gate.exe"
 
 
+def shell_quote(value: str) -> str:
+    # PowerShell needs literal single quotes for paths containing '$' or backticks.
+    return "'" + value.replace("'", "''") + "'" if os.name == "nt" else shlex.quote(value)
+
+
 def verify_review_gate() -> None:
     """Fail before Claude starts if its configured gate cannot run; without
     a host, `ReviewUnavailable` (`review_profile`)."""
     gate_root = _root() / review_profile().gate
     gate = review_gate_path()
-    build = (gate_root / "cpp" / "build.py").relative_to(_root()).as_posix()
+    build = shell_quote((gate_root / "cpp" / "build.py").as_posix())
     if not gate.is_file():
         raise FileNotFoundError(f"Review gate is missing: {gate}; build it with "
                                 f"python {build}")

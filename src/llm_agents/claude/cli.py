@@ -5,7 +5,6 @@ import argparse
 import json
 import math
 import os
-import shlex
 from pathlib import Path
 import sqlite3
 import sys
@@ -16,7 +15,7 @@ from ..answer_contract import (
     LIMIT_ADVICE, checked_expect, coverage_expect, followed_up_note,
     incomplete_note, reports_usage_limit)
 
-from . import activity, denials
+from . import activity, denials, protocol
 from .protocol import invocation_root
 from .state import Store, UnknownAgent
 from .worker import entered, entry_point, launch, work
@@ -309,9 +308,8 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
     for summary in value.get("activity", []):
         print(summary)
     if wait_hint is not None and value["status"] in {"queued", "running"}:
-        # PowerShell needs a call operator before a quoted executable and
-        # literal single quotes for paths containing '$' or backticks.
-        quote = (lambda s: "'" + s.replace("'", "''") + "'") if os.name == "nt" else shlex.quote
+        # PowerShell needs a call operator before a quoted executable.
+        quote = protocol.shell_quote
         launcher = ("& " if os.name == "nt" else "") + quote(sys.executable)
         script = quote(str(entry_point()))
         registry = quote(str(wait_hint.resolve()))
@@ -327,8 +325,11 @@ EMPTY_STILL = ("the review profile refuses to start (it needs the host's gate "
                "hook), other profiles run unchanged")
 
 
-def main(argv=None, *, policy=None, root=None, entry=None) -> int:
-    """The command line. A host entry point passes its `policy` and `root`,
+def main(argv=None, *, policy=None, root=None, entry=None, review_hint=None) -> int:
+    """Optional `review_hint(registry, cwd)` appends recovery advice on gate
+    failure. The cwd is the spawn directory, or None for a follow-up.
+
+    A host entry point passes its `policy` and `root`,
     and as `entry` the path `python <entry>` runs it by, which starts the
     detached worker and is what the wait hint prints (default: this
     package's directory); all three hold for this call only
@@ -341,19 +342,38 @@ def main(argv=None, *, policy=None, root=None, entry=None) -> int:
         raise ValueError("a host policy comes with the host root it names")
     with host_policy.installed(policy or host_policy.EMPTY, root), entered(entry):
         host_policy.announce_empty("claude_agent", EMPTY_STILL)
-        return _run(build_parser().parse_args(argv))
+        return _run(build_parser().parse_args(argv), review_hint)
 
 
-def _run(args) -> int:
+def _check_profile(profile: str, state: Path, cwd: Path | None, review_hint) -> None:
+    if profile != "review":
+        return
+    try:
+        protocol.verify_review_gate()
+    except (OSError, RuntimeError) as exc:
+        if review_hint is None:
+            raise
+        raise RuntimeError(f"{exc}{review_hint(state, cwd)}") from exc
+
+
+def _run(args, review_hint=None) -> int:
     try:
         root = args.state_dir or os.environ.get("CLAUDE_AGENTS_DIR")
-        store = Store(Path(root).resolve() if root else invocation_root() / ".claude-agents")
+        invoking = None
+        if root:
+            state = Path(root).resolve()
+        else:
+            invoking = invocation_root()
+            state = invoking / ".claude-agents"
+        if args.action == "spawn":
+            cwd = args.cwd.resolve() if args.cwd else (invoking or invocation_root())
+            _check_profile(args.profile, state, cwd, review_hint)
+        store = Store(state)
         if args.action == "_worker":
             work(store, args.name)
             return 0
         if args.action == "spawn":
             message = read_message(args)
-            cwd = args.cwd.resolve() if args.cwd else invocation_root()
             if not cwd.is_dir():
                 raise ValueError(f"Not a directory: {cwd}")
             options = {key: getattr(args, key) for key in
@@ -366,8 +386,9 @@ def _run(args) -> int:
                 return emit_result(store, result, args.json, waiting=True)
             emit(brief(agent, store), args.json, wait_hint=store.root)
         elif args.action == "send":
-            message = read_message(args)
             profile = store.get(args.name)["options"].get("profile", "review")
+            _check_profile(profile, store.root, None, review_hint)
+            message = read_message(args)
             turn = store.enqueue(args.name, message,
                                  expected_answer(profile, args.expect, message))
             launch(store, args.name)

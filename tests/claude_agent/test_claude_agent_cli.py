@@ -19,7 +19,8 @@ from llm_agents.claude.state import Store
 
 # A host of its own, so `main` has no empty-policy notice to print: the
 # stderr these tests read is the CLI's own.
-TEST_HOST = host_policy.HostPolicy()
+TEST_HOST = host_policy.HostPolicy(
+    review=host_policy.ReviewProfile(settings="settings.json", gate="gate"))
 
 
 class ActivityTailTests(unittest.TestCase):
@@ -87,6 +88,12 @@ class CliWorkerTests(unittest.TestCase):
         # Resolved: the CLI prints resolved paths, and on macOS the temp
         # directory under /var is /private/var once resolved.
         self.cwd = Path(self.tmp.name).resolve()
+        gate = self.cwd / TEST_HOST.review.gate
+        (gate / "cpp").mkdir(parents=True)
+        (gate / "hooks").mkdir()
+        (gate / "hooks/ask_user_gate.py").touch()
+        self.exe = gate / "hooks/ask_user_gate.exe"
+        self.exe.touch()
         self.root = self.cwd / "state"
         self.store = Store(self.root)
         self.launch = self.enter(patch.object(cli, "launch"))
@@ -152,6 +159,25 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Tool requests denied: 1", output)
         self.assertNotIn("PRIVATE", output)
+
+    def test_stale_gate_leaves_spawn_name_available(self):
+        os.utime(self.exe, (1, 1))
+        code, output, _ = self.spawn()
+        self.assertEqual(code, 1)
+        self.assertIn("older than its source", json.loads(output)["error"])
+        self.assertEqual(self.store.list(), [])
+        self.launch.assert_not_called()
+
+    def test_stale_gate_leaves_send_queue_unchanged(self):
+        self.assertEqual(self.spawn()[0], 0)
+        before = self.store.get("review")
+        self.launch.reset_mock()
+        os.utime(self.exe, (1, 1))
+        code, _, error = self.invoke("send", "review", "--message", "next")
+        self.assertEqual(code, 1)
+        self.assertIn("older than its source", error)
+        self.assertEqual(self.store.get("review"), before)
+        self.launch.assert_not_called()
 
     def test_spawn_alias_launches_and_returns_before_provider_runs(self):
         code, output, _ = self.spawn(command="spawn_agent")
