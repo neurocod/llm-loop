@@ -593,14 +593,20 @@ def test_invalid_inherited_limit_is_ignored(monkeypatch, raw):
 
 
 def test_inherited_limit_beyond_int_digit_cap(monkeypatch):
-    cap = getattr(sys, "get_int_max_str_digits", lambda: 0)()
-    if not cap:
-        pytest.skip("integer string length limit unavailable or disabled")
-    raw = "9" * (cap + 1)
-    with pytest.raises(ValueError):
-        int(raw)
-    monkeypatch.setenv(cores.LEASE_ENV, raw)
-    assert cores._inherited() is None
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("integer string length limit unavailable")
+    previous = sys.get_int_max_str_digits()
+    # Keep the input small even when the host raises or disables the limit.
+    cap = sys.int_info.str_digits_check_threshold
+    try:
+        sys.set_int_max_str_digits(cap)
+        raw = "9" * (cap + 1)
+        with pytest.raises(ValueError):
+            int(raw)
+        monkeypatch.setenv(cores.LEASE_ENV, raw)
+        assert cores._inherited() is None
+    finally:
+        sys.set_int_max_str_digits(previous)
 
 
 def test_a_nested_run_takes_the_outer_lease_without_a_new_one(monkeypatch):
