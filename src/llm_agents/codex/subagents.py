@@ -168,6 +168,15 @@ class _Messages:
             self.finals = tuple(merged)
             self.answer = "\n\n".join(merged)
 
+    def merge(self, other: _Messages) -> None:
+        """Keep both streams when a child becomes identifiable."""
+        self.commentary = other.commentary or self.commentary
+        if other.finals:
+            self.replay([dict(type="agentMessage", phase="final_answer", text=text)
+                         for text in other.finals])
+        elif not self.finals and other.answer:
+            self.answer = other.answer
+
 
 # A rootTurnId can identify a child without giving an interrupt address.
 # Keep these keys disjoint even if a real thread id equals a turn id.
@@ -200,7 +209,7 @@ class _Child:
     # provisional interrupt target. Keep other candidates until confirmation.
     early: Optional[list[tuple[str, dict]]] = None
     running: bool = False
-    # Turn ids that reached `turn/completed`: a repeated completion says
+    # Completed or superseded without a pending cut: a repeated completion says
     # nothing, and a `turn/started` replayed for one opens nothing.
     ended: set[str] = field(default_factory=set)
     files: list[str] = field(default_factory=list)
@@ -219,6 +228,7 @@ class _Child:
     late_since: Optional[int] = None
     deadline: Optional[float] = None
     cut_by: Optional[float] = None
+    interrupt_sent: bool = False
     # Across turns: it was cut and then reopened.
     restarted: bool = False
 
@@ -383,7 +393,10 @@ class SubAgentTracker:
             child.deadline = None if self.main_running else self.window
             child.cut_by = None
         elif superseded:
+            child.ended.add(child.turn_id)
             child.said = _Messages()
+        if not child.running or superseded:
+            child.interrupt_sent = False
         if source:
             # Keep the anonymous turn's clock, including any drain already
             # underway. A spawn can have an earlier deadline of its own.
@@ -426,6 +439,14 @@ class SubAgentTracker:
 
     # --- events
 
+    def identity_record(self, message: dict) -> bool:
+        """Parent links remain useful after the parent's answer is final."""
+        item = completed_item(message)
+        if item and activity_turn(item):
+            self.on_record(item)
+            return True
+        return False
+
     def on_child_message(self, message: dict) -> None:
         """A notification already classified as a child's, including records
         of grandchildren on their parent's thread."""
@@ -462,11 +483,11 @@ class SubAgentTracker:
             if known is None:
                 self._children[thread] = child
                 child.thread = thread
-            elif child.opened and not known.past(turn_id):
-                self._join(known, child)
+            elif not known.past(turn_id):
+                self._join(known, child, turn_id)
         return thread
 
-    def _join(self, known: _Child, child: _Child) -> None:
+    def _join(self, known: _Child, child: _Child, turn_id: str) -> None:
         """Only the thread address was missing. Keep the original result
         objects: an in-flight prompt may already refer to them."""
         known.files.extend(child.files)
@@ -474,13 +495,16 @@ class SubAgentTracker:
         if not older:
             # Use the normal restart path, including settlement of earlier
             # cuts. A spawn may already have a tighter wait or drain bound.
-            self._open(known, child.turn_id, source=child)
-            self._replay_early(known, child.turn_id)
+            self._open(known, turn_id, source=child if child.opened else None)
+            known.said.merge(child.said)
+            self._replay_early(known, turn_id)
             if child.results:
                 known.running = False
-                known.said = child.said
+                child.results[-1].said = known.said
         elif child.cut_by is not None and child.running:
             self._end(child)
+        elif child.running:
+            known.ended.add(child.turn_id)
         known.ended.update(child.ended)
         for result in child.results:
             result.child = known
@@ -509,9 +533,12 @@ class SubAgentTracker:
             if turn_id := activity_turn(item):
                 self._activity_threads[turn_id] = thread
                 self._turn_key(thread, turn_id)
+                child = self._child(thread)
+                if child.path == "?":
+                    child.path = str(item.get("agentPath") or "?")
             return
         child = self._child(thread)
-        child.path = str(item.get("agentPath") or "?")
+        child.path = str(item.get("agentPath") or child.path)
         if not (child.running or child.results or child.ended):
             self._open(child, "")
             child.early = []
@@ -538,6 +565,11 @@ class SubAgentTracker:
         turn_id = str(turn.get("id") or "")
         if turn_id and turn_id in child.ended:
             return
+        if not child.opened and turn_id and (
+                not child.thread or self._activity_threads.get(turn_id) == child.thread):
+            # A child can fail before its start is seen. Retain the verdict
+            # now so a later parent link can move the very same result.
+            self._open(child, turn_id)
         if turn_id:
             child.ended.add(turn_id)
         if child.running and child.turn_id in ("", turn_id):
@@ -657,6 +689,14 @@ class SubAgentTracker:
     def being_cut(self) -> bool:
         return any(child.running and child.cut_by is not None
                    for child in self._children.values())
+
+    def pending_interrupts(self) -> dict[str, str]:
+        """A drain may have begun before the server gave us an address."""
+        return {c.thread: c.turn_id for c in self._children.values()
+                if c.running and c.cut_by is not None and c.thread and not c.interrupt_sent}
+
+    def mark_interrupted(self, thread: str) -> None:
+        self._children[thread].interrupt_sent = True
 
     def write_off(self, now: float) -> None:
         """Cut the interrupted children whose time to answer has passed."""

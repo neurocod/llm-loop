@@ -357,6 +357,8 @@ class TurnRunner(MainAttempt):
         send the attempt to `_retry_service_drops`."""
         if codex_app_from_sub_agent(message, self.outcome.thread_id):
             self.on_event(message)
+        elif not conflicting_turn_ids(message.get("params") or {}):
+            self.subs.identity_record(message)
 
     def on_held_event(self, message: dict) -> None:
         """`on_event` between a drop and its resend. The main thread may start

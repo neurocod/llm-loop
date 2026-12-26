@@ -518,17 +518,19 @@ def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
     turn's `turn/completed` (app-server bespoke_event_handling.rs), so the
     reply is not waited for: the completion is
     (`SubAgentTracker.on_turn_completed`)."""
-    if not threads:
-        return
+    targets = {thread: turn_id for thread, turn_id in threads.items()
+               if isinstance(thread, str) and thread}
+    targets.update(attempt.subs.pending_interrupts())
     if not server.finished:
         try:
-            for thread, turn_id in threads.items():
-                if not isinstance(thread, str) or not thread:
-                    continue  # No interrupt address. The write-off still applies.
+            for thread, turn_id in targets.items():
                 server.send_request(M_TURN_INTERRUPT,
                                     {"threadId": thread, "turnId": turn_id})
+                attempt.subs.mark_interrupted(thread)
         except (RuntimeError, OSError, ValueError):
             pass  # a dying server: its end of stream is read next
+    if not threads:
+        return
     wait.log_line(SUB_AGENTS_CUT,
                   cut=[attempt.subs.path(thread) for thread in threads])
 

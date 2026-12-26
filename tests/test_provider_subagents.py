@@ -326,7 +326,8 @@ def test_conflicting_follow_up_ids(buffered):
     assert wait.sub_agents.late[0].told and not wait.sub_agents.failure
 
 
-def test_anonymous_log_uses_only_explicit_links(capsys):
+@pytest.mark.parametrize("started", [True, False])
+def test_anonymous_log_uses_only_explicit_links(capsys, started):
     from types import SimpleNamespace
     from llm_agents.codex import cli
 
@@ -339,6 +340,8 @@ def test_anonymous_log_uses_only_explicit_links(capsys):
         events.append(anonymous("turn/completed", name, items=[item]))
     events.append({"method": "item/completed", "params": {
         "item": dict(spawn, kind="completed", id="subagent-completed-b")}})
+    if not started:
+        events.pop(0)
     cli._child_messages(SimpleNamespace(events=lambda: iter(events), name="w"), "/root/kid")
     printed = capsys.readouterr().out
     assert "finding-a" in printed and "finding-b" in printed and "finding-other" not in printed
@@ -373,6 +376,86 @@ def test_provider_replay_without_identifiable_reply_keeps_result_unread(reply):
     fate, = proc.stdout._wait.sub_agents.late
     assert not fate.told and fate.answer == "late finding"
     assert proc.stdout._wait.sub_agents.failure
+
+
+def link_record(name="a"):
+    return {"method": "item/completed", "params": {
+        "threadId": "root", "turnId": "first", "item": {
+            "type": "subAgentActivity", "kind": "completed",
+            "agentThreadId": "kid", "agentPath": "/root/kid",
+            "id": "subagent-completed-" + name}}}
+
+
+def test_late_identity_replay_cannot_supersede_newer_turn():
+    subs = subagents.SubAgentTracker()
+    subs.on_child_message(anonymous("turn/started", "a"))
+    subs.on_child_message(turn("turn/started", "kid", "b"))
+    subs.on_record(link_record()["params"]["item"])
+    subs.on_child_message(anonymous("turn/started", "a"))
+    assert subs.open_threads() == {"kid": "b"}
+    subs.on_child_message(message("kid", "b", "new"))
+    subs.on_child_message(turn("turn/completed", "kid", "b"))
+    assert [f.answer for f in subs.fates()] == ["new"]
+
+
+def test_late_identity_keeps_live_final():
+    subs = subagents.SubAgentTracker()
+    subs.on_child_message(turn("turn/started", "kid", "old"))
+    subs.on_child_message(turn("turn/completed", "kid", "old"))
+    subs.on_child_message(anonymous("turn/started", "a"))
+    live = message("", "a", "live", phase="final_answer")
+    live["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+    subs.on_child_message(live)
+    subs.on_child_message(turn("turn/completed", "kid", "a"))
+    assert [f.answer for f in subs.fates()] == ["", "live"]
+
+
+@pytest.mark.parametrize("phase", ["auto", "pinned", "drain"])
+@pytest.mark.parametrize("spawn", [True, False])
+def test_late_identity_without_start(phase, spawn):
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    loop = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+    for reader in (worker, loop):
+        if spawn:
+            reader.subs.on_record(dict(link_record()["params"]["item"], kind="started"))
+        reader.on_event(turn("turn/completed", "root", "first", status="completed"))
+        reader.on_event(turn("turn/started", "root", "auto"))
+        if phase == "pinned":
+            loop.extra_turn_id = "auto"
+        receive = reader.on_sub_agent_event if phase == "drain" else reader.on_event
+        receive(anonymous("turn/completed", "a", status="failed",
+                          items=[message("", "a", "answer")["params"]["item"]]))
+        receive(link_record())
+        assert not reader.subs.open_threads()
+        fate, = reader.subs.fates()
+        assert (fate.path, fate.status, fate.answer) == ("/root/kid", "failed", "answer")
+
+
+@pytest.mark.parametrize("final", [False, True])
+def test_late_identity_interrupt_once(final):
+    from llm_agents.codex import subagent_wait, turn as worker
+
+    runner = worker.TurnRunner()
+    calls = []
+    server = Server("timeout")
+    server.send_request = lambda method, params: calls.append(params)
+    subs = runner.subs
+    subs.on_child_message(anonymous("turn/started", "a"))
+    subs.open_window(5)
+    for now in (5, 6, 7):
+        targets = (subs.interrupt_open(now + 10) if final
+                   else subs.interrupt_overdue(now, now + 10))
+        subagent_wait._interrupt(server, runner, subagent_wait.SubAgentWait(lambda _: None, None),
+                                 targets)
+        if now == 5:
+            assert not calls
+            subs.on_child_message(message("kid", "a", "partial"))
+        assert subs.next_due() == 15
+    assert calls == [{"threadId": "kid", "turnId": "a"}]
+
 
 
 class Server:

@@ -160,6 +160,8 @@ class LoopWait(MainAttempt):
     def on_sub_agent_event(self, message):
         if wire.codex_app_from_sub_agent(message, self.stream.thread_id):
             self.observe(message)
+        elif not conflicting_turn_ids(message.get("params") or {}):
+            self.subs.identity_record(message)
 
     def on_event(self, message):
         if not isinstance(message, dict):
@@ -181,6 +183,8 @@ class LoopWait(MainAttempt):
         if child:
             self.subs.on_child_message(message)
             self.stream.observe_usage(message)
+            return None
+        if self.subs.identity_record(message):
             return None
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
