@@ -1226,8 +1226,9 @@ void selfTestRunLabels(const QString& base) {
 		                                             {QStringLiteral("want"), 8},
 		                                             {QStringLiteral("job"), jobName}})
 		                       .toJson(QJsonDocument::Compact));
-		check(readLine(holder8.get(), lines, "an 8-core job lease is answered").value(QStringLiteral("measured")).toBool(),
-		      "the 8-core lease is measured");
+		const auto grant = readLine(holder8.get(), lines, "an 8-core job lease is answered");
+		check(grant.value(QStringLiteral("measured")).toBool(), "the 8-core lease is measured");
+		check(grant.value(QStringLiteral("shrink")).toBool(), "the grant advertises lease reduction");
 		auto idleOf = [&big] {
 			return big.coreStatus().value(QStringLiteral("leases")).toArray().first().toObject();
 		};
