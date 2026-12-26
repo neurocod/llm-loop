@@ -421,6 +421,13 @@ class _Sent:
     finals: frozenset[int] = frozenset()
 
 
+@dataclass(frozen=True)
+class _Quote:
+    owner: str
+    # Last event before the explicit restart request, if any.
+    restart_boundary: Optional[int]
+
+
 @dataclass(eq=False)
 class _Result:
     """How one turn of a child ended, kept whatever the child does next. What
@@ -475,9 +482,7 @@ class _Result:
     told: Optional[_Sent] = None
     # The preview's identity at prompt construction, indexed by the main
     # turn that received it. A failed turn still explains a later start.
-    quoted_in: dict[int, str] = field(default_factory=dict)
-    # Main turn -> last event before the explicit restart request.
-    restart_after: dict[int, int] = field(default_factory=dict)
+    quoted_in: dict[int, _Quote] = field(default_factory=dict)
     # Keep the original prompt reference separate until a late identity
     # link can no longer move it to an earlier start.
     provisional: Optional["_Result"] = None
@@ -656,23 +661,33 @@ class SubAgentTracker:
         elif start.stamp is not None:
             child.reopened_in[start.stamp] = start.order
 
-    def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
-              spawn: bool = False, verdict: bool = False) -> None:
-        superseded = bool(child.owner and turn_id and turn_id != child.owner)
+    @staticmethod
+    def _pending_for_open(child: _Child, turn_id: str, opened_in: Optional[tuple[int, int]],
+                          source: Optional[_Child], *, superseded: bool, verdict: bool) -> Optional[_Opening]:
         # Retiring the old owner (here or by timeout) leaves the nameless
         # start available for a different owner to confirm.
         pending = child.pending_start if child.running or superseded else None
+        if not pending or verdict or not child.last or not opened_in:
+            return pending
+        # A named start in the requested restart can be fresh. A verdict
+        # alone only identifies a start, as does a tag seen before the request.
+        quote = child.last.quoted_in.get(opened_in[0])
+        boundary = quote.restart_boundary if quote else None
+        if boundary is None or pending.after > boundary:
+            return pending
+        # Linking a completed turn finds its tagged stream in the result.
+        stream = source.last.said.live if source and source.last else ()
+        if any(order <= boundary for items in (child.early.get(turn_id, ()), stream)
+               for order, _ in items):
+            return pending
+        return None
+
+    def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
+              spawn: bool = False, verdict: bool = False) -> None:
+        superseded = bool(child.owner and turn_id and turn_id != child.owner)
         opened_in = source.opened_in if source else self._main_turn()
-        if pending and child.last and opened_in and not verdict:
-            # A named start in the requested restart can be fresh. A verdict
-            # alone only identifies a start, as does a tag seen before the request.
-            boundary = child.last.restart_after.get(opened_in[0])
-            # Linking a completed turn finds its tagged stream in the result.
-            stream = source.last.said.live if source and source.last else ()
-            if (boundary is not None and pending.after <= boundary
-                    and not any(order <= boundary for items in (child.early.get(turn_id, ()), stream)
-                                for order, _ in items)):
-                pending = None
+        pending = self._pending_for_open(child, turn_id, opened_in, source,
+                                         superseded=superseded, verdict=verdict)
         if superseded:
             self._retire_drain(child, turn_id)
         # A spawn has no start yet. Once live, only a different owner
@@ -704,12 +719,13 @@ class SubAgentTracker:
             if last is not None and last.written_off and not last.turn_id:
                 # A start inside the restart prompt may be the requested
                 # replacement. Only an earlier matching tag identifies it.
-                quoted = last.quoted_in.get(opened_in[0]) if opened_in else None
+                quote = last.quoted_in.get(opened_in[0]) if opened_in else None
                 # Even after a failed prompt, a different turn cannot take
                 # its tagged quote. A nameless start may be a replacement,
                 # so keep waiting for it even if the quoted owner finishes.
-                if quoted is None:
-                    quoted = next((owner for owner in last.quoted_in.values() if owner), None)
+                if quote is None:
+                    quote = next((q for q in last.quoted_in.values() if q.owner), None)
+                quoted = quote.owner if quote else None
                 identified = turn_id and (turn_id == quoted or turn_id in child.cut_candidates)
                 if quoted is not None and not identified:
                     # Keep the predecessor owed until the restart answers.
@@ -1286,9 +1302,8 @@ class SubAgentTracker:
             if self._carried and self._carried_in is None:
                 self._carried_in = self._main_turns
                 for result, sent in self._carried.items():
-                    result.quoted_in[self._main_turns] = sent.owner
-                    if self._restart_prompt and sent.cut:
-                        result.restart_after[self._main_turns] = self._event_order
+                    boundary = self._event_order if self._restart_prompt and sent.cut else None
+                    result.quoted_in[self._main_turns] = _Quote(sent.owner, boundary)
         self.main_running = True
 
     def main_completed(self) -> None:
