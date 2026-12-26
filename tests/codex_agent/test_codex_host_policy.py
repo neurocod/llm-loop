@@ -166,11 +166,11 @@ def test_the_hints_name_the_bridge_by_the_entry_the_host_passed(
     """`main(entry=E)` names the bridge `python E` in its hints for that call
     only: relative to the host root when E lies under it, absolute when not,
     and `python -m llm_agents.codex` without an entry."""
-    from llm_agents.codex import subagents
+    from llm_agents.codex import subagent_report
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     seen = []
     monkeypatch.setattr(cli, "cmd_status", lambda args: seen.append(
-        subagents.full_text_command("w", "/root/c")) or 0)
+        subagent_report.full_text_command("w", "/root/c")) or 0)
     inside = tmp_path / "host" / "bin" / "bridge"
     outside = tmp_path / "elsewhere" / "bridge"
     calls = ((inside, "python bin/bridge"),

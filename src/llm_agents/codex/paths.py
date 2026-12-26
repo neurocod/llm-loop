@@ -101,7 +101,7 @@ def entered(path: Optional[Path]):
 def bridge_command() -> str:
     """How a hint this bridge prints names the bridge itself, e.g. the
     `logs --child` command a capped child quote points at
-    (`subagents.full_text_command`): `python <entry>`, relative to the host
+    (`subagent_report.full_text_command`): `python <entry>`, relative to the host
     root (forward slashes) when the entry lies under it, absolute otherwise;
     without an entry, `python -m llm_agents.codex`."""
     entry = _entry["path"]

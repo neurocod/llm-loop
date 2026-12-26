@@ -47,7 +47,7 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 from llm_agents.codex import (
     cli, events, paths, protocol,
-    registry as registry_module, sandbox, service, steer, subagents, turn,
+    registry as registry_module, sandbox, service, steer, subagent_report, turn,
 )
 from llm_loop import appserver
 from llm_agents import agent_counter as beacon
@@ -718,7 +718,8 @@ def test_limit_advice_keeps_discarded_kind(kind, message, advise):
     runner.outcome.error = message
     runner.outcome.error_kind = kind
     subagent_wait._keep_first_answer(runner, kept, "continuation", runner.main_verdict())
-    account = subagents.SubAgentAccount.fold([runner.sub_agents, subagents.SubAgentAccount()])
+    account = subagent_report.SubAgentAccount.fold(
+        [runner.sub_agents, subagent_report.SubAgentAccount()])
     assert ("consider pausing" in account.under_answer("first", "w")) == advise
 
 

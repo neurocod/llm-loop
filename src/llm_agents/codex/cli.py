@@ -47,6 +47,7 @@ from .service import (
     NETWORK_WAIT_GAP_S, network_wait_note, reconnecting_note, retried_note,
     usage_limited,
 )
+from .subagent_report import SubAgentFate, render_log_line
 from .subagents import (
     DONE_TURN, RESTART_TURN, RETRY_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
 )
@@ -667,7 +668,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def _child_messages(store: AgentStore, path: str) -> int:
     """`logs --child PATH`: every message of the sub-agent at `path`, WHOLE
     — where the capped quotes of `subagents` send their reader
-    (`subagents.full_text_command`); the line-per-action view keeps only a
+    (`subagent_report.full_text_command`); the line-per-action view keeps only a
     message's first line. A message the server carried only inside the
     turn's verdict (`turn/completed` items) is printed too, once."""
     threads: set[str] = set()
@@ -728,31 +729,9 @@ def _sub_agents_lines(message: dict) -> list[str]:
         return [f"--- sub-agents finished: {finished}"
                 + (f"; interrupted earlier: {cut}" if cut else "")
                 + "; their results sent to the main thread"]
-    labels = {("finished", True): "finished after a main turn had ended; "
-                                  "result passed to the main thread",
-              ("finished", False): "finished after a main turn had ended; UNREAD "
-                                   "by the main thread (quoted under the answer)",
-              ("cut", True): "CUT: interrupted; the main thread was asked to "
-                             "restart it",
-              ("cut", False): "CUT: interrupted, still running"}
-    lines = []
-    for state in ("finished", "cut"):
-        for child in message.get(state) or []:
-            files = child.get("files") or []
-            restarted = " (restarted after a cut)" if child.get("restarted") else ""
-            verdict = (f" [{child['status']}]" if child.get("status") not in
-                       (None, "", "completed") and state == "finished" else "")
-            what = ("ended inside a later main turn, which may have read its "
-                    "result (quoted under the answer)" if child.get("maybe_read")
-                    else labels[state, bool(child.get("told"))])
-            if not child.get("late", True):
-                what = what.replace("finished after a main turn had ended",
-                                    "ended inside an earlier main turn")
-            if child.get("told_part") and state == "finished":
-                what = what.replace("result passed", "the start of its result passed")
-            lines.append(f"--- sub-agent {child.get('path', '?')}{restarted} "
-                         f"{what}{verdict}"
-                         + (f"; touched {', '.join(files)}" if files else ""))
+    lines = [render_log_line(SubAgentFate.from_log(state, child))
+             for state in ("finished", "cut")
+             for child in message.get(state) or []]
     if message.get("note"):
         lines.append(f"--- {message['note']}")
     return lines

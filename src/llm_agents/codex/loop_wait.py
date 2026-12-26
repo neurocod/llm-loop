@@ -9,7 +9,8 @@ from typing import Callable, Protocol
 from llm_loop import wire, stopchannel
 
 from .service import NetworkWait, error_kind
-from .subagents import SubAgentAccount, SubAgentTracker, TurnFailure
+from .subagent_report import SubAgentAccount, TurnFailure
+from .subagents import SubAgentTracker
 from .subagent_wait import SubAgentWait, await_main_and_sub_agents, settle_sub_agents
 from . import subagents
 

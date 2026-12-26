@@ -63,9 +63,8 @@ GATE_META = "gate"
 # `finished` and `cut` paths it carries) or before a dropped turn's resend that
 # speaks of them (`RETRY_TURN`, with the `open` ones too), and
 # `SUB_AGENTS_END` closes the account of the server that stops (`cut` and
-# `finished`: one `{path, thread, files, told, told_part, late, maybe_read,
-# status, restarted}` per `subagents.SubAgentFate`; `waited_s`, `turn`, `note`). A
-# resend on a fresh server goes on
+# `finished`: entries from `subagent_report.SubAgentFate.to_log`; `waited_s`,
+# `turn`, `note`). A resend on a fresh server goes on
 # with the same children, so a later line corrects an earlier one about the
 # same thread. Waiting lasts from the first line to the last, across any main
 # turn in between.

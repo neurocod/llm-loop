@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from llm_agents.codex import (
-    cli, events, gates as gates_module, paths, protocol, subagent_wait, subagents, turn,
+    cli, events, gates as gates_module, paths, protocol, subagent_report,
+    subagent_wait, subagents, turn,
 )
 from llm_agents.codex.registry import AgentRecord, Registry
 from llm_agents.codex.store import AgentStore
@@ -415,7 +416,7 @@ def test_a_capped_child_answer_points_at_a_command_that_prints_it_whole(
     monkeypatch.setattr(subagents, "SUB_AGENT_GRACE_S", 20.0)
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-long",
                              timeout=15.0)
-    command = subagents.full_text_command("w", "/root/kid")
+    command = subagent_report.full_text_command("w", "/root/kid")
     assert command in outcome.text and "TAIL-MARK" not in outcome.text
     printed = _cli(capsys, "logs", "w", "--child", "/root/kid")
     # The stand-in's `LONG_ANSWER`, whole and once.
@@ -650,10 +651,10 @@ def test_with_no_answer_the_sub_agent_account_does_not_become_the_stored_answer(
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-mute",
                              timeout=15.0)
     assert outcome.text == ""
-    assert outcome.sub_agents.block.startswith(subagents.BLOCK_HEADING)
+    assert outcome.sub_agents.block.startswith(subagent_report.BLOCK_HEADING)
     assert AgentStore("w").read_answer() == "an earlier turn's answer"
     cli.print_outcome("w", outcome, quiet=True)
-    assert subagents.BLOCK_HEADING in capsys.readouterr().out
+    assert subagent_report.BLOCK_HEADING in capsys.readouterr().out
 
 
 def _waiting_log(store, *more):

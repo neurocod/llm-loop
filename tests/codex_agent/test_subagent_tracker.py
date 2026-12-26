@@ -4,7 +4,7 @@ import dataclasses
 
 import pytest
 
-from llm_agents.codex import cli, subagents
+from llm_agents.codex import cli, subagent_report, subagents
 from llm_agents.codex.turn import TurnOutcome
 
 
@@ -141,7 +141,7 @@ def test_a_verdict_after_the_cut_was_told_is_owed_only_if_it_changes_it(
     assert [(fate.told, fate.answer) for fate in tracker.fates()] == [
         (status == "interrupted", words)]
     if words and status == "interrupted":
-        block = subagents.render_block(tracker.fates(), "", "w")
+        block = subagent_report.render_block(tracker.fates(), "", "w")
         assert "which the main thread was not sent:\n  > its words" in block
     prompt = tracker.turn_prompt("", "w")
     assert (prompt is not None) == owed
@@ -305,7 +305,7 @@ def test_a_result_left_out_of_a_full_prompt_is_the_callers(cut):
         f"th-{n}" for n in range(count - omitted, count)]
     assert all((fate.told, fate.told_part, fate.late) == (cut, cut, False)
                for fate in unread)
-    block = subagents.render_block(tracker.fates(), "", "w")
+    block = subagent_report.render_block(tracker.fates(), "", "w")
     assert block.count("  > result ") == omitted
     assert block.count("which the main thread was not sent:" if cut else
                        "ended inside an earlier main turn, UNREAD"
@@ -414,7 +414,25 @@ def test_a_long_child_answer_is_capped_in_the_turn_about_it():
     assert tracker.turn_prompt("", "w") is None
     assert ("the first 20000 characters of its result were passed to the main "
             "thread (`python -m llm_agents.codex logs w --child /root/c0` prints "
-            "it whole)") in subagents.render_block(fates, "", "w")
+            "it whole)") in subagent_report.render_block(fates, "", "w")
+
+
+@pytest.mark.parametrize("state", ["finished", "cut"])
+def test_fate_log_round_trip(state):
+    fate = subagent_report.SubAgentFate(
+        "/root/a", "th-a", state=state, files=["a.py"], told=True, told_part=True,
+        late=False, status="failed", restarted=True)
+    record = fate.to_log()
+    assert subagent_report.SubAgentFate.from_log(state, record) == fate
+    detailed = dataclasses.replace(fate, answer="text", error="reason", error_kind="kind")
+    assert detailed.to_log() == record
+
+
+def test_fate_from_early_log():
+    record = {"path": "/root/a", "thread": "th-a"}
+    fate = subagent_report.SubAgentFate.from_log("finished", record)
+    assert fate == subagent_report.SubAgentFate("/root/a", "th-a")
+    assert fate.late and not (fate.told or fate.told_part or fate.maybe_read or fate.restarted)
 
 
 def test_a_caller_turn_s_sub_agent_account_folds_each_field_by_its_rule():
@@ -422,31 +440,31 @@ def test_a_caller_turn_s_sub_agent_account_folds_each_field_by_its_rule():
     into one account: children concatenated, waits summed, the turn and the
     note of the last attempt that had one, the reply of the last attempt,
     and no block — it is rendered after the fold."""
-    first = subagents.SubAgentFate(path="/root/a", thread_id="th-a")
-    second = subagents.SubAgentFate(path="/root/b", thread_id="th-b",
-                                    state="cut")
-    folded = subagents.SubAgentAccount.fold([
-        subagents.SubAgentAccount(late=[first], wait_s=2.0,
-                                  turn=subagents.DONE_TURN,
-                                  failure=subagents.TurnFailure("lost one"),
-                                  block="stale", reply="first reply"),
-        subagents.SubAgentAccount(late=[second], wait_s=3.5,
-                                  turn=subagents.RESTART_TURN, reply="second"),
-        subagents.SubAgentAccount(),
+    first = subagent_report.SubAgentFate(path="/root/a", thread_id="th-a")
+    second = subagent_report.SubAgentFate(path="/root/b", thread_id="th-b",
+                                             state="cut")
+    folded = subagent_report.SubAgentAccount.fold([
+        subagent_report.SubAgentAccount(late=[first], wait_s=2.0,
+                                        turn=subagents.DONE_TURN,
+                                        failure=subagent_report.TurnFailure("lost one"),
+                                        block="stale", reply="first reply"),
+        subagent_report.SubAgentAccount(late=[second], wait_s=3.5,
+                                        turn=subagents.RESTART_TURN, reply="second"),
+        subagent_report.SubAgentAccount(),
     ])
     assert folded.late == [first, second] and folded.cut == [second]
     assert folded.wait_s == 5.5
     assert folded.turn == subagents.RESTART_TURN
     assert folded.note == "lost one"
     assert folded.reply == "" and folded.block == ""
-    assert subagents.SubAgentAccount.fold([]) == subagents.SubAgentAccount()
+    assert subagent_report.SubAgentAccount.fold([]) == subagent_report.SubAgentAccount()
 
 
 def test_a_sub_agent_account_field_without_a_fold_rule_fails_the_fold():
     """A field the fold has no rule for raises instead of reading as empty
     on the caller turn's outcome."""
     @dataclasses.dataclass
-    class Wider(subagents.SubAgentAccount):
+    class Wider(subagent_report.SubAgentAccount):
         extra: int = 0
 
     with pytest.raises(TypeError, match="extra"):
@@ -454,8 +472,8 @@ def test_a_sub_agent_account_field_without_a_fold_rule_fails_the_fold():
 
 
 def test_limit_advice_for_unread_child(capsys):
-    fate = subagents.SubAgentFate("child", "id", status="failed", error="Usage limit reached")
-    account = subagents.SubAgentAccount(late=[fate])
+    fate = subagent_report.SubAgentFate("child", "id", status="failed", error="Usage limit reached")
+    account = subagent_report.SubAgentAccount(late=[fate])
     assert "consider pausing" not in account.under_answer("first", None)
     text = account.under_answer("first", "w")
     assert text.count("consider pausing") == 1
@@ -473,28 +491,29 @@ def test_limit_advice_for_unread_child(capsys):
     ("finished", False, "completed", False),
 ])
 def test_limit_advice_tracks_printed_verdict(capsys, state, told, status, visible):
-    child = subagents.SubAgentFate("child", "id", state=state, told=told, status=status,
-                                 error="Usage limit reached", answer="Usage limit reached")
-    account = subagents.SubAgentAccount(late=[child])
+    child = subagent_report.SubAgentFate(
+        "child", "id", state=state, told=told, status=status,
+        error="Usage limit reached", answer="Usage limit reached")
+    account = subagent_report.SubAgentAccount(late=[child])
     assert account.under_answer("", "w") == ""
     assert account.block.count("consider pausing") == int(visible)
     failed = TurnOutcome(status="failed", sub_agents=account, error="Usage limit reached")
     assert cli.print_outcome("w", failed, quiet=True) == 1
     assert capsys.readouterr().out.count("consider pausing") == 1
     # Neither the anonymous provider nor a fresh fold inherits CLI advice.
-    assert not subagents.SubAgentAccount.fold([account]).shows_limit
+    assert not subagent_report.SubAgentAccount.fold([account]).shows_limit
     assert "consider pausing" not in account.under_answer("first", None)
     assert not account.shows_limit
     assert not account.block
 
 
 def test_latest_untyped_failure_replaces_the_previous_limit():
-    previous = subagents.TurnFailure("discarded turn", "usageLimitExceeded")
-    current = subagents.TurnFailure("transport stopped")
-    account = subagents.SubAgentAccount.fold([
-        subagents.SubAgentAccount(failure=previous),
-        subagents.SubAgentAccount(failure=current),
-        subagents.SubAgentAccount(),
+    previous = subagent_report.TurnFailure("discarded turn", "usageLimitExceeded")
+    current = subagent_report.TurnFailure("transport stopped")
+    account = subagent_report.SubAgentAccount.fold([
+        subagent_report.SubAgentAccount(failure=previous),
+        subagent_report.SubAgentAccount(failure=current),
+        subagent_report.SubAgentAccount(),
     ])
     assert account.failure == current
     assert "consider pausing" not in account.under_answer("first", "w")

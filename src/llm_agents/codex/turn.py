@@ -35,9 +35,8 @@ from .subagent_wait import (
     settle_sub_agents,
 )
 from .main_turns import MainTurns
-from .subagents import (
-    SUB_AGENT_INTERRUPT_S, SubAgentAccount, SubAgentTracker, TurnFailure,
-)
+from .subagent_report import SubAgentAccount, TurnFailure
+from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
 from .steer import (
     SteerInbox, SteeringServer, carried_input, mark_carried, mark_not_carried,
     mark_sending, turn_id_of,

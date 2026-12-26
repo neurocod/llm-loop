@@ -35,7 +35,8 @@ from .events import (
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
 from .service import NetworkWait
-from .subagents import SubAgentAccount, SubAgentTracker, TurnFailure
+from .subagent_report import SubAgentAccount, TurnFailure
+from .subagents import SubAgentTracker
 
 # How long `drain_queued` may read a stream that never pauses. What it is for
 # is already queued on our side, so reading it takes milliseconds.
@@ -566,12 +567,7 @@ def record_sub_agents(attempt: Attempt, wait: SubAgentWait) -> None:
     fates = attempt.subs.fates(wait.unread)
 
     def listed(state: str) -> list[dict]:
-        return [{"path": fate.path, "thread": fate.thread_id,
-                 "files": fate.files, "told": fate.told,
-                 "told_part": fate.told_part, "late": fate.late,
-                 "maybe_read": fate.maybe_read,
-                 "status": fate.status, "restarted": fate.restarted}
-                for fate in fates if fate.state == state]
+        return [fate.to_log() for fate in fates if fate.state == state]
 
     if fates:
         try:
