@@ -19,6 +19,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
@@ -167,6 +168,26 @@ def foreign_repository(tmp_path):
         "GIT_OBJECT_DIRECTORY": str(foreign / ".git/objects"), "GIT_NAMESPACE": "foreign",
     }
     return foreign, routes
+
+
+@contextmanager
+def redirected_control(tmp_path: Path, monkeypatch: Any):
+    """Exercise one control with real redirects and a worker setting that
+    leaves evidence even when another program starts Git."""
+    foreign, routes = foreign_repository(tmp_path)
+
+    def snapshot():
+        return {p.relative_to(foreign): p.read_bytes() for p in foreign.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    trace = tmp_path / "control.trace"
+    with monkeypatch.context() as worker:
+        for key, value in routes.items():
+            worker.setenv(key, value)
+        worker.setenv("GIT_TRACE", trace.as_posix())
+        yield
+    assert snapshot() == before
+    assert trace.read_bytes(), "Git did not inherit the worker's GIT_TRACE"
 
 
 def pool_slot(tmp_path: Path, files: Mapping[str, str], deleted: Iterable[str] = (),

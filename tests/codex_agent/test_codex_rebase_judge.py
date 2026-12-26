@@ -24,7 +24,7 @@ from llm_agents.codex import sandbox
 from llm_agents.codex.command_rebase import BROKER
 from llm_agents.codex.registry import AgentRecord
 from llm_agents.git import rebase as broker
-from llm_agents.codex.testing import PS, control_git_env
+from llm_agents.codex.testing import PS, control_git_env, redirected_control
 from core_judge_support import (commit_judge, git_in, junction, nested_filter, pool_slot,
                                 slot_with_submodule)
 from core_policy import CORE_POLICY
@@ -354,7 +354,9 @@ def test_the_broker_ignores_update_refs_and_autostash_config(tmp_path, monkeypat
     assert git_in(slot, "rev-parse", "side").stdout == side
     # The control: plain git with that config moves `side`.
     git_in(slot, "reset", "--quiet", "--hard", "ORIG_HEAD")
-    assert _plain_git(slot, "rebase", "trunk").returncode == 0
+    with redirected_control(tmp_path, monkeypatch):
+        plain = _plain_git(slot, "rebase", "trunk")
+    assert plain.returncode == 0, plain.stdout + plain.stderr
     assert git_in(slot, "rev-parse", "side").stdout != side
 
 

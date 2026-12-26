@@ -24,7 +24,7 @@ import pytest
 from llm_agents import host_policy
 from llm_agents.codex import command_brokers, sandbox
 from llm_agents.codex.command_commit import BROKER
-from llm_agents.codex.testing import PS, control_git_env, junction
+from llm_agents.codex.testing import PS, control_git_env, junction, redirected_control
 from llm_agents.git import commit_broker
 from llm_agents.git.commit_identity import ENV as APPROVALS
 from core_judge_support import (commit_judge, foreign_repository, git_in, nested_filter,
@@ -535,6 +535,8 @@ def test_plain_commit_keeps_worker_settings_but_cannot_commit_elsewhere(tmp_path
 
     before = snapshot()
     _hook(slot / "worker-hooks", "pre-commit", "echo worker > worker-hook-ran")
+    # Inherited -c options take precedence over GIT_CONFIG_COUNT.
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
     worker = {
         "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
         "GIT_CONFIG_VALUE_0": "worker-hooks",
@@ -838,10 +840,11 @@ def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkey
     assert done.returncode == 1 and "nothing to commit" in done.stderr, done.stdout + done.stderr
     assert not marker.exists(), done.stdout + done.stderr
     # The control: the forced settings alone do not stop git's own answer.
-    plain = subprocess.run(
-        ["git", "-c", "diff.ignoreSubmodules=all", "-c", "commit.status=false", "-C", str(slot),
-         "commit", "-m", "x", "--", "src/a.ts"], env=control_git_env(),
-        capture_output=True, text=True, timeout=_TIMEOUT_S)
+    with redirected_control(tmp_path, monkeypatch):
+        plain = subprocess.run(
+            ["git", "-c", "diff.ignoreSubmodules=all", "-c", "commit.status=false", "-C", str(slot),
+             "commit", "-m", "x", "--", "src/a.ts"], env=control_git_env(),
+            capture_output=True, text=True, timeout=_TIMEOUT_S)
     assert plain.returncode == 1, plain.stdout + plain.stderr
     assert marker.exists()
 
