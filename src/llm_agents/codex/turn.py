@@ -296,7 +296,9 @@ class TurnRunner(MainAttempt):
         self.event_log: Callable[[dict], None] = lambda _message: None
         self.done = False
         # Whose words are whose; the outcome carries one turn's (`_report`).
-        self.turns = MainTurns(earlier.turns if earlier else None)
+        self.turns = MainTurns(
+            earlier.turns if earlier else None,
+            unattributed_error=lambda: self.event_log({"_meta": "unattributed_pre_reply_error"}))
         self._week_used = week_used or (earlier._week_used if earlier else None)
         # Each thread's own cumulative `tokenUsage.total` (in, cached, out):
         # the main thread and every sub-agent report theirs separately
@@ -474,7 +476,7 @@ class TurnRunner(MainAttempt):
         self.turns.asked(self.subs)
         self.main_started()
 
-    def turn_start_answered(self, turn_id: str) -> None:
+    def turn_start_answered(self, turn_id: str) -> str:
         turn = self.turns.answered(turn_id)
         if not turn.ended:
             self.main_started()
@@ -482,10 +484,10 @@ class TurnRunner(MainAttempt):
             # Only the reply identified its verdict as ours.
             self._complete_turn(turn)
         self._report()
+        return turn_id or self.turns.last_announced()
 
     def turn_start_unanswered(self) -> Optional[str]:
-        turn_id = self.turns.last_announced()
-        self.turn_start_answered("")
+        turn_id = self.turn_start_answered("")
         return turn_id if self.done else None
 
     def stop_network_wait(self) -> None:

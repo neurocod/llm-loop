@@ -281,8 +281,8 @@ class MainThread(Protocol):
     def turn_start_sent(self) -> None:
         """A main `turn/start` is on its way: no turn is known to be its."""
 
-    def turn_start_answered(self, turn_id: str) -> None:
-        """The reply names the turn that took the input."""
+    def turn_start_answered(self, turn_id: str) -> str:
+        """Return the turn selected at the reply boundary, possibly unnamed."""
 
     def turn_start_unanswered(self) -> Optional[str]:
         """No reply will come, and no turn but the one asked for can have run:
@@ -347,11 +347,14 @@ class SteeringServer:
                 raise
             # The turn ran, and its completion — not the missing reply — is
             # the outcome.
+            self._log({"_meta": TURN_REPLY_META, "turnId": ran, "recovered": True})
             return {"turn": {"id": ran}}
         turn_id = start_reply_id(result, params.get("threadId") or "")
-        self._main.turn_start_answered(turn_id)
-        if turn_id:
-            self._log({"_meta": TURN_REPLY_META, "turnId": turn_id})
+        selected = self._main.turn_start_answered(turn_id)
+        marker = {"_meta": TURN_REPLY_META, "turnId": turn_id}
+        if not turn_id:
+            marker["announced"] = selected
+        self._log(marker)
         return result
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:

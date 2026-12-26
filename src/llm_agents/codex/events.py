@@ -424,6 +424,7 @@ class MainTurnActivity:
         # None while awaiting a reply, "" for logs without request markers.
         # Only the named request has priority when restoring the active turn.
         self._selected: Optional[str] = ""
+        self._unnamed_reply = False
 
     @property
     def current(self) -> str:
@@ -432,6 +433,7 @@ class MainTurnActivity:
     def asked(self) -> None:
         self._requested = ""
         self._selected = None
+        self._unnamed_reply = False
         self._ended.clear()
 
     @property
@@ -439,32 +441,42 @@ class MainTurnActivity:
         return self._selected is None
 
     def started(self, name: str) -> None:
+        if not name and not self.current:
+            self._ended.pop("", None)
         if name and name not in self._ended:
-            if self._requested in self._ended:
+            if self._unnamed_reply or (self._requested and self._requested in self._ended):
                 # MainTurns.reported follows each subsequent start, even if
                 # several continuations overlap and close in reverse order.
                 self._selected = name
-            self._open.pop(name, None)
-            self._open[name] = None
+            self._activate(name)
 
-    def answered(self, name: str) -> None:
+    def _activate(self, name: str) -> None:
+        # Returning to an earlier turn is not a new continuation.
+        self._open.pop(name, None)
+        self._open[name] = None
+
+    def answered(self, name: str, *, unnamed: bool = False) -> None:
         self._requested = name
         self._selected = name
-        self.started(name)
+        self._unnamed_reply = unnamed
+        if name and name not in self._ended:
+            self._activate(name)
 
     def completed(self, name: str, status: str = "") -> None:
         if not name:
+            if self.pending or self._unnamed_reply:
+                self._ended.setdefault("", status)
             return
         current = self.current
         self._ended.setdefault(name, status)
         self._open.pop(name, None)
         if name == current and self._requested in self._open:
-            self.started(self._requested)
+            self._activate(self._requested)
 
     def verdict(self, fallback: str = "") -> str:
         if self.current or self._selected is None:
             return ""
-        return self._ended.get(self._selected, fallback)
+        return self._ended.get(self._selected, "" if self._unnamed_reply else fallback)
 
 
 def last_turn_trace(path: Path) -> Optional[TurnTrace]:
@@ -508,8 +520,11 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.ended = False
             trace.status = ""
             main = str(message.get("threadId") or main)
-        elif meta == TURN_REPLY_META:
-            active.answered(str(message.get("turnId") or ""))
+        elif meta == TURN_REPLY_META and isinstance(message.get("turnId"), str):
+            # An accepted reply can name no turn. Use only the announcement
+            # the worker selected at that instant, never a later notification.
+            active.answered(str(message.get("turnId") or message.get("announced") or ""),
+                            unnamed=not message.get("turnId"))
             trace.status = "" if trace.sub_agent_phase else active.verdict()
             trace.ended = bool(trace.status)
         elif meta == CONTEXT_META:

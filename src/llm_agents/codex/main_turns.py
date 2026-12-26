@@ -11,9 +11,8 @@ has ended, the one the main thread goes on with.
 
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 from llm_loop.wire import codex_app_verdict
 
@@ -75,7 +74,9 @@ class MainTurns:
     A turn is known by its id, "" standing for the one of a server that names
     none. An event without an id belongs to the `active` turn."""
 
-    def __init__(self, earlier: Optional["MainTurns"] = None) -> None:
+    def __init__(self, earlier: Optional["MainTurns"] = None, *,
+                 unattributed_error: Callable[[], None] = lambda: None) -> None:
+        self._unattributed_error = unattributed_error
         # The turn in progress, "" between turns: the one a `steer` note is
         # sent into.
         self._activity = MainTurnActivity()
@@ -198,8 +199,7 @@ class MainTurns:
         turn_id = turn_id or self.active
         if (method == N_ERROR and not turn_id and self._activity.pending
                 and self.context_turn is None):
-            logging.getLogger(__name__).warning(
-                "Cannot attribute untagged error before turn/start reply: no active main turn")
+            self._unattributed_error()
         if turn_id in self._over:
             return None
         turn = self._turns.setdefault(turn_id, MainTurn())

@@ -230,7 +230,11 @@ def test_reply_only_trace_after_auto(tmp_path, early):
 @pytest.mark.parametrize("buffered", [False, True])
 @pytest.mark.parametrize("announced", [False, True])
 @pytest.mark.parametrize("after", [False, True])
-def test_initial_stream_automatic_error(buffered, announced, after, caplog):
+def test_initial_stream_automatic_error(buffered, announced, after, monkeypatch):
+    from llm_loop import diaglog
+
+    diagnostics = []
+    monkeypatch.setattr(diaglog, "record", diagnostics.append)
     server = Server("completed")
     notifications = [turn("turn/started", "root", "first")] if announced else []
     notifications.extend([
@@ -253,8 +257,23 @@ def test_initial_stream_automatic_error(buffered, announced, after, caplog):
     assert proc.stdout._wait.turns.active == ("first" if identified else "")
     assert next(proc.stdout) == ({"type": "turn.failed", "error": "requested failed"}
                                  if after and identified else {"type": "turn.completed"})
-    warnings = caplog.text.count("untagged error before turn/start reply")
-    assert warnings == int(after and not identified)
+    assert diagnostics == (["codex.unattributed_pre_reply_error"] if after and not identified else [])
+
+
+def test_worker_pre_reply_error_diagnostic():
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    records = []
+    worker.event_log = records.append
+    worker.turn_start_sent()
+    for retry in (True, False):
+        worker.on_event({"method": "error", "params": {
+            "error": "private", "willRetry": retry}})
+    assert records == [{"_meta": "unattributed_pre_reply_error"}]
+    worker.turn_start_answered("next")
+    worker.on_event(turn("turn/completed", "root", "next"))
+    assert worker.outcome.status == "completed"
 
 
 @pytest.mark.parametrize("old_before", [True, False])

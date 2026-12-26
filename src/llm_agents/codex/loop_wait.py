@@ -76,7 +76,7 @@ class LoopWait(MainAttempt):
         self.terminal = None
         self.terminal_kind = ""
         self.text = ""
-        self.turns = MainTurns()
+        self.turns = MainTurns(unattributed_error=self._unattributed_error)
         self.turns.answered(stream.turn_id, buffered=buffered)
         self.events = []
         self.settling = False
@@ -87,6 +87,11 @@ class LoopWait(MainAttempt):
         self.extra_turn_id = ""
         self.extra_done = False
         self.progress_failed = False
+
+    @staticmethod
+    def _unattributed_error():
+        from llm_loop import diaglog
+        diaglog.record("codex.unattributed_pre_reply_error")
 
     def progress(self, event):
         if self.progress_failed:

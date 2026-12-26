@@ -1404,6 +1404,15 @@ def test_steer_finds_the_active_turn_from_either_source(
     assert box["outcome"].text == "heard: use the other API"
     assert cli._context_pressure(box["outcome"])
     assert AgentStore("w").last_turn().context_tokens == box["outcome"].context_tokens == 180000
+    partial = tmp_path / "before-end.jsonl"
+    with partial.open("w", encoding="utf-8") as out:
+        for row in events.iter_log(AgentStore("w").events_path):
+            if row.get("_meta") == events.END_META:
+                break
+            out.write(json.dumps(row) + "\n")
+    trace = events.last_turn_trace(partial)
+    assert trace.ended and not trace.wrapper_closed
+    assert trace.status == box["outcome"].status == "completed"
 
 
 def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
@@ -1420,6 +1429,40 @@ def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
                                     runner, lambda _m: None)
     steering.request(protocol.M_TURN_START, {})
     assert runner.active_turn == "t-wrap"
+
+
+@pytest.mark.parametrize("lost", [False, True])
+@pytest.mark.parametrize("name", ["t-1", ""])
+def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name):
+    records = [{"_meta": events.TURN_META}]
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            for notification in (protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED):
+                event = _event(notification, {"turn": {"id": name}})
+                records.append(event)
+                on_event(event)
+            if lost:
+                raise TimeoutError("no reply")
+            return {"turn": {}}
+
+    runner = TurnRunner()
+    steering = steer.SteeringServer(Stub(), None, runner, records.append)
+    steering.request(protocol.M_TURN_START, {}, on_event=runner.on_event)
+    assert runner.done
+    marker = records.pop()
+    assert marker["_meta"] == events.TURN_REPLY_META
+    assert bool(marker.get("recovered")) == lost
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    assert not events.last_turn_trace(path).ended
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps({"_meta": events.TURN_REPLY_META}) + "\n")
+    assert not events.last_turn_trace(path).ended
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps(marker) + "\n")
+    trace = events.last_turn_trace(path)
+    assert trace.ended and trace.status == runner.outcome.status == "completed"
 
 
 def test_a_later_start_left_unanswered_is_not_answered_by_another_turn():
