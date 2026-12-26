@@ -249,6 +249,9 @@ class _Child:
     # Arrival numbers survive a delayed link between two streams. The empty
     # key holds messages of the spawn that did not name a turn.
     early: dict[str, list[tuple[int, dict]]] = field(default_factory=dict)
+    # Keep the untagged prefix separate until a late verdict can no longer
+    # take it back from the first observed start.
+    spawn_prefix: Optional[tuple[int, _Messages]] = None
     running: bool = False
     # Completed or superseded without a pending cut: a repeated completion says
     # nothing, and a `turn/started` replayed for one opens nothing.
@@ -389,6 +392,8 @@ class _Result:
     history_order: int = 0
     # A verdict without a start can only identify openings already seen.
     starts_seen: int = 0
+    # Preserve the original drain boundary across later restarts.
+    cut_after: int = 0
     # The turn's own verdict; "" when it was written off without one.
     status: str = ""
     error: str = ""
@@ -423,10 +428,15 @@ class _Result:
             owner = "" if self.turn_id else self.child.message_owner()
             said = self.child.early_messages(owner, consume=False)
             said.merge(self.said)
-        if self.provisional:
+        prefix = self.child.spawn_prefix
+        if self.provisional or (prefix and prefix[0] == self.opened):
             merged = _Messages()
+            if prefix and prefix[0] == self.opened:
+                merged.live.extend(prefix[1].live)
             for previous in self._previews():
                 merged.live.extend(previous.said.live)
+                if prefix and prefix[0] == previous.opened:
+                    merged.live.extend(prefix[1].live)
             merged.merge(said)
             said = merged
         return said
@@ -569,6 +579,9 @@ class SubAgentTracker:
         opened = source.opened if source else self._starts
         opened_in = source.opened_in if source else self._main_turn()
         opened_after = source.opened_after if source else self._messages
+        if child.running and not child.opened and not child.owner and "" in child.early:
+            prefix = child.early_messages("", consume=True, through=opened_after)
+            child.spawn_prefix = opened, prefix
         if not child.running:
             last = child.last
             if last is not None and last.written_off and last.turn_id:
@@ -578,7 +591,8 @@ class SubAgentTracker:
                 # replacement. Only an earlier matching tag identifies it.
                 quoted = last.quoted_in.get(opened_in[0]) if opened_in else None
                 # Even after a failed prompt, a different turn cannot take
-                # its tagged quote, however the new start was identified.
+                # its tagged quote. A nameless start may be a replacement,
+                # so keep waiting for it even if the quoted owner finishes.
                 if quoted is None:
                     quoted = next((owner for owner in last.quoted_in.values() if owner), None)
                 identified = turn_id and (turn_id == quoted or turn_id in child.cut_candidates)
@@ -645,7 +659,7 @@ class SubAgentTracker:
         child.results.append(_Result(
             child, child.opened, turn_id, said, cut=child.cut_by is not None,
             late=child.late_since is not None, main_turn=self._main_turn(),
-            order=self._ends))
+            order=self._ends, cut_after=child.cut_after))
         child.observed = child.results[-1]
         child.observed.provisional = child.provisional
         child.provisional = None
@@ -841,6 +855,40 @@ class SubAgentTracker:
                 known.results.append(result)
         self._order_history(known)
 
+    def _reclaim_spawn(self, known: _Child, result: _Result) -> None:
+        """Recover only the spawn's stream, leaving the successor live or finished."""
+        if known.spawn_prefix and result.starts_seen < known.spawn_prefix[0]:
+            _, prefix = known.spawn_prefix
+            known.spawn_prefix = None
+            prefix.merge(result.said)
+            result.said = prefix
+
+        # A write-off can still be attached to the successor, or kept
+        # separately while the prompt that quoted it is in flight.
+        for successor in [known, *known.results]:
+            parent = successor
+            while parent.provisional and parent.provisional.opened > result.starts_seen:
+                parent = parent.provisional
+            preview = parent.provisional
+            if preview and result.starts_seen < parent.opened:
+                parent.provisional = None
+            elif (isinstance(parent, _Result) and parent.written_off and not parent.turn_id
+                  and parent.opened <= result.starts_seen < parent.preview_until):
+                preview = parent
+                known.results.remove(parent)
+            else:
+                continue
+            result.opened = preview.opened
+            result.late |= preview.late
+            result.cut = preview.cut_after < result.order and result.status != "completed"
+            if result.cut:
+                result.maybe_read = False
+            preview.said.merge(result.said)
+            result.said = preview.said
+            result.provisional = preview.provisional
+            self._inherit_delivery(preview, result)
+            break
+
     def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:
         provisional = self._written_off(known, turn_id)
         # Linking later cannot make an earlier verdict evidence for a
@@ -849,6 +897,7 @@ class SubAgentTracker:
         if known.pending_start and turn_id != known.owner:
             opening = known.pending_start.order
         if opening > result.starts_seen:
+            self._reclaim_spawn(known, result)
             self._restore_history(known, result)
             known.ended.add(turn_id)
             self._order_history(known)

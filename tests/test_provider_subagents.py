@@ -1274,6 +1274,107 @@ def test_failed_quote_before_idle_start(reader_name, linked):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_failed_quote_before_unidentified_start(reader_name):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    _stage(reader, "off")
+    reader.on_event(message("kid", "x", "partial X"))
+    assert "partial X" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    subs.main_completed()
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    assert subs.open_threads() == {"kid": ""}
+    assert _results(reader) == [("finished", "completed", "partial X")]
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert not subs.open_threads()
+    assert subs.turn_prompt("", "w").text.count("partial X") == 1
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("answered", [False, True])
+def test_spawn_interruption_keeps_quote_delivery(reader_name, late, answered):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "original"))
+    _stage(reader, "off")
+    assert "original" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
+    if not late:
+        reader.on_event(link_record())
+    subs.main_completed()
+    if answered:
+        subs.main_answered()
+    reader.on_event(turn("turn/started", "kid", ""))
+    if late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == (subagents.DONE_TURN if answered else subagents.RESTART_TURN)
+    assert prompt.text.count("original") == int(not answered)
+    assert subs.fates()[-1].restarted
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+def test_spawn_answer_before_nested_write_off(reader_name, late):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(message("kid", "", "original", phase="final_answer"))
+    _stage(reader, "off")
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if not late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(message("kid", "", "later", phase="final_answer"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader) == [("finished", "completed", "original"),
+                                ("finished", "completed", "later")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["before", "after", "finished"])
+@pytest.mark.parametrize("stage", ["live", "off", "quoted"])
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+def test_spawn_answer_before_successor(reader_name, link, stage, named, final):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    fields = {"phase": "final_answer"} if final else {}
+    reader.on_event(message("kid", "", "original", **fields))
+    if stage != "live":
+        _stage(reader, "off")
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if stage == "quoted":
+        assert "original" in subs.turn_prompt("", "w").text
+        subs.main_started()
+    if link == "before":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "b" if named else ""))
+    reader.on_event(message("kid", "b", "successor", **fields))
+    if link == "after":
+        reader.on_event(link_record())
+    assert subs.open_threads() == {"kid": "b" if named else ""}
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if link == "finished":
+        reader.on_event(link_record())
+    if stage == "quoted":
+        subs.main_completed()
+    assert not subs.open_threads()
+    assert _results(reader) == [("finished", "completed", "original"),
+                                ("finished", "completed", "successor")]
+    assert [r.opened for r in subs._children["kid"].results] == [0, 1]
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.DONE_TURN
+    assert prompt.text.count("original") == prompt.text.count("successor") == 1
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("late", [False, True])
 @pytest.mark.parametrize("previous", ["spawn", "named"])
 def test_verdict_before_nameless_start(reader_name, late, previous):
