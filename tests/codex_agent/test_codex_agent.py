@@ -3739,6 +3739,49 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
         assert "ctx " not in status()
 
 
+def test_status_omits_context_from_historical_raw_usage(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="busy", thread_id="main"))
+    store = AgentStore("busy")
+    usage = _usage({}, {"totalTokens": 145000}, 258400)
+    usage["params"].update(threadId="main", turnId="current")
+    with store.turn_lock() as owned:
+        assert owned
+        store.append_events([
+            {"_meta": events.TURN_META, "owned": True, "at": "first"},
+            _event("turn/started", {"threadId": "main", "turn": {"id": "current"}}),
+            usage,
+        ])
+        live = _cli(capsys, "status", "busy")
+        assert "RUNNING since first" in live and "ctx " not in live
+
+
+@pytest.mark.parametrize("last, expected", [
+    ({}, (145000, 258400)),
+    ({"totalTokens": 0}, (0, 100)),
+    ({"totalTokens": True}, (0, 100)),
+    ({"totalTokens": "invalid"}, (0, 100)),
+])
+def test_retry_context_matches_logged_measurement(tmp_path, monkeypatch, last, expected):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("busy")
+    with store.event_log() as log:
+        log({"_meta": events.TURN_META})
+        dropped = TurnRunner()
+        dropped.event_log = log
+        dropped.turn_start_answered("first")
+        dropped.on_event(_usage({}, {"totalTokens": 145000}, 258400))
+        log({"_meta": events.RETRY_META, "reachable": True})
+        retry = TurnRunner(dropped)
+        retry.event_log = log
+        retry.turn_start_answered("second")
+        retry.on_event(_usage({}, last, 100))
+        turn._carry_over(dropped.outcome, retry.outcome)
+    trace = store.last_turn()
+    assert (trace.context_tokens, trace.context_window) == expected
+    assert (retry.outcome.context_tokens, retry.outcome.context_window) == expected
+
+
 @pytest.mark.parametrize("drain", [False, True], ids=["opener", "child-only-drain"])
 def test_context_uses_the_runners_event_boundary(tmp_path, monkeypatch, drain):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))

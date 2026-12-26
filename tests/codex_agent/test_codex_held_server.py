@@ -563,7 +563,7 @@ def test_a_main_turn_that_starts_by_itself_is_waited_out_before_the_resend(
 def test_context_of_held_turn_spanning_reachability(tmp_path, monkeypatch, held_turn):
     def pause(server, attempt, wait, seconds, sleep):
         deadline = held_turn.clock.monotonic() + held_turn.clock.HANG_S
-        while not attempt.subs.main_running:
+        while not server.finished and not attempt.subs.main_running:
             assert subagent_wait._pump_held(server, attempt, deadline)
         assert attempt.active_turn == "t-self"
 

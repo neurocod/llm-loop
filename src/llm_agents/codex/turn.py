@@ -237,6 +237,7 @@ class TurnOutcome:
     output_tokens: int = 0
     context_tokens: int = 0   # what the thread occupies now (`last.totalTokens`)
     context_window: int = 0   # the model's window, when the server reports it
+    context_invalidated: bool = False  # an accepted reading explicitly cleared occupancy
     log_path: str = ""
     items: list[str] = field(default_factory=list)
     # What the wrapper saw running the recorded gates after the turn
@@ -572,6 +573,7 @@ class TurnRunner:
                                     int(total.get("outputTokens") or 0))
             self._sum_totals()
         if occupancy and update_context(self.outcome, params, self.turns.context_turn):
+            self.outcome.context_invalidated = not self.outcome.context_tokens
             self.event_log({"_meta": CONTEXT_META, "tokens": self.outcome.context_tokens,
                             "window": self.outcome.context_window})
 
@@ -814,9 +816,10 @@ def _carry_over(dropped: TurnOutcome, resent: TurnOutcome) -> None:
     if not resent.text:
         _keep_answer(dropped, resent)
     resent.thread_id = resent.thread_id or dropped.thread_id
-    if not resent.context_tokens:
+    if not resent.context_tokens and not resent.context_invalidated:
         resent.context_tokens = dropped.context_tokens
         resent.context_window = dropped.context_window
+        resent.context_invalidated = dropped.context_invalidated
 
 
 def _keep_answer(kept: TurnOutcome, into: TurnOutcome) -> None:
