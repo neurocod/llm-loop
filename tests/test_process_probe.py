@@ -240,6 +240,27 @@ def test_watchdog_can_end_probe_without_main_timeout():
     assert 'finished' not in done.stdout
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Windows job bootstrap')
+@pytest.mark.parametrize('token', ['', 'y'], ids=['eof', 'wrong-byte'])
+def test_bootstrap_requires_authorization_before_job_assignment(monkeypatch, tmp_path, token):
+    from _process_job import Job
+
+    marker = tmp_path / 'launched'
+
+    def interrupt_assignment(self, proc):
+        # Close the owner's pipe before the bootstrap belongs to the job.
+        _, stderr = proc.communicate(input=token, timeout=CHILD_TIMEOUT_S)
+        assert not marker.exists()
+        assert proc.returncode != 0
+        assert 'probe launch not authorized' in stderr
+        raise OSError('assignment interrupted')
+
+    monkeypatch.setattr(Job, 'assign', interrupt_assignment)
+    with pytest.raises(OSError, match='assignment interrupted'):
+        run_probe([sys.executable, '-c', 'import pathlib, sys; pathlib.Path(sys.argv[1]).touch()',
+                   str(marker)], timeout=CHILD_TIMEOUT_S)
+
+
 @pytest.mark.skipif(os.name != 'nt', reason='Windows process-tree timeout cleanup')
 @pytest.mark.parametrize('parent_exits', [False, True])
 def test_probe_timeout_reaps_provider_child(tmp_path, parent_exits):

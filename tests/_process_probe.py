@@ -84,7 +84,8 @@ def _run(owner, argv, timeout, before_wait, watchdog, deadline):
         # No descendants can start before assignment: bootstrap waits for a
         # byte on stdin. The job handle is not inherited by the child.
         launch = [sys.executable, '-c',
-                  'import subprocess,sys; sys.stdin.buffer.read(1); '
+                  'import subprocess,sys\n'
+                  'if sys.stdin.buffer.read(1) != b"x": sys.exit("probe launch not authorized")\n'
                   'sys.exit(subprocess.call(sys.argv[1:]))', *argv]
     try:
         with ExitStack() as startup:
