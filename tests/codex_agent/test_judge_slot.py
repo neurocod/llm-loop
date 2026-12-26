@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import core_judge_support
-from core_judge_support import _slot_git, git_in, pool_slot
+from core_judge_support import git_in, pool_slot
 from pool_support import _spellings, copy_checkouts, hidden
 
 
@@ -14,7 +14,6 @@ def _files(root):
             for path in root.rglob("*") if path.is_file()}
 
 
-@_slot_git()
 def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template, monkeypatch):
     def stale_indexes(template, root, names):
         copy_checkouts(template, root, names)
@@ -61,23 +60,43 @@ def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template
 
 
 def test_submodule_setup_uses_the_slot_format_and_restores_worker_settings(tmp_path, monkeypatch):
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    git_in(foreign, "init", "--quiet")
+    work = foreign / "work.txt"
+    work.write_text("original", encoding="utf-8")
+    git_in(foreign, "add", "work.txt")
+    git_in(foreign, "commit", "-qm", "foreign")
+    work.write_text("staged", encoding="utf-8")
+    git_in(foreign, "add", "work.txt")
+    work.write_text("unstaged", encoding="utf-8")
+    before = _files(foreign)
+
     monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
     monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
-    # The main checkout has its own real index without the slot's gitlink.
-    monkeypatch.setenv("GIT_DIR", str(tmp_path / "main/.git"))
-    monkeypatch.setenv("GIT_INDEX_FILE", str(tmp_path / "main/.git/index"))
+    monkeypatch.setenv("GIT_DIR", str(foreign / ".git"))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(foreign / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(foreign))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(foreign / ".git/index"))
     inherited = dict(os.environ)
     slot, checkout, source = core_judge_support.slot_with_submodule(tmp_path)
+    git_in(slot, "config", "user.name", "fixture")
+    git_in(slot, "branch", "trunk")
+    git_in(slot, "commit", "-qm", "fixture deletion and submodule")
+    planted = core_judge_support.planted_gitdir(tmp_path, checkout, tmp_path / "marker")
+    assert _files(foreign) == before
     assert dict(os.environ) == inherited
-    with _slot_git():
-        for repo in (slot, checkout, source):
-            assert git_in(repo, "rev-parse", "--show-object-format").stdout.strip() == "sha1"
-        assert (source / ".git/refs/heads/main").is_file()
-        gitlink = git_in(slot, "rev-parse", f":{core_judge_support.SUBMODULE}").stdout
-        assert gitlink == git_in(source, "rev-parse", "HEAD").stdout
+    assert git_in(slot, "config", "--local", "user.name").stdout.strip() == "fixture"
+    assert git_in(slot, "rev-parse", "trunk").stdout == git_in(slot, "rev-parse", "HEAD^").stdout
+    assert git_in(tmp_path, "--git-dir", str(planted), "rev-parse", "HEAD").stdout == (
+        git_in(source, "rev-parse", "HEAD").stdout)
+    for repo in (slot, checkout, source):
+        assert git_in(repo, "rev-parse", "--show-object-format").stdout.strip() == "sha1"
+    assert (source / ".git/refs/heads/main").is_file()
+    gitlink = git_in(slot, "rev-parse", f":{core_judge_support.SUBMODULE}").stdout
+    assert gitlink == git_in(source, "rev-parse", "HEAD").stdout
 
 
-@_slot_git()
 def test_judge_slot_added_to_existing_main_uses_its_current_head(tmp_path):
     first = pool_slot(tmp_path, "review tree")
     main = tmp_path / "main"

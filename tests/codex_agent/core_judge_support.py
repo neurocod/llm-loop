@@ -6,10 +6,8 @@ import json
 import os
 import shutil
 import time
-from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
-from unittest.mock import patch
 
 from llm_agents.codex import testing
 from llm_agents.codex.testing import commit_judge, git_in, junction, worker_judge  # noqa: F401
@@ -47,27 +45,6 @@ _SLOT = "main-wt1"
 _slot_template = None  # Bound by _core_host; standalone mutation runs build in place.
 
 
-@contextmanager
-def _slot_git():
-    """Keep worker repository redirects, templates and hooks out of setup.
-    Restore the environment before the broker tests exercise their own hooks."""
-    with patch.dict(os.environ):
-        for key in list(os.environ):
-            if key.upper().startswith("GIT_"):
-                del os.environ[key]
-        # An empty template directory suppresses even Git's sample files.
-        # Empty environment values don't survive on Windows.
-        os.environ.update(
-            GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-            GIT_DEFAULT_REF_FORMAT="files", GIT_DEFAULT_HASH="sha1",
-            GIT_CONFIG_PARAMETERS=(
-                "'init.templateDir'='' 'core.hooksPath'='/dev/null' "
-                "'worktree.useRelativePaths'='false' 'core.splitIndex'='false' "
-                "'init.defaultBranch'='main' 'commit.gpgSign'='false'"))
-        yield
-
-
-@_slot_git()
 def build_slot(tmp_path, name=_SLOT):
     return testing.pool_slot(tmp_path, _SLOT_FILES, ["docs/vault/z.txt"], name)
 
@@ -84,17 +61,15 @@ def pool_slot(tmp_path, name=_SLOT):
     # .gitmodules has only a relative URL. Refresh both stat caches without
     # resetting the staged deletion in the slot.
     copy_checkouts(_slot_template(), tmp_path, names)
-    with _slot_git():
-        for repo in names:
-            git_in(tmp_path / repo, "update-index", "--refresh")
+    for repo in names:
+        git_in(tmp_path / repo, "update-index", "--refresh")
     return tmp_path / name
 
 
 def slot_with_submodule(tmp_path):
     """`pool_slot` with its declared submodule added and checked out."""
     slot = pool_slot(tmp_path)
-    with _slot_git():
-        checkout, source = testing.add_submodule(tmp_path, slot, SUBMODULE, "vendor")
+    checkout, source = testing.add_submodule(tmp_path, slot, SUBMODULE, "vendor")
     return slot, checkout, source
 
 

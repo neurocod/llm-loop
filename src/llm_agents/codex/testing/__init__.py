@@ -95,9 +95,27 @@ def worker_tree(tmp_path: Path, monkeypatch: Any, files: Mapping[str, str], **fi
     return work, ask
 
 
-def git_in(where: Path, *args: str) -> subprocess.CompletedProcess:
+def _fixture_git_env() -> dict[str, str]:
+    """Keep worker redirects, templates and hooks out of fixture commands
+    without changing the environment of the judge, broker or plain Git controls."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+    # An empty template directory suppresses even Git's sample files.
+    # Empty environment values don't survive on Windows.
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_DEFAULT_REF_FORMAT="files", GIT_DEFAULT_HASH="sha1",
+        GIT_CONFIG_PARAMETERS=(
+            "'init.templateDir'='' 'core.hooksPath'='/dev/null' "
+            "'worktree.useRelativePaths'='false' 'core.splitIndex'='false' "
+            "'init.defaultBranch'='main' 'commit.gpgSign'='false'"))
+    return env
+
+
+def git_in(where: Path, *args: str, control: bool = False) -> subprocess.CompletedProcess:
     """Run git in a fixture tree; a failure names git's own stderr, so a red
     setup reads as its cause rather than as a bare exit status.
+
+    Only explicit controls inherit the worker's Git environment.
 
     `core.longpaths`: a nested submodule's objects sit under
     `<main>/.git/worktrees/<slot>/modules/<sub>/modules/<nested>/objects/..`,
@@ -108,6 +126,7 @@ def git_in(where: Path, *args: str) -> subprocess.CompletedProcess:
     git spawns through GIT_CONFIG_PARAMETERS."""
     done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                            "-c", "core.longpaths=true", *args], cwd=where,
+                          env=None if control else _fixture_git_env(),
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise AssertionError(f"git {' '.join(map(str, args))} in {where} exited "

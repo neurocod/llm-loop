@@ -486,7 +486,7 @@ def test_the_bridge_path_carries_git_bash_s_bare_git(tmp_path, monkeypatch):
     """The suite started from Git Bash, staged from any shell: the bare git
     first on PATH and `MSYSTEM` set. Under `bridge_path` that git still finds
     the `sh` its hooks and `git submodule` run in."""
-    core = Path(git_in(tmp_path, "--exec-path").stdout.strip())
+    core = Path(git_in(tmp_path, "--exec-path", control=True).stdout.strip())
     bare = core.parents[1] / "bin" / "git.exe"
     if not bare.is_file():
         pytest.skip(f"no bare git at {bare}")
@@ -495,9 +495,9 @@ def test_the_bridge_path_carries_git_bash_s_bare_git(tmp_path, monkeypatch):
     monkeypatch.setenv("MSYSTEM", bare.parents[1].name.upper())
     set_bridge_path(monkeypatch)
     assert Path(shutil.which("git")).resolve() == bare.resolve()
-    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "hooked")
+    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "hooked", control=True)
     assert "pre-commit" in marker.read_text(encoding="utf-8")
-    git_in(slot, "submodule", "status")
+    git_in(slot, "submodule", "status", control=True)
 
 
 def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeypatch):
@@ -515,7 +515,7 @@ def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeyp
     assert "Host-Hook: ran" in _head_message(slot)
     assert not marker.exists(), marker.read_text(encoding="utf-8")
     # The control: the same planted hooks DO run under a plain commit here.
-    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "control")
+    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "control", control=True)
     assert "pre-commit" in marker.read_text(encoding="utf-8")
 
 
@@ -645,7 +645,7 @@ def test_the_judge_never_asks_git_through_a_submodule_s_git_file(tmp_path, monke
     monkeypatch.setattr(command_commit, "_commit_path_refusal", flipped_first)
     verdict = ask(f"{RUN} -C {sub} -F {_message(tmp_path)} src")
     assert not marker.exists(), verdict.reason
-    git_in(sub, "ls-files", "-co", "--exclude-standard")
+    git_in(sub, "ls-files", "-co", "--exclude-standard", control=True)
     assert marker.exists()  # the control: discovery through the flip runs it
 
 
@@ -672,8 +672,7 @@ def test_the_approvals_live_in_the_registered_admin_not_the_git_file_s(tmp_path,
     _granted(ask, f"{RUN} -F {message} src/a.ts")
     done = _commit(ask, slot, "-F", str(message), "src/a.ts")
     assert done.returncode == 0, done.stdout + done.stderr
-    head = subprocess.run(["git", "--git-dir", str(real), "log", "-1", "--format=%s"],
-                          capture_output=True, text=True, check=True).stdout
+    head = git_in(tmp_path, "--git-dir", str(real), "log", "-1", "--format=%s").stdout
     assert head.strip() == "Slot work"
 
 
@@ -772,7 +771,7 @@ def test_a_commit_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypa
     assert done.returncode == 0, done.stdout + done.stderr
     assert git_in(slot, "show", "HEAD:src/a.ts").stdout == "work\n"
     assert not marker.exists(), done.stdout + done.stderr
-    git_in(slot, "status", "--short")
+    git_in(slot, "status", "--short", control=True)
     assert marker.exists()  # the control: a plain status runs it
 
 

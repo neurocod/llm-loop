@@ -57,7 +57,7 @@ from llm_agents.codex.paths import agent_name
 from llm_agents.codex.registry import AgentRecord, Registry, RegistryError
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.turn import TurnOutcome, TurnRunner
-from llm_agents.codex.testing import wire
+from llm_agents.codex.testing import git_in, wire
 from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F401
 from llm_agents.codex.testing.wire import (
     LOGGED_DROP, LOGGED_NETWORK_WAIT, LOGGED_OVERLOAD, LOGGED_RECONNECT,
@@ -3583,19 +3583,12 @@ def test_spawn_defaults_to_the_callers_linked_worktree(tmp_path, monkeypatch):
     """An absolute command path must not pull spawn back to its checkout."""
     repository = tmp_path / "repository"
     repository.mkdir()
-    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    git_in(repository, "init", "-q")
     (repository / "tracked.txt").write_text("base\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repository), "add", "tracked.txt"],
-                   check=True)
-    subprocess.run([
-        "git", "-C", str(repository), "-c", "user.name=Test",
-        "-c", "user.email=test@example.invalid", "commit", "-q", "-m", "base",
-    ], check=True)
+    git_in(repository, "add", "tracked.txt")
+    git_in(repository, "commit", "-q", "-m", "base")
     worktree = tmp_path / "другой-worktree"
-    subprocess.run([
-        "git", "-C", str(repository), "worktree", "add", "-q", "-b", "other",
-        str(worktree),
-    ], check=True)
+    git_in(repository, "worktree", "add", "-q", "-b", "other", str(worktree))
     nested = worktree / "app" / "src"
     nested.mkdir(parents=True)
     monkeypatch.chdir(nested)

@@ -5,10 +5,9 @@ What a host supplies is pinned by policies of this suite's own
 no project; a real host pins its own policy in its own repository.
 """
 
-from llm_agents.codex.testing import wire
+from llm_agents.codex.testing import git_in, wire
 from llm_agents.codex.testing.fixtures import no_badge  # noqa: F401
 import json
-import subprocess
 import sys
 from dataclasses import replace
 from functools import partial
@@ -245,11 +244,10 @@ def test_a_test_host_briefs_a_slot_worker_to_commit_in_its_words(
         tmp_path, monkeypatch, host):
     main = tmp_path / "main"
     main.mkdir()
-    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@x.invalid",
-                                  "commit", "-q", "--allow-empty", "-m", "base"],
-                 ["worktree", "add", "-q", "--detach", str(tmp_path / "main-wt1")]):
-        subprocess.run(["git", *args], cwd=main, check=True, capture_output=True)
     slot = tmp_path / "main-wt1"
+    git_in(main, "init", "-q")
+    git_in(main, "commit", "-q", "--allow-empty", "-m", "base")
+    git_in(main, "worktree", "add", "-q", "--detach", str(slot))
     monkeypatch.setattr(sandbox, "scratch_dir", lambda name: tmp_path / "scratch")
     record = AgentRecord(name="w", cwd=str(slot), sandbox="workspace-write",
                          role="worker")
