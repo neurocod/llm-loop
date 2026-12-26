@@ -957,7 +957,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             role += " · " + host_policy.active().commands.reserved.online_label
         # A held lock with an already closed trace can be the next send
         # opening. Do not attribute the previous reading to it.
-        if trace and trace.context_tokens and not (trace.ended and progress):
+        if trace and trace.context_tokens and not (trace.wrapper_closed and progress):
             progress += f" · ctx {_context_share(trace)}"
         if trace is not None and trace.cut_sub_agents:
             # Kept apart from `progress`, which `--running` filters on: an

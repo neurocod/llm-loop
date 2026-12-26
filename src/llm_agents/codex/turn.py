@@ -287,6 +287,7 @@ class TurnRunner:
         `servers`: where the caller turn's app-server is started and stopped,
         inherited likewise."""
         self.outcome = TurnOutcome()
+        self._context_turn: Optional[str] = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
@@ -397,6 +398,7 @@ class TurnRunner:
             # (`subagent_wait.await_main_and_sub_agents`): either way the
             # turn is not over.
             if self.turns.started(turn_id_of(params)):
+                self._context_turn = self.turns.active
                 self.subs.main_started()
                 self._report()
         elif item is not None:
@@ -572,7 +574,7 @@ class TurnRunner:
                                     int(total.get("outputTokens") or 0))
             self._sum_totals()
         if occupancy:
-            update_context(self.outcome, usage)
+            update_context(self.outcome, params, self._context_turn)
 
     def _sum_totals(self) -> None:
         readings = self._totals.values()
@@ -813,8 +815,9 @@ def _carry_over(dropped: TurnOutcome, resent: TurnOutcome) -> None:
     if not resent.text:
         _keep_answer(dropped, resent)
     resent.thread_id = resent.thread_id or dropped.thread_id
-    resent.context_tokens = resent.context_tokens or dropped.context_tokens
-    resent.context_window = resent.context_window or dropped.context_window
+    if not resent.context_tokens:
+        resent.context_tokens = dropped.context_tokens
+        resent.context_window = dropped.context_window
 
 
 def _keep_answer(kept: TurnOutcome, into: TurnOutcome) -> None:

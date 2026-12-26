@@ -996,6 +996,7 @@ def run_turn():
         return
     if SCENARIO in ("drop-once", "drop-always", "refuse", "drop-then-refuse"):
         attempt = attempt_number()
+        root_turn(f"t{attempt}")
         if SCENARIO == "refuse" or (SCENARIO == "drop-then-refuse" and attempt > 1):
             fail("You've hit your usage limit.", "usageLimitExceeded")
             return

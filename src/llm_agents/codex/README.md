@@ -84,9 +84,8 @@ python -m llm_agents.codex spawn review-name --role reviewer --sandbox read-only
 python -m llm_agents.codex send review-name --prompt "Review the follow-up commit."
 ```
 
-Background work is an ordinary background command: when it reports done, read
-`result <name>`; while the turn runs, `status` prints
-`RUNNING since … (N cmd, M edits)` and `logs <name>` what the agent is doing.
+While a turn runs, `status` shows progress and main-thread `ctx` when available.
+Use `logs <name>` for details and `result <name>` after completion.
 Sub-agents still alive when the main thread answers are waited for up to
 `subagents.SUB_AGENT_GRACE_S`, then the main thread gets one more turn about
 them (their results, or a request to restart the interrupted ones); the worst

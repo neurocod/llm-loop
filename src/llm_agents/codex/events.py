@@ -16,9 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread
+from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread, codex_app_turn_id
 
-from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TOKEN_USAGE, N_TURN_COMPLETED
+from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TOKEN_USAGE, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 
 # The bookkeeping lines `turn.run_turn` writes into `events.jsonl` around the
@@ -214,16 +214,23 @@ class ContextUsage(Protocol):
     context_window: int
 
 
-def update_context(target: ContextUsage, usage: dict) -> None:
+def update_context(target: ContextUsage, params: dict, started: Optional[str]) -> None:
+    # thread/resume can replay the previous reading AFTER the opener
+    # returns. Only a main turn/started opens the gate ("" for old servers).
+    if started is None or (params.get("turnId") and params["turnId"] != started):
+        return
+    usage = params.get("tokenUsage")
+    if not isinstance(usage, dict):
+        return
     last = usage.get("last")
-    if isinstance(last, dict) and last:
-        try:
-            target.context_tokens = max(0, int(last.get("totalTokens") or 0))
-        except (TypeError, ValueError, OverflowError):
-            target.context_tokens = 0
+    if not isinstance(last, dict) or not last:
+        return
+    # Both numbers describe one request. A missing window invalidates
+    # the percentage even if the previous request supplied one.
+    tokens = last.get("totalTokens")
     window = usage.get("modelContextWindow")
-    if isinstance(window, int) and window > 0:
-        target.context_window = window
+    target.context_tokens = tokens if type(tokens) is int and tokens > 0 else 0
+    target.context_window = window if type(window) is int and window > 0 else 0
 
 
 @dataclass
@@ -263,6 +270,7 @@ class TurnTrace:
     # The extra silence the pending thread opener may take (`OPENER_META`);
     # 0 outside it.
     opener_grace_s: float = 0.0
+    wrapper_closed: bool = False
     context_tokens: int = 0
     context_window: int = 0
 
@@ -407,22 +415,20 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                               timeout_s=float(message.get("timeout") or 0),
                               owned=bool(message.get("owned")))
             main = ""
+            context_turn: Optional[str] = None
             cut = {}
             continue
         main = codex_app_learn_main_thread(message, main)
         if trace is None:
             continue
         method = message.get("method")
-        if method == N_TOKEN_USAGE:
-            # A reading during thread/resume predates the new prompt.
-            if trace.opener_grace_s:
-                continue
+        if method in (N_TURN_STARTED, N_TOKEN_USAGE):
             params = message.get("params")
             if isinstance(params, dict) and not codex_app_from_sub_agent(message, main):
-                usage = params.get("tokenUsage")
-                if isinstance(usage, dict):
-                    update_context(trace, usage)
-            continue
+                if method == N_TURN_STARTED:
+                    context_turn = codex_app_turn_id(params)
+                else:
+                    update_context(trace, params, context_turn)
         # Network accounting follows the error it observed and may cover a
         # different thread. Only main-thread progress ends a capacity retry.
         if meta in (END_META, RETRY_META, FOLLOWUP_META):
@@ -440,9 +446,11 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             continue
         if meta == END_META:
             trace.ended = True
+            trace.wrapper_closed = True
             trace.status = str(message.get("status") or "")
             continue
         if meta == OPENER_META:
+            context_turn = None
             trace.opener_grace_s = (float(message.get("grace_s") or 0)
                                     if message.get("phase") == OPENER_THREAD_OPEN
                                     else 0.0)

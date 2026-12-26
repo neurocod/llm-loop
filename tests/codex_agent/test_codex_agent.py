@@ -3691,7 +3691,10 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
         assert "0 turns" in live and "RUNNING since first" in live
         assert "ctx 145.0k/258.4k (56%)" in live
         store.append_events([reading("main", 150_000, 258_400),
-                             {"_meta": events.END_META, "status": "completed"}])
+                             _event("turn/completed", {"threadId": "main"}),
+                             {"_meta": events.REPORT_META}])
+        assert "ctx 150.0k/258.4k (58%)" in status("--running")
+        store.append_events([{"_meta": events.END_META, "status": "completed"}])
     done = status()
     assert "RUNNING" not in done and "ctx 150.0k/258.4k (58%)" in done
 
@@ -3699,16 +3702,44 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
         assert owned
         # A send holds the lock before it appends its opening line.
         assert "ctx " not in status()
+        previous = reading("main", 150_000, 258_400)
+        previous["params"]["turnId"] = "old"
+        current = _event("turn/started", {"threadId": "main", "turn": {"id": "new"}})
         store.append_events([{**opened, "resume": True, "at": "second"},
                              {"_meta": events.OPENER_META, "phase": events.OPENER_THREAD_OPEN,
                               "grace_s": turn.THREAD_OPEN_GRACE_S},
-                             reading("main", 150_000, 258_400),
+                             _event("thread/started", {"thread": {"id": "main"}}),
                              {"_meta": events.OPENER_META, "phase": events.OPENER_DONE},
-                             start, child])
+                             previous, _event("turn/started", {"threadId": "child"}), child])
         assert "ctx " not in status()
-        store.append_events([reading("main", 3000, 0), child])
-        resumed = status()
-        assert "ctx 3.0k" in resumed and "ctx 3.0k/" not in resumed
+        store.append_events([current, previous, child])
+        assert "ctx " not in status()
+        for unknown in (None, 0, True):
+            store.append_events([reading("main", 4000, 5000)])
+            assert "ctx 4.0k/5.0k (80%)" in status()
+            store.append_events([reading("main", 3000, unknown), child])
+            resumed = status()
+            assert "ctx 3.0k" in resumed and "/" not in resumed and "%" not in resumed
+        store.append_events([reading("main", True, 5000)])
+        assert "ctx " not in status()
+
+
+def test_context_summary_waits_for_current_turn_and_keeps_readings_paired():
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main"
+    old = _usage({"inputTokens": 100}, {"totalTokens": 90}, 100)
+    old["params"]["turnId"] = "old"
+    runner.on_event(old)
+    assert runner.outcome.input_tokens == 100 and not runner.outcome.context_tokens
+    runner.on_event(_event("turn/started", {"threadId": "main", "turn": {"id": "new"}}))
+    runner.on_event(old)
+    assert not runner.outcome.context_tokens
+    runner.on_event(_usage({}, {"totalTokens": 80}, 100))
+    assert cli._context_share(runner.outcome) == "80/100 (80%)"
+    runner.on_event(_usage({}, {"totalTokens": 85}, True))
+    turn._carry_over(TurnOutcome(context_tokens=70, context_window=100), runner.outcome)
+    assert cli._context_share(runner.outcome) == "85"
+    assert not cli._context_pressure(runner.outcome)
 
 
 def test_thread_occupancy_is_read_from_last_not_from_the_running_total():
@@ -3718,6 +3749,7 @@ def test_thread_occupancy_is_read_from_last_not_from_the_running_total():
     thread OCCUPIES now. Reading occupancy off `total` would report a window
     overrun on a turn that was a third of the way in."""
     runner = TurnRunner()
+    runner.on_event(_event("turn/started", {"turn": {"id": "first"}}))
     runner.on_event(_usage({"inputTokens": 1_082_097, "outputTokens": 20_340},
                            {"totalTokens": 88_764}, 258_400))
     assert runner.outcome.input_tokens == 1_082_097
