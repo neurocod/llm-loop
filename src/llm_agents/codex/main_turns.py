@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from .subagents import SubAgentTracker, select_answer
-from .protocol import N_ERROR, N_TURN_COMPLETED, N_TURN_STARTED
+from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 
 
@@ -115,18 +115,20 @@ class MainTurns:
     def request_event(self, turn_id: str, method: str, params: dict,
                       item: Optional[dict]) -> None:
         """Observe main notifications in arrival order, before applying their
-        effects. Even a tool result can be the first sign of our turn after
+        effects. Even a tool start can be the first sign of our turn after
         an automatic one. An untagged event cannot identify the request."""
         if self._pending is None or not turn_id or self.ended(turn_id):
             return
         started = method == N_TURN_STARTED
         ended = method == N_TURN_COMPLETED
         error = method == N_ERROR and not params.get("willRetry")
-        if started or ended or error or (item and item.get("type")):
+        if method == N_ITEM_STARTED:
+            item = params.get("item")
+        if started or ended or error or (isinstance(item, dict) and item.get("type")):
             self._pending._request_event(turn_id, started=started, ended=ended)
 
     def finish_request(self, turn_id: str) -> None:
-        """Close accounting after the last pre-reply event, even on RPC failure."""
+        """Close accounting after the last pre-reply event or a failed replay."""
         if self._pending is not None:
             self._pending._request_answered(turn_id)
             self._pending = None

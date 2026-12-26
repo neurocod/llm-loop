@@ -288,6 +288,12 @@ class AppServer:
         self._log(message)
         if "method" not in message:
             return  # a stale response to a request we no longer wait on
+        params = message.get("params")
+        if params is not None and not isinstance(params, dict):
+            if message.get("id") is not None:
+                self._send({"jsonrpc": "2.0", "id": message["id"], "error": {
+                    "code": -32602, "message": "Expected object params"}})
+            return
         self._track_file_change(message)
         if message.get("id") is not None:
             self._answer_server_request(message)

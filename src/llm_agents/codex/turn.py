@@ -357,7 +357,7 @@ class TurnRunner(MainAttempt):
         send the attempt to `_retry_service_drops`."""
         if codex_app_from_sub_agent(message, self.outcome.thread_id):
             self.on_event(message)
-        elif event_turn_id(message.get("params") or {}) is not None:
+        elif event_turn_id(message.get("params")) is not None:
             self.subs.identity_record(message)
 
     def on_held_event(self, message: dict) -> None:
@@ -377,10 +377,10 @@ class TurnRunner(MainAttempt):
 
     def on_event(self, message: dict) -> None:
         method = message.get("method")
-        params = message.get("params") or {}
-        name = event_turn_id(params)
+        name = event_turn_id(message.get("params"))
         if name is None:
             return
+        params = message.get("params") or {}
         if self.network.observe(message, time.monotonic(),
                                 time.strftime("%Y-%m-%d %H:%M:%S"),
                                 self.outcome.thread_id):

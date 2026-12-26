@@ -52,7 +52,7 @@ from llm_agents.ownership_lock import owned
 
 from .events import (
     STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
-    STEER_STALE, STEER_UNKNOWN, TURN_REQUEST_META, completed_item, iter_log,
+    STEER_STALE, STEER_UNKNOWN, TURN_REQUEST_META, completed_item, event_turn_id, iter_log,
 )
 from .protocol import M_TURN_START, M_TURN_STEER, N_ITEM_STARTED
 from .registry import Registry
@@ -390,6 +390,9 @@ class SteeringServer:
         return watched
 
     def _consumed(self, message: dict) -> None:
+        turn_id = event_turn_id(message.get("params"))
+        if turn_id is None:
+            return
         item = completed_item(message)
         if item is None and message.get("method") == N_ITEM_STARTED:
             item = (message.get("params") or {}).get("item")
@@ -398,9 +401,7 @@ class SteeringServer:
         note = self._sent.pop(str(item.get("clientId") or ""), None)
         if note is None:
             return
-        params = message.get("params") or {}
-        self._log(steer_line(STEER_CONSUMED, note,
-                             str(params.get("turnId") or note.sent)))
+        self._log(steer_line(STEER_CONSUMED, note, turn_id or note.sent))
         note.path.unlink(missing_ok=True)
 
     def deliver(self, deadline: float, on_event: Callable[[dict], None]) -> None:

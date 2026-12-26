@@ -112,11 +112,15 @@ def follow_up_kind(message: dict) -> str:
     return kind
 
 
-def event_turn_id(params: dict) -> Optional[str]:
-    """Return the notification's turn ID, "" if absent, or None on conflict.
+def event_turn_id(params: object) -> Optional[str]:
+    """Return the turn ID, "" if absent, or None for unusable notifications.
 
     Only an absent ID may fall back to the active turn.
     """
+    if params is None:
+        return ""
+    if not isinstance(params, dict):
+        return None
     turn = params.get("turn")
     nested = str(turn.get("id") or "") if isinstance(turn, dict) else ""
     direct = str(params.get("turnId") or "")
@@ -128,8 +132,7 @@ def event_turn_id(params: dict) -> Optional[str]:
 def logged_turn_id(message: dict) -> Optional[str]:
     """Reject unusable notifications only in derived views. Keep iter_log
     lossless so the original record remains available for diagnosis."""
-    params = message.get("params", {})
-    return event_turn_id(params) if isinstance(params, dict) else None
+    return event_turn_id(message.get("params"))
 
 
 def completed_item(message: dict) -> Optional[dict]:

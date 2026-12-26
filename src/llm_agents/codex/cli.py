@@ -684,10 +684,12 @@ def _child_messages(store: AgentStore, path: str) -> int:
     messages: list[tuple[str, str, list[str]]] = []
     printed: set[tuple[str, str]] = set()
     out: list[str] = []
+    ignored = 0
     for message in store.events():
         params = message.get("params") or {}
         tag = logged_turn_id(message)
         if tag is None:
+            ignored += 1
             continue
         item = completed_item(message)
         if item is not None and item.get("type") == "subAgentActivity":
@@ -722,7 +724,9 @@ def _child_messages(store: AgentStore, path: str) -> int:
                 printed.add((thread, text))
                 out.append(f"--- message of {path}:\n{text.rstrip()}\n")
     if not out:
-        raise SystemExit(f"no messages of {path!r} in the log of {store.name!r}")
+        hint = (f" ({ignored} ignored notifications in the log, see logs {store.name})"
+                if ignored else "")
+        raise SystemExit(f"no messages of {path!r} in the log of {store.name!r}{hint}")
     sys.stdout.write("\n".join(out))
     return 0
 

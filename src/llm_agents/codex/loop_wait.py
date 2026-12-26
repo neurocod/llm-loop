@@ -176,7 +176,7 @@ class LoopWait(MainAttempt):
     def on_sub_agent_event(self, message):
         if wire.codex_app_from_sub_agent(message, self.stream.thread_id):
             self.observe(message)
-        elif event_turn_id(message.get("params") or {}) is not None:
+        elif event_turn_id(message.get("params")) is not None:
             self.subs.identity_record(message)
 
     def on_event(self, message):
@@ -189,10 +189,10 @@ class LoopWait(MainAttempt):
             self.events.append(event)
 
     def observe(self, message, continuing=False):
-        params = message.get("params") or {}
-        name = event_turn_id(params)
+        name = event_turn_id(message.get("params"))
         if name is None:
             return None
+        params = message.get("params") or {}
         method = message.get("method")
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
         turn = params.get("turn") or {}

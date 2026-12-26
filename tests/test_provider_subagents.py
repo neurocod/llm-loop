@@ -61,6 +61,65 @@ def test_shared_main_and_child_events(parts, expected, replay):
         assert fate.answer == expected and fate.late and not fate.told
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("draining", [True, False])
+def test_invalid_notification_params(reader_name, draining):
+    reader = _spawn_reader(reader_name)
+    receive = reader.on_sub_agent_event if draining else reader.on_event
+    reader.on_event({"method": "turn/started", "params": {"threadId": "root", "turnId": "next"}})
+    assert not reader.done
+    for params in ([1], [], False, "bad"):
+        for method in ("custom/event", "item/started", "item/completed", "turn/completed"):
+            receive({"method": method, "params": params})
+    assert not reader.done
+    reader.on_event(message("root", "next", "valid"))
+    reader.on_event(turn("turn/completed", "root", "next", status="completed"))
+    assert reader.done and reader.message() == "valid"
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("params", [{}, {"params": None}])
+def test_untagged_completion(reader_name, params):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "next"))
+    reader.on_event({"method": "turn/completed", **params})
+    # Only the worker allows an untagged verdict to close its active turn.
+    assert reader.done == (reader_name == "worker")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_direct_child_lifecycle(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(message("kid", "a", "early"))
+    for method in ("turn/started", "turn/completed"):
+        reader.on_event({"method": method, "params": {"threadId": "kid", "turnId": "a"}})
+        if method == "turn/started":
+            assert reader.subs.open_threads() == {"kid": "a"}
+    fate, = reader.subs.fates()
+    assert fate.answer == "early" and fate.state == "finished"
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event({"method": "turn/completed", "params": {"threadId": "kid", "turnId": "a"}})
+    assert reader.subs.open_threads() == {"kid": "b"}
+
+
+def test_invalid_items_before_dispatch():
+    from llm_agents.codex import protocol, steer
+
+    raw = []
+    server = protocol.AppServer.__new__(protocol.AppServer)
+    server._log = raw.append
+    steering = steer.SteeringServer(server, None, None, raw.append, fresh=False)
+    for method in ("item/started", "item/completed"):
+        invalid = {"method": method, "params": [1]}
+        server._dispatch(invalid, None)
+        assert raw[-1] == invalid
+        steering._consumed(invalid)
+    replies = []
+    server._send = replies.append
+    server._dispatch({"method": protocol.M_COMMAND_APPROVAL, "id": 12, "params": [1]}, None)
+    assert replies[0]["id"] == 12 and replies[0]["error"]["code"] == -32602
+
+
 def test_trace_skips_conflicting_turn_ids(tmp_path):
     import json
 
@@ -2536,9 +2595,11 @@ def test_preview_reopened_before_answer(reader_name, late):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work", "tool", "error"])
+@pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work", "tool",
+                                   "tool_start", "error"])
+@pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("before_reply", [True, False])
-def test_child_between_main_turns(reader_name, first, before_reply):
+def test_child_between_main_turns(reader_name, first, before_reply, direct):
     from unittest.mock import patch
 
     from llm_agents.codex import steer
@@ -2554,8 +2615,17 @@ def test_child_between_main_turns(reader_name, first, before_reply):
     work = {"method": "item/completed", "params": {
         "threadId": "root", "turn": {"id": "requested"},
         "item": {"type": "commandExecution", "command": "echo hello"}}}
+
+    def lifecycle(method, name, **fields):
+        event = turn(method, "root", name, **fields)
+        if direct:
+            params = event["params"]
+            params["turnId"] = params["turn"].pop("id")
+        return event
+
     evidence = {
-        "start": turn("turn/started", "root", "requested"),
+        "start": lifecycle("turn/started", "requested"),
+        "tool_start": {**work, "method": "item/started"},
         "message": message("root", "requested", "answer"),
         "spawn": spawn,
         "work": work,
@@ -2573,8 +2643,8 @@ def test_child_between_main_turns(reader_name, first, before_reply):
 
     def request(*args, on_other=None, on_event=None, **kwargs):
         receive = on_event or on_other
-        receive(turn("turn/started", "root", "auto"))
-        receive(turn("turn/completed", "root", "auto", status="completed"))
+        receive(lifecycle("turn/started", "auto"))
+        receive(lifecycle("turn/completed", "auto", status="completed"))
         receive({"method": "error", "params": {
             "threadId": "root", "turnId": "requested", "willRetry": True}})
         receive({"method": "item/completed", "params": {
@@ -2603,7 +2673,12 @@ def test_child_between_main_turns(reader_name, first, before_reply):
                    for call in evidence_seen.call_args_list)
     if not before_reply:
         finish_inside(reader.on_event)
-    reader.on_event(turn("turn/completed", "root", "requested", status="completed"))
+    reader.on_event(lifecycle("turn/completed", "requested", status="completed"))
+    assert reader.done
+    if reader_name == "loop":
+        assert reader.extra_done
+    elif first == "tool_start":
+        assert reader.outcome.commands == 1  # Only the replayed completed command.
     subs.main_answered()
     fates = {f.thread_id: f for f in subs.fates({"inside", "gap"})}
     assert fates["kid"].told

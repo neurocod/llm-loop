@@ -946,29 +946,25 @@ class SubAgentTracker:
         """A notification already classified as a child's, including records
         of grandchildren on their parent's thread."""
         thread = codex_app_event_thread(message)
+        turn_id = event_turn_id(message.get("params"))
+        if turn_id is None:
+            return
         params = message.get("params") or {}
         item = completed_item(message)
         if item:
             self.on_record(item)
-            if item.get("type") in ("agentMessage", "fileChange"):
-                turn_id = event_turn_id(params)
-                if turn_id is None:
-                    return
-                if item.get("type") == "fileChange" and thread and turn_id:
-                    self._linked_threads.setdefault(turn_id, thread)
-            else:
-                turn_id = str(params.get("turnId") or "")
+            if item.get("type") == "fileChange" and thread and turn_id:
+                self._linked_threads.setdefault(turn_id, thread)
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED):
             turn = params.get("turn") or {}
-            turn_id = str(turn.get("id") or "")
             if not thread and not turn_id:
                 return
             key = self._turn_key(thread, turn_id)
             if message["method"] == N_TURN_STARTED:
                 self.on_turn_started(key, turn_id)
             else:
-                self.on_turn_completed(key, turn)
+                self.on_turn_completed(key, {**turn, "id": turn_id})
 
     def _turn_key(self, thread: str, turn_id: str) -> ChildKey:
         # A spawn alone proves no association, even with only one open
