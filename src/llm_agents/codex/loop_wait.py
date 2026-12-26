@@ -9,6 +9,7 @@ from typing import Callable, Protocol
 from llm_loop import wire, stopchannel
 
 from .main_turns import MainTurns, conflicting_turn_ids
+from .steer import start_reply_id
 from .service import NetworkWait, error_kind
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -78,6 +79,7 @@ class LoopWait(MainAttempt):
         self.events = []
         self.settling = False
         self.stopped = False
+        self.stop_deadline = None
         self.replaying = False
         self.extra_dispatched = False
         self.extra_turn_id = ""
@@ -132,13 +134,25 @@ class LoopWait(MainAttempt):
         # Resolve identity before folding the interleaved notifications.
         # Even the verdict may precede both the reply and turn/started.
         pending = []
+
+        def poll():
+            # Keep the transport's pending request registered while discovering
+            # the target. Unmatched responses never identify our turn.
+            if not self.stopped and self.stream.stop_requested():
+                self.stopped = True
+                self.stop_deadline = time.monotonic() + subagents.SUB_AGENT_INTERRUPT_S
+            if self.stopped and time.monotonic() >= self.stop_deadline:
+                raise WaitStopped("stop requested during follow-up start")
+
         try:
             result = self.stream.request(
-                method, params, on_event=pending.append, on_poll=self.check_stop)
-            turn_id = wire.codex_app_turn_id(result)
+                method, params, on_event=pending.append, on_poll=poll)
+            turn_id = start_reply_id(result, self.stream.thread_id)
             if not turn_id or self.turns.ended(turn_id):
                 raise RuntimeError("follow-up reply did not identify a new turn")
             self._follow_request(turn_id)
+            if self.stopped:
+                raise WaitStopped("stop requested during follow-up start")
         finally:
             # On cancellation or RPC error still count work and children.
             self.replaying = True
@@ -261,25 +275,19 @@ class LoopWait(MainAttempt):
         """
         if not self.extra_dispatched or self.extra_done:
             return
-        deadline = time.monotonic() + subagents.SUB_AGENT_INTERRUPT_S
+        deadline = self.stop_deadline or time.monotonic() + subagents.SUB_AGENT_INTERRUPT_S
         interrupted = False
         try:
             while not self.extra_done and not self.finished:
                 if time.monotonic() >= deadline:
                     break
-                if self.extra_turn_id and not interrupted:
+                if self.extra_turn_id and self.stream.thread_id and not interrupted:
                     self.send_request("turn/interrupt", {
                         "threadId": self.stream.thread_id,
                         "turnId": self.extra_turn_id})
                     interrupted = True
 
-                def drain(message):
-                    turn_id = wire.codex_app_turn_id(message.get("result") or {})
-                    if turn_id and not self.extra_turn_id:
-                        self._follow_request(turn_id)
-                    self.on_event(message)
-
-                self.pump(deadline, drain)
+                self.pump(deadline, self.on_event)
         except (TimeoutError, RuntimeError, OSError, ValueError):
             pass  # Child settling and answer restoration still have to run.
 

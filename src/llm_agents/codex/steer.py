@@ -210,6 +210,18 @@ def turn_id_of(result: Optional[dict]) -> str:
     return str(((result or {}).get("turn") or {}).get("id") or "")
 
 
+def start_reply_id(result: dict, thread: str) -> str:
+    """Only a consistent reply on the requested thread can bind a turn."""
+    turn = result.get("turn") or {}
+    nested = result.get("thread") or {}
+    turn_id = turn_id_of(result)
+    if ((result.get("turnId") and str(result["turnId"]) != turn_id)
+            or any(value and str(value) != thread for value in (
+                result.get("threadId"), turn.get("threadId"), nested.get("id")))):
+        raise RuntimeError("conflicting turn/start reply identifiers")
+    return turn_id
+
+
 def carried_input(notes: list[SteerNote]) -> list[dict]:
     """The `turn/start` input items for notes that missed the turn they were
     sent to: each one after the prompt, under `REPEAT_PREFIX` when it was
@@ -336,7 +348,7 @@ class SteeringServer:
             # The turn ran, and its completion — not the missing reply — is
             # the outcome.
             return {"turn": {"id": ran}}
-        self._main.turn_start_answered(turn_id_of(result))
+        self._main.turn_start_answered(start_reply_id(result, params.get("threadId") or ""))
         return result
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:

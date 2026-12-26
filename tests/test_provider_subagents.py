@@ -458,6 +458,36 @@ def test_late_identity_interrupt_once(final):
 
 
 
+@pytest.mark.parametrize("bad", [{"turnId": "requested"}, {"threadId": "unknown"},
+                                 {"turn": {"id": "auto", "threadId": "unknown"}}])
+def test_reject_conflicting_start_reply(bad):
+    from llm_agents.codex import steer
+    from llm_agents.codex.turn import TurnRunner
+
+    reply = {"turn": {"id": "auto"}, **bad}
+    server = Server("completed")
+
+    def request(*args, on_other=None, on_event=None, **kwargs):
+        receive = on_other or on_event
+        receive(turn("turn/started", "root", "auto"))
+        receive(turn("turn/completed", "root", "auto", status="completed"))
+        return reply
+
+    server.request = request
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    list(proc.stdout)
+    wait = proc.stdout._wait
+    assert wait.sub_agents.failure and not wait.sub_agents.late[0].told
+    assert not wait.extra_turn_id
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    transport = steer.SteeringServer(server, None, worker, lambda _: None, fresh=False)
+    with pytest.raises(RuntimeError, match="conflicting"):
+        transport.request("turn/start", {"threadId": "root"}, on_event=worker.on_event)
+    assert worker.turns.reported is None
+
+
+
 class Server:
     def __init__(self, outcome):
         self.proc = self
@@ -993,7 +1023,7 @@ def test_sequential_progress_runs_on_console_owner(monkeypatch, tmp_path):
         assert writes and set(writes) == {"wait-progress-owner"}
 
 
-@pytest.mark.parametrize("when", ["before_response", "unknown_id", "after_response"])
+@pytest.mark.parametrize("when", ["before_response", "unknown_id", "after_response", "conflict"])
 @pytest.mark.parametrize("responds", [True, False])
 @pytest.mark.parametrize("continuation", [False, True])
 def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, continuation):
@@ -1025,8 +1055,11 @@ def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, conti
                  item("commandExecution", command="before stop", exitCode=0)]
         response = {"id": 99, "result": {"turn": {"id": "follow-up"}}}
         stop = {"method": "test/stop"}
-        if when == "unknown_id":
-            server.events.extend([stop, response, *start])
+        if when in ("unknown_id", "conflict"):
+            if when == "conflict":
+                response["result"]["turnId"] = "other"
+            unrelated = {"id": 98, "result": {"turn": {"id": "unrelated"}}}
+            server.events.extend([stop, unrelated, response, *start])
         else:
             server.events.extend([*start, *([stop, response] if when == "before_response"
                                           else [response, stop])])
@@ -1070,11 +1103,14 @@ def test_stop_interrupts_dispatched_follow_up(monkeypatch, when, responds, conti
     proc.stdout.stop_requested = lambda: stopped[0]
     events = list(proc.stdout)
     interrupts = [call["params"] for call in server.calls if call["method"] == "turn/interrupt"]
-    assert {"threadId": "root", "turnId": "follow-up"} in interrupts
+    assert [p for p in interrupts if p["threadId"] == "root"] == (
+        [] if when == "conflict" else [{"threadId": "root", "turnId": "follow-up"}])
     assert {"threadId": "new-child", "turnId": "new-child-turn"} in interrupts
     assert any(fate.thread_id == "new-child" for fate in proc.stdout._wait.sub_agents.cut)
     kinds = [event.get("item", {}).get("type") for event in events]
-    assert "command_execution" in kinds and "file_change" in kinds
+    assert "command_execution" in kinds
+    if when != "conflict":
+        assert "file_change" in kinds
     assert "partial follow-up" not in str(events)
     assert proc.stdout._wait.sub_agents.failure.kind == ""
     assert proc.stdout._wait.main_verdict() is None
