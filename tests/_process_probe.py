@@ -42,7 +42,9 @@ def _stop_supervisor(proc):
         try:
             if os.getsid(proc.pid) == os.getpgid(proc.pid) == proc.pid:
                 os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # The EOF guard may have killed the group. The bounded wait
+            # still reports a supervisor that actually survived.
             pass
 
 
@@ -56,7 +58,12 @@ if __name__ == '__main__':
 
 
 def run_probe(argv, timeout, *, before_wait=None, watchdog=None, deadline=None):
-    """Run argv in a private POSIX group or Windows job."""
+    """Run argv in a private POSIX group or Windows job.
+
+    POSIX callers must keep SIGCHLD at its default and leave reaping to us.
+    """
+    if os.name != 'nt' and signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError('managed probes require default SIGCHLD for safe group cleanup')
     with ExitStack() as owner:
         return _run(owner, argv, timeout, before_wait, watchdog, deadline)
 

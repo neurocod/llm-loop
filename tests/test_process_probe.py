@@ -110,34 +110,94 @@ def test_emergency_stop_only_while_owning_session(monkeypatch, running, session,
     monkeypatch.setattr(_process_probe, 'os', SimpleNamespace(
         getsid=lambda pid: session, getpgid=lambda pid: group,
         killpg=lambda pid, sig: calls.append((pid, sig))))
-    _process_probe._stop_supervisor(SimpleNamespace(pid=42, poll=lambda: None if running else 0))
+    _process_probe._stop_supervisor(SimpleNamespace(
+        pid=42, poll=lambda: None if running else 0, kill=lambda: calls.append('leader only')))
     assert calls == expected
     _process_probe.signal.getsignal = lambda sig: 1  # SIG_IGN permits automatic reaping.
     _process_probe._stop_supervisor(SimpleNamespace(pid=42, poll=lambda: None))
     assert calls == expected
 
 
+@pytest.mark.parametrize('handler', [1, lambda *args: None])
+def test_nondefault_sigchld_refused_before_spawn(monkeypatch, handler):
+    from types import SimpleNamespace
+    import _process_probe
+
+    monkeypatch.setattr(_process_probe, 'os', SimpleNamespace(name='posix'))
+    monkeypatch.setattr(_process_probe, 'signal', SimpleNamespace(
+        SIGCHLD=17, SIG_DFL=0, getsignal=lambda sig: handler))
+    monkeypatch.setattr(_process_probe, '_run', lambda *args: pytest.fail('unsafe launch'))
+    with pytest.raises(RuntimeError, match='SIGCHLD'):
+        run_probe(['probe'], timeout=CHILD_TIMEOUT_S)
+
+
+def test_emergency_stop_tolerates_permission_error(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import _process_probe
+
+    kill = Mock(side_effect=PermissionError)
+    monkeypatch.setattr(_process_probe, 'signal', SimpleNamespace(
+        SIGKILL=9, SIGCHLD=17, SIG_DFL=0, getsignal=lambda sig: 0))
+    monkeypatch.setattr(_process_probe, 'os', SimpleNamespace(
+        getsid=lambda pid: pid, getpgid=lambda pid: pid, killpg=kill))
+    _process_probe._stop_supervisor(SimpleNamespace(pid=42, poll=lambda: None))
+    kill.assert_called_once_with(42, 9)
+
+
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')
-def test_timeout_ends_stopped_group():
+def test_timeout_ends_stopped_group(tmp_path):
+    import fcntl
     import signal
 
     supervisors = []
+    lock = tmp_path / 'command.lock'
+    rescue = tmp_path / 'rescue'
+    rescue_deadline = time.monotonic() + CHILD_TIMEOUT_S
     # Allow ample startup time (0.28 s measured above).
     try:
         with pytest.raises(subprocess.TimeoutExpired) as expired:
             run_probe([sys.executable, '-c', """
-import os, signal
-if os.getsid(0) == os.getpgrp() == os.getppid() > 1:
-    print('stopping', flush=True)
-    os.killpg(0, signal.SIGSTOP)
-"""], timeout=5, before_wait=supervisors.append)
+import fcntl, os, signal, sys, time
+leader = os.getsid(0)
+if not (leader == os.getpgrp() == os.getppid() > 1):
+    sys.exit('expected private supervisor session')
+# Keep the session ID reserved even if only the supervisor dies. The
+# rescuer moves outside the stopped group before the command takes its lock.
+command = os.getpid()
+helper = os.fork()
+if not helper:
+    deadline = time.monotonic() + float(sys.argv[3])
+    while os.getppid() == command:
+        if os.path.exists(sys.argv[2]) or time.monotonic() >= deadline:
+            if os.getsid(0) == leader:
+                os.killpg(leader, signal.SIGKILL)
+            break
+        time.sleep(.01)
+    os._exit(0)
+os.setpgid(helper, helper)
+lock = open(sys.argv[1], 'w')
+fcntl.flock(lock, fcntl.LOCK_EX)
+print('stopping', flush=True)
+os.killpg(0, signal.SIGSTOP)
+""", str(lock), str(rescue), str(CHILD_TIMEOUT_S)], timeout=5, before_wait=supervisors.append)
         assert b'stopping' in expired.value.stdout
         assert supervisors[0].returncode == -signal.SIGKILL
+        # Reuse the startup allowance for asynchronous lock release.
+        deadline = time.monotonic() + 5
+        with lock.open('r+') as stream:
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    assert time.monotonic() < deadline, 'stopped command survived'
+                    time.sleep(.01)
+        assert time.monotonic() < rescue_deadline, 'command needed independent rescue'
     finally:
-        # On regression let the supervisor handle the already closed pipe.
+        rescue.touch()
         for proc in supervisors:
             if proc.poll() is None:
-                proc.send_signal(signal.SIGCONT)
                 proc.wait(timeout=CHILD_TIMEOUT_S)
 
 
