@@ -158,6 +158,206 @@ def test_anonymous_child_boundary_with_named_message(missing):
     assert (fate.thread_id, fate.answer) == ("child", "finding")
 
 
+@pytest.mark.parametrize("previous", ["completed", "open", "cut"])
+def test_anonymous_restart_preserves_history(previous):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(turn("turn/started", "kid", "a"))
+    tracker.on_child_message(message("kid", "a", "old"))
+    if previous == "completed":
+        tracker.on_child_message(turn("turn/completed", "kid", "a"))
+    elif previous == "cut":
+        tracker.interrupt_open(0)
+        tracker.write_off(0)
+    tracker.on_child_message(anonymous("turn/started", "b"))
+    tracker.open_window(8)
+    tracker.on_child_message(message("kid", "b", "new"))
+    assert tracker.open_threads() == {"kid": "b"}
+    assert tracker.next_due() == 8
+    tracker.on_child_message(turn("turn/completed", "kid", "b"))
+    assert not tracker.open_threads()
+    fates = tracker.fates()
+    assert [f.answer for f in fates] == (["old"] * (previous != "open") + ["new"])
+    assert fates[-1].restarted == (previous == "cut")
+    if previous != "cut":
+        assert tracker.turn_prompt("", "w").kind == subagents.DONE_TURN
+
+
+def test_anonymous_restart_keeps_original_drain_and_unsettled_cut():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(turn("turn/started", "kid", "a"))
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    tracker.on_child_message(anonymous("turn/started", "b"))
+    tracker.open_window(8)
+    tracker.interrupt_overdue(8, 10)
+    tracker.window = None
+    tracker.main_started()
+    tracker.on_child_message(message("kid", "b", "partial"))
+    assert tracker.next_due() == 10
+    tracker.write_off(10)
+    tracker.main_completed()
+    tracker.main_answered()
+    # Learning the name inside an answering turn did not restart the child.
+    assert [(f.state, f.answer) for f in tracker.fates()] == [
+        ("cut", ""), ("cut", "partial")]
+    tracker.on_child_message(anonymous("turn/completed", "b"))
+    assert tracker.fates()[-1].state == "finished"
+
+
+def test_anonymous_replay_of_superseded_verdict():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(turn("turn/started", "kid", "a"))
+    tracker.on_child_message(turn("turn/started", "kid", "b"))
+    tracker.on_child_message(turn("turn/completed", "kid", "a"))
+    tracker.on_child_message(anonymous("turn/started", "a"))
+    assert tracker.open_threads() == {"kid": "b"}
+
+
+@pytest.mark.parametrize("cut", [False, True])
+def test_anonymous_history_after_restart(cut):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(turn("turn/started", "kid", "old"))
+    if cut:
+        tracker.interrupt_open(0)
+        tracker.write_off(0)
+    else:
+        tracker.on_child_message(turn("turn/completed", "kid", "old"))
+    tracker.on_child_message(turn("turn/started", "kid", "new"))
+    tracker.on_child_message(anonymous("turn/started", "old"))
+    assert tracker.open_threads() == {"kid": "new"}
+    item = message("", "old", "late")["params"]["item"]
+    tracker.on_child_message(anonymous("turn/completed", "old", items=[item]))
+    assert tracker.open_threads() == {"kid": "new"}
+    tracker.on_child_message(turn("turn/completed", "kid", "new"))
+    assert not tracker.open_threads()
+    assert [f.answer for f in tracker.fates()] == ["late" if cut else "", ""]
+
+
+@pytest.mark.parametrize("link", ["early", "before", "after", "none"])
+def test_anonymous_spawn_requires_explicit_link(link):
+    tracker = subagents.SubAgentTracker()
+    spawn = {"type": "subAgentActivity", "kind": "started",
+             "agentThreadId": "kid", "agentPath": "/root/kid"}
+    tracker.on_record(spawn)
+    record = dict(spawn, kind="completed", id="subagent-completed-c")
+    if link == "early":
+        tracker.on_record(record)
+        assert tracker.open_threads() == {"kid": ""}
+    tracker.on_child_message(anonymous("turn/started", "c"))
+    if link == "before":
+        tracker.on_record(record)
+        assert tracker.open_threads() == {"kid": "c"}
+    item = message("", "c", "finding")["params"]["item"]
+    tracker.on_child_message(anonymous("turn/completed", "c", status="failed", items=[item]))
+    if link == "after":
+        tracker.on_record(record)
+    if link == "none":
+        assert tracker.open_threads() == {"kid": ""}
+        assert tracker.fates()[0].thread_id == ""
+        tracker.on_child_message(turn("turn/completed", "kid", "c", status="failed"))
+    assert not tracker.open_threads()
+    fate, = tracker.fates()
+    assert (fate.path, fate.status, fate.answer) == ("/root/kid", "failed", "finding")
+
+
+def test_anonymous_interrupt_linked_after_newer_verdict():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(anonymous("turn/started", "old"))
+    tracker.interrupt_open(10)
+    tracker.on_child_message(turn("turn/started", "kid", "new"))
+    tracker.on_child_message(message("kid", "new", "answer"))
+    tracker.on_child_message(turn("turn/completed", "kid", "new"))
+    tracker.on_child_message(turn("turn/completed", "kid", "old", status="interrupted"))
+    assert not tracker.open_threads()
+    assert [(f.state, f.answer, f.restarted) for f in tracker.fates()] == [
+        ("cut", "", False), ("finished", "answer", True)]
+
+
+def test_anonymous_cut_linked_after_newer_start():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(anonymous("turn/started", "old"))
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    tracker.turn_prompt("", "w")
+    tracker.main_started()
+    tracker.on_child_message(turn("turn/started", "kid", "new"))
+    tracker.on_child_message(message("kid", "old", "late"))
+    assert tracker.open_threads() == {"kid": "new"}
+    tracker.main_completed()
+    tracker.main_answered()
+    tracker.on_child_message(anonymous("turn/completed", "old"))
+    tracker.on_child_message(turn("turn/completed", "kid", "new"))
+    assert [(f.thread_id, f.answer) for f in tracker.fates()] == [("kid", "late"), ("kid", "")]
+
+
+def test_conflicting_child_ids_never_bind_an_address():
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    loop = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+    bad = turn("turn/completed", "kid", "c")
+    bad["params"]["turnId"] = "unrelated"
+    for reader in (worker, loop):
+        reader.on_event(anonymous("turn/started", "c"))
+        reader.on_event(bad)
+        assert reader.subs.open_threads() == {("c",): "c"}
+        reader.on_event(turn("turn/completed", "real", "c"))
+        assert reader.subs.fates()[0].thread_id == "real"
+
+
+@pytest.mark.parametrize("buffered", [True, False])
+def test_conflicting_follow_up_ids(buffered):
+    server = Server("completed")
+
+    def request(body, on_other, **kwargs):
+        bad = turn("turn/completed", "root", "requested", status="failed")
+        bad["params"]["turnId"] = "other"
+        for event in (bad, message("root", "requested", "valid"),
+                      turn("turn/completed", "root", "requested", status="completed")):
+            (on_other if buffered else server.events.append)(event)
+        return {"turn": {"id": "requested"}}
+
+    server.request = request
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    list(proc.stdout)
+    wait = proc.stdout._wait
+    assert wait.message() == "valid"
+    assert wait.sub_agents.late[0].told and not wait.sub_agents.failure
+
+
+def test_anonymous_log_uses_only_explicit_links(capsys):
+    from types import SimpleNamespace
+    from llm_agents.codex import cli
+
+    spawn = {"type": "subAgentActivity", "kind": "started",
+             "agentThreadId": "kid", "agentPath": "/root/kid"}
+    events = [{"method": "item/completed", "params": {"item": spawn}},
+              turn("turn/started", "kid", "a")]
+    for name in ("a", "b", "other"):
+        item = message("", name, "finding-" + name)["params"]["item"]
+        events.append(anonymous("turn/completed", name, items=[item]))
+    events.append({"method": "item/completed", "params": {
+        "item": dict(spawn, kind="completed", id="subagent-completed-b")}})
+    cli._child_messages(SimpleNamespace(events=lambda: iter(events), name="w"), "/root/kid")
+    printed = capsys.readouterr().out
+    assert "finding-a" in printed and "finding-b" in printed and "finding-other" not in printed
+
+
+def test_anonymous_prompt_omits_unusable_command():
+    from llm_agents.codex import subagent_report
+
+    tracker = subagents.SubAgentTracker()
+    tracker.on_child_message(anonymous("turn/started", "c"))
+    item = message("", "c", "x" * (subagents.ANSWER_CHARS + 1))["params"]["item"]
+    tracker.on_child_message(anonymous("turn/completed", "c", items=[item]))
+    assert "--child ?" not in tracker.turn_prompt("", "w").text
+    tracker.main_started()
+    tracker.main_completed()
+    tracker.main_answered()
+    assert "--child ?" not in subagent_report.render_block(tracker.fates(), "", "w")
+
+
 @pytest.mark.parametrize("reply", [{}, {"turn": {"id": "first"}}])
 def test_provider_replay_without_identifiable_reply_keeps_result_unread(reply):
     server = Server("completed")

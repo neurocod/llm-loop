@@ -20,6 +20,14 @@ from .service import error_kind
 from .steer import turn_id_of
 
 
+def conflicting_turn_ids(params: dict) -> bool:
+    """A malformed notification cannot start or retire either turn."""
+    turn = params.get("turn") or {}
+    nested = turn.get("id") if isinstance(turn, dict) else None
+    direct = params.get("turnId")
+    return bool(nested and direct and str(nested) != str(direct))
+
+
 @dataclass
 class MainTurn:
     """What one main turn has said so far."""

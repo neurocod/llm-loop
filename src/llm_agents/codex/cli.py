@@ -47,8 +47,10 @@ from .service import (
     NETWORK_WAIT_GAP_S, network_wait_note, reconnecting_note, retried_note,
     usage_limited,
 )
+from .main_turns import conflicting_turn_ids
 from .subagent_report import logged_fates, render_log_line
 from .subagents import (
+    activity_turn,
     DONE_TURN, RESTART_TURN, RETRY_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
 )
 from .turn import (
@@ -672,18 +674,26 @@ def _child_messages(store: AgentStore, path: str) -> int:
     message's first line. A message the server carried only inside the
     turn's verdict (`turn/completed` items) is printed too, once."""
     threads: set[str] = set()
+    owners: dict[str, set[str]] = {}
+    messages: list[tuple[str, str, list[str]]] = []
     printed: set[tuple[str, str]] = set()
     out: list[str] = []
     for message in store.events():
+        params = message.get("params") or {}
+        if conflicting_turn_ids(params):
+            continue
         item = completed_item(message)
-        if item is not None and item.get("type") == "subAgentActivity" and (
-                item.get("kind") == "started" and item.get("agentPath") == path):
-            threads.add(str(item.get("agentThreadId") or ""))
+        if item is not None and item.get("type") == "subAgentActivity":
+            child = str(item.get("agentThreadId") or "")
+            if child and item.get("kind") == "started" and item.get("agentPath") == path:
+                threads.add(child)
+            if child and (tag := activity_turn(item)):
+                owners.setdefault(tag, set()).add(child)
             continue
         thread = codex_app_event_thread(message)
-        if thread not in threads:
-            continue
-        params = message.get("params") or {}
+        tag = str(params.get("turnId") or (params.get("turn") or {}).get("id") or "")
+        if thread and tag:
+            owners.setdefault(tag, set()).add(thread)
         texts = []
         if item is not None and item.get("type") == "agentMessage":
             texts.append(text_of(item))
@@ -691,6 +701,14 @@ def _child_messages(store: AgentStore, path: str) -> int:
             texts += [text_of(done) for done in (params.get("turn") or {}).get(
                 "items") or [] if isinstance(done, dict)
                 and done.get("type") == "agentMessage"]
+        if texts:
+            messages.append((thread, tag, texts))
+    # A parent may identify a child only after its threadless verdict.
+    for thread, tag, texts in messages:
+        if not thread and len(owners.get(tag, ())) == 1:
+            thread, = owners[tag]
+        if thread not in threads:
+            continue
         for text in texts:
             if text and (thread, text) not in printed:
                 printed.add((thread, text))

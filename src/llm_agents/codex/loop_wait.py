@@ -8,7 +8,7 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .main_turns import MainTurns
+from .main_turns import MainTurns, conflicting_turn_ids
 from .service import NetworkWait, error_kind
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -172,6 +172,8 @@ class LoopWait(MainAttempt):
 
     def observe(self, message, continuing=False):
         params = message.get("params") or {}
+        if conflicting_turn_ids(params):
+            return None
         method = message.get("method")
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
         turn = params.get("turn") or {}

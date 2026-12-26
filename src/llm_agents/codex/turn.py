@@ -34,7 +34,7 @@ from .subagent_wait import (
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
     settle_sub_agents,
 )
-from .main_turns import MainTurns
+from .main_turns import MainTurns, conflicting_turn_ids
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
 from .steer import (
@@ -376,6 +376,8 @@ class TurnRunner(MainAttempt):
     def on_event(self, message: dict) -> None:
         method = message.get("method")
         params = message.get("params") or {}
+        if conflicting_turn_ids(params):
+            return
         if self.network.observe(message, time.monotonic(),
                                 time.strftime("%Y-%m-%d %H:%M:%S"),
                                 self.outcome.thread_id):

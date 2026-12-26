@@ -234,13 +234,19 @@ def full_text_command(agent: str, path: str) -> str:
     return f"`{bridge_command()} logs {agent} --child {path}`"
 
 
+def full_text_hint(agent: str, path: str, what: str) -> str:
+    if not path or path == "?":
+        return "see the raw event log (unknown child path)"
+    return f"{full_text_command(agent, path)} prints {what}"
+
+
 def _capped(text: str, limit: int, agent: str, path: str) -> str:
     text = text.strip()
     # Loop runs have no named-worker transcript store. Keep their text whole.
     if agent is None or len(text) <= limit:
         return text
     return (text[:limit] + f"\n[... {len(text) - limit} more characters: "
-            f"{full_text_command(agent, path)} prints them]")
+            f"{full_text_hint(agent, path, 'them')}]")
 
 
 def _verdict(child) -> str:
@@ -304,7 +310,7 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
             if case == _Case.PASSED_PART:
                 how += (f"; the first {ANSWER_CHARS} characters of its result were "
                         f"passed to the main thread "
-                        f"({full_text_command(agent, fate.path)} prints it whole)")
+                        f"({full_text_hint(agent, fate.path, 'it whole')})")
             elif case == _Case.PASSED:
                 how += "; its result was passed to the main thread"
             elif case == _Case.MAYBE_READ:
