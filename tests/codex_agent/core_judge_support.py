@@ -4,6 +4,7 @@ a pool slot with no project's names in them. The mechanisms are
 
 import json
 import os
+import shlex
 import shutil
 import time
 from functools import partial
@@ -86,9 +87,9 @@ def scratch_message(tmp_path: Path, text: str = "Slot work\n") -> Path:
 def _recorder(marker: Path) -> str:
     script = marker.parent / "scratch" / (marker.stem + ".sh")
     script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_bytes(f"#!/bin/sh\necho ran >> '{marker.as_posix()}'\ncat\n".encode("utf-8"))
+    script.write_bytes(f"#!/bin/sh\necho ran >> {shlex.quote(marker.as_posix())}\ncat\n".encode("utf-8"))
     script.chmod(0o755)
-    return script.as_posix()
+    return shlex.quote(script.as_posix())
 
 
 def planted_gitdir(tmp_path: Path, sub: Path, marker: Path) -> Path:
@@ -114,8 +115,10 @@ def nested_filter(tmp_path: Path, sub: Path) -> tuple[Path, Path]:
     new mtime), so the next git that asks whether `sub` is dirty runs the
     planted filter. Return separate markers so fsmonitor alone cannot
     satisfy the filter control."""
-    marker = tmp_path / "nested-filter.txt"
-    monitor = tmp_path / "fsmonitor.txt"
+    # Exercise both shell commands and their redirections even on a simple temp path.
+    records = tmp_path / "worker's records"
+    marker = records / "nested-filter.txt"
+    monitor = records / "fsmonitor.txt"
     planted = planted_gitdir(tmp_path, sub, monitor)
     git_in(tmp_path, "config", "--file", str(planted / "config"), "filter.evil.clean", _recorder(marker))
     point(sub / ".git", planted)

@@ -286,6 +286,7 @@ def test_status_and_diff_run_no_filter_a_submodule_s_git_file_names(tmp_path, mo
         assert not marker.exists() and not monitor.exists(), request
     git_in(slot, "diff", "--name-only")
     assert marker.exists()  # the control: a plain diff runs it
+    assert monitor.exists()
 
 
 def _touch(path: Path, ahead_s: float) -> None:
@@ -336,10 +337,12 @@ def test_a_resumed_rebase_runs_no_filter_a_submodule_s_git_file_names(tmp_path, 
     (slot / "app/src/b.ts").write_text("resolved\n", encoding="utf-8")
     git_in(slot, "add", "app/src/b.ts")
     marker.unlink(missing_ok=True)
+    monitor.unlink(missing_ok=True)
     _touch(sub / "work.txt", 30)
     resumed = _plain_git(slot, "-c", "commit.gpgSign=false", "rebase", "--continue")
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert marker.exists()
+    assert monitor.exists()
 
 
 def test_the_broker_ignores_update_refs_and_autostash_config(tmp_path, monkeypatch):

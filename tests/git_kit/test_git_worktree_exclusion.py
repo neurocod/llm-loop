@@ -9,6 +9,7 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -32,12 +33,13 @@ def plant(slot, tmp_path):
     marker file the program appends to."""
     marker = tmp_path / "marker.txt"
     script = tmp_path / "planted.sh"
-    script.write_bytes(f"#!/bin/sh\necho ran >> '{marker.as_posix()}'\ncat\n".encode("utf-8"))
+    script.write_bytes(f"#!/bin/sh\necho ran >> {shlex.quote(marker.as_posix())}\ncat\n".encode("utf-8"))
     script.chmod(0o755)  # POSIX git runs a hook or filter only when executable
     planted = tmp_path / "planted.git"
     run(tmp_path, "init", "-q", "--bare", str(planted))
-    for key, value in (("core.bare", "false"), ("core.fsmonitor", script.as_posix()),
-                       ("filter.evil.clean", script.as_posix())):
+    program = shlex.quote(script.as_posix())
+    for key, value in (("core.bare", "false"), ("core.fsmonitor", program),
+                       ("filter.evil.clean", program)):
         run(tmp_path, "config", "--file", str(planted / "config"), key, value)
     (slot / "sub" / ".git").unlink()  # git for Windows makes it hidden: no overwrite in place
     (slot / "sub" / ".git").write_text(f"gitdir: {planted}\n", encoding="utf-8")

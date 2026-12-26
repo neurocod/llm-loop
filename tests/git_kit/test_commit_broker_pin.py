@@ -11,6 +11,7 @@ program did not run or the redirect did not take; its control shows that
 the same fixture does run it with git unpinned."""
 
 import os
+import shlex
 import time
 from pathlib import Path
 
@@ -37,7 +38,9 @@ def repo(tmp_path, monkeypatch):
     gitlib.git(["add", "a.txt"], cwd=work)
     gitlib.git(["commit", "--quiet", "-m", "initial"], cwd=work)
     (work / "a.txt").write_text("two\n", encoding="utf-8")
-    return work, tmp_path / "marker.txt"
+    records = tmp_path / "worker's records"
+    records.mkdir()
+    return work, records / "marker.txt"
 
 
 def test_repo_setup_ignores_hook_redirects_and_options(tmp_path, monkeypatch, request):
@@ -55,12 +58,12 @@ def test_repo_setup_ignores_hook_redirects_and_options(tmp_path, monkeypatch, re
         check_unchanged()
 
 
-def _program(tmp_path: Path, marker: Path) -> str:
+def _program(marker: Path) -> str:
     """A shell script that records its start, as a config value git runs."""
-    script = tmp_path / "planted.sh"
-    script.write_bytes(f"#!/bin/sh\necho ran >> '{marker.as_posix()}'\ncat\n".encode("utf-8"))
+    script = marker.with_suffix(".sh")
+    script.write_bytes(f"#!/bin/sh\necho ran >> {shlex.quote(marker.as_posix())}\ncat\n".encode("utf-8"))
     script.chmod(0o755)
-    return script.as_posix()
+    return shlex.quote(script.as_posix())
 
 
 def _pin(tmp_path: Path, repository=None) -> None:
@@ -69,27 +72,28 @@ def _pin(tmp_path: Path, repository=None) -> None:
     commit_broker._pin(commit_broker.Grant(Path("git"), hooks, hooks), hooks, repository)
 
 
-def _hijacked(work: Path, tmp_path: Path, marker: Path) -> gitlib.Repository:
+def _hijacked(work: Path, tmp_path: Path, marker: Path) -> tuple[gitlib.Repository, Path]:
     """`work`'s own repository, moved where the worker cannot write (the
     returned binding), and in its place a `.git` file pointing discovery at
     a worker repository whose config names `marker`'s program as fsmonitor,
-    external diff and clean filter for every file (`.gitattributes`)."""
+    external diff and a separately recorded clean filter for every file."""
     trusted = tmp_path / "trusted.git"
     (work / ".git").rename(trusted)
     planted = tmp_path / "planted.git"
     gitlib.git(["init", "--quiet", "--bare", str(planted)], cwd=tmp_path)
-    program = _program(tmp_path, marker)
+    program = _program(marker)
+    filtered = marker.with_name("filter.txt")
     for key, value in (("core.bare", "false"), ("core.fsmonitor", program),
-                       ("diff.external", program), ("filter.evil.clean", program)):
+                       ("diff.external", program), ("filter.evil.clean", _program(filtered))):
         gitlib.git(["config", "--file", str(planted / "config"), key, value], cwd=tmp_path)
     (work / ".git").write_text(f"gitdir: {planted}\n", encoding="utf-8")
     (work / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
-    return gitlib.Repository(trusted, work)
+    return gitlib.Repository(trusted, work), filtered
 
 
 def test_the_repository_s_fsmonitor_does_not_run(repo, tmp_path):
     work, marker = repo
-    gitlib.git(["config", "core.fsmonitor", _program(tmp_path, marker)], cwd=work)
+    gitlib.git(["config", "core.fsmonitor", _program(marker)], cwd=work)
     gitlib.git(["status", "--porcelain"], cwd=work)
     assert marker.exists()  # the control
     marker.unlink()
@@ -108,14 +112,18 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     """A `.git` under a writable root (a submodule's)
     is the worker's to repoint; bound, git reads the trusted repository."""
     work, marker = repo
-    trusted = _hijacked(work, tmp_path, marker)
-    gitlib.git(question, cwd=work, check=False)
+    trusted, filtered = _hijacked(work, tmp_path, marker)
+    control = gitlib.git(question, cwd=work, check=False)
     assert marker.exists()  # the control: discovery runs the planted programs
+    if question[0] == "add":
+        assert filtered.exists(), control.stderr
     marker.unlink()
+    filtered.unlink(missing_ok=True)
     _pin(tmp_path, trusted)
     done = gitlib.git(question, cwd=work, check=False)
     assert done.returncode == 0, done.stderr
     assert not marker.exists()
+    assert not filtered.exists()
     where = gitlib.git(["rev-parse", "--absolute-git-dir"], cwd=work).stdout.strip()
     assert Path(where).resolve() == trusted.git_dir.resolve()
 
@@ -124,12 +132,13 @@ def test_a_per_call_pin_binds_that_call_alone(repo, tmp_path):
     """`gitlib.git(..., pinned=)`: the pool's commands run git both in their
     own trees and in a worker's submodule, one pin per call."""
     work, marker = repo
-    trusted = _hijacked(work, tmp_path, marker)
+    trusted, filtered = _hijacked(work, tmp_path, marker)
     hooks = tmp_path / "no-hooks"
     hooks.mkdir()
     pinned = gitlib.Pinned(gitlib.trusted_git(())[0], hooks, trusted)
     done = gitlib.git(["status", "--porcelain"], cwd=work, pinned=pinned)
     assert not marker.exists()
+    assert not filtered.exists()
     assert "a.txt" in done.stdout
     gitlib.git(["status", "--porcelain"], cwd=work, check=False)
     assert marker.exists()  # the next call unpinned: the control
@@ -138,7 +147,7 @@ def test_a_per_call_pin_binds_that_call_alone(repo, tmp_path):
 def test_the_repository_s_editor_is_not_the_editor(repo, tmp_path):
     """`git var GIT_EDITOR` is what a commit that opens an editor starts."""
     work, marker = repo
-    planted = _program(tmp_path, marker)
+    planted = _program(marker)
     gitlib.git(["config", "core.editor", planted], cwd=work)
     assert gitlib.git(["var", "GIT_EDITOR"], cwd=work).stdout.strip() == planted
     _pin(tmp_path)
@@ -160,7 +169,7 @@ def test_git_s_own_status_asks_no_submodule_under_the_pin(repo, tmp_path):
                 "commit", "--no-gpg-sign", "--quiet", "-m", "sub"], cwd=sub)
     gitlib.git(["add", "sub"], cwd=work)
     gitlib.git(["commit", "--quiet", "-m", "gitlink", "--", "sub"], cwd=work)
-    gitlib.git(["config", "filter.evil.clean", _program(tmp_path, marker)], cwd=sub)
+    gitlib.git(["config", "filter.evil.clean", _program(marker)], cwd=sub)
     (sub / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
 
     def nothing_to_commit(ahead_s: float) -> None:

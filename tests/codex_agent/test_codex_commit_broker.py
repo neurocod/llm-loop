@@ -839,6 +839,7 @@ def test_a_commit_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypa
     assert not marker.exists() and not monitor.exists(), done.stdout + done.stderr
     git_in(slot, "status", "--short")
     assert marker.exists()  # the control: a plain status runs it
+    assert monitor.exists()
 
 
 def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkeypatch):
@@ -871,6 +872,7 @@ def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkey
             capture_output=True, text=True, timeout=_TIMEOUT_S)
     assert plain.returncode == 1, plain.stdout + plain.stderr
     assert marker.exists()
+    assert monitor.exists()
 
 
 def test_the_message_reaches_git_on_stdin_not_through_a_temp_file(tmp_path, monkeypatch):
