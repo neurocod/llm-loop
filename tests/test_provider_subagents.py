@@ -1,6 +1,7 @@
 """No real CLI: the server keeps working only while its input stays open."""
 
 from collections import deque
+from contextlib import contextmanager
 from itertools import permutations
 import time
 
@@ -3172,13 +3173,8 @@ def test_write_off_competing_turns(order):
     assert [(f.thread_id, f.answer) for f in tracker.fates()] == [("kid", ""), ("kid", "only A")]
 
 
-def test_one_partition_per_query(monkeypatch):
-    tracker = subagents.SubAgentTracker()
-    for name in "abc":
-        tracker.on_turn_started("kid", name)
-        tracker.on_item("kid", "", message("kid", "", name)["params"]["item"])
-        tracker.on_turn_completed("kid", {"id": name})
-
+@contextmanager
+def _one_partition(monkeypatch, turns):
     partitions = []
     reads = []
     partition = subagents._Child.interval_messages
@@ -3192,23 +3188,39 @@ def test_one_partition_per_query(monkeypatch):
         reads.append(result.turn_id)
         return read(result, items)
 
-    monkeypatch.setattr(subagents._Child, "interval_messages", intervals)
-    monkeypatch.setattr(subagents._Result, "_messages", messages)
-    assert tracker.turn_prompt("", "w")
-    assert partitions == ["kid"] and reads == list("abc")
+    with monkeypatch.context() as patch:
+        patch.setattr(subagents._Child, "interval_messages", intervals)
+        patch.setattr(subagents._Result, "_messages", messages)
+        yield
+    assert partitions == ["kid"]
+    assert reads == list(turns)
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_one_partition_per_query(monkeypatch, retry):
+    tracker = subagents.SubAgentTracker()
+    for name in "abc":
+        tracker.on_turn_started("kid", name)
+        tracker.on_item("kid", "", message("kid", "", name)["params"]["item"])
+        tracker.on_turn_completed("kid", {"id": name})
+
+    with _one_partition(monkeypatch, "abc"):
+        if retry:
+            assert tracker.retry_prompt("retry", "w", 0).finished
+        else:
+            assert tracker.turn_prompt("", "w")
     tracker.main_started()
     tracker.main_completed()
-    tracker.main_answered()
-    partitions.clear()
-    reads.clear()
-    fate, = tracker.fates()
+    with _one_partition(monkeypatch, "abc"):
+        tracker.main_answered()
+    with _one_partition(monkeypatch, "abc"):
+        fate, = tracker.fates()
     assert fate.told and not fate.answer
-    assert partitions == ["kid"] and reads == list("abc")
 
 
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("announced", [False, True])
-def test_failed_delivery_then_late_link(started, announced):
+def test_failed_delivery_then_late_link(started, announced, monkeypatch):
     tracker = subagents.SubAgentTracker()
     tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
     if started:
@@ -3226,7 +3238,11 @@ def test_failed_delivery_then_late_link(started, announced):
     assert "partial" in tracker.turn_prompt("", "w").text
     tracker.main_started()
     tracker.main_completed()  # No answer, so the quote is still owed.
-    tracker.identity_record(link_record())
+    if started:
+        with _one_partition(monkeypatch, "a"):
+            tracker.identity_record(link_record())
+    else:
+        tracker.identity_record(link_record())
     pending, = tracker.fates()
     assert pending.state == "cut" and pending.told == announced and pending.answer == "partial"
     assert tracker.retry_prompt("retry", "w", 0).text.count("partial") == 1
