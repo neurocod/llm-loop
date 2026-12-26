@@ -14,6 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
+from llm_loop.wire import codex_app_verdict
+
 from .subagents import SubAgentTracker, select_answer
 from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
@@ -40,7 +42,7 @@ class MainTurn:
             self.error = self.error or str(detail)
             self.error_kind = self.error_kind or error_kind(error)
         elif method == N_TURN_COMPLETED:
-            self._on_verdict(params.get("turn") or {})
+            self._on_verdict(codex_app_verdict(params))
         else:
             self._on_message(params["item"])
 

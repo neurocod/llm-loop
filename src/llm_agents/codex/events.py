@@ -16,7 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from llm_loop.wire import codex_app_event_turn, codex_app_from_sub_agent, codex_app_learn_main_thread
+from llm_loop.wire import (codex_app_event_turn, codex_app_from_sub_agent,
+                           codex_app_learn_main_thread, codex_app_verdict)
 
 from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED
 from .service import error_kind
@@ -536,7 +537,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             # turn sent about the children) ends nothing: the wrapper may
             # still wait, interrupt or send.
             trace.ended = not trace.sub_agent_phase
-            turn = (message.get("params") or {}).get("turn") or {}
+            turn = codex_app_verdict(message.get("params") or {})
             trace.status = (str(turn.get("status") or "completed")
                             if trace.ended else "")
             continue

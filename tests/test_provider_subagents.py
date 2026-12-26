@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from llm_agents.codex import subagents
+from llm_agents.codex import events as codex_events, subagents
 from llm_loop import appserver, parallel, providers, streamrender, statusline
 from llm_loop.agentwork import AgentCommand
 from _runfixtures import isolated_run
@@ -95,6 +95,7 @@ def test_invalid_thread_payload(reader_name, method, field):
     reader.on_event(turn("turn/started", "root", "next"))
     for bad in ([1], [], False, "bad"):
         event = {"method": method, "params": {"turnId": "next", field: bad}}
+        assert codex_events.event_turn_id(event["params"]) is None
         if reader_name == "worker":
             reader.on_event(event)
         else:
@@ -105,14 +106,59 @@ def test_invalid_thread_payload(reader_name, method, field):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-def test_null_nested_fields(reader_name):
+@pytest.mark.parametrize("fields", [{}, {"turn": None}])
+def test_null_nested_fields(reader_name, fields):
     reader = _spawn_reader(reader_name)
     reader.on_event(turn("turn/started", "root", "next"))
-    params = {"threadId": "root", "turnId": "next", "turn": None,
+    params = {"threadId": "root", "turnId": "next", **fields,
               "thread": None, "tokenUsage": None, "item": None}
     reader.on_event({"method": "item/completed", "params": params})
+    assert not reader.done and reader.turns.active == "next"
     reader.on_event({"method": "turn/completed", "params": params})
+    assert reader.done and reader.main_verdict() is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("early", [False, True])
+@pytest.mark.parametrize("fields, loose, expected", [
+    ({}, None, None),
+    ({"turn": None}, True, None),
+    ({"turn": None}, False, "lost connection"),
+    ({"status": "interrupted"}, None, "interrupted"),
+    ({"turn": None, "error": {"message": "denied"}}, None, "denied"),
+    ({"status": "completed", "error": "denied"}, None, "denied"),
+    ({"turn": {"error": {"message": "bad request"}}}, None, "bad request"),
+    ({"turn": {"status": "failed"}}, None, "failed"),
+])
+def test_direct_verdict(reader_name, early, fields, loose, expected):
+    from llm_agents.codex import steer
+
+    server = Server("completed")
+    reader = _spawn_reader(reader_name, server)
+    params = {"threadId": "root", "turnId": "next"}
+    notifications = [turn("turn/started", "root", "next")]
+    if loose is not None:
+        notifications.append({"method": "error", "params": {
+            **params, "error": {"message": "lost connection"}, "willRetry": loose}})
+    notifications.append({"method": "turn/completed", "params": {**params, **fields}})
+
+    def request(*args, on_other=None, on_event=None, **kwargs):
+        if early:
+            for event in notifications:
+                (on_event or on_other)(event)
+        return {"turn": {"id": "next"}}
+
+    server.request = request
+    transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
+                 if reader_name == "worker" else reader)
+    reader.main_started()
+    transport.request("turn/start", {"threadId": "root", "input": []}, on_event=reader.on_event)
+    if not early:
+        for event in notifications:
+            reader.on_event(event)
     assert reader.done
+    failure = reader.main_verdict()
+    assert (failure.message if failure else None) == expected
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

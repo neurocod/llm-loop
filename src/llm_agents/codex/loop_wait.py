@@ -11,7 +11,7 @@ from llm_loop import wire, stopchannel
 from .events import completed_item, event_turn_id
 from .main_turns import MainTurns
 from .steer import start_reply_id
-from .service import NetworkWait, error_kind
+from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
 from .subagent_wait import MainAttempt, SubAgentWait, await_main_and_sub_agents, settle_sub_agents
@@ -195,7 +195,6 @@ class LoopWait(MainAttempt):
         params = message.get("params") or {}
         method = message.get("method")
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
-        turn = params.get("turn") or {}
         item = completed_item(message)
         if child:
             self.subs.on_child_message(message)
@@ -232,6 +231,8 @@ class LoopWait(MainAttempt):
         self.stream.observe_usage(message)
         if item and not linked:
             self.subs.on_record(item)
+        if method == wire.APP_ERROR and not params.get("willRetry"):
+            self.turns.heard(method, params, name)
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
             # answer through silent turns and ignore replays after completion.
@@ -244,8 +245,11 @@ class LoopWait(MainAttempt):
         if method == wire.APP_TURN_COMPLETED:
             if self.extra_turn_id and name == self.extra_turn_id:
                 self.extra_done = True
+            # A bare completion must not clear a preceding non-retryable error.
+            if params.get("turn") is None and heard.error:
+                event = {"type": wire.TURN_FAILED, wire.ERROR: heard.error}
             self.terminal = event
-            self.terminal_kind = error_kind(turn.get("error"))
+            self.terminal_kind = heard.error_kind
             self.main_completed()
         return event
 

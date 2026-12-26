@@ -826,6 +826,17 @@ def _codex_app_item(item: Any) -> dict:
     return normalised
 
 
+def codex_app_verdict(params: dict) -> dict:
+    """A legacy completion may carry just a direct ID. Preserve any explicit
+    failure before defaulting that shorthand to success."""
+    turn = params.get("turn")
+    if turn is None and params.get("turnId"):
+        turn = {"status": params.get("status") or "completed", ERROR: params.get(ERROR)}
+    if turn and turn.get(ERROR) and (not turn.get("status") or turn["status"] == "completed"):
+        return {**turn, "status": "failed"}
+    return turn or {}
+
+
 def codex_app_event(message: dict, usage: Optional[dict] = None) -> Optional[dict]:
     """Translate one app-server notification to the existing Codex event wire.
 
@@ -855,7 +866,7 @@ def codex_app_event(message: dict, usage: Optional[dict] = None) -> Optional[dic
         detail = error.get("message") if isinstance(error, dict) else error
         return {"type": ERROR, "message": str(detail or params)}
     if method == APP_TURN_COMPLETED:
-        turn = params.get("turn") or {}
+        turn = codex_app_verdict(params)
         status = turn.get("status")
         if status != "completed":
             error = turn.get(ERROR) or {}

@@ -742,13 +742,14 @@ def test_a_sub_agent_wait_stays_running_across_main_turns(
     assert "(1 idle agent(s) not listed" in _cli(capsys, "status", "--running")
 
 
-@pytest.mark.parametrize("params", [None, {"turnId": "next", "turn": None}])
+@pytest.mark.parametrize("params", [None, {"turnId": "next"}, {"turnId": "next", "turn": None}])
 def test_null_completion_in_legacy_log(tmp_path, monkeypatch, capsys, params):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     store = AgentStore("legacy")
     store.append_events([{"_meta": events.TURN_META},
                          {"method": "turn/completed", "params": params}])
-    assert store.last_turn().ended
+    trace = store.last_turn()
+    assert trace.ended and trace.status == "completed"
     cli.cmd_logs(cli.build_parser().parse_args(["logs", "legacy"]))
     assert "ignored" not in capsys.readouterr().out
 
@@ -763,6 +764,10 @@ def test_log_diagnostics_preserve_raw_notifications(tmp_path, monkeypatch, capsy
         {"method": "custom/event", "params": [1]},
         {"method": "item/completed", "params": {"item": [1]}},
         {"method": "turn/completed", "params": {"turn": False}},
+        _event("thread/started", {"thread": []}),
+        _event("thread/tokenUsage/updated", {"tokenUsage": False}),
+        _event("thread/tokenUsage/updated", {"tokenUsage": {"total": []}}),
+        _event("thread/tokenUsage/updated", {"tokenUsage": {"last": False}}),
         _event(protocol.N_TURN_STARTED, conflict),
         _event(protocol.N_ITEM_COMPLETED, {**conflict, "item": {
             "type": "commandExecution", "command": "untrusted"}}),
@@ -780,15 +785,18 @@ def test_log_diagnostics_preserve_raw_notifications(tmp_path, monkeypatch, capsy
     assert "--- ignored custom/event: non-object params" in lines
     assert "--- ignored item/completed: non-object item" in lines
     assert "--- ignored turn/completed: non-object turn" in lines
+    assert "--- ignored thread/started: non-object thread" in lines
+    for field in ("tokenUsage", "tokenUsage.total", "tokenUsage.last"):
+        assert f"--- ignored thread/tokenUsage/updated: non-object {field}" in lines
     assert "--- ignored item/completed: conflicting turn IDs" in lines
     assert list(store.events()) == records
     store.append_events([records[-2]] * 41)
-    with pytest.raises(SystemExit, match="5 ignored notifications.*logs bad --tail 0"):
+    with pytest.raises(SystemExit, match="9 ignored notifications.*logs bad --tail 0"):
         cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad", "--child", "/root/kid"]))
     cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad"]))
     assert "ignored" not in capsys.readouterr().out
     cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad", "--tail", "0"]))
-    assert capsys.readouterr().out.count("--- ignored") == 5
+    assert capsys.readouterr().out.count("--- ignored") == 9
 
 
 def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(
