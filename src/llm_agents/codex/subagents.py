@@ -276,6 +276,9 @@ class _Child:
     spawn_prefix: Optional[tuple[int, _Messages]] = None
     # A tagged message can claim the untagged stream before turn/started.
     spawn_bound_through: Optional[int] = None
+    # The owner's stream may already contain explicitly tagged messages
+    # copied by a link. Only entries moved by bind_owner can be released.
+    spawn_untagged: set[int] = field(default_factory=set)
     spawn_drain: Optional[_SpawnDrain] = None
     running: bool = False
     # Completed or superseded without a pending cut: a repeated completion says
@@ -326,16 +329,29 @@ class _Child:
         """Keep untagged messages with the stream that claimed them."""
         self.owner = turn_id
         if turn_id and "" in self.early:
+            if self.spawn_bound_through is not None:
+                self.spawn_untagged.update(order for order, _ in self.early[""])
             self.early.setdefault(turn_id, []).extend(self.early.pop(""))
 
     def release_spawn_prefix(self) -> None:
         if self.spawn_bound_through is not None:
             stream = self.early.get(self.owner, [])
-            through = self.spawn_bound_through
-            if prefix := [e for e in stream if e[0] <= through]:
+            if prefix := [e for e in stream if e[0] in self.spawn_untagged]:
                 self.early.setdefault("", []).extend(prefix)
-                stream[:] = [e for e in stream if e[0] > through]
+                stream[:] = [e for e in stream if e[0] not in self.spawn_untagged]
+            self.spawn_untagged.clear()
             self.spawn_bound_through = None
+
+    def split_spawn_prefix(self, through: int) -> _Messages:
+        assert self.spawn_prefix
+        opening, prefix = self.spawn_prefix
+        earlier = _Messages()
+        later = _Messages()
+        for order, item in prefix.live:
+            target = earlier if order <= through else later
+            target.receive(order, item)
+        self.spawn_prefix = (opening, later) if later.live else None
+        return earlier
 
     def message_owner(self) -> str:
         """Without a direct tag, only a sole candidate can supply an ID."""
@@ -841,12 +857,28 @@ class SubAgentTracker:
         if not older:
             for tag, items in child.early.items():
                 known.early.setdefault(tag, []).extend(items)
+        # A verdict linked before the next start has the same message
+        # boundary as one linked after it. Keep later untagged items queued
+        # while the predecessor claims its stream, even for a started turn.
+        later = []
+        if known.running and not known.opened and child.last and child.last.status:
+            through = child.last.messages_seen
+            if (known.owner != turn_id and known.spawn_bound_through is not None
+                    and known.spawn_bound_through >= through):
+                known.release_spawn_prefix()
+                known.owner = ""
+            if not known.owner or known.owner == turn_id:
+                stream = known.early.get("", [])
+                later = [e for e in stream if e[0] > through]
+                stream[:] = [e for e in stream if e[0] <= through]
         if not child.opened:
             # A message or verdict alone never opens a turn. Only an
             # unidentified spawn can be closed by this verdict.
             if child.results:
                 result, = child.results
                 self._join_unstarted(known, result, turn_id)
+                if later:
+                    known.early.setdefault("", []).extend(later)
             return
         if not older:
             self._open(known, turn_id, source=child)
@@ -858,6 +890,8 @@ class SubAgentTracker:
                 if known.spawn_drain and known.spawn_drain.opening == result.opened:
                     known.spawn_drain.apply_to(result)
                 self._replay_early(known, turn_id, result)
+                if later:
+                    known.early.setdefault("", []).extend(later)
                 result.provisional = known.provisional
                 known.provisional = None
         elif child.cut_by is not None and child.running:
@@ -869,17 +903,11 @@ class SubAgentTracker:
                     and child.last.starts_seen < known.spawn_drain.opening):
                 self._reclaim_drain(known, child.last, known.spawn_drain)
             if known.spawn_prefix and child.opened < known.spawn_prefix[0]:
-                _, prefix = known.spawn_prefix
                 through = (child.last.messages_seen if child.last and child.last.status
                            else child.opened_after)
-                earlier = _Messages()
-                later = _Messages()
-                for order, item in prefix.live:
-                    target = earlier if order <= through else later
-                    target.receive(order, item)
+                earlier = known.split_spawn_prefix(through)
                 if child.last:
                     child.last.said.merge(earlier)
-                known.spawn_prefix = (known.spawn_prefix[0], later) if later.live else None
             # The link may arrive after the successor already timed out.
             # Detach the entire history before this start. Later previews
             # stay with the successor, including any quotes of their own.
@@ -963,8 +991,7 @@ class SubAgentTracker:
         if known.spawn_drain and result.starts_seen < known.spawn_drain.opening:
             self._reclaim_drain(known, result, known.spawn_drain)
         if known.spawn_prefix and result.starts_seen < known.spawn_prefix[0]:
-            _, prefix = known.spawn_prefix
-            known.spawn_prefix = None
+            prefix = known.split_spawn_prefix(result.messages_seen)
             prefix.merge(result.said)
             result.said = prefix
 
@@ -1007,12 +1034,6 @@ class SubAgentTracker:
             known.ended.add(turn_id)
             self._order_history(known)
             return
-        # A later tag can claim the prefix before its own start arrives.
-        if (known.running and not known.opened and known.owner and known.owner != turn_id
-                and known.spawn_bound_through is not None
-                and known.spawn_bound_through >= result.messages_seen):
-            known.release_spawn_prefix()
-            known.owner = ""
         resolved = provisional is not None or self._resolve_running(known, turn_id)
         if resolved:
             result.opened = provisional.opened if provisional else known.opened
@@ -1177,7 +1198,9 @@ class SubAgentTracker:
             self._messages += 1
             if written_off is not None and written_off.turn_id and turn_id:
                 written_off.said.receive(self._messages, item)
-            elif turn_id not in child.ended and (turn_id or child.running or written_off):
+            elif turn_id not in child.ended and (turn_id or child.running or child.last):
+                # Between a verdict and the next start, keep untagged items
+                # unassigned. A closed turn cannot claim them on a late link.
                 if child.running:
                     if not child.owner:
                         if turn_id and not child.opened:
@@ -1296,11 +1319,11 @@ class SubAgentTracker:
     def write_off(self, now: float) -> None:
         """Cut the interrupted children whose time to answer has passed."""
         for child in self._children.values():
+            # A provisional write-off can precede the successor's own deadline.
+            drain = child.spawn_drain
+            if drain and drain.successor_cut_by is not None and now >= drain.successor_cut_by:
+                drain.successor_expired = True
             if child.running and child.cut_by is not None and now >= child.cut_by:
-                if child.spawn_drain and child.opened == child.spawn_drain.opening:
-                    drain = child.spawn_drain
-                    drain.successor_expired = (drain.successor_cut_by is not None
-                                               and now >= drain.successor_cut_by)
                 self._end(child)
 
     def next_due(self) -> Optional[float]:

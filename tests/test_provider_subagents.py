@@ -1316,9 +1316,9 @@ def test_spawn_drain_before_link(reader_name, link, named, drain, started):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("first", ["a", "b"])
-@pytest.mark.parametrize("write_off", [0, 1, 2])
+@pytest.mark.parametrize("checks", [(0,), (1,), (2,), (1, 2)])
 @pytest.mark.parametrize("sent", [False, True])
-def test_independent_successor_drain(reader_name, first, write_off, sent):
+def test_independent_successor_drain(reader_name, first, checks, sent):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
     subs.interrupt_open(1)
@@ -1329,9 +1329,10 @@ def test_independent_successor_drain(reader_name, first, write_off, sent):
     if sent and first == "b":
         assert subs.pending_interrupts() == {"kid": "b"}
         subs.mark_interrupted("kid")
-    subs.write_off(write_off)
+    for now in checks:
+        subs.write_off(now)
     reader.on_event(link_record("b" if first == "a" else "a"))
-    if write_off < 2:
+    if checks[-1] < 2:
         if sent and first == "a":
             assert subs.pending_interrupts() == {"kid": "b"}
             subs.mark_interrupted("kid")
@@ -1396,6 +1397,42 @@ def test_spawn_drain_inside_main(reader_name, link):
     assert first.late and first.state == "cut"
     assert not second.late and second.state == "finished"
     assert second.status == "failed" and second.restarted
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["verdict", "untagged", "tagged", "start", "end"])
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("prefix", [False, True])
+@pytest.mark.parametrize("linked_message, early", [(False, True), (True, False), (True, True)])
+def test_spawn_message_boundary(reader_name, link, started, prefix, linked_message, early):
+    reader = _spawn_reader(reader_name)
+    if started:
+        reader.on_event(anonymous("turn/started", "a"))
+    if prefix:
+        reader.on_event(message("kid", "", "original", phase="final_answer"))
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if link == "verdict":
+        reader.on_event(link_record())
+    if linked_message:
+        reader.on_event(anonymous_message("b", "one", phase="final_answer"))
+        reader.on_event(link_record("b"))
+    if early:
+        reader.on_event(message("kid", "", "early", phase="final_answer"))
+    if link == "untagged":
+        reader.on_event(link_record())
+    reader.on_event(message("kid", "b", "two", phase="final_answer"))
+    if link == "tagged":
+        reader.on_event(link_record())
+    reader.on_event(message("kid", "", "late", phase="final_answer"))
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if link == "start":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if link == "end":
+        reader.on_event(link_record())
+    expected = ("one\n\n" if linked_message else "") + ("early\n\n" if early else "") + "two\n\nlate"
+    assert _results(reader) == [("finished", "completed", "original" if prefix else ""),
+                                ("finished", "completed", expected)]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
