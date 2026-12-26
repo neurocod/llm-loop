@@ -51,6 +51,16 @@ def plant(slot, tmp_path):
     assert filtered.exists()
     marker.unlink()
     filtered.unlink()
+    # Status can reuse the stat cache after add. Force a rehash both for
+    # the monitor-disabled control and for any stray status by the pool.
+    tracked = slot / "sub" / "a.txt"
+    later = time.time() + 10
+    os.utime(tracked, (later, later))
+    run(slot / "sub", "-c", "core.fsmonitor=false", "status", "--porcelain")
+    assert not marker.exists()
+    assert filtered.exists()
+    filtered.unlink()
+    os.utime(tracked, (later + 10, later + 10))
     return marker, filtered
 
 
@@ -100,8 +110,9 @@ def test_equalize_drop_and_the_pool_listing_refuse_a_repointed_submodule(repos, 
 def test_land_does_not_fetch_through_a_repointed_slot_submodule(repos, tmp_path, capsys):
     main, slot, base = repos
     bump_in_slot(slot)
-    plant(slot, tmp_path)
+    marker, filtered = plant(slot, tmp_path)
     land()
+    assert not marker.exists() and not filtered.exists()
     assert run(main / "sub", "rev-parse", "HEAD") == base
     assert "wt2: not asked, its .git names" in capsys.readouterr().err
 
@@ -748,9 +759,12 @@ def test_the_create_hook_checks_an_assignment_s_git_under_the_guard(repos, tmp_p
     monkeypatch.setattr(worktree, "list_slots", lambda: [worktree.Slot(2, slot, "wt2", "", False)])
     monkeypatch.setattr(worktree, "is_permitted", lambda path: True)
     monkeypatch.setattr(worktree, "take_next_assignment", lambda: "wt2")
-    worker_finishing_before_the_guard(monkeypatch, lambda: plant(slot, tmp_path))
+    records = []
+    worker_finishing_before_the_guard(monkeypatch, lambda: records.extend(plant(slot, tmp_path)))
     with pytest.raises(worktree.Fail, match="a git in it is not the one the slot registers"):
         worktree.choose_slot("agent", "r")
+    marker, filtered = records
+    assert not marker.exists() and not filtered.exists()
 
 
 def test_the_remove_hook_reads_the_slot_under_the_guard(repos, monkeypatch, capsys):

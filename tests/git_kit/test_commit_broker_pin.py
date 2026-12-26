@@ -122,6 +122,8 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     assert marker.exists()  # the control: discovery runs the planted programs
     if question[0] == "add":
         assert filtered.exists(), control.stderr
+        # The control cached the old contents in the planted index.
+        (work / "a.txt").write_text("after control\n", encoding="utf-8")
     if question[0] == "diff":
         assert external.exists(), control.stderr
     for record in (marker, filtered, external):
@@ -132,6 +134,8 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     assert not marker.exists()
     assert not filtered.exists()
     assert not external.exists()
+    if question[0] == "add":
+        assert gitlib.git(["show", ":a.txt"], cwd=work).stdout == "after control\n"
     where = gitlib.git(["rev-parse", "--absolute-git-dir"], cwd=work).stdout.strip()
     assert Path(where).resolve() == trusted.git_dir.resolve()
 
