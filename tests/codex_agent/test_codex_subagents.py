@@ -670,12 +670,14 @@ def _waiting_log(store, *more):
         *more])
 
 
-def test_cut_wins_over_finished_for_same_thread_in_one_end_record(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first,second", [("cut", "finished"), ("finished", "cut")])
+def test_cut_wins_over_finished_for_same_thread_in_one_end_record(
+        tmp_path, monkeypatch, first, second):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     store = AgentStore("wait")
     child = {"thread": "th-a", "path": "/root/a"}
     _waiting_log(store, {"_meta": events.SUB_AGENTS_META, "phase": events.SUB_AGENTS_END,
-                         "finished": [child], "cut": [child]})
+                         first: [child], second: [child]})
     assert store.last_turn().cut_sub_agents == ("/root/a",)
 
 
