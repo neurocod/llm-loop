@@ -244,7 +244,7 @@ class _SpawnDrain:
 
     def apply_to(self, result: "_Result") -> None:
         result.late |= self.late
-        result.cut |= self.cut_after < result.order and result.status != "completed"
+        result.cut |= result.interrupted_after(self.cut_after)
         if result.cut:
             result.maybe_read = False
 
@@ -361,7 +361,7 @@ class _Child:
             # A link can retire a drain after its successor already
             # started or even finished. Neither the write-off nor the
             # verdict can reopen a displaced owner's interval.
-            if kind != "start" and owner is not self and owner in seen and owner is not active:
+            if kind != "start" and owner in seen and owner is not active:
                 continue
             successor = kind == "end" and previewing
             recipient = owner if successor or active is None else active
@@ -478,6 +478,9 @@ class _Result:
     # A superseded start has no verdict to hold this preview. An earlier
     # start identified later can still claim it.
     preview_until: int = 0
+
+    def interrupted_after(self, cut_after: int) -> bool:
+        return cut_after < self.order and self.status != "completed"
 
     @property
     def written_off(self) -> bool:
@@ -1009,7 +1012,7 @@ class SubAgentTracker:
                 continue
             result.opened = preview.opened
             result.late |= preview.late
-            result.cut = preview.cut_after < result.order and result.status != "completed"
+            result.cut = result.interrupted_after(preview.cut_after)
             if result.cut:
                 result.maybe_read = False
             self._resolve_preview(preview, result)
@@ -1047,8 +1050,7 @@ class SubAgentTracker:
             known.turn_id = turn_id
             self._replay_early(known, turn_id, result)
             result.late |= known.late_since is not None
-            result.cut = (known.cut_by is not None and known.cut_after < result.order
-                          and result.status != "completed")
+            result.cut = known.cut_by is not None and result.interrupted_after(known.cut_after)
             if result.cut:
                 result.maybe_read = False
             if provisional:
@@ -1177,20 +1179,19 @@ class SubAgentTracker:
                 self._ends += 1
                 result = _Result(child, 0, turn_id, _Messages(),
                                  cut=False, late=not self.main_running,
-                                 main_turn=self._main_turn(), order=self._ends,
-                                 ended_at=self._event_order)
+                                 main_turn=self._main_turn(), order=self._ends)
                 self._append_verdict(child, result)
             result.main_turn = self._main_turn()
             result.turn_id = turn_id or result.turn_id or child.message_owner()
             self._replay_early(child, result.turn_id, result)
+            self._event_order += 1
+            result.ended_at = self._event_order
         if result.turn_id:
             child.ended.add(result.turn_id)
         error = turn.get("error")
         result.said.replay(turn.get("items") or [])
         result.status = str(turn.get("status") or "completed")
-        self._event_order += 1
         result.starts_seen = self._starts
-        result.ended_at = self._event_order
         # A write-off leaves the nameless start ambiguous until its owner answers.
         if result is child.last:
             child.pending_start = None
