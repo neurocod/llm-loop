@@ -341,32 +341,41 @@ class _Child:
                     boundaries[self.claims[part.turn_id]] = ("start", result)
                 if part.opened:
                     boundaries[self.openings[part.opened]] = ("start", result)
-                if part.ended_at and (not result.status or part.ended_at <= result.ended_at):
-                    kind = "end" if part.status else "preview"
-                    boundaries[part.ended_at] = (kind, result)
+                # A delayed verdict can precede a provisional timeout.
+                # Only a write-off before the verdict opened a preview.
+                if part.written_off_at and (not result.status or part.written_off_at < result.ended_at):
+                    boundaries[part.written_off_at] = ("preview", result)
+                if part.status:
+                    boundaries[part.ended_at] = ("end", result)
         if self.running:
             preview = self.provisional
             while preview:
-                boundaries[preview.ended_at] = ("preview", self)
+                boundaries[preview.written_off_at] = ("preview", self)
                 preview = preview.provisional
         items = []
         active = None
+        previewing = False
+        seen = set()
         index = 0
         for at, (kind, owner) in sorted(boundaries.items()):
-            # A verdict without a start can be the first evidence of a
-            # successor after a named cut. Do not give it the cut itself.
-            recipient = active or owner
-            previewing = isinstance(active, _Result) and active.written_off
-            if kind == "end" and not owner.opened and previewing:
-                recipient = owner
+            # Once another turn took over, the old verdict no longer
+            # bounds the stream, even during the next idle interval.
+            if kind == "end" and owner in seen and owner is not active:
+                continue
+            successor = kind == "end" and previewing
+            recipient = owner if successor or active is None else active
             while index < len(self.unassigned) and self.unassigned[index][0] <= at:
                 if recipient is target:
                     items.append(self.unassigned[index])
                 index += 1
             if kind != "end":
                 active = owner
-            elif active is owner or previewing:
+                previewing = kind == "preview"
+                if owner is not self:
+                    seen.add(owner)
+            elif active is owner or successor:
                 active = None
+                previewing = False
         if active is target:
             items.extend(self.unassigned[index:])
         return items
@@ -448,6 +457,8 @@ class _Result:
     # A verdict without a start can only identify openings already seen.
     starts_seen: int = 0
     ended_at: int = 0
+    # Keep the original boundary when a late verdict updates ended_at.
+    written_off_at: int = 0
     # Preserve the original drain boundary across later restarts.
     cut_after: int = 0
     # The turn's own verdict; "" when it was written off without one.
@@ -707,7 +718,7 @@ class SubAgentTracker:
         child.owner = turn_id or child.owner
         child.running = True
 
-    def _end(self, child: _Child, turn_id: Optional[str] = None) -> _Result:
+    def _end(self, child: _Child, turn_id: Optional[str] = None, *, verdict: bool = False) -> _Result:
         """The child's current turn is over: a cut if it was interrupted, until
         a verdict says that it completed."""
         child.running = False
@@ -720,7 +731,8 @@ class SubAgentTracker:
         child.results.append(_Result(
             child, child.opened, turn_id, said, cut=child.cut_by is not None,
             late=child.late_since is not None, main_turn=self._main_turn(),
-            order=self._ends, cut_after=child.cut_after, ended_at=self._event_order))
+            order=self._ends, cut_after=child.cut_after, ended_at=self._event_order,
+            written_off_at=0 if verdict else self._event_order))
         child.observed = child.results[-1]
         child.observed.provisional = child.provisional
         child.provisional = None
@@ -1010,6 +1022,7 @@ class SubAgentTracker:
             return
         preview.said.merge(result.said)
         result.said = preview.said
+        result.written_off_at = preview.written_off_at
         result.provisional = preview.provisional
         self._inherit_delivery(preview, result)
 
@@ -1155,7 +1168,7 @@ class SubAgentTracker:
             child.results[child.results.index(preview)] = result
             child.observed = result
         if result is None and self._resolve_running(child, turn_id):
-            result = self._end(child, turn_id or child.message_owner())
+            result = self._end(child, turn_id or child.message_owner(), verdict=True)
         else:
             if result is None:
                 if not turn_id:

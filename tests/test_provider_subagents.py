@@ -1399,6 +1399,71 @@ def test_spawn_drain_inside_main(reader_name, link):
     assert second.status == "failed" and second.restarted
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("link", ["direct", "before", "after"])
+def test_verdict_only_answer_survives_late_completion(reader_name, started, link):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if started:
+        reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(message("kid", "x", "original", phase="final_answer"))
+    _stage(reader, "off")
+    reader.on_event(message("kid", "", "successor", phase="final_answer"))
+    if link == "direct":
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    else:
+        reader.on_event(anonymous("turn/completed", "b", status="completed"))
+        if link == "before":
+            reader.on_event(link_record("b"))
+    if link != "after":
+        assert _results(reader) == [("cut", "", "original"),
+                                    ("finished", "completed", "successor")]
+        assert subs.turn_prompt("", "w").text.count("successor") == 1
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+    reader.on_event(message("kid", "", "third", phase="final_answer"))
+    reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    if link == "after":
+        reader.on_event(link_record("b"))
+    x, b = subs._children["kid"].results
+    assert (x.text, b.text) == ("original", "successor")
+    assert subs.turn_prompt("", "w").text.count("successor") == int(link == "after")
+    reader.on_event(turn("turn/started", "kid", "c"))
+    reader.on_event(turn("turn/completed", "kid", "c", status="completed"))
+    assert subs._children["kid"].last.text == "third"
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("before", [False, True])
+@pytest.mark.parametrize("final", [False, True])
+def test_late_completion_during_newer_write_off(reader_name, started, before, final):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    fields = {"phase": "final_answer"} if final else {}
+    if started:
+        reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(message("kid", "x", "original", **fields))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(message("kid", "", "first", **fields))
+    _stage(reader, "off")
+    assert "first" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    if before:
+        reader.on_event(message("kid", "", "second", **fields))
+    reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    if not before:
+        reader.on_event(message("kid", "", "second", **fields))
+    expected = "first\n\nsecond" if final else "second"
+    assert _results(reader) == [("finished", "completed", "original"), ("cut", "", expected)]
+    assert subs.turn_prompt("", "w").text.count("second") == 1
+
+
 def _link_schedules():
     # Lowercase is the verdict, uppercase its identity link. Keep all
     # interleavings with the same turn order and a link after each verdict.
