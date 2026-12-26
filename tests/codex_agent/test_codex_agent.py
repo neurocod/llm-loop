@@ -1465,6 +1465,54 @@ def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name)
     assert trace.ended and trace.status == runner.outcome.status == "completed"
 
 
+@pytest.mark.parametrize("first", ["", "announced"])
+@pytest.mark.parametrize("other", ["", "continuation"])
+def test_unnamed_reply_continuations(tmp_path, first, other):
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+    path = tmp_path / "events.jsonl"
+
+    def notify(method, name, status=""):
+        row = _event(method, {"turn": {"id": name, "status": status}})
+        records.append(row)
+        runner.on_event(row)
+
+    def check(expected):
+        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        trace = events.last_turn_trace(path)
+        assert trace.ended == (runner.done and not runner.active_turn) == bool(expected)
+        assert trace.status == expected
+        if expected:
+            assert runner.outcome.status == expected
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            notify(protocol.N_TURN_STARTED, first)
+            check("")
+            return {"turn": {}}
+
+    steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
+    check("")
+    overlap = first and other
+    if not overlap:
+        notify(protocol.N_TURN_COMPLETED, first, "completed")
+        check("completed")
+    notify(protocol.N_TURN_STARTED, other)
+    check("")
+    notify(protocol.N_TURN_COMPLETED, other, "failed")
+    if overlap:
+        check("")
+        notify(protocol.N_TURN_COMPLETED, first, "completed")
+    check("failed")
+    if other:
+        notify(protocol.N_TURN_STARTED, other)
+        check("failed")  # A named replay cannot reopen a completed turn.
+    notify(protocol.N_TURN_STARTED, "")
+    check("")
+    notify(protocol.N_TURN_COMPLETED, "", "completed")
+    check("completed")
+
+
 def test_a_later_start_left_unanswered_is_not_answered_by_another_turn():
     """The turn about the children, on a server that has run a main turn: one
     the main thread ran by itself meanwhile was taken for it."""

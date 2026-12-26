@@ -440,15 +440,20 @@ class MainTurnActivity:
     def pending(self) -> bool:
         return self._selected is None
 
-    def started(self, name: str) -> None:
-        if not name and not self.current:
+    def started(self, name: str) -> bool:
+        name = name or self.current
+        if name and name in self._ended:
+            return False
+        if not name:
+            # A server without turn IDs reuses the empty slot on every start.
             self._ended.pop("", None)
-        if name and name not in self._ended:
-            if self._unnamed_reply or (self._requested and self._requested in self._ended):
-                # MainTurns.reported follows each subsequent start, even if
-                # several continuations overlap and close in reverse order.
-                self._selected = name
+        if self._unnamed_reply or (self._requested and self._requested in self._ended):
+            # MainTurns.reported follows each subsequent start, even if
+            # several continuations overlap and close in reverse order.
+            self._selected = name
+        if name:
             self._activate(name)
+        return True
 
     def _activate(self, name: str) -> None:
         # Returning to an earlier turn is not a new continuation.
@@ -536,8 +541,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             active = MainTurnActivity()
             errors.clear()
         elif method == N_TURN_STARTED and not codex_app_from_sub_agent(message, main):
-            active.started(logged_turn_id(message) or "")
-            if active.current:
+            if active.started(logged_turn_id(message) or ""):
                 trace.ended = False
                 trace.status = ""
             trace.capacity_retry = ""
