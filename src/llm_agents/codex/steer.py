@@ -52,7 +52,7 @@ from llm_agents.ownership_lock import owned
 
 from .events import (
     STEER_ACCEPTED, STEER_CARRIED, STEER_CONSUMED, STEER_META, STEER_REFUSED,
-    STEER_STALE, STEER_UNKNOWN, TURN_REQUEST_META, TURN_REPLY_META, completed_item, iter_log,
+    STEER_STALE, STEER_UNKNOWN, TURN_REQUEST_META, completed_item, iter_log,
 )
 from .protocol import M_TURN_START, M_TURN_STEER, N_ITEM_STARTED
 from .registry import Registry
@@ -336,9 +336,7 @@ class SteeringServer:
             # The turn ran, and its completion — not the missing reply — is
             # the outcome.
             return {"turn": {"id": ran}}
-        turn_id = turn_id_of(result)
-        self._main.turn_start_answered(turn_id)
-        self._log({"_meta": TURN_REPLY_META, "turnId": turn_id})
+        self._main.turn_start_answered(turn_id_of(result))
         return result
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:

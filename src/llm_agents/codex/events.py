@@ -16,9 +16,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread, codex_app_turn_id
+from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread
 
-from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TOKEN_USAGE, N_TURN_COMPLETED, N_TURN_STARTED
+from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED
 from .service import error_kind
 
 # The bookkeeping lines `turn.run_turn` writes into `events.jsonl` around the
@@ -30,10 +30,11 @@ from .service import error_kind
 # `cli.cmd_logs`) spell them, and a turn whose end is spelled differently reads
 # as one that never finished.
 TURN_META = "turn"
-# The notification log otherwise lacks the request boundary and the id
-# acknowledged by turn/start, which can be the only evidence of a start.
+# A reply-only start need not announce the main thread in a notification.
 TURN_REQUEST_META = "turn_request"
-TURN_REPLY_META = "turn_reply"
+# Raw notifications include replays and main events ignored during child-only
+# drains. Only the runner knows which readings reached the outcome.
+CONTEXT_META = "context"
 END_META = "end"
 RETRY_META = "retry"
 # Reconnect heartbeats and recovery/final accounting from TurnRunner.
@@ -213,24 +214,27 @@ def capacity_retry_note(message: dict) -> str:
 
 
 class ContextUsage(Protocol):
-    """The same main-thread reading for TurnOutcome and the status trace."""
+    """Main-thread occupancy in a TurnOutcome or a status trace."""
     context_tokens: int
     context_window: int
 
 
-def update_context(target: ContextUsage, params: dict, started: Optional[str]) -> None:
+def update_context(target: ContextUsage, params: dict, started: Optional[str]) -> bool:
     if started is None or (params.get("turnId") and params["turnId"] != started):
-        return
+        return False
     usage = params.get("tokenUsage")
     if not isinstance(usage, dict):
-        return
+        return False
     last = usage.get("last")
     if not isinstance(last, dict) or not last:
-        return
+        return False
     # Both numbers describe one request. A missing window invalidates
     # the percentage even if the previous request supplied one.
-    tokens = last.get("totalTokens")
-    window = usage.get("modelContextWindow")
+    set_context(target, last.get("totalTokens"), usage.get("modelContextWindow"))
+    return True
+
+
+def set_context(target: ContextUsage, tokens: object, window: object) -> None:
     target.context_tokens = tokens if type(tokens) is int and tokens > 0 else 0
     target.context_window = window if type(window) is int and window > 0 else 0
 
@@ -405,8 +409,6 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
     """
     if not path.exists():
         return None
-    from .main_turns import MainTurns  # MainTurn uses text_of from this module.
-
     trace: Optional[TurnTrace] = None
     main = ""  # this turn's main thread (`codex_app_learn_main_thread`)
     cut: dict[str, str] = {}  # thread -> path, by the last line that names it
@@ -419,7 +421,6 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                               timeout_s=float(message.get("timeout") or 0),
                               owned=bool(message.get("owned")))
             main = ""
-            turns = MainTurns()
             cut = {}
             continue
         main = codex_app_learn_main_thread(message, main)
@@ -428,18 +429,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         method = message.get("method")
         if meta == TURN_REQUEST_META:
             main = str(message.get("threadId") or main)
-            turns.asked()
-        elif meta == TURN_REPLY_META:
-            turns.answered(str(message.get("turnId") or ""))
-        elif method in (N_TURN_STARTED, N_TURN_COMPLETED, N_TOKEN_USAGE):
-            params = message.get("params")
-            if isinstance(params, dict) and not codex_app_from_sub_agent(message, main):
-                if method == N_TURN_STARTED:
-                    turns.started(codex_app_turn_id(params))
-                elif method == N_TURN_COMPLETED:
-                    turns.heard(method, params)
-                else:
-                    update_context(trace, params, turns.context_turn)
+        elif meta == CONTEXT_META:
+            set_context(trace, message.get("tokens"), message.get("window"))
         # Network accounting follows the error it observed and may cover a
         # different thread. Only main-thread progress ends a capacity retry.
         if meta in (END_META, RETRY_META, FOLLOWUP_META):
@@ -461,14 +452,11 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.status = str(message.get("status") or "")
             continue
         if meta == OPENER_META:
-            turns = MainTurns(turns)
             trace.opener_grace_s = (float(message.get("grace_s") or 0)
                                     if message.get("phase") == OPENER_THREAD_OPEN
                                     else 0.0)
             continue
         if meta == RETRY_META:
-            if message.get("reachable"):
-                turns = MainTurns(turns)
             # Each attempt opens its own thread: nothing of the last
             # attempt's opener carries over into the pause before the next.
             trace.opener_grace_s = 0.0
@@ -483,7 +471,6 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.status = ""
             continue
         if meta == FOLLOWUP_META:
-            turns = MainTurns(turns)
             # Same reopening, for the same reason: the first answer's
             # `turn/completed` is on the log and the agent is busy again.
             if follow_up_kind(message) == FOLLOWUP_GATES:

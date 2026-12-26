@@ -44,7 +44,7 @@ from .steer import (
 )
 from .beacon import announce
 from .events import (
-    END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
+    CONTEXT_META, END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
     OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
     update_context,
 )
@@ -293,7 +293,7 @@ class TurnRunner:
         self.servers = servers or (earlier.servers if earlier else None)
         self.network = NetworkWait(earlier.outcome.network_wait_s if earlier else 0.0)
         self.network.child_s = earlier.network.child_s if earlier else 0.0
-        self.network_log: Callable[[dict], None] = lambda _message: None
+        self.event_log: Callable[[dict], None] = lambda _message: None
         self.done = False
         # Whose words are whose; the outcome carries one turn's (`_report`).
         self.turns = MainTurns(earlier.turns if earlier else None)
@@ -475,10 +475,10 @@ class TurnRunner:
 
     def log_network_wait(self) -> None:
         self.outcome.network_wait_s = self.network.seconds(time.monotonic())
-        self.network_log({"_meta": NETWORK_WAIT_META,
-                          "active": self.network.started is not None,
-                          "since": self.network.since, "tries": self.network.tries,
-                          "waited_s": self.outcome.network_wait_s})
+        self.event_log({"_meta": NETWORK_WAIT_META,
+                        "active": self.network.started is not None,
+                        "since": self.network.since, "tries": self.network.tries,
+                        "waited_s": self.outcome.network_wait_s})
 
     def _on_rate_limits(self, params: dict) -> None:
         """The weekly figure for the on-screen counter, from the turn's OWN
@@ -571,8 +571,9 @@ class TurnRunner:
                                     int(total.get("cachedInputTokens") or 0),
                                     int(total.get("outputTokens") or 0))
             self._sum_totals()
-        if occupancy:
-            update_context(self.outcome, params, self.turns.context_turn)
+        if occupancy and update_context(self.outcome, params, self.turns.context_turn):
+            self.event_log({"_meta": CONTEXT_META, "tokens": self.outcome.context_tokens,
+                            "window": self.outcome.context_window})
 
     def _sum_totals(self) -> None:
         readings = self._totals.values()
@@ -1299,7 +1300,7 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
     wait = servers.wait
     resent_here = servers.session is not None
     held = False
-    runner.network_log = log
+    runner.event_log = log
     try:
         try:
             session = servers.session or servers.open()

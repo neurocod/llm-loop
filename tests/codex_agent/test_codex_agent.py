@@ -3681,22 +3681,32 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
         event["params"]["threadId"] = thread
         return event
 
+    def append(messages):
+        with store.event_log() as log:
+            runner.event_log = log
+            for message in messages:
+                log(message)
+                if "method" in message:
+                    runner.on_event(message)
+
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main"
     opened = {"_meta": events.TURN_META, "owned": True, "at": "first"}
     start = _event("turn/started", {"threadId": "main"})
     child = reading("child", 500, 1000)
     with store.turn_lock() as owned:
         assert owned
-        store.append_events([opened, start, child])
+        append([opened, start, child])
         assert "ctx " not in status()
-        store.append_events([reading("main", 145_000, 258_400), child])
+        append([reading("main", 145_000, 258_400), child])
         live = status("--running")
         assert "0 turns" in live and "RUNNING since first" in live
         assert "ctx 145.0k/258.4k (56%)" in live
-        store.append_events([reading("main", 150_000, 258_400),
-                             _event("turn/completed", {"threadId": "main"}),
-                             {"_meta": events.REPORT_META}])
+        append([reading("main", 150_000, 258_400),
+                _event("turn/completed", {"threadId": "main"}),
+                {"_meta": events.REPORT_META}])
         assert "ctx 150.0k/258.4k (58%)" in status("--running")
-        store.append_events([{"_meta": events.END_META, "status": "completed"}])
+        append([{"_meta": events.END_META, "status": "completed"}])
     done = status()
     assert "RUNNING" not in done and "ctx 150.0k/258.4k (58%)" in done
 
@@ -3704,28 +3714,63 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
         assert owned
         # A send holds the lock before it appends its opening line.
         assert "ctx " not in status()
+        runner = TurnRunner()
         previous = reading("main", 150_000, 258_400)
         previous["params"]["turnId"] = "old"
         current = _event("turn/started", {"threadId": "main", "turn": {"id": "new"}})
-        store.append_events([{**opened, "resume": True, "at": "second"},
-                             {"_meta": events.OPENER_META, "phase": events.OPENER_THREAD_OPEN,
-                              "grace_s": turn.THREAD_OPEN_GRACE_S},
-                             _event("thread/started", {"thread": {"id": "main"}}),
-                             {"_meta": events.OPENER_META, "phase": events.OPENER_DONE},
-                             previous])
+        append([{**opened, "resume": True, "at": "second"},
+                {"_meta": events.OPENER_META, "phase": events.OPENER_THREAD_OPEN,
+                 "grace_s": turn.THREAD_OPEN_GRACE_S},
+                _event("thread/started", {"thread": {"id": "main"}}),
+                {"_meta": events.OPENER_META, "phase": events.OPENER_DONE},
+                previous])
         assert "ctx " not in status()
-        store.append_events([_event("turn/started", {"threadId": "child"}), child])
+        append([_event("turn/started", {"threadId": "child"}), child])
         assert "ctx " not in status()
-        store.append_events([current, previous, child])
+        append([current, previous, child])
         assert "ctx " not in status()
         for unknown in (None, 0, True):
-            store.append_events([reading("main", 4000, 5000)])
+            append([reading("main", 4000, 5000)])
             assert "ctx 4.0k/5.0k (80%)" in status()
-            store.append_events([reading("main", 3000, unknown), child])
+            append([reading("main", 3000, unknown), child])
             resumed = status()
             assert "ctx 3.0k" in resumed and "/" not in resumed and "%" not in resumed
-        store.append_events([reading("main", True, 5000)])
+        append([reading("main", True, 5000)])
         assert "ctx " not in status()
+
+
+@pytest.mark.parametrize("drain", [False, True], ids=["opener", "child-only-drain"])
+def test_context_uses_the_runners_event_boundary(tmp_path, monkeypatch, drain):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("busy")
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main"
+
+    class ReplyOnly:
+        def request(self, *args, **kwargs):
+            return {"turn": {"id": "current"}}
+
+    with store.event_log() as log:
+        runner.event_log = log
+        log({"_meta": events.TURN_META})
+        log({"_meta": events.OPENER_META, "phase": events.OPENER_THREAD_OPEN})
+        if not drain:
+            start = _event("turn/started", {"threadId": "main", "turn": {"id": "current"}})
+            log(start)
+            runner.on_event(start)
+        log({"_meta": events.OPENER_META, "phase": events.OPENER_DONE})
+        if drain:
+            server = steer.SteeringServer(ReplyOnly(), steer.SteerInbox("busy"), runner, log)
+            server.request(protocol.M_TURN_START, {"threadId": "main"})
+        usage = _usage({}, {"totalTokens": 80}, 100)
+        usage["params"].update(threadId="main", turnId="current")
+        log(usage)
+        if drain:
+            runner.on_sub_agent_event(usage)
+        else:
+            runner.on_event(usage)
+        assert runner.outcome.context_tokens == (0 if drain else 80)
+        assert store.last_turn().context_tokens == runner.outcome.context_tokens
 
 
 def test_context_summary_waits_for_current_turn_and_keeps_readings_paired():

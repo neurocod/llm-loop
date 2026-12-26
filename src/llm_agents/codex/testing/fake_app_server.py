@@ -543,6 +543,7 @@ def held_child_turn():
             child_done("th-kid", "t-kid", "the kid's result")
             root_turn("t-self")
             wait_for("checked")
+            occupancy("t-self", 145000)
             root_says("noted")
             root_done("t-self")
         elif SCENARIO == "held-wakes-first":

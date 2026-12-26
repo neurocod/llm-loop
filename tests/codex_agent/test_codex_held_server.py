@@ -560,6 +560,23 @@ def test_a_main_turn_that_starts_by_itself_is_waited_out_before_the_resend(
     assert outcome.message_text.startswith("## Findings\nsaw: ")
 
 
+def test_context_of_held_turn_spanning_reachability(tmp_path, monkeypatch, held_turn):
+    def pause(server, attempt, wait, seconds, sleep):
+        deadline = held_turn.clock.monotonic() + held_turn.clock.HANG_S
+        while not attempt.subs.main_running:
+            assert subagent_wait._pump_held(server, attempt, deadline)
+        assert attempt.active_turn == "t-self"
+
+    def reachable():
+        (tmp_path / "checked").touch()
+        return True
+
+    monkeypatch.setattr(turn, "pump_pause", pause)
+    outcome = held_turn("held-wakes", reachable=reachable)
+    assert outcome.service_retries == 1
+    assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 145000
+
+
 def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop():
     """Its answer is kept for a resend that says nothing, but as the attempt's
     verdict it would end the retries with half a task."""
