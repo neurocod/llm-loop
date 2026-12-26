@@ -7,6 +7,7 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -510,12 +511,72 @@ def test_a_passed_deadline_replaces_a_fresh_turn_timeout(fake_cli):
     assert time.monotonic() - started < 60
 
 
-def test_busy_registry_keeps_the_stream_and_its_answer(fake_cli):
+def test_expired_read_does_not_launch_a_child(fake_cli, monkeypatch):
+    run, _, _ = fake_cli
+    start = Mock(side_effect=AssertionError("unexpected launch"))
+    monkeypatch.setattr(protocol, "_start_child", start)
+    outcome = run(deadline=time.monotonic() - 1)
+    start.assert_not_called()
+    assert "deadline" in outcome["error"]
+
+
+def test_turn_deadline_caps_the_registry_wait(fake_cli, monkeypatch):
+    _, root, agent = fake_cli
+    store = cli.Store(root)
+    agent["options"]["turn_timeout"] = 2  # Same fake startup budget as above.
+    store.create("review", root, agent["options"], "first")
+    assert store.claim("review", "worker")
+    turn = store.next_turn("review", "worker")
+    monkeypatch.setattr(protocol, "command", lambda *args: [
+        sys.executable, str(root / "fake_claude.py"), "context", str(root)])
+    with closing(sqlite3.connect(store.path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        started = time.monotonic()
+        outcome = follow_up.answer_turn(store, "review", "worker", turn, root / "logs")
+        assert time.monotonic() - started < 10  # Leave room for Windows busy-handler rounding.
+    assert outcome["status"] == "failed"
+    assert "database is locked" in outcome["error"] or "deadline" in outcome["error"]
+
+
+def test_cancellation_committed_during_a_blocked_poll_stops_the_child(fake_cli, monkeypatch):
     run, root, _ = fake_cli
     store = cli.Store(root)
     store.create("review", root, {}, "first")
     assert store.claim("review", "worker")
     store.next_turn("review", "worker")
+    polling = threading.Event()
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: polling.set() if sql == "BEGIN" else None)
+        return db
+
+    with closing(connect(store.path)) as writer, ThreadPoolExecutor(1) as pool:
+        writer.execute("BEGIN EXCLUSIVE")
+        writer.execute("UPDATE agents SET cancelled = 1")
+        monkeypatch.setattr(sqlite3, "connect", traced)
+        pending = pool.submit(run, "interrupt", cancel=lambda: store.cancelled("review", "worker"),
+                              deadline=time.monotonic() + 10)  # Same fake child as the interrupt test.
+        assert polling.wait(10)
+        writer.commit()
+        assert pending.result()["status"] == "interrupted"
+
+
+def test_busy_registry_keeps_the_stream_and_its_answer(fake_cli, monkeypatch):
+    run, root, _ = fake_cli
+    store = cli.Store(root)
+    store.create("review", root, {}, "first")
+    assert store.claim("review", "worker")
+    store.next_turn("review", "worker")
+
+    attempting = threading.Event()
+    connect = sqlite3.connect
+
+    def traced(*args, **kwargs):
+        db = connect(*args, **kwargs)
+        db.set_trace_callback(lambda sql: attempting.set() if sql == "BEGIN IMMEDIATE" else None)
+        return db
 
     def save(snapshot):
         if not snapshots:
@@ -523,7 +584,9 @@ def test_busy_registry_keeps_the_stream_and_its_answer(fake_cli):
             # Start the hold here so child startup cannot consume the delay.
             with closing(sqlite3.connect(store.path)) as db, ThreadPoolExecutor(1) as pool:
                 db.execute("BEGIN IMMEDIATE")
+                monkeypatch.setattr(sqlite3, "connect", traced)
                 pending = pool.submit(store.context_ready, "review", "worker", snapshot)
+                assert attempting.wait(20)  # Same budget as the registry's busy wait.
                 time.sleep(8)
                 db.rollback()
                 pending.result()

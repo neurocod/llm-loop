@@ -13,7 +13,7 @@ from .. import agent_counter, ownership_lock
 
 from .follow_up import answer_turn
 from .protocol import child_environment
-from .state import Store
+from .state import FinishBusy, Store
 
 
 # What `python <entry>` starts: this package's directory unless the host's
@@ -78,8 +78,14 @@ def work(store: Store, name: str) -> None:
                                                 disable_env="CLAUDE_AGENTS_COUNTER") as counter:
                         outcome = answer_turn(store, name, owner, turn,
                                               store.root / name / f"turn-{turn['turn']:04d}",
-                                              on_week_used=counter.report_week_used)
-                    store.finish(name, owner, turn["turn"], outcome)
+                                              on_week_used=counter.report_week_used,
+                                              options=agent["options"])
+                    try:
+                        store.finish(name, owner, turn["turn"], outcome)
+                    except FinishBusy:
+                        # One more bounded wait under the worker lock. Finish
+                        # rechecks ownership, turn status and late cancellation.
+                        store.finish(name, owner, turn["turn"], outcome)
             except BaseException as exc:
                 store.fail_worker(name, owner, f"{type(exc).__name__}: {exc}")
                 print(f"Worker failed: {type(exc).__name__}: {exc}", file=sys.stderr)

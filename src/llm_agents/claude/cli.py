@@ -17,7 +17,7 @@ from ..answer_contract import (
 
 from . import activity, denials, protocol
 from .protocol import invocation_root
-from .state import Store, UnknownAgent
+from .state import Store, UnknownAgent, is_busy, registry_deadline
 from .worker import entered, entry_point, launch, work
 
 # The model a spawned Claude runs on when `--model` names none (see the flag).
@@ -222,21 +222,35 @@ def turn_result(store: Store, name: str, turn: int | None = None) -> dict:
 
 
 def wait_result(store: Store, name: str, turn: int | None, timeout: float | None) -> dict:
-    result = turn_result(store, name, turn)
-    launch(store, name)
     started = time.monotonic()
     deadline = None if timeout is None else started + timeout
+    with registry_deadline(deadline):
+        return _wait_result(store, name, turn, started, deadline)
+
+
+def _wait_result(store, name, turn, started, deadline):
+    result = turn_result(store, name, turn)
+    launch(store, name)
     next_reminder = started + WAIT_REMINDER_SECONDS
     next_recovery = started + WAIT_RECOVERY_SECONDS
     while result["status"] in {"queued", "running"} and (deadline is None or time.monotonic() < deadline):
         time.sleep(1 if deadline is None else min(0.1, max(0, deadline - time.monotonic())))
-        result = turn_result(store, name, result["turn"])
+        try:
+            result = turn_result(store, name, result["turn"])
+        except sqlite3.OperationalError as exc:
+            if not is_busy(exc):
+                raise
+            # Keep the last known pending result and the same turn number.
+            # The ordinary polling cadence and deadline still apply.
+            print(f"[claude:{name}] Registry busy during wait: {exc}", file=sys.stderr)
         if deadline is None and result["status"] in {"queued", "running"}:
             now = time.monotonic()
             if now >= next_recovery:
                 try:
                     launch(store, name)
-                except OSError as exc:
+                except (OSError, sqlite3.OperationalError) as exc:
+                    if isinstance(exc, sqlite3.OperationalError) and not is_busy(exc):
+                        raise
                     # Recovery is optional while the original worker may
                     # still be alive. A launch failure must not discard its result.
                     print(f"[claude:{name}] Recovery check failed: {exc}; waiting continues.",
@@ -372,6 +386,13 @@ def _run(args, review_hint=None) -> int:
         if args.action == "spawn":
             cwd = args.cwd.resolve() if args.cwd else (invoking or invocation_root())
             _check_profile(args.profile, state, cwd, review_hint)
+        if args.action == "wait":
+            started = time.monotonic()
+            deadline = None if args.timeout is None else started + args.timeout
+            with registry_deadline(deadline):
+                store = Store(state)
+                result = _wait_result(store, args.name, args.turn, started, deadline)
+                return emit_result(store, result, args.json, waiting=True)
         store = Store(state)
         if args.action == "_worker":
             work(store, args.name)
@@ -414,11 +435,10 @@ def _run(args, review_hint=None) -> int:
             if store.get(args.name)["owner"]:
                 value["status"] = "interrupt_requested"
             emit(value, args.json)
-        elif args.action in {"result", "wait", "logs"}:
-            result = (wait_result(store, args.name, args.turn, args.timeout)
-                      if args.action == "wait" else turn_result(store, args.name, args.turn))
+        elif args.action in {"result", "logs"}:
+            result = turn_result(store, args.name, args.turn)
             if args.action != "logs":
-                return emit_result(store, result, args.json, waiting=args.action == "wait")
+                return emit_result(store, result, args.json, waiting=False)
             directory = store.root / result["name"] / f"turn-{result['turn']:04d}"
             metadata = {"name": result["name"], "turn": result["turn"],
                         "status": result["status"], "log_dir": str(directory),

@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 from llm_agents import agent_counter, host_policy, ownership_lock
 from llm_agents.answer_contract import EXPECT_FOLLOWUP_PROMPT, coverage_expect
 
-from llm_agents.claude import cli, follow_up, protocol, worker
+from llm_agents.claude import cli, follow_up, protocol, state, worker
 from llm_agents.claude.state import Store
 
 # A host of its own, so `main` has no empty-policy notice to print: the
@@ -453,6 +453,31 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(parser.parse_args(["spawn", "r", "--message", "x"]).model, "opus")
         self.assertEqual(parser.parse_args(
             ["spawn", "r", "--message", "x", "--model", "fable"]).model, "fable")
+
+    def test_wait_poll_keeps_the_turn_on_busy_and_reports_hard_errors(self):
+        self.spawn()
+        pending = cli.turn_result(self.store, "review")
+        done = pending | {"status": "completed", "answer": "Done"}
+        busy = sqlite3.OperationalError("database is locked")
+        fatal = sqlite3.OperationalError("disk I/O error")
+        with patch.object(cli.time, "sleep"), patch.object(
+                cli, "turn_result", side_effect=[pending, busy, done, pending, fatal]):
+            code, output, stderr = self.invoke("wait", "review", "--until-done", "--json")
+            self.assertEqual(code, 0)
+            self.assertIn("Registry busy", stderr)
+            self.assertEqual(json.loads(output)["answer"], "Done")
+            code, _, stderr = self.invoke("wait", "review", "--until-done")
+            self.assertEqual(code, 1)
+            self.assertIn("disk I/O error", stderr)
+
+    def test_zero_wait_caps_every_registry_connection(self):
+        self.spawn()
+        with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
+            code, _, _ = self.invoke("wait", "review", "--timeout", "0")
+        self.assertEqual(code, 0)
+        self.assertTrue(connect.called)
+        for call in connect.call_args_list:
+            self.assertEqual(call.kwargs["timeout"], 0)
 
     def test_until_done_reminds_every_thirty_minutes_without_polluting_json(self):
         self.spawn()
@@ -922,6 +947,51 @@ class CliWorkerTests(unittest.TestCase):
                     self.assertEqual(code, 0)
                     self.assertIn("Incomplete: the answer still lacks /", output)
                     self.assertIn("after 1 follow-up(s)", output)
+
+    def test_busy_finish_retries_only_the_rolled_back_answer(self):
+        self.spawn()
+        self.run_turn.side_effect = self.successful
+        finish = self.store.finish
+        with closing(sqlite3.connect(self.store.path)) as reader:
+            def blocked(*args):
+                if calls.call_count == 1:
+                    reader.execute("BEGIN")
+                    reader.execute("SELECT * FROM agents").fetchall()
+                    try:
+                        return finish(*args)
+                    finally:
+                        reader.rollback()
+                        self.store.interrupt("review")
+                return finish(*args)
+
+            with patch.object(state, "_BUSY_TIMEOUT_S", 0), patch.object(
+                    self.store, "finish", side_effect=blocked) as calls:
+                worker.work(self.store, "review")
+        self.assertEqual(calls.call_count, 2)
+        self.run_turn.assert_called_once()
+        result = self.store.result("review")
+        self.assertEqual(result["status"], "completed")
+        self.assertEqual(result["answer"], self.answer(1))
+        self.assertTrue(result["cancel_requested"])
+        self.assertIsNone(self.store.get("review")["owner"])
+
+    def test_finish_retry_is_bounded_and_requires_a_known_rollback(self):
+        for name, error, attempts in (
+                ("busy", state.FinishBusy("database is locked"), 2),
+                ("unknown", sqlite3.OperationalError("database is locked"), 1),
+                ("fatal", sqlite3.OperationalError("disk I/O error"), 1)):
+            with self.subTest(name=name):
+                self.spawn(name)
+                self.store.enqueue(name, "next")
+                self.run_turn.reset_mock()
+                self.run_turn.side_effect = self.successful
+                with patch.object(self.store, "finish", side_effect=error) as calls:
+                    worker.work(self.store, name)
+                self.assertEqual(calls.call_count, attempts)
+                self.run_turn.assert_called_once()
+                self.assertIsNone(self.store.get(name)["owner"])
+                self.assertEqual(self.store.result(name, 1)["status"], "failed")
+                self.assertEqual(self.store.result(name, 2)["status"], "queued")
 
     def test_one_deadline_bounds_the_turn_and_its_follow_up(self):
         """`--turn-timeout` bounds the logical turn: the follow-up gets the

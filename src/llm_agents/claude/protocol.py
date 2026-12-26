@@ -344,6 +344,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
         try:
             if opts.get("profile", "review") == "review":
                 verify_review_gate()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Turn exceeded caller deadline ({timeout or 0:g}s)")
             proc, job = _start_child(
                 command(agent, turn["resume"]), launch, cwd=agent["cwd"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
@@ -396,7 +398,8 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                     failure = f"Could not deliver message: {write_errors[0]}"
                     break
                 try:
-                    line = events.get(timeout=0.1)
+                    wait = 0.1 if deadline is None else min(0.1, max(0, deadline - time.monotonic()))
+                    line = events.get(timeout=wait)
                 except queue.Empty:
                     continue
                 if line is None:

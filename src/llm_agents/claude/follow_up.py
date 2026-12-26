@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import sqlite3
 from time import monotonic
 
 from ..answer_contract import (
@@ -10,7 +11,7 @@ from ..answer_contract import (
 
 from .denials import merge_denials
 from .protocol import add_usage, run_turn, save_outcome
-from .state import Store
+from .state import Store, is_busy, registry_deadline
 
 
 def _completed(outcome: dict) -> bool:
@@ -54,7 +55,7 @@ def merge_follow_up(first: dict, followed: dict, follow_up_dir: Path) -> dict:
 
 
 def answer_turn(store: Store, name: str, owner: str, turn: dict, directory: Path,
-                on_week_used=None) -> dict:
+                on_week_used=None, *, options=None) -> dict:
     """Run a turn, then follow it up in the same session while the answer
     lacks what the turn's `expect` names — `codex_agent`'s `--expect`, with the
     same prompt and the same single follow-up (`answer_contract`).
@@ -72,18 +73,26 @@ def answer_turn(store: Store, name: str, owner: str, turn: dict, directory: Path
     `on_week_used` goes to every invocation: the follow-up's stream reports
     the weekly figure too (`protocol.run_turn`).
     """
+    started = monotonic()
+    if options is None:
+        options = store.get(name)["options"]
+    timeout = options.get("turn_timeout")
+    deadline = started + timeout if timeout else None
+    with registry_deadline(deadline):
+        return _answer_turn(store, name, owner, turn, directory, on_week_used, deadline)
+
+
+def _answer_turn(store, name, owner, turn, directory, on_week_used, deadline):
     def cancelled() -> bool:
         return store.cancelled(name, owner)
 
-    timeout = store.get(name)["options"].get("turn_timeout")
-    deadline = monotonic() + timeout if timeout else None
-
     def run(turn: dict, directory: Path) -> dict:
-        return run_turn(store.get(name), turn, directory, cancelled,
+        return run_turn(agent, turn, directory, cancelled,
                         on_session=lambda session: store.session_ready(name, owner, session),
                         on_context=lambda context: store.context_ready(name, owner, context),
                         on_week_used=on_week_used, deadline=deadline)
 
+    agent = store.get(name)
     outcome = run(turn, directory)
     expect = turn.get("expect") or ""
     if not expect:
@@ -91,7 +100,17 @@ def answer_turn(store: Store, name: str, owner: str, turn: dict, directory: Path
     outcome |= {"expect": expect, "follow_ups": 0}
     while (needs_expect_follow_up(expect, outcome.get("answer") or "",
                                   outcome["follow_ups"], completed=_completed(outcome))
-           and not cancelled() and (deadline is None or monotonic() < deadline)):
+           and (deadline is None or monotonic() < deadline)):
+        try:
+            agent = store.get(name)
+            if cancelled():
+                break
+        except sqlite3.OperationalError as exc:
+            if deadline is None or not is_busy(exc) or monotonic() < deadline:
+                raise
+            break
+        if deadline is not None and monotonic() >= deadline:
+            break
         # Sibling of the turn's own log directory, so `status` activity
         # (`turn-*/events.jsonl`) keeps seeing the follow-up's stream.
         follow_up_dir = directory.with_name(

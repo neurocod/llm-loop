@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 from pathlib import Path
 import re
@@ -15,6 +16,34 @@ import uuid
 # (5.7 s measured before SQLITE_BUSY on Windows). Let SQLite wait at the
 # contested operation, including COMMIT, without replaying the transaction.
 _BUSY_TIMEOUT_S = 20
+_deadline = ContextVar("registry_deadline", default=None)
+
+
+@contextmanager
+def registry_deadline(deadline):
+    """Share the remaining wait budget across synchronous registry callbacks."""
+    token = _deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def _busy_timeout():
+    deadline = _deadline.get()
+    if deadline is None:
+        return _BUSY_TIMEOUT_S
+    return min(_BUSY_TIMEOUT_S, max(0, deadline - time.monotonic()))
+
+
+class FinishBusy(sqlite3.OperationalError):
+    """The finish transaction never started or was successfully rolled back."""
+
+
+def is_busy(exc):
+    # Python 3.9 and 3.10 lack sqlite_errorcode.
+    code = getattr(exc, "sqlite_errorcode", None)
+    return str(exc) == "database is locked" if code is None else (code & 255) == sqlite3.SQLITE_BUSY
 
 
 def validate_name(name: str) -> str:
@@ -72,15 +101,24 @@ class Store:
         return "expect" in columns
 
     @contextmanager
-    def _transaction(self, *, write=True):
-        db = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_S)
+    def _transaction(self, *, write=True, finishing=False):
+        db = sqlite3.connect(self.path, timeout=_busy_timeout())
         db.row_factory = sqlite3.Row
+        began = False
         try:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            began = True
             yield db
+            if write and _deadline.get() is not None:
+                # A competing writer may already have consumed most of the
+                # budget at BEGIN. Readers can still block COMMIT.
+                db.execute(f"PRAGMA busy_timeout = {int(_busy_timeout() * 1000)}")
             db.commit()
-        except BaseException:
+        except BaseException as exc:
+            safe = not began or db.in_transaction
             db.rollback()
+            if finishing and safe and isinstance(exc, sqlite3.OperationalError) and is_busy(exc):
+                raise FinishBusy(str(exc)) from exc
             raise
         finally:
             db.close()
@@ -164,7 +202,7 @@ class Store:
                     "expect": row["expect"] or ""}
 
     def finish(self, name, owner, turn: int, outcome: dict) -> None:
-        with self._transaction() as db:
+        with self._transaction(finishing=True) as db:
             agent = self._get(db, name)
             if agent["owner"] != owner:
                 raise RuntimeError("Worker no longer owns this agent")
