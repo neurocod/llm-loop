@@ -96,6 +96,16 @@ class MainTurns:
                              if turn_id and turn.ended}
 
     @property
+    def context_turn(self) -> Optional[str]:
+        """Only a start notification or a named reply admits usage. A resume
+        can replay usage even after the opener returns. An announced turn
+        on an old server has id "", distinct from no active turn."""
+        turn = self._turns.get(self.active)
+        if turn and not turn.ended and (turn.announced or turn.named):
+            return self.active
+        return None
+
+    @property
     def reported(self) -> Optional[MainTurn]:
         return None if self._reported is None else self._turns.get(self._reported)
 

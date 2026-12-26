@@ -131,6 +131,12 @@ def turns_asked():
         return sum(json.loads(line).get("method") == "turn/start" for line in handle)
 
 
+def occupancy(turn_id, tokens):
+    note("thread/tokenUsage/updated", {"threadId": "th-fake", "turnId": turn_id,
+                                       "tokenUsage": {"last": {"totalTokens": tokens},
+                                                      "modelContextWindow": 258400}})
+
+
 def usage(total_in, cached, out, occupied):
     """Report token usage the way the server does — CUMULATIVELY OVER THE
     THREAD, so a resumed turn carries on from the dropped one's numbers rather
@@ -586,11 +592,11 @@ def held_child_turn():
             root_turn(turn_id)
             fail("You've hit your usage limit.", "usageLimitExceeded")
             return
-        if SCENARIO in ("held-self-between", "held-self-after"):
-            # Ours ends while a turn of the main thread's own runs: before the
-            # reply that names ours, or after it.
+        if SCENARIO in ("held-self-between", "held-self-after", "held-self-restored"):
+            # Ours ends before or after the reply that names it. The other
+            # turn may still be running, or may already have failed.
             request_id, PENDING_START = PENDING_START, None
-            if SCENARIO == "held-self-after":
+            if SCENARIO != "held-self-between":
                 PENDING_START = request_id
                 accept(turn_id)
             root_turn(turn_id)
@@ -600,6 +606,12 @@ def held_child_turn():
             if SCENARIO == "held-self-after":
                 note("error", {"threadId": "th-fake", "turnId": "t-self", "willRetry": False,
                                "error": {"message": "not the resend's"}})
+                root_done(turn_id)
+            elif SCENARIO == "held-self-restored":
+                occupancy("t-self", 12000)
+                fail("not the resend's", "other", turn_id="t-self")
+                occupancy(turn_id, 180000)
+                occupancy("t-self", 13000)
                 root_done(turn_id)
             else:
                 root_done(turn_id)
@@ -646,6 +658,8 @@ def held_child_turn():
                 if PENDING_START is not None:
                     accept(turn_id)
             root_turn(turn_id)
+            write({"jsonrpc": "2.0", "method": "turn/started", "params": old})
+            occupancy(turn_id, 180000)
             root_says("## Findings\nthe resend's own answer")
             root_done(turn_id)
             return
@@ -742,6 +756,8 @@ def start_steered_turn(request_id):
     if announced is not None:
         note("turn/started", {"threadId": "th-fake", "turn": {
             "id": announced, "status": "inProgress"}})
+    if SCENARIO in ("steer-no-started", "steer-started-only"):
+        occupancy(STEER_TURN, 180000)
     with open(os.path.join(WORK, "turn_active"), "w", encoding="utf-8") as handle:
         handle.write(STEER_TURN)
 

@@ -1401,6 +1401,8 @@ def test_steer_finds_the_active_turn_from_either_source(
     assert code == 0, printed
     worker.join(30.0)
     assert box["outcome"].text == "heard: use the other API"
+    assert cli._context_pressure(box["outcome"])
+    assert AgentStore("w").last_turn().context_tokens == box["outcome"].context_tokens == 180000
 
 
 def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
@@ -3710,7 +3712,9 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
                               "grace_s": turn.THREAD_OPEN_GRACE_S},
                              _event("thread/started", {"thread": {"id": "main"}}),
                              {"_meta": events.OPENER_META, "phase": events.OPENER_DONE},
-                             previous, _event("turn/started", {"threadId": "child"}), child])
+                             previous])
+        assert "ctx " not in status()
+        store.append_events([_event("turn/started", {"threadId": "child"}), child])
         assert "ctx " not in status()
         store.append_events([current, previous, child])
         assert "ctx " not in status()

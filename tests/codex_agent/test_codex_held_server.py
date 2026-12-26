@@ -609,6 +609,7 @@ def test_late_events_of_the_dropped_turn_neither_start_nor_end_another(
     in the pause, before the reply to the resend and after it: read as a new
     turn, they were waited for, and then ended the resend."""
     outcome = held_turn("held-delayed", arrives=KID_ENDED)
+    assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 180000
     assert (outcome.status, outcome.error) == ("completed", "")
     assert outcome.message_text == "## Findings\nthe resend's own answer"
     assert outcome.service_retries == 1 and len(held_turn.servers) == 1
@@ -619,14 +620,21 @@ def test_late_events_of_the_dropped_turn_neither_start_nor_end_another(
     # not; after the reply; and it runs on when ours ends, before the reply or
     # after it.
     "held-self-done", "held-self-fail", "held-self-late", "held-self-late-fail",
-    "held-self-between", "held-self-after"])
+    "held-self-between", "held-self-after", "held-self-restored"])
 def test_only_the_turn_the_reply_names_answers_the_resend(tmp_path, held_turn, scenario):
     """The main thread started a turn by itself after the last look at the
     server: its answer, or its failure, was taken for the resend's, or the end
     of ours was missed."""
+    readings = []
+    if scenario == "held-self-restored":
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                       lambda: readings.append(AgentStore("w").last_turn().context_tokens))
     outcome = held_turn(scenario, arrives=KID_ENDED)
     assert (outcome.status, outcome.error) == ("completed", "")
     assert outcome.message_text == "## Findings\nthe resend's own answer"
+    if scenario == "held-self-restored":
+        assert readings == [12000]
+        assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 180000
     assert outcome.service_retries == 1 and len(held_turn.servers) == 1
     assert len(wire.turn_starts(tmp_path)) == 2
     assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
