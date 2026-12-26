@@ -275,8 +275,12 @@ class _Child:
     # Its first named start can identify one of those candidates.
     cut_candidates: frozenset[str] = frozenset()
     interrupt_sent: bool = False
-    # Across turns: it was cut and then reopened.
-    restarted: bool = False
+
+    @property
+    def restarted(self) -> bool:
+        # A late verdict or identity link can retire a provisional cut.
+        last = self.last
+        return any(result.cut and result is not last for result in self.results)
 
     def begin_drain(self, cut_by: float, ends: int) -> None:
         self.cut_by = cut_by
@@ -530,13 +534,18 @@ class SubAgentTracker:
         result.child = child
         result.preview_until = preview_until
         child.results.append(result)
-        child.restarted |= result.cut
 
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
         if superseded:
             self._retire_drain(child, turn_id)
+        # A spawn has no start yet. Once live, only a different owner
+        # proves succession. Naming a turn cannot change when it began.
+        new_start = not child.running or not child.opened or superseded
+        if new_start and not source and not spawn:
+            self._starts += 1
+        opened = source.opened if source else self._starts
         opened_in = source.opened_in if source else self._main_turn()
         opened_after = source.opened_after if source else self._messages
         if not child.running:
@@ -547,11 +556,17 @@ class SubAgentTracker:
                 # A start inside the restart prompt may be the requested
                 # replacement. Only an earlier matching tag identifies it.
                 quoted = last.quoted_in.get(opened_in[0]) if opened_in else None
+                # A delayed link can predate the prompt, but cannot take
+                # a quote attributed to a different owner.
+                if quoted is None and source:
+                    quoted = next((owner for owner in last.quoted_in.values() if owner), None)
                 identified = turn_id and (turn_id == quoted or turn_id in child.cut_candidates)
                 if quoted is not None and not identified:
                     # Keep the predecessor owed until the restart answers.
                     last.said = child.early_messages(quoted, consume=True, through=opened_after)
                     last.turn_id = quoted
+                    if not quoted:
+                        last.preview_until = opened
                 else:
                     last.said = child.early_messages("", consume=True, through=opened_after)
                     child.results.remove(last)
@@ -560,7 +575,6 @@ class SubAgentTracker:
                     last = None
             if last is not None:
                 child.owner = ""
-                child.restarted |= last.cut
                 if last.cut and source and source.results:
                     self._place_after(last, source.results[0])
             child.late_since = None if self.main_running else self._main_turns
@@ -586,17 +600,12 @@ class SubAgentTracker:
             if source.cut_by is not None and (
                     child.cut_by is None or source.cut_by < child.cut_by):
                 child.begin_drain(source.cut_by, source.cut_after)
-            child.opened = source.opened
+        if new_start and not spawn:
+            child.opened = opened
             child.opened_after = opened_after
             child.opened_in = opened_in
-        elif not turn_id or not child.running or child.turn_id != turn_id:
-            if not spawn:
-                self._starts += 1
-                child.opened = self._starts
-                child.opened_after = opened_after
-                if opened_in is not None:
-                    child.reopened_in[opened_in] = child.opened
-            child.opened_in = opened_in
+            if not source and opened_in is not None:
+                child.reopened_in[opened_in] = opened
         child.may_replace_owner = bool(not turn_id and child.owner)
         child.turn_id = turn_id
         child.bind_owner(turn_id or child.owner)
@@ -742,9 +751,6 @@ class SubAgentTracker:
         """Only the thread address was missing. Keep the original result
         objects: an in-flight prompt may already refer to them."""
         known.files.extend(child.files)
-        known.settled = max(known.settled, child.settled)
-        for stamp, start in child.reopened_in.items():
-            known.reopened_in[stamp] = max(known.reopened_in.get(stamp, 0), start)
         older = bool(child.opened and known.opened > child.opened)
         if not older:
             for tag, items in child.early.items():
@@ -775,7 +781,9 @@ class SubAgentTracker:
             for successor in [known, *known.results]:
                 if (isinstance(successor, _Result)
                         and successor.opened < child.opened < successor.preview_until):
-                    if child.last:
+                    # A start inside the restart prompt is a replacement.
+                    inside = child.opened_in and child.opened_in[0] in successor.quoted_in
+                    if child.last and not inside:
                         known.results.remove(successor)
                         child.last.provisional = successor
                     else:
@@ -795,6 +803,11 @@ class SubAgentTracker:
                         self._restore_history(known, parent.provisional, child.opened)
                     parent.provisional = None
                     break
+        # A name added to an existing live start supplied no new opening.
+        if older or known.opened == child.opened:
+            known.settled = max(known.settled, child.settled)
+            for stamp, start in child.reopened_in.items():
+                known.reopened_in[stamp] = max(known.reopened_in.get(stamp, 0), start)
         known.ended.update(child.ended)
         for result in child.results:
             if older:
@@ -851,7 +864,6 @@ class SubAgentTracker:
                 child.may_replace_owner and result.order > child.cut_after)):
             if last.written_off and last.turn_id:
                 last.said.merge(child.early_messages("", consume=True))
-            child.restarted = True
             resolved = True
             result.late |= child.late_since is not None
             self._place_after(last, result)
@@ -1200,7 +1212,7 @@ class SubAgentTracker:
                              else result.text,
                              status=result.status, error=result.error,
                              error_kind=result.error_kind,
-                             restarted=child.restarted and result is child.last)
+                             restarted=result is child.last and child.restarted)
                 for child in self._children.values()
                 for result in child.results
                 if result.owed or (result is child.last and (

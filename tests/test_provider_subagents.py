@@ -1136,6 +1136,63 @@ def test_completed_preview_across_two_starts(reader_name, late):
     assert reader.subs.open_threads() == {"kid": "c"}
     assert _results(reader) == [("finished", "completed", "original")]
     assert reader.subs.turn_prompt("", "w").kind == subagents.DONE_TURN
+    reader.on_event(turn("turn/completed", "kid", "c", status="completed"))
+    assert not reader.subs.fates()[-1].restarted
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("identity", ["named", "linked", "nameless"])
+def test_live_start_keeps_idle_generation(reader_name, identity):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(message("kid", "x", "partial x"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "a" if identity == "nameless" else ""))
+    reader.on_event(turn("turn/started", "root", "continuation"))
+    if identity == "linked":
+        reader.on_event(anonymous("turn/started", "a"))
+        reader.on_event(link_record())
+    else:
+        reader.on_event(turn("turn/started", "kid", "" if identity == "nameless" else "a"))
+    reader.on_event(turn("turn/completed", "root", "continuation", status="completed"))
+    subs.main_answered()
+    assert _results(reader) == [("cut", "", "partial x")]
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.RESTART_TURN and "partial x" in prompt.text
+    assert "partial x" in subs.retry_prompt("retry", "w", 1).text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("scenario", ["before", "inside", "other_owner"])
+def test_quoted_preview_before_restart(reader_name, late, scenario):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if scenario != "other_owner":
+        reader.on_event(message("kid", "", "original"))
+    _stage(reader, "off")
+    if scenario == "other_owner":
+        reader.on_event(message("kid", "x", "original"))
+    assert "original" in subs.turn_prompt("", "w").text
+    if scenario == "inside":
+        reader.on_event(turn("turn/started", "root", "restart"))
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if scenario != "inside":
+        reader.on_event(turn("turn/started", "root", "restart"))
+    if not late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "root", "restart", status="completed"))
+    subs.main_answered()
+    expected = [] if scenario == "inside" else [
+        ("finished", "completed", "original" if scenario == "before" else "")]
+    assert _results(reader) == expected
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert subs.fates()[-1].restarted == (scenario != "before")
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
