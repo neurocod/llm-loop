@@ -269,7 +269,16 @@ class _Child:
     @property
     def last(self) -> Optional["_Result"]:
         """How its last turn ended; None while it runs (or before its first)."""
-        return self.results[-1] if self.results and not self.running else None
+        if self.running or not self.results:
+            return None
+        latest = self.results[-1]
+        # An unstarted verdict can arrive during the restart prompt. The
+        # named cut still owns the thread until another start takes over.
+        if self.turn_id and not latest.opened:
+            for result in reversed(self.results):
+                if result.turn_id == self.turn_id and result.cut:
+                    return result
+        return latest
 
 
 @dataclass(frozen=True)
@@ -318,6 +327,8 @@ class _Result:
     # Which end (or write-off) this was, over all children: prompts quote in
     # this order.
     order: int
+    # A late link can establish succession without changing quote order.
+    history_order: int = 0
     # The turn's own verdict; "" when it was written off without one.
     status: str = ""
     error: str = ""
@@ -594,6 +605,7 @@ class SubAgentTracker:
     def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:
         provisional = self._written_off(known, turn_id)
         if provisional or self._resolve_running(known, turn_id):
+            result.opened = provisional.opened if provisional else known.opened
             known.running = False
             known.turn_id = turn_id
             self._replay_early(known, turn_id, result)
@@ -619,19 +631,20 @@ class SubAgentTracker:
         known.ended.add(turn_id)
         self._order_history(known)
 
-    def _place_after(self, predecessor: _Result, replacement: _Result) -> None:
+    @staticmethod
+    def _place_after(predecessor: _Result, replacement: _Result) -> None:
         """A delayed link can retire the predecessor after its replacement finished."""
-        if predecessor.order > replacement.order:
-            self._ends += 1
-            replacement.order = self._ends
+        # Stable history sort keeps the already recorded predecessor first.
+        replacement.history_order = max(predecessor.history_order or predecessor.order,
+                                        replacement.order)
 
     def _append_verdict(self, child: _Child, result: _Result) -> None:
         """A replacement can finish before its named start is observed."""
         last = child.last
         # Only a nameless start can be resolved by a different turn's
         # verdict alone. A named drain keeps its place across a late link.
-        if (last and last.cut and child.opened and not child.turn_id
-                and result.order > child.cut_after):
+        if last and last.cut and (result.opened or (
+                child.opened and not child.turn_id and result.order > child.cut_after)):
             child.restarted = True
             result.late |= child.late_since is not None
             self._place_after(last, result)
@@ -642,7 +655,7 @@ class SubAgentTracker:
     def _order_history(child: _Child) -> None:
         # Keep verdict-only slots in arrival order. For observed starts,
         # a late link may have written off an earlier turn out of order.
-        history = sorted(child.results, key=lambda result: result.order)
+        history = sorted(child.results, key=lambda result: result.history_order or result.order)
         started = iter(sorted((r for r in history if r.opened), key=lambda r: r.opened))
         child.results = [next(started) if r.opened else r for r in history]
 

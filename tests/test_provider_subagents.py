@@ -887,6 +887,61 @@ def test_completed_turn_linked_across_drain(reader_name, link_after_write_off,
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_unstarted_verdict_during_restart_prompt(reader_name, linked):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "partial A"))
+    subs.interrupt_open(0)
+    subs.write_off(0)
+    assert "partial A" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    if linked:
+        reader.on_event(anonymous("turn/completed", "b", status="completed"))
+        reader.on_event(link_record("b"))
+    else:
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    subs.main_completed()
+    subs.main_answered()
+    fate, = subs.fates()
+    assert fate.state == "cut" and fate.told and not fate.restarted
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("nameless", [False, True])
+def test_restart_succession_keeps_quote_order(reader_name, nameless):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if nameless:
+        reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "partial A"))
+    subs.interrupt_open(0)
+    if not nameless:
+        reader.on_event(anonymous("turn/started", "b"))
+    item = message("kid", "b", "answer B")["params"]["item"]
+    reader.on_event(anonymous("turn/completed", "b", items=[item]))
+    subs.write_off(0)
+    if nameless:
+        reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(turn("turn/started", "other", "c"))
+    reader.on_event(message("other", "c", "answer C"))
+    reader.on_event(turn("turn/completed", "other", "c"))
+    reader.on_event(link_record("b"))
+    assert _results(reader) == [("cut", "", "partial A"), ("finished", "completed", "answer B"),
+                                ("finished", "completed", "answer C")]
+    prompt = subs.turn_prompt("", "w").text
+    assert prompt.index("answer B") < prompt.index("answer C")
+    assert all("given another turn since" not in line for line in prompt.splitlines()
+               if line.startswith("### Finished"))
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    kid, = (f for f in subs.fates() if f.thread_id == "kid")
+    assert kid.state == "finished" and kid.restarted and kid.told
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("stage", ["draining", "off"])
 @pytest.mark.parametrize("link", ["direct", "before", "after"])
 @pytest.mark.parametrize("during_main", [False, True])
