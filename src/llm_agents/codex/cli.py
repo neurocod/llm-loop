@@ -18,7 +18,7 @@ from typing import Iterable, Optional
 from llm_loop.appserver import WRITE_TIMEOUT_S
 from llm_loop.wire import (
     codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
-    codex_app_params_error,
+    codex_app_parse_event_turn,
 )
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
@@ -605,10 +605,11 @@ def cmd_logs(args: argparse.Namespace) -> int:
                              + ("reachable" if message.get("reachable") else
                                 "unreachable — not resent"))
             continue
-        if message.get("method") and logged_turn_id(message) is None:
-            reason = codex_app_params_error(message.get("params")) or "conflicting turn IDs"
-            lines.append(f"--- ignored {message['method']}: {reason}")
-            continue
+        if message.get("method"):
+            _, reason = codex_app_parse_event_turn(message.get("params"))
+            if reason:
+                lines.append(f"--- ignored {message['method']}: {reason}")
+                continue
         main = codex_app_learn_main_thread(message, main)
         note = capacity_retry_note(message)
         if note and not codex_app_from_sub_agent(message, main):

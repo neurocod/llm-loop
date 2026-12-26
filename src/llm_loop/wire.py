@@ -644,17 +644,23 @@ def codex_app_params_error(params: object) -> str:
     return ""
 
 
-def codex_app_event_turn(params: object) -> Optional[str]:
-    """Return the turn ID, "" if absent, or None for unusable notifications."""
-    if codex_app_params_error(params):
-        return None
+def codex_app_parse_event_turn(params: object) -> tuple[Optional[str], str]:
+    """Resolve the ID and the diagnostic together so log views explain every rejection."""
+    issue = codex_app_params_error(params)
+    if issue:
+        return None, issue
     if not isinstance(params, dict):
-        return ""
+        return "", ""
     nested = str((params.get("turn") or {}).get("id") or "")
     direct = str(params.get("turnId") or "")
     if direct and nested and direct != nested:
-        return None
-    return direct or nested
+        return None, "conflicting turn IDs"
+    return direct or nested, ""
+
+
+def codex_app_event_turn(params: object) -> Optional[str]:
+    """Return the turn ID, "" if absent, or None for unusable notifications."""
+    return codex_app_parse_event_turn(params)[0]
 
 
 def codex_app_event_thread(message: dict) -> str:
