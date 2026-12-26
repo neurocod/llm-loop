@@ -541,8 +541,9 @@ def test_spawn_write_off_order(order, status, final):
     assert prompt.text.count("live") == 1
 
 
+@pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("link_first", [False, True])
-def test_spawn_write_off_candidates(link_first):
+def test_spawn_write_off_candidates(link_first, named):
     tracker = subagents.SubAgentTracker()
     tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
     tracker.on_child_message(message("", "a", "first", phase="final_answer"))
@@ -552,11 +553,98 @@ def test_spawn_write_off_candidates(link_first):
     tracker.write_off(0)
     tracker.identity_record(link_record())
     assert tracker.fates()[0].answer == "first"
-    tracker.on_child_message(message("", "b", "second", phase="final_answer"))
+    tracker.on_child_message(message("kid" if named else "", "b", "second", phase="final_answer"))
     tracker.identity_record(link_record("b"))
     assert not tracker.fates()[0].answer
     tracker.on_child_message(anonymous("turn/completed", "b"))
     assert [f.answer for f in tracker.fates()] == ["second"]
+    tracker.on_child_message(anonymous("turn/completed", "a"))
+    assert [f.answer for f in tracker.fates()] == ["second", "first"]
+
+
+@pytest.mark.parametrize("phase, expected", [(None, "second"), ("final_answer", "first\n\nsecond")])
+@pytest.mark.parametrize("link", ["before", "between", "after"])
+def test_write_off_stream_order(phase, expected, link):
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    loop = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+    for reader in (worker, loop):
+        reader.on_event(turn("turn/started", "root", "first"))
+        spawn = link_record()
+        spawn["params"]["item"]["kind"] = "started"
+        reader.on_event(spawn)
+        reader.on_event(turn("turn/completed", "root", "first", status="completed"))
+        if link == "before":
+            reader.on_event(link_record())
+        fields = {"phase": phase} if phase else {}
+        first = message("", "a", "first", **fields)
+        first["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+        reader.on_event(first)
+        reader.subs.interrupt_open(0)
+        reader.subs.write_off(0)
+        if link == "between":
+            reader.on_event(link_record())
+        reader.on_event(message("kid", "a", "second", **fields))
+        if link == "after":
+            reader.on_event(link_record())
+        partial, = reader.subs.fates()
+        reader.on_event(anonymous("turn/completed", "a", items=[]))
+        finished, = reader.subs.fates()
+        assert (partial.answer, finished.answer) == (expected, expected)
+        assert (partial.state, finished.state) == ("cut", "finished")
+
+
+@pytest.mark.parametrize("order", list(permutations(("named", "verdict", "link"))))
+def test_write_off_competing_turns(order):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    for event in order:
+        if event == "named":
+            tracker.on_child_message(message("kid", "a", "only A", phase="final_answer"))
+        elif event == "verdict":
+            tracker.on_child_message(anonymous("turn/completed", "b", items=[]))
+        else:
+            tracker.identity_record(link_record("b"))
+    assert [f.answer for f in tracker.fates()] == [""]
+    tracker.on_child_message(anonymous("turn/completed", "a", items=[]))
+    assert [(f.thread_id, f.answer) for f in tracker.fates()] == [("kid", ""), ("kid", "only A")]
+
+
+@pytest.mark.parametrize("capped", [False, True])
+@pytest.mark.parametrize("separate", [False, True])
+@pytest.mark.parametrize("after_answer", [False, True])
+def test_write_off_delivered_text(separate, after_answer, capped):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.interrupt_open(0)
+    if separate:
+        tracker.write_off(0)
+        assert tracker.turn_prompt("", "w").cut
+        tracker.main_started()
+        tracker.main_completed()
+        tracker.main_answered()
+    text = "live" + ("x" * subagents.ANSWER_CHARS if capped else "")
+    item = message("", "a", text)["params"]["item"]
+    tracker.on_child_message(anonymous("turn/completed", "a", status="failed", items=[item]))
+    tracker.write_off(0)
+    prompt = tracker.retry_prompt("retry", "w", 0)
+    assert bool(prompt.cut) == (not separate) and prompt.finished and "live" in prompt.text
+    tracker.main_started()
+    if not after_answer:
+        tracker.identity_record(link_record())
+        pending, = tracker.fates()
+        assert pending.told == separate and pending.answer == text
+    tracker.main_completed()
+    tracker.main_answered()
+    if after_answer:
+        tracker.identity_record(link_record())
+    fate, = tracker.fates()
+    assert fate.state == "cut" and fate.told and fate.told_part == capped and not fate.answer
+    assert tracker.turn_prompt("", "w") is None
 
 
 @pytest.mark.parametrize("status", ["completed", "failed"])

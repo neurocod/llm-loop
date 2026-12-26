@@ -327,6 +327,16 @@ class _Result:
         text = self.text.strip()
         return not text or (self.told is not None and self.told.text == text)
 
+    def cut_delivery(self, *records: Optional[_Sent]) -> Optional[_Sent]:
+        """A prompt may have announced the cut and quoted its message under
+        separate identities. Keep the best actual quote of the current text."""
+        sent = [record for record in records if record is not None]
+        if not sent:
+            return None
+        text = self.text.strip()
+        quote = max(sent, key=lambda record: (record.text == text, record.whole))
+        return _Sent(any(record.cut for record in sent), quote.text, quote.whole)
+
     @property
     def owed(self) -> bool:
         """No main turn that answered accounts for it, or for all of it. One
@@ -560,14 +570,16 @@ class SubAgentTracker:
             if result.cut:
                 result.maybe_read = False
             if provisional:
-                # Keep the prompt reference for the classification
-                # that survived reconciliation.
                 known.results.remove(provisional)
                 sent = self._carried.pop(provisional, None)
                 if result.cut:
-                    result.told = provisional.told
-                    if sent:
-                        self._carried[result] = sent
+                    result.told = result.cut_delivery(result.told, provisional.told)
+                    # An in-flight quote counts only if this main turn answers.
+                    carried = self._carried.get(result)
+                    if sent or carried:
+                        delivery = result.cut_delivery(carried, sent, result.told)
+                        assert delivery is not None
+                        self._carried[result] = delivery
         result.child = known
         known.results.append(result)
         known.ended.add(turn_id)
@@ -667,10 +679,12 @@ class SubAgentTracker:
         if child.running and (not turn_id or not child.turn_id
                               or turn_id == child.turn_id):
             child.said.observe(item)
-        elif written_off is not None:
+        elif written_off is not None and (not turn_id or written_off.turn_id):
             written_off.said.observe(item)
         elif (turn_id and turn_id not in child.ended
               and item.get("type") == "agentMessage"):
+            # Even after a nameless write-off, keep one ordered stream per
+            # candidate until a start or verdict identifies the turn.
             child.early.setdefault(turn_id, _Messages()).observe(item)
         if item.get("type") == "fileChange":
             child.files += (changed_paths(item)
