@@ -361,7 +361,8 @@ class _Child:
             # A link can retire a drain after its successor already
             # started or even finished. Neither the write-off nor the
             # verdict can reopen a displaced owner's interval.
-            if kind != "start" and owner in seen and owner is not active:
+            # Live previews use the unhashable child itself as their owner.
+            if kind != "start" and owner is not self and owner in seen and owner is not active:
                 continue
             successor = kind == "end" and previewing
             recipient = owner if successor or active is None else active

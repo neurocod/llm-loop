@@ -1507,6 +1507,24 @@ def test_write_off_linked_after_successor_start(reader_name, link, verdict, name
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_previous_answer_during_live_provisional_restart(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "answer A", phase="final_answer"))
+    reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(message("kid", "", "partial B", phase="final_answer"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "b"))
+    assert reader.subs.open_threads() == {"kid": "b"}
+    assert _results(reader) == [("finished", "completed", "answer A")]
+    prompt = reader.subs.retry_prompt("", "w", 0).text
+    assert "answer A" in prompt and "partial B" not in prompt
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader)[-1] == ("finished", "completed", "partial B")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("tagged", [False, True])
 def test_successor_link_after_idle_message(reader_name, tagged):
     reader = _spawn_reader(reader_name)
