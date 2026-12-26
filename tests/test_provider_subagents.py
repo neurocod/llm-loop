@@ -474,7 +474,7 @@ def _restart_fates(prompt, tagged, link, predecessor_at):
 ])
 def test_link_during_drain(reader_name, proof, inside, status, kind, answers, monkeypatch):
     from types import SimpleNamespace
-    from llm_agents.codex import subagent_wait
+    from llm_agents.codex import events, subagent_wait
 
     monkeypatch.setattr(subagent_wait, "time",
                         SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
@@ -490,10 +490,16 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
         receive(turn("turn/started", "kid", "a"))
         receive(message("kid", "a", "partial"))
         subs.open_window(100)
-        wait = subagent_wait.SubAgentWait(lambda _: None, None)
+        logged = []
+        wait = subagent_wait.SubAgentWait(logged.append, None)
+
+        def cuts():
+            return [line["cut"] for line in logged if line["phase"] == events.SUB_AGENTS_CUT]
+
         subagent_wait.enforce_deadlines(server, reader, wait)
         expected = [("turn/interrupt", {"threadId": "kid", "turnId": "a"})]
         assert calls == expected
+        assert cuts() == [["/root/kid"]]
         assert subs.next_due() == 100 + subagents.SUB_AGENT_INTERRUPT_S
         if not inside:
             receive(turn("turn/started", "kid", ""))
@@ -516,6 +522,7 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
             expected.append(("turn/interrupt", {"threadId": "kid", "turnId": "b"}))
         subagent_wait.enforce_deadlines(server, reader, wait)
         assert calls == expected
+        assert cuts() == [["/root/kid"]] * len(expected)
         if proof == "start":
             receive(done)
         assert subs.next_due() is None
