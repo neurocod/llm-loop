@@ -10,7 +10,7 @@ bounds below at call time — tests shorten them by patching this module.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Collection, Optional, Union
+from typing import Collection, Iterator, Optional, Union
 
 from llm_loop.wire import codex_app_event_thread
 
@@ -156,11 +156,14 @@ class _Messages:
         self.finals = ()
         self.snapshot = [item for item in items
                          if isinstance(item, dict) and item.get("type") == "agentMessage"]
-        # Repeating an older unphased answer in a partial snapshot must
-        # not displace the latest live one. Keep new answers and finals.
+        # A draft before a shared message is older than the live answer.
+        # Only the unphased suffix after the last anchor can replace it.
         streamed = {text_of(item).strip() for _, item in self.live if not item.get("phase")}
-        for item in self.snapshot:
-            if not item.get("phase") and text_of(item).strip() in streamed:
+        streamed.discard("")
+        anchor = max((i for i, item in enumerate(self.snapshot)
+                      if not item.get("phase") and text_of(item).strip() in streamed), default=-1)
+        for i, item in enumerate(self.snapshot):
+            if not item.get("phase") and i <= anchor:
                 continue
             self.observe(item)
         self.commentary = progress or self.commentary
@@ -302,6 +305,7 @@ class _Sent:
     text: Optional[str]
     # Quoted to its end.
     whole: bool
+    owner: str = ""
 
 
 @dataclass(eq=False)
@@ -347,6 +351,9 @@ class _Result:
     error: str = ""
     error_kind: str = ""
     told: Optional[_Sent] = None
+    # The preview's identity at prompt construction, indexed by the main
+    # turn that received it. A failed turn still explains a later start.
+    quoted_in: dict[int, str] = field(default_factory=dict)
     # Keep the original prompt reference separate until a late identity
     # link can no longer move it to an earlier start.
     provisional: Optional["_Result"] = None
@@ -368,15 +375,24 @@ class _Result:
             candidate = self.child.early_messages(self.child.message_owner(), consume=False)
             return candidate.answer or candidate.commentary
         said = self.said
-        if self.provisional and self.provisional.said.live:
-            said = _Messages(live=self.provisional.said.live)
-            said.merge(self.said)
+        if self.provisional:
+            merged = _Messages()
+            for previous in self._previews():
+                merged.live.extend(previous.said.live)
+            merged.merge(said)
+            said = merged
         return said.answer or (said.commentary if partial else "")
+
+    def _previews(self) -> Iterator[_Result]:
+        previous = self.provisional
+        while previous:
+            yield previous
+            previous = previous.provisional
 
     @property
     def delivery(self) -> Optional[_Sent]:
         if self.cut and self.provisional:
-            return self.cut_delivery(self.told, self.provisional.told)
+            return self.cut_delivery(self.told, *(p.told for p in self._previews()))
         return self.told
 
     @property
@@ -434,6 +450,7 @@ class SubAgentTracker:
         self._activity_threads: dict[str, str] = {}
         # What the prompt sent last says, until its turn has answered.
         self._carried: dict[_Result, _Sent] = {}
+        self._carried_in: Optional[int] = None
         self.main_running = False
         self._main_turns = 0
         # The reported answer can predate the current automatic continuation.
@@ -470,17 +487,19 @@ class SubAgentTracker:
             if last is not None and last.written_off and not last.turn_id:
                 # A start inside the restart prompt may be the requested
                 # replacement. Only an earlier matching tag identifies it.
-                child.results.remove(last)
-                restarting = (opened_in is not None and last in self._carried
-                              and not (turn_id and turn_id in child.cut_candidates))
-                if turn_id or restarting:
-                    last.said = child.early_messages("", consume=True)
-                if restarting:
-                    child.restarted = True
+                quoted = last.quoted_in.get(opened_in[0]) if opened_in else None
+                identified = turn_id and (turn_id == quoted or turn_id in child.cut_candidates)
+                if quoted is not None and not identified:
+                    # Keep the predecessor owed until the restart answers.
+                    last.said = child.early_messages(quoted, consume=True)
+                    last.turn_id = quoted
                 else:
+                    if turn_id:
+                        last.said = child.early_messages("", consume=True)
+                    child.results.remove(last)
                     child.provisional = last
-                child.observed = None
-                last = None
+                    child.observed = None
+                    last = None
             if last is not None:
                 child.owner = ""
                 child.restarted |= last.cut
@@ -570,7 +589,7 @@ class SubAgentTracker:
         """The cut without a verdict that an event of turn `turn_id` is about;
         an event or a cut that names no turn is of the child's last one."""
         return next((result for result in child.results if result.written_off
-                     and (result.turn_id == turn_id or result is child.last
+                     and (turn_id and result.turn_id == turn_id or result is child.last
                           and not (turn_id and result.turn_id))), None)
 
     # --- events
@@ -660,15 +679,13 @@ class SubAgentTracker:
         if older:
             # The link may arrive after the successor already timed out.
             # Move only the spawn's quote, leaving any later prompt intact.
-            provisional = known.provisional
-            known.provisional = None
-            for successor in known.results:
-                if successor.opened > child.opened and successor.provisional:
-                    provisional = successor.provisional
+            for successor in [known, *known.results]:
+                provisional = successor.provisional
+                if successor.opened > child.opened and provisional and not provisional.opened:
                     successor.provisional = None
+                    if child.last:
+                        child.last.provisional = provisional
                     break
-            if provisional and child.last:
-                child.last.provisional = provisional
         known.ended.update(child.ended)
         for result in child.results:
             result.child = known
@@ -852,7 +869,12 @@ class SubAgentTracker:
 
     def main_started(self) -> None:
         """A main turn starts; again for the same turn, it changes nothing."""
-        self._main_turns += not self.main_running
+        if not self.main_running:
+            self._main_turns += 1
+            if self._carried and self._carried_in is None:
+                self._carried_in = self._main_turns
+                for result, sent in self._carried.items():
+                    result.quoted_in[self._main_turns] = sent.owner
         self.main_running = True
 
     def main_completed(self) -> None:
@@ -874,9 +896,10 @@ class SubAgentTracker:
         ended inside those stays owed."""
         generation, boundary = self.answer_generation
         self._answered[generation] = boundary
-        for result, sent in self._carried.items():
-            result.told = sent
-        self._carried = {}
+        if generation == self._carried_in:
+            for result, sent in self._carried.items():
+                result.told = sent
+            self._carried = {}
         for child in self._children.values():
             for result in child.results:
                 if result.cut:
@@ -1017,6 +1040,7 @@ class SubAgentTracker:
         out for want of room is not delivered by the command that prints it,
         though the news of a cut is."""
         self._carried = {}
+        self._carried_in = None
         parts, room = [], PROMPT_CHARS
         for result in results:
             child = result.child
@@ -1037,7 +1061,8 @@ class SubAgentTracker:
             if fits or result.cut:
                 self._carried[result] = _Sent(
                     result.cut, message if fits else None,
-                    whole=quote in (message, "(no message)"))
+                    whole=quote in (message, "(no message)"),
+                    owner=result.turn_id or child.message_owner())
             label = ("Its last message:" if result.status == "completed"
                      else "Its last message (PARTIAL — its turn did not "
                           "complete):")

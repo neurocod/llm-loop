@@ -806,6 +806,33 @@ def test_late_link_snapshot(reader_name, snapshot, expected):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("live, snapshot, expected", [
+    (["answer"], ["draft", "answer"], "answer"),
+    (["answer"], ["draft", "answer", "revision"], "revision"),
+    (["draft", "answer"], ["earlier", "draft"], "answer"),
+    (["draft", "answer"], ["draft", "revision"], "revision"),
+])
+def test_unphased_snapshot_order(reader_name, live, snapshot, expected):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    for text in live:
+        reader.on_event(message("kid", "a", text))
+    items = [message("kid", "a", text)["params"]["item"] for text in snapshot]
+    reader.on_event(turn("turn/completed", "kid", "a", status="completed", items=items))
+    assert _results(reader) == [("finished", "completed", expected)]
+
+
+def test_tracker_rejects_conflicting_child_ids():
+    tracker = subagents.SubAgentTracker()
+    invalid = anonymous_message("b", "conflicting")
+    invalid["params"]["turnId"] = "a"
+    tracker.on_child_message(invalid)
+    for name in ("a", "b"):
+        tracker.on_child_message(anonymous("turn/completed", name, status="completed"))
+    assert [f.answer for f in tracker.fates()] == ["", ""]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("conflict", [False, True])
 def test_nested_child_message_id(reader_name, conflict):
     reader = _spawn_reader(reader_name)
@@ -907,6 +934,130 @@ def test_announced_cut_with_late_link(reader_name, link, delivery):
         assert "### Interrupted: /root/kid\n" in prompt.text and "partial" not in prompt.text
     else:
         assert prompt is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["direct", "before_end", "after_end"])
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("outcome", ["cut", "completed"])
+@pytest.mark.parametrize("replacement", ["", "answer B"])
+def test_restart_history(reader_name, link, answered, outcome, replacement):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "partial A"))
+    _stage(reader, "off")
+    assert "partial A" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    reader.on_event(turn("turn/started", "kid", "b") if link == "direct"
+                    else anonymous("turn/started", "b"))
+    if link == "before_end":
+        reader.on_event(link_record("b"))
+    subs.main_completed()
+    if answered:
+        subs.main_answered()
+    if link == "after_end":
+        reader.on_event(link_record("b"))
+    if replacement:
+        reader.on_event(message("kid", "", replacement))
+    if outcome == "cut":
+        subs.interrupt_open(1)
+        subs.write_off(1)
+    else:
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    expected = [] if answered else [("cut", "", "partial A")]
+    expected.append(("cut", "", replacement) if outcome == "cut"
+                    else ("finished", "completed", replacement))
+    assert _results(reader) == expected
+    assert all(not f.told for f in subs.fates())
+    retry = subs.retry_prompt("retry", "w", 2)
+    assert ("partial A" in retry.text) == (not answered)
+    assert (replacement or "(no message)") in retry.text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_failed_quote_not_acknowledged_by_later_turn(reader_name):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "partial"))
+    _stage(reader, "off")
+    assert "partial" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    subs.main_completed()
+    # An automatic continuation received no prompt.
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    assert _results(reader) == [("cut", "", "partial")]
+    assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("events", [
+    ("tag", "quote", "main", "start", "ack"),
+    ("tag", "quote", "main", "ack", "start"),
+    ("quote", "main", "ack", "nameless", "cut", "start"),
+    ("quote", "main", "ack", "nameless", "cut", "nameless", "cut", "start"),
+])
+def test_cut_identity_history(reader_name, events):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if "tag" not in events:
+        reader.on_event(message("kid", "", "partial"))
+    _stage(reader, "off")
+    for event in events:
+        if event == "tag":
+            reader.on_event(message("kid", "a", "partial"))
+        elif event == "quote":
+            assert "partial" in subs.turn_prompt("", "w").text
+        elif event == "main":
+            subs.main_started()
+        elif event == "ack":
+            subs.main_completed()
+            subs.main_answered()
+        elif event == "cut":
+            _stage(reader, "off")
+        else:
+            reader.on_event(turn("turn/started", "kid", "a" if event == "start" else ""))
+    subs.interrupt_open(1)
+    subs.write_off(1)
+    fate, = subs.fates()
+    assert fate.told and not fate.told_part and not fate.restarted
+    assert subs.turn_prompt("", "w") is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["before_cut", "after_cut"])
+@pytest.mark.parametrize("spawn_quote", [False, True])
+def test_older_link_preserves_later_quote(reader_name, link, spawn_quote):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if spawn_quote:
+        reader.on_event(message("kid", "", "original"))
+        _stage(reader, "off")
+        assert "original" in subs.turn_prompt("", "w").text
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(message("kid", "", "later"))
+    _stage(reader, "off")
+    assert "later" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    reader.on_event(turn("turn/started", "kid", "c"))
+    if link == "before_cut":
+        reader.on_event(link_record())
+    subs.interrupt_open(1)
+    subs.write_off(1)
+    if link == "after_cut":
+        reader.on_event(link_record())
+    latest = subs.fates()[-1]
+    assert latest.told and not latest.told_part and not latest.answer
+    assert subs.turn_prompt("", "w") is None
 
 
 def _stage(reader, stage):
