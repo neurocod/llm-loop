@@ -346,11 +346,15 @@ def run_turn(agent: dict, turn: dict, directory: Path,
                 verify_review_gate()
             if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError(f"Turn exceeded caller deadline ({timeout or 0:g}s)")
+            argv = command(agent, turn["resume"])
+            env = child_environment(review=opts.get("profile", "review") == "review")
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError(f"Turn exceeded caller deadline ({timeout or 0:g}s)")
             proc, job = _start_child(
-                command(agent, turn["resume"]), launch, cwd=agent["cwd"],
+                argv, launch, cwd=agent["cwd"],
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
                 text=True, encoding="utf-8", errors="replace", bufsize=1,
-                env=child_environment(review=opts.get("profile", "review") == "review"))
+                env=env)
 
             def read_stream():
                 try:

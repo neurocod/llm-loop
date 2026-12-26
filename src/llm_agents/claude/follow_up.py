@@ -106,7 +106,9 @@ def _answer_turn(store, name, owner, turn, directory, on_week_used, deadline):
             if cancelled():
                 break
         except sqlite3.OperationalError as exc:
-            if deadline is None or not is_busy(exc) or monotonic() < deadline:
+            # The optional follow-up must not cost us the first answer.
+            # SQLite can exhaust a sub-millisecond budget before the clock does.
+            if not is_busy(exc):
                 raise
             break
         if deadline is not None and monotonic() >= deadline:

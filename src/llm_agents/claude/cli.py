@@ -211,26 +211,47 @@ def show_status(store: Store, args) -> None:
 
 
 def turn_result(store: Store, name: str, turn: int | None = None) -> dict:
-    result = store.result(name, turn)
+    result = store.result(name, turn, include_session=True)
     result.pop("prompt", None)
+    return _with_defaults(store, result)
+
+
+def _with_defaults(store, result):
     defaults = {"answer": "", "error": "", "duration_s": None,
                 "usage": {}, "total_cost_usd": None, "permission_denials": [],
-                "context": store.get(name)["context"] if result["status"] in {"queued", "running"} else None,
-                "session_id": store.get(name)["session_id"],
+                "context": None, "session_id": None,
                 "log_dir": str(store.root / result["name"] / f"turn-{result['turn']:04d}")}
     return defaults | result
 
 
-def wait_result(store: Store, name: str, turn: int | None, timeout: float | None) -> dict:
+def wait_result(store: Store, name: str, turn: int | None, timeout: float | None, *, queued=False) -> dict:
     started = time.monotonic()
     deadline = None if timeout is None else started + timeout
     with registry_deadline(deadline):
-        return _wait_result(store, name, turn, started, deadline)
+        return _wait_result(store, name, turn, started, deadline, queued=queued)
 
 
-def _wait_result(store, name, turn, started, deadline):
-    result = turn_result(store, name, turn)
-    launch(store, name)
+def _launch_for_wait(store, name):
+    try:
+        launch(store, name)
+    except sqlite3.OperationalError as exc:
+        if not is_busy(exc):
+            raise
+        print(f"[claude:{name}] Registry busy during launch: {exc}", file=sys.stderr)
+
+
+def _wait_result(store, name, turn, started, deadline, *, queued=False):
+    if queued:
+        _launch_for_wait(store, name)
+    try:
+        result = turn_result(store, name, turn)
+    except sqlite3.OperationalError as exc:
+        # Only a successful create/enqueue proves this exact turn exists.
+        if not queued or not is_busy(exc):
+            raise
+        result = _with_defaults(store, {"name": name, "turn": turn, "status": "queued"})
+    if not queued:
+        _launch_for_wait(store, name)
     next_reminder = started + WAIT_REMINDER_SECONDS
     next_recovery = started + WAIT_RECOVERY_SECONDS
     while result["status"] in {"queued", "running"} and (deadline is None or time.monotonic() < deadline):
@@ -272,11 +293,15 @@ def result_code(result: dict, *, waiting: bool) -> int:
     return 0 if result["status"] == "completed" else 1
 
 
-def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool) -> int:
+def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool, profile=None) -> int:
     # Only a known review profile opts into printing tool arguments and refusal text.
-    profile = "configured"
-    if not structured and result.get("permission_denials"):
-        profile = store.get(result["name"])["options"].get("profile", profile)
+    if profile is None and not structured and result.get("permission_denials"):
+        try:
+            profile = store.get(result["name"])["options"].get("profile")
+        except sqlite3.OperationalError as exc:
+            if not is_busy(exc):
+                raise
+    profile = profile or "configured"
     emit(result, structured, wait_hint=store.root, profile=profile)
     # Historical status rows omit the expect pattern needed to interpret follow-up errors.
     if (not structured and result.get("error")
@@ -406,22 +431,24 @@ def _run(args, review_hint=None) -> int:
             expected = expected_answer(args.profile, args.expect, message)
             _check_profile(args.profile, state, cwd, review_hint)
             agent = store.create(args.name, str(cwd), options, message, expected)
-            launch(store, agent["name"])
             if args.wait is not None:
-                result = wait_result(store, agent["name"], agent["turn"], args.wait)
-                return emit_result(store, result, args.json, waiting=True)
+                result = wait_result(store, agent["name"], agent["turn"], args.wait, queued=True)
+                return emit_result(store, result, args.json, waiting=True, profile=args.profile)
+            launch(store, agent["name"])
             emit(brief(agent, store), args.json, wait_hint=store.root)
         elif args.action == "send":
-            profile = store.get(args.name)["options"].get("profile", "review")
+            agent = store.get(args.name)
+            profile = agent["options"].get("profile", "review")
             _check_profile(profile, store.root, None, review_hint)
             message = read_message(args)
             expected = expected_answer(profile, args.expect, message)
             _check_profile(profile, store.root, None, review_hint)
             turn = store.enqueue(args.name, message, expected)
-            launch(store, args.name)
             if args.wait is not None:
-                result = wait_result(store, args.name, turn, args.wait)
-                return emit_result(store, result, args.json, waiting=True)
+                result = wait_result(store, agent["name"], turn, args.wait, queued=True)
+                return emit_result(store, result, args.json, waiting=True,
+                                   profile=agent["options"].get("profile", "configured"))
+            launch(store, args.name)
             value = brief(store.get(args.name), store)
             value.update(turn=turn, status="queued")
             emit(value, args.json, wait_hint=store.root)

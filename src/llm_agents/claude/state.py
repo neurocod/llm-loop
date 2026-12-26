@@ -327,7 +327,7 @@ class Store:
                        (agent["name"], json.dumps(snapshot)))
             db.execute("UPDATE agents SET updated = ? WHERE name = ?", (time.time(), name))
 
-    def result(self, name, turn: int | None = None) -> dict:
+    def result(self, name, turn: int | None = None, *, include_session=False) -> dict:
         with self._transaction(write=False) as db:
             agent = self._get(db, name)
             turn = agent["turn"] if turn is None else turn
@@ -335,6 +335,10 @@ class Store:
             if row is None:
                 raise KeyError(f"Unknown turn {turn} for agent {agent['name']}")
             result = {"name": agent["name"], "turn": turn, "prompt": row["prompt"], "status": row["status"]}
+            if include_session:
+                result["session_id"] = agent["session_id"]
+                if row["status"] in {"queued", "running"}:
+                    result["context"] = agent["context"]
             if row["outcome"]:
                 result.update(json.loads(row["outcome"]))
             return result

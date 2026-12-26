@@ -17,6 +17,7 @@ import pytest
 
 from llm_agents import host_policy
 from llm_agents.claude import cli, denials, follow_up, protocol, review_git
+from llm_agents.claude.state import registry_deadline
 from llm_loop import procend
 from _runfixtures import DIRECT_PYTHON
 
@@ -520,6 +521,25 @@ def test_expired_read_does_not_launch_a_child(fake_cli, monkeypatch):
     assert "deadline" in outcome["error"]
 
 
+def test_command_preparation_consumes_the_remaining_deadline(fake_cli, monkeypatch):
+    _, root, agent = fake_cli
+    clock = Mock()
+    clock.monotonic.return_value = 1
+    monkeypatch.setattr(protocol, "time", clock)
+
+    def prepare(*args):
+        clock.monotonic.return_value = 2
+        return ["unused"]
+
+    monkeypatch.setattr(protocol, "command", prepare)
+    start = Mock(side_effect=AssertionError("unexpected launch"))
+    monkeypatch.setattr(protocol, "_start_child", start)
+    outcome = protocol.run_turn(agent, {"resume": False, "prompt": "test"},
+                                root / "logs", lambda: False, deadline=2)
+    start.assert_not_called()
+    assert "deadline" in outcome["error"]
+
+
 def test_turn_deadline_caps_the_registry_wait(fake_cli, monkeypatch):
     _, root, agent = fake_cli
     store = cli.Store(root)
@@ -545,22 +565,40 @@ def test_cancellation_committed_during_a_blocked_poll_stops_the_child(fake_cli, 
     assert store.claim("review", "worker")
     store.next_turn("review", "worker")
     polling = threading.Event()
+    read_finished = threading.Event()
     connect = sqlite3.connect
 
+    class PollConnection(sqlite3.Connection):
+        def execute(self, sql, *args):
+            # The exclusive writer can block statement preparation itself,
+            # before a SQLite trace callback would see the SELECT.
+            if not sql.startswith("SELECT owner, cancelled"):
+                return super().execute(sql, *args)
+            polling.set()
+            try:
+                return super().execute(sql, *args)
+            finally:
+                read_finished.set()
+
     def traced(*args, **kwargs):
-        db = connect(*args, **kwargs)
-        db.set_trace_callback(lambda sql: polling.set() if sql == "BEGIN" else None)
-        return db
+        return connect(*args, factory=PollConnection, **kwargs)
+
+    def interruptible():
+        deadline = time.monotonic() + 10  # Same fake child as the interrupt test.
+        with registry_deadline(deadline):
+            return run("interrupt", cancel=lambda: store.cancelled("review", "worker"),
+                       deadline=deadline)
 
     with closing(connect(store.path)) as writer, ThreadPoolExecutor(1) as pool:
         writer.execute("BEGIN EXCLUSIVE")
         writer.execute("UPDATE agents SET cancelled = 1")
         monkeypatch.setattr(sqlite3, "connect", traced)
-        pending = pool.submit(run, "interrupt", cancel=lambda: store.cancelled("review", "worker"),
-                              deadline=time.monotonic() + 10)  # Same fake child as the interrupt test.
+        pending = pool.submit(interruptible)
         assert polling.wait(10)
+        assert not read_finished.wait(0.1)  # Hold through one stream poll interval.
         writer.commit()
         assert pending.result()["status"] == "interrupted"
+        assert read_finished.is_set()
 
 
 def test_busy_registry_keeps_the_stream_and_its_answer(fake_cli, monkeypatch):

@@ -470,6 +470,39 @@ class CliWorkerTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("disk I/O error", stderr)
 
+    def test_zero_wait_keeps_only_a_known_turn_under_exclusive_lock(self):
+        with closing(sqlite3.connect(self.store.path)) as writer:
+            def contested_launch(store, name):
+                writer.execute("BEGIN EXCLUSIVE")
+                store.get(name)
+
+            self.launch.side_effect = contested_launch
+            for action, number in (("spawn", 1), ("send", 2), ("wait", 2)):
+                args = ("--timeout", "0") if action == "wait" else ("--message", "task", "--wait", "0")
+                code, output, _ = self.invoke(action, "review", *args, "--json")
+                self.assertEqual(code, 0, output)
+                result = json.loads(output)
+                self.assertEqual((result["status"], result["turn"]), ("queued", number))
+                # No initial lookup is possible while the same writer remains.
+                code, output, _ = self.invoke("wait", "review", "--timeout", "0", "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("database is locked", output)
+                writer.rollback()
+        self.assertEqual(self.store.get("review")["turn"], 2)
+
+    def test_busy_profile_read_keeps_answer_and_hides_tool_arguments(self):
+        self.spawn()
+        self.store.claim("review", "owner")
+        self.store.next_turn("review", "owner")
+        self.store.finish("review", "owner", 1, {"answer": "saved answer",
+            "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "private"}}]})
+        with closing(sqlite3.connect(self.store.path)) as writer:
+            self.launch.side_effect = lambda *_: writer.execute("BEGIN EXCLUSIVE")
+            code, output, _ = self.invoke("wait", "review", "--timeout", "0")
+        self.assertEqual(code, 0)
+        self.assertIn("saved answer", output)
+        self.assertNotIn("private", output)
+
     def test_zero_wait_caps_every_registry_connection(self):
         self.spawn()
         with patch.object(sqlite3, "connect", wraps=sqlite3.connect) as connect:
@@ -992,6 +1025,29 @@ class CliWorkerTests(unittest.TestCase):
                 self.assertIsNone(self.store.get(name)["owner"])
                 self.assertEqual(self.store.result(name, 1)["status"], "failed")
                 self.assertEqual(self.store.result(name, 2)["status"], "queued")
+
+    def test_busy_before_optional_follow_up_keeps_first_answer(self):
+        for name, timeout in (("fraction", 1), ("unlimited", 0)):
+            self.store.create(name, self.cwd, {"turn_timeout": timeout}, "task", "missing")
+            self.store.claim(name, "owner")
+            turn = self.store.next_turn(name, "owner")
+            clock = [1.0]
+            with closing(sqlite3.connect(self.store.path)) as writer:
+                def complete(*args, **kwargs):
+                    clock[0] = 1.9995  # SQLite truncates the remaining 0.5 ms to zero.
+                    writer.execute("BEGIN EXCLUSIVE")
+                    return {"status": "completed", "answer": "first"}
+
+                self.run_turn.reset_mock()
+                self.run_turn.side_effect = complete
+                with patch.object(follow_up, "monotonic", lambda: clock[0]), \
+                        patch.object(state.time, "monotonic", lambda: clock[0]), \
+                        patch.object(state, "_BUSY_TIMEOUT_S", 20 if timeout else 0):
+                    outcome = follow_up.answer_turn(self.store, name, "owner", turn, self.cwd / name)
+            self.run_turn.assert_called_once()
+            self.assertEqual(outcome["answer"], "first")
+            self.assertFalse(outcome["expect_met"])
+            self.assertEqual(outcome["follow_ups"], 0)
 
     def test_one_deadline_bounds_the_turn_and_its_follow_up(self):
         """`--turn-timeout` bounds the logical turn: the follow-up gets the
