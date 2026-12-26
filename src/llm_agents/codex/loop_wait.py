@@ -131,6 +131,7 @@ class LoopWait(MainAttempt):
         self.extra_turn_id = ""
         self.extra_done = False
         self.turns.asked()
+        self.subs._request_sent()
         # Resolve identity before folding the interleaved notifications.
         # Even the verdict may precede both the reply and turn/started.
         pending = []
@@ -161,6 +162,7 @@ class LoopWait(MainAttempt):
                     on_event(message)
             finally:
                 self.replaying = False
+                self.subs._request_answered(self.extra_turn_id)
         return result
 
     def _follow_request(self, turn_id):
@@ -199,6 +201,13 @@ class LoopWait(MainAttempt):
             self.stream.observe_usage(message)
             return None
         linked = self.subs.identity_record(message)
+        if self.replaying:
+            name = str(turn.get("id") or params.get("turnId") or "")
+            if not self.turns.ended(name) and (
+                    method in (wire.APP_TURN_STARTED, wire.APP_TURN_COMPLETED)
+                    or (item and item.get("type") == "agentMessage")):
+                self.subs._request_event(name, started=method == wire.APP_TURN_STARTED,
+                                         ended=method == wire.APP_TURN_COMPLETED)
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
             if self.turns.ended(str(turn.get("id") or params.get("turnId") or "")):

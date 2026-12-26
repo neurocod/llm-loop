@@ -401,6 +401,7 @@ class TurnRunner(MainAttempt):
             # (`subagent_wait.await_main_and_sub_agents`): either way the
             # turn is not over.
             if self.turns.started(turn_id_of(params)):
+                self.subs._request_event(self.turns.active, started=True)
                 self.main_started()
                 self._report()
         elif item is not None:
@@ -419,6 +420,8 @@ class TurnRunner(MainAttempt):
         turn = self.turns.heard(method, params)
         if turn is None:
             return
+        self.subs._request_event(turn_id_of(params) or str(params.get("turnId") or ""),
+                                 ended=turn.ended)
         if turn.ended:
             # While turn/start is pending even an announced completion may
             # be automatic. Keep the request open until the reply selects
@@ -470,8 +473,10 @@ class TurnRunner(MainAttempt):
     def turn_start_sent(self) -> None:
         self.turns.asked()
         self.main_started()
+        self.subs._request_sent()
 
     def turn_start_answered(self, turn_id: str) -> None:
+        self.subs._request_answered(turn_id or self.turns.last_announced())
         turn = self.turns.answered(turn_id)
         if not turn.ended:
             self.main_started()

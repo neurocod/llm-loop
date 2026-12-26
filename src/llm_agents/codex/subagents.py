@@ -139,6 +139,17 @@ class _Messages:
         self.live.append((order, item))
         self.observe(item)
 
+    def _final_events(self) -> frozenset[int]:
+        """Identify the live occurrence that supplied each distinct final.
+        Snapshot-only finals require a match of the complete quote."""
+        first = {}
+        for order, item in self.live:
+            if item.get("phase") == "final_answer":
+                first.setdefault(text_of(item).strip(), order)
+        if any(part.strip() not in first for part in self.finals):
+            return frozenset()
+        return frozenset(first[part.strip()] for part in self.finals)
+
     def observe(self, item: dict) -> None:
         if item.get("type") == "agentMessage":
             if item.get("phase") == "commentary":
@@ -318,6 +329,8 @@ class _Sent:
     # Quoted to its end.
     whole: bool
     owner: str = ""
+    # Individual finals in a complete quote can survive a later identity split.
+    finals: frozenset[int] = frozenset()
 
 
 @dataclass(eq=False)
@@ -383,17 +396,23 @@ class _Result:
     @property
     def text(self) -> str:
         partial = self.cut or self.status in ("failed", "interrupted")
-        if self.written_off and not self.turn_id and self is self.child.last:
-            said = self.child.early_messages(self.child.message_owner(), consume=False)
-        else:
-            said = self.said
+        said = self._messages()
+        return said.answer or (said.commentary if partial else "")
+
+    def _messages(self) -> _Messages:
+        said = self.said
+        if self.written_off and self is self.child.last:
+            # Even a named predecessor can have a still anonymous successor.
+            owner = "" if self.turn_id else self.child.message_owner()
+            said = self.child.early_messages(owner, consume=False)
+            said.merge(self.said)
         if self.provisional:
             merged = _Messages()
             for previous in self._previews():
                 merged.live.extend(previous.said.live)
             merged.merge(said)
             said = merged
-        return said.answer or (said.commentary if partial else "")
+        return said
 
     def _previews(self) -> Iterator[_Result]:
         previous = self.provisional
@@ -416,7 +435,15 @@ class _Result:
     def text_told(self) -> bool:
         text = self.text.strip()
         sent = self.delivery
-        return not text or (sent is not None and sent.text == text)
+        return not text or (sent is not None and self._quoted_text(sent, text))
+
+    def _quoted_text(self, sent: _Sent, text: str) -> bool:
+        if sent.text == text:
+            return True
+        if not sent.whole or not sent.finals:
+            return False
+        finals = self._messages()._final_events()
+        return bool(finals) and finals <= sent.finals
 
     def cut_delivery(self, *records: Optional[_Sent]) -> Optional[_Sent]:
         """A prompt may have announced the cut and quoted its message under
@@ -425,8 +452,9 @@ class _Result:
         if not sent:
             return None
         text = self.text.strip()
-        quote = max(sent, key=lambda record: (record.text == text, record.whole))
-        return _Sent(any(record.cut for record in sent), quote.text, quote.whole)
+        quote = max(sent, key=lambda record: (self._quoted_text(record, text), record.whole))
+        return _Sent(any(record.cut for record in sent), quote.text, quote.whole,
+                     finals=quote.finals)
 
     @property
     def owed(self) -> bool:
@@ -472,6 +500,10 @@ class SubAgentTracker:
         self._starts = 0
         self._messages = 0
         self._answered: dict[int, int] = {}
+        self._answer_from: dict[int, int] = {}
+        self._request_starts: set[str] = set()
+        self._request_first: Optional[dict[str, int]] = None
+        self._request_completed = False
         # When the window of the attempt in progress ends, None until a main
         # turn of it ends with children running (`open_window`).
         self.window: Optional[float] = None
@@ -497,6 +529,8 @@ class SubAgentTracker:
         opened_after = source.opened_after if source else self._messages
         if not child.running:
             last = child.last
+            if last is not None and last.written_off and last.turn_id:
+                last.said.merge(child.early_messages("", consume=True, through=opened_after))
             if last is not None and last.written_off and not last.turn_id:
                 # A start inside the restart prompt may be the requested
                 # replacement. Only an earlier matching tag identifies it.
@@ -597,7 +631,35 @@ class SubAgentTracker:
         return boundary
 
     def _covered(self, stamp: Optional[tuple[int, int]]) -> bool:
-        return stamp is not None and stamp[1] <= self._answered.get(stamp[0], -1)
+        return (stamp is not None and self._answer_from.get(stamp[0], 0)
+                <= stamp[1] <= self._answered.get(stamp[0], -1))
+
+    def _request_sent(self) -> None:
+        self._request_first = {}
+        self._request_starts.clear()
+        self._request_completed = False
+
+    def _request_event(self, turn_id: str, *, started: bool = False, ended: bool = False) -> None:
+        """An announced automatic turn can finish while turn/start is pending.
+        After that, only positive evidence of the requested turn can put
+        children inside it. A replayed verdict alone establishes no gap."""
+        first = self._request_first
+        if first is None or not turn_id:
+            return
+        if turn_id not in first:
+            if self._request_completed:
+                self.verdict_boundary()
+            first[turn_id] = self._verdicts if self._request_completed else 0
+        if started:
+            self._request_starts.add(turn_id)
+        if ended and turn_id in self._request_starts:
+            self._request_completed = True
+
+    def _request_answered(self, turn_id: str) -> None:
+        self._request_event(turn_id)
+        if self._request_first is not None:
+            self._answer_from[self._main_turns] = self._request_first.get(turn_id, 0)
+            self._request_first = None
 
     def _written_off(self, child: _Child, turn_id: str) -> Optional[_Result]:
         """The cut without a verdict that an event of turn `turn_id` is about;
@@ -692,16 +754,21 @@ class SubAgentTracker:
             known.ended.add(child.turn_id)
         if older:
             # The link may arrive after the successor already timed out.
-            # Move only the spawn's quote, leaving any later prompt intact.
+            # Detach the entire history before this start. Later previews
+            # stay with the successor, including any quotes of their own.
             for successor in [known, *known.results]:
                 if successor.opened <= child.opened:
                     continue
                 parent = successor
-                while parent.provisional and parent.provisional.opened:
+                while parent.provisional and parent.provisional.opened > child.opened:
                     parent = parent.provisional
                 if parent.provisional:
                     if child.last:
                         child.last.provisional = parent.provisional
+                    else:
+                        # A superseded live turn has no verdict to carry
+                        # the earlier cut. Keep it in its own history slot.
+                        known.results.append(parent.provisional)
                     parent.provisional = None
                     break
         known.ended.update(child.ended)
@@ -759,6 +826,8 @@ class SubAgentTracker:
         # verdict alone. A named drain keeps its place across a late link.
         if last and last.cut and (resolved or (
                 child.may_replace_owner and result.order > child.cut_after)):
+            if last.written_off and last.turn_id:
+                last.said.merge(child.early_messages("", consume=True))
             child.restarted = True
             resolved = True
             result.late |= child.late_since is not None
@@ -840,7 +909,7 @@ class SubAgentTracker:
         if result is None and self._resolve_running(child, turn_id):
             result = self._end(child, turn_id or child.message_owner())
         else:
-            current = result is not None and not result.turn_id
+            current = result is not None and result is child.last
             if result is None:
                 if not turn_id:
                     return
@@ -873,7 +942,7 @@ class SubAgentTracker:
         written_off = self._written_off(child, turn_id)
         if item.get("type") == "agentMessage":
             self._messages += 1
-            if written_off is not None and written_off.turn_id:
+            if written_off is not None and written_off.turn_id and turn_id:
                 written_off.said.receive(self._messages, item)
             elif turn_id not in child.ended and (turn_id or child.running or written_off):
                 if child.running:
@@ -1080,7 +1149,8 @@ class SubAgentTracker:
                 self._carried[result] = _Sent(
                     result.cut, message if fits else None,
                     whole=quote in (message, "(no message)"),
-                    owner=result.turn_id or child.message_owner())
+                    owner=result.turn_id or child.message_owner(),
+                    finals=result._messages()._final_events() if fits and result.cut else frozenset())
             label = ("Its last message:" if result.status == "completed"
                      else "Its last message (PARTIAL — its turn did not "
                           "complete):")

@@ -943,11 +943,15 @@ def test_announced_cut_with_late_link(reader_name, link, delivery):
 @pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("outcome", ["cut", "completed"])
 @pytest.mark.parametrize("replacement", ["", "answer B"])
-def test_restart_history(reader_name, link, answered, outcome, replacement):
+@pytest.mark.parametrize("named", [False, True])
+def test_restart_history(reader_name, link, answered, outcome, replacement, named):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
+    if named:
+        reader.on_event(turn("turn/started", "kid", "a"))
     reader.on_event(message("kid", "", "partial A"))
-    _stage(reader, "off")
+    subs.interrupt_open(0)
+    subs.write_off(0)
     assert "partial A" in subs.turn_prompt("", "w").text
     subs.main_started()
     reader.on_event(turn("turn/started", "kid", "b") if link == "direct"
@@ -984,11 +988,13 @@ def test_restart_history(reader_name, link, answered, outcome, replacement):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("link", ["before_start", "after_start", "after_cut"])
-@pytest.mark.parametrize("later, delivered", [("", False), ("later", False), ("later", True)])
-def test_nested_spawn_quote(reader_name, link, later, delivered):
+@pytest.mark.parametrize("later, delivered, phase", [
+    ("", False, "final_answer"), ("later", False, "final_answer"),
+    ("later", True, None), ("later", True, "final_answer")])
+def test_nested_spawn_quote(reader_name, link, later, delivered, phase):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
-    reader.on_event(message("kid", "", "original", phase=None if delivered else "final_answer"))
+    reader.on_event(message("kid", "", "original", phase=phase))
     _stage(reader, "off")
     assert "original" in subs.turn_prompt("", "w").text
     subs.main_started()
@@ -1000,7 +1006,8 @@ def test_nested_spawn_quote(reader_name, link, later, delivered):
         reader.on_event(message("kid", "", later, phase="final_answer"))
     _stage(reader, "off")
     if delivered:
-        assert "later" in subs.turn_prompt("", "w").text
+        expected = "original\n\nlater" if phase else "later"
+        assert expected in subs.turn_prompt("", "w").text
         subs.main_started()
         subs.main_completed()
         subs.main_answered()
@@ -1017,11 +1024,86 @@ def test_nested_spawn_quote(reader_name, link, later, delivered):
     if delivered:
         assert fate.told and not fate.told_part and not fate.answer
         assert subs.turn_prompt("", "w") is None
+        if phase:
+            # A new event on b can repeat the detached spawn's words.
+            reader.on_event(message("kid", "b", "original", phase="final_answer"))
+            again = subs.turn_prompt("", "w")
+            assert again is not None and "later\n\noriginal" in again.text
         return
     assert _results(reader) == [("cut", "", later)]
     assert not fate.told
     prompt = subs.turn_prompt("", "w")
     assert prompt.kind == subagents.RESTART_TURN and "original" not in prompt.text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("delivered", [False, True])
+@pytest.mark.parametrize("cut", [False, True])
+def test_preview_before_anonymous_start(reader_name, delivered, cut):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "original"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", ""))
+    _stage(reader, "off")
+    if delivered:
+        assert "original" in subs.turn_prompt("", "w").text
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+    reader.on_event(anonymous("turn/started", "a"))
+    if cut:
+        _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(link_record())
+    subs.interrupt_open(1)
+    subs.write_off(1)
+    expected = [] if delivered else [("cut", "", "original")]
+    assert _results(reader) == expected + [("cut", "", "")]
+    assert not subs.fates()[-1].told
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.RESTART_TURN
+    assert prompt.text.count("original") == int(not delivered)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("first", ["start", "message", "reply"])
+def test_child_between_main_turns(reader_name, first):
+    from llm_agents.codex import steer
+
+    server = Server("completed")
+    reader = _spawn_reader(reader_name, server)
+    subs = reader.subs
+    _stage(reader, "off")
+    prompt = subs.turn_prompt("", "w")
+    start = turn("turn/started", "root", "requested")
+    answer = message("root", "requested", "answer")
+
+    def request(*args, on_other=None, on_event=None, **kwargs):
+        receive = on_event or on_other
+        receive(turn("turn/started", "root", "auto"))
+        receive(turn("turn/completed", "root", "auto", status="completed"))
+        receive(turn("turn/started", "gap", "g"))
+        receive(message("gap", "g", "gap result"))
+        receive(turn("turn/completed", "gap", "g", status="completed"))
+        if first != "reply":
+            receive(start if first == "start" else answer)
+        return {"turn": {"id": "requested"}}
+
+    server.request = request
+    transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
+                 if reader_name == "worker" else reader)
+    reader.main_started()
+    transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
+                      on_event=reader.on_event)
+    reader.on_event(turn("turn/started", "inside", "i"))
+    reader.on_event(turn("turn/completed", "inside", "i", status="completed"))
+    reader.on_event(turn("turn/completed", "root", "requested", status="completed"))
+    subs.main_answered()
+    fates = {f.thread_id: f for f in subs.fates({"inside", "gap"})}
+    assert fates["kid"].told and fates["inside"].maybe_read
+    assert not fates["gap"].maybe_read
+    assert "gap result" in subs.turn_prompt("", "w").text
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
