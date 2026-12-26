@@ -639,7 +639,8 @@ class SubAgentTracker:
         if turn_id and child.past(turn_id):
             return
         self._open(child, turn_id)
-        self._replay_early(child, turn_id)
+        if turn_id:
+            self._replay_early(child, turn_id)
 
     @staticmethod
     def _replay_early(child: _Child, turn_id: str, said: Optional[_Messages] = None) -> None:
@@ -671,7 +672,7 @@ class SubAgentTracker:
                 child.results.append(result)
             result.turn_id = turn_id or result.turn_id
             result.main_turn = self._main_turn()
-            self._replay_early(child, turn_id, result.said)
+            self._replay_early(child, result.turn_id, result.said)
         error = turn.get("error")
         result.said.replay(turn.get("items") or [])
         result.status = str(turn.get("status") or "completed")

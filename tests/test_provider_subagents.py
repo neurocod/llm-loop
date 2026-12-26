@@ -596,18 +596,7 @@ def test_write_off_stream_order(phase, expected, link):
         assert (partial.state, finished.state) == ("cut", "finished")
 
 
-@pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("verdict", ["a", None])
-@pytest.mark.parametrize("final", [False, True])
-@pytest.mark.parametrize("before, after, preview, identified", [
-    ([None], ["a"], "first second", "first second"),
-    ([], ["a", None], "first second", "first second"),
-    ([], ["a"], "first", "first"),
-    ([], ["a", "b"], "", "first"),
-    ([], ["a", None, "b"], "second", "first second"),
-    (["anonymous"], [None], "first second", "first second"),
-])
-def test_write_off_missing_ids(reader_name, verdict, final, before, after, preview, identified):
+def _spawn_reader(reader_name):
     from llm_agents.codex.turn import TurnRunner
 
     if reader_name == "worker":
@@ -620,6 +609,64 @@ def test_write_off_missing_ids(reader_name, verdict, final, before, after, previ
     spawn["params"]["item"]["kind"] = "started"
     reader.on_event(spawn)
     reader.on_event(turn("turn/completed", "root", "first", status="completed"))
+    return reader
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("missing", ["start", "start_with_candidate", "verdict"])
+def test_write_off_missing_turn_identity(reader_name, final, missing):
+    reader = _spawn_reader(reader_name)
+    fields = {"phase": "final_answer"} if final else {}
+    start = turn("turn/started", "kid", "a")
+    first = message("kid", "a", "answer A", **fields)
+    if missing == "verdict":
+        reader.on_event(start)
+        reader.on_event(first)
+    else:
+        del start["params"]["turn"]["id"]
+        if missing == "start":
+            del first["params"]["turnId"]
+        else:
+            # A named message would already identify the running spawn.
+            del first["params"]["threadId"]
+            first["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+        reader.on_event(first)
+        if missing == "start_with_candidate":
+            reader.on_event(link_record())
+        reader.on_event(start)
+    reader.subs.interrupt_open(0)
+    reader.subs.write_off(0)
+    partial, = reader.subs.fates()
+    assert partial.answer == "answer A"
+    assert "answer A" in reader.subs.turn_prompt("", "w").text
+
+    reader.on_event(message("kid", "b", "answer B", **fields))
+    if missing == "start_with_candidate":
+        ambiguous, = reader.subs.fates()
+        assert not ambiguous.answer
+    end = turn("turn/completed", "kid", "a", status="completed", items=[])
+    if missing == "verdict":
+        del end["params"]["turn"]["id"]
+    reader.on_event(end)
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed", items=[]))
+    assert [f.answer for f in reader.subs.fates()] == ["answer A", "answer B"]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("verdict", ["a", None])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("before, after, preview, identified", [
+    ([None], ["a"], "first second", "first second"),
+    ([], ["a", None], "first second", "first second"),
+    ([], ["a"], "first", "first"),
+    ([], ["a", "b"], "", "first"),
+    ([], ["a", None, "b"], "second", "first second"),
+    (["anonymous"], [None], "first second", "first second"),
+])
+def test_write_off_missing_ids(reader_name, verdict, final, before, after, preview, identified):
+    reader = _spawn_reader(reader_name)
     for index, tag in enumerate(before + after):
         if index == len(before):
             reader.subs.interrupt_open(0)
