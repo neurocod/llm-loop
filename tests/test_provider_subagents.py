@@ -1210,6 +1210,50 @@ def test_nameless_restart_confirmation(reader_name, proof, after_answer, owner):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("first", ["source", "pending"])
+@pytest.mark.parametrize("timing", ["idle_link_before", "idle_link_after", "inside", "failed"])
+def test_linked_restart_keeps_first_opening(reader_name, first, timing):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(message("kid", "x", "partial x"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "a"))
+    source = anonymous("turn/started", "b")
+    pending = turn("turn/started", "kid", "")
+    continuation = turn("turn/started", "root", "continuation")
+    idle = timing.startswith("idle")
+    if not idle:
+        reader.on_event(continuation)
+    reader.on_event(source if first == "source" else pending)
+    boundary = subs._messages
+    reader.on_event(message("kid", "a", "between starts"))
+    if idle:
+        reader.on_event(continuation)
+        reader.on_event(pending if first == "source" else source)
+    if timing == "idle_link_before":
+        reader.on_event(link_record("b"))
+    reader.on_event(turn("turn/completed", "root", "continuation",
+                         status="failed" if timing == "failed" else "completed"))
+    if timing != "failed":
+        subs.main_answered()
+    if not idle:
+        reader.on_event(pending if first == "source" else source)
+    if timing != "idle_link_before":
+        reader.on_event(link_record("b"))
+
+    assert subs.open_threads() == {"kid": "b"}
+    prompt = subs.turn_prompt("", "w")
+    if timing == "inside":
+        assert _results(reader) == []
+        assert prompt is None
+    else:
+        assert _results(reader) == [("cut", "", "partial x")]
+        assert prompt.kind == subagents.RESTART_TURN and "partial x" in prompt.text
+    assert subs._children["kid"].opened_after == boundary
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("late", [False, True])
 @pytest.mark.parametrize("scenario", ["before", "inside", "other_owner"])
 def test_quoted_preview_before_restart(reader_name, late, scenario):

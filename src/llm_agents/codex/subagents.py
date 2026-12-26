@@ -619,8 +619,11 @@ class SubAgentTracker:
             if source.cut_by is not None and (
                     child.cut_by is None or source.cut_by < child.cut_by):
                 child.begin_drain(source.cut_by, source.cut_after)
-        # Keep the original opening until a different owner proves succession.
-        start = pending or _Opening(opened, opened_after, opened_in)
+        # Either stream can announce the replacement first. Keep its
+        # message boundary and main-turn stamp together through the link.
+        start = _Opening(opened, opened_after, opened_in)
+        if pending and pending.order <= opened:
+            start = pending
         if new_start and not spawn:
             self._confirm_start(child, start)
         child.pending_start = start if not turn_id and child.owner else None
