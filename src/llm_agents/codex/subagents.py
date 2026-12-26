@@ -759,14 +759,17 @@ class SubAgentTracker:
                 child.provisional = None
             child.ended.add(child.owner)
             child.early.pop(child.owner, None)
-        if not child.running or (superseded and pending):
+        # Naming a held spawn preserves its clock. Replacing an observed
+        # turn takes the first start's clock, even without a nameless start.
+        fresh = not child.running or (superseded and bool(child.opened))
+        if fresh:
             self._set_opening_clock(child, pending)
         if not child.running or superseded:
             child.interrupt_sent = False
         if source:
             # Keep the anonymous turn's clock, including any drain already
             # underway. A spawn can have an earlier deadline of its own.
-            if (not child.running and not pending) or (source.deadline is not None and (
+            if (fresh and not pending) or (source.deadline is not None and (
                     child.deadline is None or source.deadline < child.deadline)):
                 child.late_since = source.late_since
                 child.deadline = source.deadline

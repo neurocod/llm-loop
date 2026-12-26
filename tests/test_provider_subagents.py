@@ -539,7 +539,7 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
     assert run(False) == run(True)
 
 
-def _continuation_before_interrupt(reader_name, monkeypatch, inside, window):
+def _continuation_before_interrupt(reader_name, monkeypatch, inside, window, first):
     from types import SimpleNamespace
     from llm_agents.codex import subagent_wait
 
@@ -555,31 +555,42 @@ def _continuation_before_interrupt(reader_name, monkeypatch, inside, window):
     receive(turn("turn/started", "kid", "a"))
     if window:
         subs.open_window(100)
-    if not inside:
-        receive(turn("turn/started", "kid", ""))
-    receive(turn("turn/started", "root", "continuation"))
+    continuation = turn("turn/started", "root", "continuation")
     if inside:
-        receive(turn("turn/started", "kid", ""))
+        receive(continuation)
+    if first:
+        receive(first)
+    if not inside:
+        receive(continuation)
     return reader, server, calls
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("order", ["pending_first", "source_first", "source_only", "direct"])
 @pytest.mark.parametrize("inside,window,status", [
     (False, True, "interrupted"), (False, True, "completed"),
     (True, True, "completed"), (False, False, "completed"), (True, False, "completed"),
 ])
-def test_link_before_interrupt(reader_name, inside, window, status, monkeypatch):
+def test_link_before_interrupt(reader_name, order, inside, window, status, monkeypatch):
     from llm_agents.codex import subagent_wait
 
-    def run(delayed):
-        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch, inside, window)
+    def run(order, delayed):
+        pending = turn("turn/started", "kid", "")
+        source = anonymous("turn/started", "b")
+        first = {"pending_first": pending, "source_first": source, "source_only": source,
+                 "direct": turn("turn/started", "kid", "b")}[order]
+        reader, server, calls = _continuation_before_interrupt(
+            reader_name, monkeypatch, inside, window, first)
         subs = reader.subs
         receive = reader.on_event
-        receive(anonymous("turn/started", "b"))
-        if not delayed:
+        if order == "pending_first":
+            receive(source)
+        elif order == "source_first":
+            receive(pending)
+        if order != "direct" and not delayed:
             receive(link_record("b"))
         receive(turn("turn/completed", "kid", "a", status="completed"))
-        if delayed:
+        if order != "direct" and delayed:
             receive(link_record("b"))
         assert subs.open_threads() == {"kid": "b"}
         assert subs.open_threads(late_only=True) == ({} if inside else {"kid": "b"})
@@ -612,7 +623,8 @@ def test_link_before_interrupt(reader_name, inside, window, status, monkeypatch)
             assert prompt is None
         return fate, subs.fates()
 
-    assert run(False) == run(True)
+    linked = "source_only" if order == "direct" else order
+    assert run(order, False) == run(linked, True)
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
@@ -623,7 +635,8 @@ def test_verdict_before_owner_finishes(reader_name, follow_up, inside, window, m
     from llm_agents.codex import subagent_wait
 
     def run(delayed):
-        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch, inside, window)
+        reader, server, calls = _continuation_before_interrupt(
+            reader_name, monkeypatch, inside, window, turn("turn/started", "kid", ""))
         subs = reader.subs
         receive = reader.on_event
         if not delayed:
@@ -685,7 +698,42 @@ def test_requested_restart_has_fresh_deadline(reader_name, delayed):
     assert fate.state == "finished" and fate.restarted and not fate.late
 
 
-def test_spawn_inherited_lateness_across_link_order():
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("later_start", [False, True])
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_verdict_without_opening(reader_name, later_start, follow_up, monkeypatch):
+    def run(delayed):
+        reader, _, _ = _continuation_before_interrupt(reader_name, monkeypatch, True, True, None)
+        subs = reader.subs
+        receive = reader.on_event
+        if not delayed:
+            receive(link_record("b"))
+        receive(anonymous("turn/completed", "b", status="completed"))
+        if later_start:
+            receive(turn("turn/started", "kid", ""))
+        assert subs.next_due() == 100
+        receive(message("kid", "a", "A"))
+        receive(turn("turn/completed", "kid", "a", status="completed"))
+        if delayed:
+            receive(link_record("b"))
+        if follow_up:
+            receive(turn("turn/started", "kid", "c"))
+            assert subs.next_due() is None
+            receive(turn("turn/completed", "kid", "c", status="completed"))
+        receive(turn("turn/completed", "root", "continuation", status="completed"))
+        subs.main_answered()
+        assert subs.turn_prompt("", "w") is None
+        fate, = subs.fates(["kid"])
+        assert fate.late == (not follow_up)
+        assert fate.answer == ("" if follow_up else "A")
+        assert subs.fates() == ([] if follow_up else [fate])
+        return fate
+
+    assert run(False) == run(True)
+
+
+@pytest.mark.parametrize("start", ["nameless", "direct", "linked"])
+def test_spawn_inherited_lateness_across_link_order(start):
     def run(link):
         subs = subagents.SubAgentTracker()
         subs.main_started()
@@ -696,7 +744,11 @@ def test_spawn_inherited_lateness_across_link_order():
         subs.retry_prompt("resume", "w", 10)
         subs.begin_resend(held=True)
         subs.main_started()
-        subs.on_child_message(turn("turn/started", "kid", ""))
+        if start == "linked":
+            subs.on_child_message(anonymous("turn/started", "b"))
+            subs.on_record(record)
+        else:
+            subs.on_child_message(turn("turn/started", "kid", "b" if start == "direct" else ""))
         assert subs.next_due() == 100
         if link == "direct":
             subs.on_child_message(turn("turn/completed", "kid", "b", status="completed"))
