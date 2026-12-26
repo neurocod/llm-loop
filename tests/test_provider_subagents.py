@@ -510,6 +510,116 @@ def test_missing_child_start_live_order():
     assert [f.answer for f in tracker.fates()] == ["first\n\nsecond"]
 
 
+@pytest.mark.parametrize("order", [p for p in permutations(("link", "verdict", "cut", "off"))
+                                   if p.index("cut") < p.index("off")])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("final", [False, True])
+def test_spawn_write_off_order(order, status, final):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.on_child_message(message("", "a", "live", phase="final_answer"))
+    for event in order:
+        if event == "cut":
+            if final:
+                tracker.interrupt_open(10)
+            else:
+                tracker.open_window(0)
+                tracker.interrupt_overdue(0, 10)
+        elif event == "off":
+            tracker.write_off(10)
+        elif event == "link":
+            tracker.identity_record(link_record())
+        else:
+            tracker.on_child_message(anonymous("turn/completed", "a", status=status,
+                                               error={"message": "detail"}, items=[]))
+    cut = status == "failed" and order.index("cut") < order.index("verdict")
+    fate, = tracker.fates()
+    assert (fate.thread_id, fate.answer, fate.status, fate.error) == ("kid", "live", status, "detail")
+    assert fate.state == ("cut" if cut else "finished")
+    prompt = tracker.turn_prompt("", "w")
+    assert prompt.kind == (subagents.RESTART_TURN if cut else subagents.DONE_TURN)
+    assert prompt.text.count("live") == 1
+
+
+@pytest.mark.parametrize("link_first", [False, True])
+def test_spawn_write_off_candidates(link_first):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.on_child_message(message("", "a", "first", phase="final_answer"))
+    if link_first:
+        tracker.identity_record(link_record())
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    tracker.identity_record(link_record())
+    assert tracker.fates()[0].answer == "first"
+    tracker.on_child_message(message("", "b", "second", phase="final_answer"))
+    tracker.identity_record(link_record("b"))
+    assert not tracker.fates()[0].answer
+    tracker.on_child_message(anonymous("turn/completed", "b"))
+    assert [f.answer for f in tracker.fates()] == ["second"]
+
+
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_spawn_write_off_carried(status):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    tracker.turn_prompt("", "w")
+    tracker.on_child_message(anonymous("turn/completed", "a", status=status))
+    tracker.main_started()
+    tracker.identity_record(link_record())
+    tracker.main_completed()
+    tracker.main_answered()
+    fate, = tracker.fates()
+    assert fate.told == (status == "failed")
+    prompt = tracker.turn_prompt("", "w")
+    if status == "completed":
+        assert prompt.kind == subagents.DONE_TURN
+    else:
+        assert prompt is None
+
+
+def test_spawn_write_off_both_carried():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.on_child_message(anonymous("turn/completed", "a", status="failed"))
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    prompt = tracker.retry_prompt("retry", "w", 0)
+    assert prompt.cut and prompt.finished
+    tracker.main_started()
+    tracker.identity_record(link_record())
+    tracker.main_completed()
+    tracker.main_answered()
+    fate, = tracker.fates()
+    assert fate.state == "finished" and fate.told
+    assert tracker.turn_prompt("", "w") is None
+
+
+def test_address_at_drain_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from llm_agents.codex import subagent_wait, turn as worker
+
+    now = 5
+    monkeypatch.setattr(subagent_wait, "time",
+                        SimpleNamespace(monotonic=lambda: now, strftime=time.strftime))
+    runner = worker.TurnRunner()
+    server = Server("timeout")
+    calls = []
+    server.send_request = lambda method, params: calls.append(params)
+    wait = subagent_wait.SubAgentWait(lambda _: None, None)
+    runner.subs.on_record(dict(link_record()["params"]["item"], kind="started"))
+    runner.subs.open_window(now)
+    subagent_wait.enforce_deadlines(server, runner, wait)
+    assert not calls
+    now += subagents.SUB_AGENT_INTERRUPT_S
+    runner.subs.on_turn_started("kid", "a")
+    subagent_wait.enforce_deadlines(server, runner, wait)
+    assert calls == [{"threadId": "kid", "turnId": "a"}]
+    assert not runner.subs.open_threads()
+
+
 @pytest.mark.parametrize("spawn", ["none", "start", "link", "ambiguous"])
 @pytest.mark.parametrize("final", [False, True])
 def test_late_identity_interrupt_once(final, spawn):

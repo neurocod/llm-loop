@@ -228,6 +228,9 @@ class _Child:
     late_since: Optional[int] = None
     deadline: Optional[float] = None
     cut_by: Optional[float] = None
+    # Last result already received when this drain began. A late link
+    # cannot turn a failure received before the drain into an interruption.
+    cut_after: int = 0
     interrupt_sent: bool = False
     # Across turns: it was cut and then reopened.
     restarted: bool = False
@@ -306,6 +309,13 @@ class _Result:
     @property
     def text(self) -> str:
         partial = self.cut or self.status in ("failed", "interrupted")
+        if (self.written_off and not self.turn_id and self is self.child.last
+                and len(self.child.early) == 1):
+            # Display the sole candidate without binding an interrupt target
+            # or mixing its messages into a different eventual verdict.
+            candidate, = self.child.early.values()
+            return (self.said.answer or candidate.answer
+                    or self.said.commentary or candidate.commentary)
         return self.said.answer or (self.said.commentary if partial else "")
 
     @property
@@ -410,6 +420,7 @@ class SubAgentTracker:
             if source.cut_by is not None and (
                     child.cut_by is None or source.cut_by < child.cut_by):
                 child.cut_by = source.cut_by
+                child.cut_after = source.cut_after
             child.opened = source.opened
             child.opened_in = opened_in
         elif not child.running or child.turn_id != turn_id or not child.opened:
@@ -510,13 +521,26 @@ class SubAgentTracker:
             # unidentified spawn can be closed by this verdict.
             if child.results:
                 result, = child.results
-                if known.running and known.turn_id in ("", turn_id):
+                provisional = self._written_off(known, turn_id)
+                if provisional or (known.running and known.turn_id in ("", turn_id)):
                     known.running = False
                     known.turn_id = turn_id
                     known.said.merge(result.said)
                     result.said = known.said
                     result.late |= known.late_since is not None
-                    result.cut = known.cut_by is not None and result.status != "completed"
+                    result.cut = (known.cut_by is not None and known.cut_after < result.order
+                                  and result.status != "completed")
+                    if result.cut:
+                        result.maybe_read = False
+                    if provisional:
+                        # Keep the prompt reference for the classification
+                        # that survived reconciliation.
+                        known.results.remove(provisional)
+                        sent = self._carried.pop(provisional, None)
+                        if result.cut:
+                            result.told = provisional.told
+                            if sent:
+                                self._carried[result] = sent
                 result.child = known
                 known.results.append(result)
                 known.ended.add(turn_id)
@@ -589,9 +613,9 @@ class SubAgentTracker:
         self._replay_early(child, turn_id)
 
     @staticmethod
-    def _replay_early(child: _Child, turn_id: str) -> None:
+    def _replay_early(child: _Child, turn_id: str, said: Optional[_Messages] = None) -> None:
         if turn_id in child.early:
-            child.said.merge(child.early.pop(turn_id))
+            (said or child.said).merge(child.early.pop(turn_id))
 
     def on_turn_completed(self, thread: ChildKey, turn: dict) -> None:
         """Keep unseen verdicts in history. A superseded or repeated
@@ -612,12 +636,13 @@ class SubAgentTracker:
                 if not turn_id:
                     return
                 self._ends += 1
-                result = _Result(child, 0, turn_id, child.early.pop(turn_id, _Messages()),
+                result = _Result(child, 0, turn_id, _Messages(),
                                  cut=False, late=not self.main_running,
                                  main_turn=self._main_turn(), order=self._ends)
                 child.results.append(result)
             result.turn_id = turn_id or result.turn_id
             result.main_turn = self._main_turn()
+            self._replay_early(child, turn_id, result.said)
         error = turn.get("error")
         result.said.replay(turn.get("items") or [])
         result.status = str(turn.get("status") or "completed")
@@ -715,6 +740,7 @@ class SubAgentTracker:
                     and child.deadline is not None and now >= child.deadline):
                 child.cut_by = self._drains.setdefault(
                     (child.deadline, child.late_since), cut_by)
+                child.cut_after = self._ends
                 overdue[thread] = child.turn_id
         return overdue
 
@@ -724,6 +750,7 @@ class SubAgentTracker:
                    if child.running and child.cut_by is None}
         for thread in threads:
             self._children[thread].cut_by = cut_by
+            self._children[thread].cut_after = self._ends
         return threads
 
     def being_cut(self) -> bool:
