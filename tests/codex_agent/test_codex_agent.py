@@ -4028,17 +4028,27 @@ class _RecordingHandle:
 
 @windows_counter
 def test_a_turn_tells_the_counter_its_weekly_remainder(tmp_path, monkeypatch, capsys):
-    """The figure comes off the turn's own `account/rateLimits/updated`, as
-    the remainder, once per change; a report with no weekly window keeps
-    what is shown. Repeated reports must not become repeated writes."""
+    """Forward every rate-limit report, including repeats and the missing
+    weekly window. The heartbeat can coalesce pending hellos, even the first."""
     monkeypatch.delenv(beacon.DISABLE_ENV, raising=False)
     monkeypatch.setattr(beacon, "_week_complained", set())
+    monkeypatch.setattr(beacon, "HELLO_PERIOD_S", 3600)
+    reported = []
+    report = beacon.Beacon.report_week_used
+
+    def record(self, used, why=""):
+        reported.append(used)
+        report(self, used, why)
+
+    monkeypatch.setattr(beacon.Beacon, "report_week_used", record)
     sent = []
     monkeypatch.setattr(beacon, "_open_or_start", lambda: _RecordingHandle(sent))
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "rate-limits", name="w")
 
     assert outcome.status == "completed"
-    assert [message.get("week_left") for message in sent] == [None, 17, 10]
+    assert reported == [82.5, 82.5, 90, None]
+    assert [message.get("week_left") for message in sent] in (
+        [None, 17, 10], [None, 10], [17, 10], [10])
     assert all(message["agent_type"] == "codex" for message in sent)
     assert "weekly-limit" not in capsys.readouterr().err
 

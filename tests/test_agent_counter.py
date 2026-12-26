@@ -258,18 +258,31 @@ def test_a_worker_turn_feeds_its_streams_weekly_figure_to_its_counter(recorded, 
 
 
 @windows_only
-def test_the_weekly_remainder_rides_on_a_repeated_hello(recorded):
+def test_the_weekly_remainder_rides_on_a_repeated_hello(recorded, monkeypatch):
     """Used in, left out; floored after float noise; clamped; and only a
     CHANGED remainder is written (Codex repeats its report every 10-20 s)."""
+    written = threading.Event()
+
+    class SignallingRecorder(_Recorder):
+        def write(self, data):
+            super().write(data)
+            written.set()
+
+    monkeypatch.setattr(agent_counter, "HELLO_PERIOD_S", 3600)
+    monkeypatch.setattr(agent_counter, "_open_or_start", lambda: SignallingRecorder(recorded))
     hello = {"op": "hello", "label": "claude:w", "agent_type": "claude"}
     with agent_counter.announce("claude:w", agent_type="claude") as beacon:
-        assert _wait_for(lambda: len(recorded) >= 1)
+        assert written.wait(agent_counter.SPAWN_WAIT_S)
         # Each report waits for its write: figures reported faster than the
         # heartbeat writes collapse into the latest, by design.
-        for used, writes in ((18.0, 2), (18.0, 2), (18.5, 3), (0.55 * 100, 4), (150.0, 5), (-5.0, 6)):
+        for used in (18.0, 0.55 * 100, 150.0, -5.0, 18.5):
+            written.clear()
             beacon.report_week_used(used)
-            assert _wait_for(lambda: len(recorded) >= writes)
-    assert recorded == [hello] + [dict(hello, week_left=left) for left in (82, 81, 45, 0, 100)]
+            assert written.wait(agent_counter.SPAWN_WAIT_S)
+        # Close flushes pending writes. A later change could hide a duplicate.
+        beacon.report_week_used(18.5)
+        beacon.report_week_used(18.6)  # Same displayed remainder.
+    assert recorded == [hello] + [dict(hello, week_left=left) for left in (82, 45, 0, 100, 81)]
 
 
 @windows_only
