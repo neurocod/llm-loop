@@ -111,11 +111,24 @@ def _fixture_git_env() -> dict[str, str]:
     return env
 
 
+def control_git_env() -> dict[str, str]:
+    """Plain Git controls need the worker's config, filters and executable
+    lookup, but must discover the fixture from cwd even when run from a hook.
+    Brokers receive the original environment and handle it themselves."""
+    routing = {
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_QUARANTINE_PATH", "GIT_NAMESPACE", "GIT_REPLACE_REF_BASE",
+        "GIT_GRAFT_FILE", "GIT_SHALLOW_FILE", "GIT_PREFIX",
+    }
+    return {k: v for k, v in os.environ.items() if k.upper() not in routing}
+
+
 def git_in(where: Path, *args: str, control: bool = False) -> subprocess.CompletedProcess:
     """Run git in a fixture tree; a failure names git's own stderr, so a red
     setup reads as its cause rather than as a bare exit status.
 
-    Only explicit controls inherit the worker's Git environment.
+    Only explicit controls inherit worker settings via control_git_env.
 
     `core.longpaths`: a nested submodule's objects sit under
     `<main>/.git/worktrees/<slot>/modules/<sub>/modules/<nested>/objects/..`,
@@ -126,7 +139,7 @@ def git_in(where: Path, *args: str, control: bool = False) -> subprocess.Complet
     git spawns through GIT_CONFIG_PARAMETERS."""
     done = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
                            "-c", "core.longpaths=true", *args], cwd=where,
-                          env=None if control else _fixture_git_env(),
+                          env=control_git_env() if control else _fixture_git_env(),
                           capture_output=True, text=True, encoding="utf-8", errors="replace")
     if done.returncode != 0:
         raise AssertionError(f"git {' '.join(map(str, args))} in {where} exited "

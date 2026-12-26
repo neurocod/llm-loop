@@ -60,24 +60,13 @@ def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template
 
 
 def test_submodule_setup_uses_the_slot_format_and_restores_worker_settings(tmp_path, monkeypatch):
-    foreign = tmp_path / "foreign"
-    foreign.mkdir()
-    git_in(foreign, "init", "--quiet")
-    work = foreign / "work.txt"
-    work.write_text("original", encoding="utf-8")
-    git_in(foreign, "add", "work.txt")
-    git_in(foreign, "commit", "-qm", "foreign")
-    work.write_text("staged", encoding="utf-8")
-    git_in(foreign, "add", "work.txt")
-    work.write_text("unstaged", encoding="utf-8")
+    foreign, routes = core_judge_support.foreign_repository(tmp_path)
     before = _files(foreign)
 
     monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
     monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
-    monkeypatch.setenv("GIT_DIR", str(foreign / ".git"))
-    monkeypatch.setenv("GIT_COMMON_DIR", str(foreign / ".git"))
-    monkeypatch.setenv("GIT_WORK_TREE", str(foreign))
-    monkeypatch.setenv("GIT_INDEX_FILE", str(foreign / ".git/index"))
+    for key, value in routes.items():
+        monkeypatch.setenv(key, value)
     inherited = dict(os.environ)
     slot, checkout, source = core_judge_support.slot_with_submodule(tmp_path)
     git_in(slot, "config", "user.name", "fixture")

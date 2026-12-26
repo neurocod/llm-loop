@@ -17,16 +17,18 @@ import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from llm_agents import host_policy
 from llm_agents.codex import command_brokers, sandbox
 from llm_agents.codex.command_commit import BROKER
-from llm_agents.codex.testing import PS, junction
+from llm_agents.codex.testing import PS, control_git_env, junction
 from llm_agents.git import commit_broker
 from llm_agents.git.commit_identity import ENV as APPROVALS
-from core_judge_support import (commit_judge, git_in, nested_filter, planted_gitdir, point,
+from core_judge_support import (commit_judge, foreign_repository, git_in, nested_filter,
+                                planted_gitdir, point,
                                 pool_slot, slot_with_submodule, worker_judge)
 from core_policy import CORE_POLICY
 
@@ -519,6 +521,47 @@ def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeyp
     assert "pre-commit" in marker.read_text(encoding="utf-8")
 
 
+def test_plain_commit_keeps_worker_settings_but_cannot_commit_elsewhere(tmp_path, monkeypatch):
+    slot, marker = _slot(tmp_path)
+    ask = commit_judge(tmp_path, monkeypatch, slot)
+    (slot / "src/a.ts").write_text("work\n", encoding="utf-8")
+    message = _message(tmp_path)
+    _granted(ask, f"{RUN} -F {message} src/a.ts")
+
+    foreign, routes = foreign_repository(tmp_path)
+
+    def snapshot():
+        return {p.relative_to(foreign): p.read_bytes() for p in foreign.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    _hook(slot / "worker-hooks", "pre-commit", "echo worker > worker-hook-ran")
+    worker = {
+        "GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.hooksPath",
+        "GIT_CONFIG_VALUE_0": "worker-hooks",
+        "GIT_EXEC_PATH": git_in(slot, "--exec-path").stdout.strip(),
+    }
+    for key, value in {**worker, **routes}.items():
+        monkeypatch.setenv(key, value)
+
+    with patch.object(subprocess, "run", wraps=subprocess.run) as launch:
+        done = _commit(ask, slot, "-F", str(message), "src/a.ts")
+        assert done.returncode == 0, done.stdout + done.stderr
+        env = launch.call_args.kwargs["env"]
+        for key, value in {**worker, **routes}.items():
+            assert env[key] == value
+    assert not (slot / "worker-hook-ran").exists()
+    assert not marker.exists()
+    with patch.object(subprocess, "run", wraps=subprocess.run) as launch:
+        git_in(slot, "commit", "--allow-empty", "-qm", "control", control=True)
+        env = launch.call_args.kwargs["env"]
+    assert snapshot() == before
+    for key, value in worker.items():
+        assert env[key] == value
+    assert not routes.keys() & env.keys()
+    assert (slot / "worker-hook-ran").is_file()
+    assert _head_message(slot).strip() == "control"
+
+
 def test_the_hooks_run_without_a_cwd_program_lookup(tmp_path, monkeypatch):
     """`gitlib.NO_CWD_LOOKUP` reaches the hooks even when the bridge's
     environment lacks it: on Windows a hook's bare-name start (Node's
@@ -797,7 +840,8 @@ def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkey
     # The control: the forced settings alone do not stop git's own answer.
     plain = subprocess.run(
         ["git", "-c", "diff.ignoreSubmodules=all", "-c", "commit.status=false", "-C", str(slot),
-         "commit", "-m", "x", "--", "src/a.ts"], capture_output=True, text=True, timeout=_TIMEOUT_S)
+         "commit", "-m", "x", "--", "src/a.ts"], env=control_git_env(),
+        capture_output=True, text=True, timeout=_TIMEOUT_S)
     assert plain.returncode == 1, plain.stdout + plain.stderr
     assert marker.exists()
 

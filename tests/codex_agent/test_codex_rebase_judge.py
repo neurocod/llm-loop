@@ -24,7 +24,7 @@ from llm_agents.codex import sandbox
 from llm_agents.codex.command_rebase import BROKER
 from llm_agents.codex.registry import AgentRecord
 from llm_agents.git import rebase as broker
-from llm_agents.codex.testing import PS
+from llm_agents.codex.testing import PS, control_git_env
 from core_judge_support import (commit_judge, git_in, junction, nested_filter, pool_slot,
                                 slot_with_submodule)
 from core_policy import CORE_POLICY
@@ -60,7 +60,7 @@ def _broker(ask, slot: Path, *args: str, environment=None) -> subprocess.Complet
 def _plain_git(slot: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(["git", "-C", str(slot), *args], capture_output=True, text=True,
                           encoding="utf-8", errors="replace", timeout=_TIMEOUT_S,
-                          env={**os.environ, "GIT_EDITOR": "true"})
+                          env={**control_git_env(), "GIT_EDITOR": "true"})
 
 
 def _with_trunk(tmp_path, *, branch: bool = False):

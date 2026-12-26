@@ -73,6 +73,28 @@ def slot_with_submodule(tmp_path):
     return slot, checkout, source
 
 
+def foreign_repository(tmp_path):
+    """A disposable repo with distinct HEAD, index and worktree contents
+    and the worker environment entries that would select it."""
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    git_in(foreign, "init", "-q")
+    work = foreign / "work.txt"
+    work.write_text("base", encoding="utf-8")
+    git_in(foreign, "add", "work.txt")
+    git_in(foreign, "commit", "-qm", "base")
+    work.write_text("staged", encoding="utf-8")
+    git_in(foreign, "add", "work.txt")
+    work.write_text("unstaged", encoding="utf-8")
+
+    routes = {
+        "GIT_DIR": str(foreign / ".git"), "GIT_COMMON_DIR": str(foreign / ".git"),
+        "GIT_WORK_TREE": str(foreign), "GIT_INDEX_FILE": str(foreign / ".git/index"),
+        "GIT_OBJECT_DIRECTORY": str(foreign / ".git/objects"), "GIT_NAMESPACE": "foreign",
+    }
+    return foreign, routes
+
+
 def scratch_message(tmp_path: Path, text: str = "Slot work\n") -> Path:
     """`<tmp_path>/scratch/msg.txt` holding `text`: the judge reads a `-F`
     file when it grants the commit (`command_commit._message_snapshot`)."""
