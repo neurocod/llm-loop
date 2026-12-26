@@ -1400,6 +1400,49 @@ def test_spawn_drain_inside_main(reader_name, link):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("state", ["spawn", "idle", "off", "expired"])
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("link", ["direct", "before", "waiting", "running", "written_off", "ended"])
+def test_verdict_message_boundary(reader_name, state, started, link):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if state == "idle":
+        reader.on_event(message("kid", "", "prior", phase="final_answer"))
+        reader.on_event(turn("turn/started", "kid", "previous"))
+        reader.on_event(turn("turn/completed", "kid", "previous", status="completed"))
+    if state in ("off", "expired"):
+        subs.interrupt_open(1)
+    if state == "off":
+        subs.write_off(1)
+    if started:
+        reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(message("kid", "", "first", phase="final_answer"))
+    if link == "direct":
+        reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    else:
+        reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if link == "before":
+        reader.on_event(link_record())
+    reader.on_event(message("kid", "", "next", phase="final_answer"))
+    if state == "expired":
+        subs.write_off(1)
+    if link == "waiting":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if link == "running":
+        reader.on_event(link_record())
+    if link == "written_off":
+        subs.interrupt_open(2)
+        subs.write_off(2)
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if link == "ended":
+        reader.on_event(link_record())
+    answers = ["prior", "first", "next"] if state == "idle" else ["first", "next"]
+    assert _results(reader) == [("finished", "completed", answer) for answer in answers]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("link", ["verdict", "untagged", "tagged", "start", "end"])
 @pytest.mark.parametrize("started", [False, True])
 @pytest.mark.parametrize("prefix", [False, True])
