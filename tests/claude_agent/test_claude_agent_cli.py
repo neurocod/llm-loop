@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -227,13 +228,19 @@ class CliWorkerTests(unittest.TestCase):
     def test_only_active_claude_turns_hold_one_counter_connection(self):
         connections = []
         sent = []
+        flush = agent_counter.CLOSE_FLUSH_S
+        allowance = max(flush + 10, flush * 2)
+        self.enter(patch.object(agent_counter, "CLOSE_FLUSH_S", allowance))
+        self.enter(patch.object(agent_counter, "HELLO_PERIOD_S", 3600))
 
         class Handle:
             def __init__(self):
+                self.written = threading.Event()
                 connections.append(self)
 
             def write(self, data):
                 sent.append(json.loads(data))
+                self.written.set()
 
             def close(self):
                 connections.remove(self)
@@ -247,14 +254,17 @@ class CliWorkerTests(unittest.TestCase):
                 # A duplicate worker cannot claim the OS lock or count again.
                 worker.work(Store(self.root), "review")
                 self.assertEqual(len(connections), 1)
-                self.assertEqual(sent[-1], {"op": "hello", "label": f"claude:review@{self.cwd.name}",
-                                            "agent_type": "claude"})
+                self.assertTrue(connections[0].written.wait(allowance), "missing active turn hello")
                 return self.successful(agent, turn, directory, cancelled)
 
             self.run_turn.side_effect = running
             worker.work(self.store, "review")
+            # The worker catches callback failures and records them in the result.
+            result = self.store.result("review")
+            self.assertEqual(result["status"], "completed", result)
             self.assertEqual(connections, [])
-            self.assertEqual(len(sent), 2)
+            hello = {"op": "hello", "label": f"claude:review@{self.cwd.name}", "agent_type": "claude"}
+            self.assertEqual(sent, [hello, hello])
             worker.work(self.store, "review")
             self.assertEqual(len(sent), 2)  # Idle sessions do not hold a badge.
 

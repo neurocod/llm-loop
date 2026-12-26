@@ -291,9 +291,11 @@ def test_the_weekly_remainder_rides_on_a_repeated_hello(recorded, monkeypatch):
 @windows_only
 def test_no_weekly_figure_sends_nothing_and_says_so_once(recorded, capsys):
     for _ in range(2):
+        recorded.clear()
         with agent_counter.announce("claude:w", agent_type="claude") as beacon:
             beacon.report_week_used(None, "the event had no window")
-    assert all("week_left" not in message for message in recorded)
+        assert recorded and recorded[0]["op"] == "hello"
+        assert all("week_left" not in message for message in recorded)
     lines = [line for line in capsys.readouterr().err.splitlines() if "weekly-limit" in line]
     assert lines == ["agent_counter: no weekly-limit figure for claude "
                      "(the event had no window); the badge shows the count alone"]

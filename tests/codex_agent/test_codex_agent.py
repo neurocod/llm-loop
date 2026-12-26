@@ -4066,6 +4066,7 @@ def test_a_turn_without_a_weekly_figure_tells_the_counter_log_once(
     monkeypatch.setattr(beacon, "_open_or_start", lambda: _RecordingHandle(sent))
     wire.run_fake_turn(tmp_path, monkeypatch, "plain", name="w")
 
+    assert sent and sent[0]["op"] == "hello"
     assert all("week_left" not in message for message in sent)
     assert "agent_counter: no weekly-limit figure for codex" in capsys.readouterr().err
 
