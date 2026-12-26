@@ -131,6 +131,13 @@ class _Messages:
     answer: str = ""
     finals: tuple[str, ...] = ()
     commentary: str = ""
+    # A late link can interleave another stream even after completion.
+    live: list[tuple[int, dict]] = field(default_factory=list)
+    snapshot: list[dict] = field(default_factory=list)
+
+    def receive(self, order: int, item: dict) -> None:
+        self.live.append((order, item))
+        self.observe(item)
 
     def observe(self, item: dict) -> None:
         if item.get("type") == "agentMessage":
@@ -147,9 +154,10 @@ class _Messages:
         live = self.finals
         progress = self.commentary
         self.finals = ()
-        for item in items:
-            if isinstance(item, dict):
-                self.observe(item)
+        self.snapshot = [item for item in items
+                         if isinstance(item, dict) and item.get("type") == "agentMessage"]
+        for item in self.snapshot:
+            self.observe(item)
         self.commentary = progress or self.commentary
         if live:
             # Anchor the replay to the original spelling of each live final.
@@ -170,12 +178,12 @@ class _Messages:
 
     def merge(self, other: _Messages) -> None:
         """Keep both streams when a child becomes identifiable."""
-        self.commentary = other.commentary or self.commentary
-        if other.finals:
-            self.replay([dict(type="agentMessage", phase="final_answer", text=text)
-                         for text in other.finals])
-        elif not self.finals and other.answer:
-            self.answer = other.answer
+        self.live = sorted(self.live + other.live)
+        self.answer = self.commentary = ""
+        self.finals = ()
+        for _, item in self.live:
+            self.observe(item)
+        self.replay(self.snapshot + other.snapshot)
 
 
 # A rootTurnId can identify a child without giving an interrupt address.
@@ -218,6 +226,8 @@ class _Child:
     # The result of the latest observed spawn or turn. A verdict without
     # a start belongs in history but cannot displace this result.
     observed: Optional["_Result"] = None
+    # Keep the prompt's original reference until the late start ends again.
+    provisional: Optional["_Result"] = None
     # A nameless start after an owner was identified can introduce a successor.
     may_replace_owner: bool = False
     # The rest is of the current turn, set when the child (re)opens.
@@ -264,8 +274,8 @@ class _Child:
         for key in ({"", turn_id} if current else {turn_id}):
             items.extend(self.early.pop(key, []) if consume else self.early.get(key, []))
         said = _Messages()
-        for _, item in sorted(items):
-            said.observe(item)
+        for order, item in sorted(items):
+            said.receive(order, item)
         return said
 
     def past(self, turn_id: str) -> bool:
@@ -307,8 +317,8 @@ class _Result:
                                                              `maybe_read`: not
                                                              sent back
 
-    A cut that names no turn is dropped when the child's first turn starts: it
-    was written off before that start arrived, and this is that turn."""
+    A cut that names no turn becomes provisional when the child's first
+    turn starts. Its delivery still counts if that turn is cut again."""
     child: _Child
     # A late identity link can retire an older turn after a newer verdict.
     # Zero means only a verdict was seen. It cannot supersede a live turn.
@@ -440,6 +450,7 @@ class SubAgentTracker:
             if last is not None and last.written_off and not last.turn_id:
                 # Written off before its first turn was announced.
                 child.results.remove(last)
+                child.provisional = last
                 child.observed = None
                 last = None
             if last is not None:
@@ -456,6 +467,7 @@ class SubAgentTracker:
             child.deadline = None if self.main_running else self.window
             child.cut_by = None
         elif superseded:
+            child.provisional = None
             child.ended.add(child.owner)
             child.early.pop(child.owner, None)
         if not child.running or superseded:
@@ -496,7 +508,23 @@ class SubAgentTracker:
             late=child.late_since is not None, main_turn=self._main_turn(),
             order=self._ends))
         child.observed = child.results[-1]
+        self._inherit_delivery(child, child.observed)
         return child.observed
+
+    def _inherit_delivery(self, child: _Child, result: _Result) -> None:
+        provisional = child.provisional
+        if provisional is None:
+            return
+        child.provisional = None
+        sent = self._carried.pop(provisional, None)
+        if result.cut:
+            result.told = result.cut_delivery(result.told, provisional.told)
+            # An in-flight quote counts only if this main turn answers.
+            carried = self._carried.get(result)
+            if sent or carried:
+                delivery = result.cut_delivery(carried, sent, result.told)
+                assert delivery is not None
+                self._carried[result] = delivery
 
     def _main_turn(self) -> Optional[tuple[int, int]]:
         return (self._main_turns, self._verdicts) if self.main_running else None
@@ -590,6 +618,7 @@ class SubAgentTracker:
                 known.running = False
                 known.observed = child.last
                 self._replay_early(known, turn_id, child.results[-1])
+                self._inherit_delivery(known, child.results[-1])
         elif child.cut_by is not None and child.running:
             self._end(child)
         elif child.running:
@@ -625,15 +654,8 @@ class SubAgentTracker:
                 if known.observed is provisional:
                     known.observed = result
                     known.may_replace_owner = False
-                sent = self._carried.pop(provisional, None)
-                if result.cut:
-                    result.told = result.cut_delivery(result.told, provisional.told)
-                    # An in-flight quote counts only if this main turn answers.
-                    carried = self._carried.get(result)
-                    if sent or carried:
-                        delivery = result.cut_delivery(carried, sent, result.told)
-                        assert delivery is not None
-                        self._carried[result] = delivery
+                known.provisional = provisional
+            self._inherit_delivery(known, result)
         if not provisional:
             self._append_verdict(known, result, resolved=resolved)
         known.ended.add(turn_id)
@@ -765,16 +787,16 @@ class SubAgentTracker:
         answer or that of one written off (`_Result`); every edit counts."""
         child = self._child(thread)
         written_off = self._written_off(child, turn_id)
-        if written_off is not None and written_off.turn_id:
-            written_off.said.observe(item)
-        elif (item.get("type") == "agentMessage" and turn_id not in child.ended
-              and (turn_id or child.running or written_off)):
-            if child.running:
-                if not child.owner:
-                    child.bind_owner(turn_id)
-                turn_id = turn_id or child.owner
+        if item.get("type") == "agentMessage":
             self._messages += 1
-            child.early.setdefault(turn_id, []).append((self._messages, item))
+            if written_off is not None and written_off.turn_id:
+                written_off.said.receive(self._messages, item)
+            elif turn_id not in child.ended and (turn_id or child.running or written_off):
+                if child.running:
+                    if not child.owner:
+                        child.bind_owner(turn_id)
+                    turn_id = turn_id or child.owner
+                child.early.setdefault(turn_id, []).append((self._messages, item))
         if item.get("type") == "fileChange":
             child.files += (changed_paths(item)
                             or ["(an edit the server named no file for)"])

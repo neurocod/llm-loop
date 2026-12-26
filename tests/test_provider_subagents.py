@@ -751,6 +751,101 @@ def _results(reader):
     return [(f.state, f.status, f.answer) for f in reader.subs.fates()]
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("stage", ["live", "off", "completed"])
+def test_started_turn_late_link(reader_name, final, stage):
+    reader = _spawn_reader(reader_name)
+    fields = {"phase": "final_answer"} if final else {}
+    reader.on_event(anonymous("turn/started", "a"))
+    first = message("", "a", "first", **fields)
+    first["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+    reader.on_event(first)
+    second = message("kid", "", "second", **fields)
+    del second["params"]["turnId"]
+    reader.on_event(second)
+    if final:
+        third = message("", "a", "third", **fields)
+        third["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+        reader.on_event(third)
+    if stage == "completed":
+        items = [first["params"]["item"], third["params"]["item"]] if final else []
+        reader.on_event(anonymous("turn/completed", "a", status="completed", items=items))
+    if stage == "off":
+        _stage(reader, "off")
+    reader.on_event(link_record())
+    expected = "first\n\nsecond\n\nthird" if final else "second"
+    if stage == "off":
+        assert _results(reader) == [("cut", "", expected)]
+    reader.on_event(message("kid", "b", "other", **fields))
+    reader.on_event(anonymous("turn/completed", "a", status="completed", items=[]))
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader) == [("finished", "completed", expected),
+                                ("finished", "completed", "other")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("in_flight", [False, True])
+@pytest.mark.parametrize("changed", [False, True])
+def test_repeated_cut_after_late_start(reader_name, in_flight, changed):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "partial" + "x" * subagents.ANSWER_CHARS))
+    _stage(reader, "off")
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.RESTART_TURN and "partial" in prompt.text
+    subs.main_started()
+    if not in_flight:
+        subs.main_completed()
+        subs.main_answered()
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(turn("turn/completed", "kid", "", status="completed"))
+    assert subs.open_threads() == {"kid": "a"}
+    if changed:
+        reader.on_event(message("kid", "a", "update"))
+    subs.interrupt_open(1)
+    subs.write_off(1)
+    if in_flight:
+        assert not subs.fates()[0].told
+        subs.main_completed()
+        subs.main_answered()
+    fate, = subs.fates()
+    assert fate.state == "cut" and fate.told and fate.told_part
+    prompt = subs.turn_prompt("", "w")
+    if changed:
+        assert prompt.kind == subagents.DONE_TURN and "update" in prompt.text
+    else:
+        assert prompt is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_announced_cut_with_late_link(reader_name, replacement):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "partial"))
+    _stage(reader, "off")
+    assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    reader.on_event(anonymous("turn/started", "a"))
+    if replacement:
+        reader.on_event(link_record())
+        reader.on_event(turn("turn/started", "kid", "b"))
+    subs.interrupt_open(1)
+    subs.write_off(1)
+    reader.on_event(link_record())
+    fate, = subs.fates()
+    assert fate.told == (not replacement)
+    prompt = subs.turn_prompt("", "w")
+    if replacement:
+        assert prompt.kind == subagents.RESTART_TURN
+    else:
+        assert prompt is None
+
+
 def _stage(reader, stage):
     if stage != "live":
         reader.subs.interrupt_open(0)
