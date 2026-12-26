@@ -236,15 +236,21 @@ class _Child:
     # Across turns: it was cut and then reopened.
     restarted: bool = False
 
+    def bind_owner(self, turn_id: str) -> None:
+        """Keep untagged messages with the stream that claimed them."""
+        self.owner = turn_id
+        if turn_id and "" in self.early:
+            self.early.setdefault(turn_id, []).extend(self.early.pop(""))
+
     def message_owner(self) -> str:
         """Without a direct tag, only a sole candidate can supply an ID."""
         candidates = self.early.keys() - {""}
         return self.owner or (next(iter(candidates)) if len(candidates) == 1 else "")
 
-    def early_messages(self, turn_id: str, *, consume: bool) -> _Messages:
+    def early_messages(self, turn_id: str, *, consume: bool, current: bool = True) -> _Messages:
         """Preview and resolution use the same ordered stream."""
         items = []
-        for key in {"", turn_id}:
+        for key in ({"", turn_id} if current else {turn_id}):
             items.extend(self.early.pop(key, []) if consume else self.early.get(key, []))
         said = _Messages()
         for _, item in sorted(items):
@@ -414,16 +420,12 @@ class SubAgentTracker:
         if not child.running:
             last = child.last
             if last is not None and last.written_off and not last.turn_id:
-                if child.owner:
-                    last.turn_id = child.owner
-                    last.said = child.early_messages(child.owner, consume=True)
-                else:
-                    # Written off before its first turn was announced.
-                    child.results.pop()
-                    last = None
+                # Written off before its first turn was announced.
+                child.results.pop()
+                last = None
             if last is not None:
                 child.owner = ""
-                child.restarted |= last is not None and last.cut
+                child.restarted |= last.cut
                 if opened_in is not None:
                     for result in child.results:
                         if result.cut:
@@ -456,18 +458,16 @@ class SubAgentTracker:
             child.opened_in = opened_in
         child.started = not spawn
         child.turn_id = turn_id
-        child.owner = turn_id or child.owner
-        if turn_id and "" in child.early:
-            child.early.setdefault(turn_id, []).extend(child.early.pop(""))
+        child.bind_owner(turn_id or child.owner)
         child.running = True
 
     def _end(self, child: _Child, turn_id: Optional[str] = None) -> _Result:
         """The child's current turn is over: a cut if it was interrupted, until
         a verdict says that it completed."""
         child.running = False
-        # A write-off without a named start still needs a reversible preview.
-        tentative = turn_id is None and not child.turn_id
-        turn_id = turn_id or child.turn_id
+        # Only a write-off without an owner still needs a reversible preview.
+        tentative = turn_id is None and not child.owner
+        turn_id = turn_id or child.owner
         said = _Messages() if tentative else child.early_messages(turn_id, consume=True)
         self._ends += 1
         child.results.append(_Result(
@@ -533,7 +533,8 @@ class SubAgentTracker:
         anonymous = (turn_id,)
         if not thread:
             for key, child in self._children.items():
-                if child.turn_id == turn_id or child.past(turn_id) or turn_id in child.early:
+                if (child.turn_id == turn_id or child.past(turn_id) or turn_id in child.early
+                        or (turn_id and child.running and child.owner == turn_id)):
                     return key
             return self._activity_threads.get(turn_id) or anonymous
         if turn_id and anonymous in self._children:
@@ -584,7 +585,7 @@ class SubAgentTracker:
 
     def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:
         provisional = self._written_off(known, turn_id)
-        if provisional or (known.running and known.turn_id in ("", turn_id)):
+        if provisional or self._resolve_running(known, turn_id):
             known.running = False
             known.turn_id = turn_id
             self._replay_early(known, turn_id, result)
@@ -648,18 +649,30 @@ class SubAgentTracker:
 
     def on_turn_started(self, thread: ChildKey, turn_id: str) -> None:
         child = self._child(thread)
-        last = child.last
-        if turn_id and (child.past(turn_id) or
-                        (last and last.written_off and child.owner == turn_id)):
+        if turn_id and child.past(turn_id):
             return
         self._open(child, turn_id)
 
     @staticmethod
-    def _replay_early(child: _Child, turn_id: str, result: _Result) -> None:
+    def _replay_early(child: _Child, turn_id: str, result: _Result, *, current: bool = True) -> None:
         if child.early:
-            said = child.early_messages(turn_id, consume=True)
+            said = child.early_messages(turn_id, consume=True, current=current)
             said.merge(result.said)
             result.said = said
+
+    def _resolve_running(self, child: _Child, turn_id: str) -> bool:
+        """Can this verdict close the live turn? Retire a superseded drain first."""
+        if not child.running or child.turn_id not in ("", turn_id):
+            return False
+        if turn_id and child.owner and turn_id != child.owner:
+            # Only a nameless start can introduce a replacement. Preserve
+            # the previous owner's partial if its drain is still underway.
+            if not child.started:
+                return False
+            if child.cut_by is not None:
+                self._end(child, child.owner)
+                return False
+        return True
 
     def on_turn_completed(self, thread: ChildKey, turn: dict) -> None:
         """Keep unseen verdicts in history. A superseded or repeated
@@ -668,10 +681,11 @@ class SubAgentTracker:
         turn_id = str(turn.get("id") or "")
         if turn_id and turn_id in child.ended:
             return
-        if child.running and child.turn_id in ("", turn_id):
+        result = self._written_off(child, turn_id)
+        if result is None and self._resolve_running(child, turn_id):
             result = self._end(child, turn_id or child.message_owner())
         else:
-            result = self._written_off(child, turn_id)
+            current = result is not None and not result.turn_id
             if result is None:
                 if not turn_id:
                     return
@@ -682,7 +696,7 @@ class SubAgentTracker:
                 child.results.append(result)
             result.main_turn = self._main_turn()
             result.turn_id = turn_id or result.turn_id or child.message_owner()
-            self._replay_early(child, result.turn_id, result)
+            self._replay_early(child, result.turn_id, result, current=current)
         if result.turn_id:
             child.ended.add(result.turn_id)
         error = turn.get("error")
@@ -704,8 +718,9 @@ class SubAgentTracker:
         elif (item.get("type") == "agentMessage" and turn_id not in child.ended
               and (turn_id or child.running or written_off)):
             if child.running:
-                child.owner = child.owner or turn_id
-                turn_id = turn_id or child.turn_id
+                if not child.owner:
+                    child.bind_owner(turn_id)
+                turn_id = turn_id or child.owner
             self._messages += 1
             child.early.setdefault(turn_id, []).append((self._messages, item))
         if item.get("type") == "fileChange":

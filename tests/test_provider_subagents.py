@@ -698,16 +698,27 @@ def test_nameless_start_owner(reader_name, final, started, later, verdict, stage
         del end["params"]["turn"]["id"]
     reader.on_event(end)
     assert not reader.subs.open_threads()
-    assert reader.subs.turn_prompt("", "w").kind == subagents.DONE_TURN
-    expected = preview if verdict != "b" else ("second" if later != "a" else "")
-    finished, = reader.subs.fates()
-    assert (finished.state, finished.status, finished.answer) == ("finished", "completed", expected)
+    cut = verdict == "b" and stage != "live"
+    prompt = reader.subs.turn_prompt("", "w")
+    assert prompt.kind == (subagents.RESTART_TURN if cut else subagents.DONE_TURN)
+    expected = preview if verdict != "b" else ("second" if later == "b" else "")
+    assert _results(reader) == ([("cut", "", preview)] if cut else []) + [
+        ("finished", "completed", expected)]
+    if cut:
+        assert preview in prompt.text
     reader.on_event(turn("turn/started", "kid", verdict or "a"))
     assert not reader.subs.open_threads()
     if later == "b" and verdict != "b":
         reader.on_event(turn("turn/started", "kid", "b"))
         reader.on_event(turn("turn/completed", "kid", "b", status="completed", items=[]))
-        assert [f.answer for f in reader.subs.fates()] == ["first", "second"]
+        assert _results(reader) == [("finished", "completed", "first"),
+                                    ("finished", "completed", "second")]
+    if verdict == "b":
+        reader.on_event(anonymous("turn/completed", "a", status="completed"))
+        a = ("finished", "completed", preview)
+        b = ("finished", "completed", expected)
+        assert _results(reader) == ([a, b] if cut else [b, a])
+        assert not reader.subs.open_threads()
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
@@ -730,8 +741,107 @@ def test_start_after_payload(reader_name, named, stage):
             assert reader.subs.open_threads() == {"kid": "a"}
     reader.on_event(turn("turn/completed", "kid", "a" if named else "", status="completed"))
     assert not reader.subs.open_threads()
-    assert [(f.state, f.answer) for f in reader.subs.fates() if f.answer] == [
-        ("finished", "answer A")]
+    answer = ("finished", "completed", "answer A")
+    other = ("finished", "completed", "")
+    assert _results(reader) == ([answer] if not named else
+                                [answer, other] if stage == "off" else [other, answer])
+
+
+def _results(reader):
+    return [(f.state, f.status, f.answer) for f in reader.subs.fates()]
+
+
+def _stage(reader, stage):
+    if stage != "live":
+        reader.subs.interrupt_open(0)
+        if stage == "off":
+            reader.subs.write_off(0)
+    assert not reader.subs.pending_interrupts()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("stage", ["live", "draining", "off"])
+@pytest.mark.parametrize("event", ["verdict", "start", "message"])
+def test_threadless_owner(reader_name, stage, event):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    _stage(reader, stage)
+    if event == "start":
+        reader.on_event(anonymous("turn/started", "a"))
+        reader.on_event(message("kid", "a", "answer A"))
+    elif event == "message":
+        item = message("", "a", "answer A")
+        del item["params"]["threadId"]
+        item["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+        reader.on_event(item)
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    assert not reader.subs.open_threads()
+    assert _results(reader) == [("finished", "completed", "" if event == "verdict" else "answer A")]
+    assert reader.subs.fates()[0].thread_id == "kid"
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("stage", ["live", "draining", "off"])
+@pytest.mark.parametrize("route", ["direct", "linked", "start"])
+def test_spawn_owner_competing_verdict(reader_name, stage, route):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(message("kid", "a", "partial A", phase="final_answer"))
+    reader.on_event(message("kid", "", "extra A", phase="final_answer"))
+    _stage(reader, stage)
+    if route == "start":
+        reader.on_event(turn("turn/started", "kid", "b"))
+    if route == "linked":
+        reader.on_event(anonymous("turn/completed", "b", status="completed"))
+        reader.on_event(link_record("b"))
+    else:
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    other = ("finished", "completed", "")
+    partial = "partial A\n\nextra A"
+    assert not reader.subs.pending_interrupts()
+    if stage == "off":
+        assert not reader.subs.open_threads()
+        assert _results(reader) == [("cut", "", partial), other]
+        prompt = reader.subs.turn_prompt("", "w")
+        assert prompt.kind == subagents.RESTART_TURN and partial in prompt.text
+    elif route == "start":
+        assert not reader.subs.open_threads()
+        assert _results(reader) == [other]
+    else:
+        assert reader.subs.open_threads() == {"kid": ""}
+        assert _results(reader) == [other]
+        reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+        assert _results(reader) == [other, ("finished", "completed", partial)]
+        assert not reader.subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("stage", ["live", "draining", "off"])
+@pytest.mark.parametrize("threadless", [False, True])
+@pytest.mark.parametrize("tags", [("b", ""), ("", "b"), ("", "")])
+def test_previous_write_off_pending_restart(reader_name, stage, threadless, tags):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "answer A"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", ""))
+    for tag, text in zip(tags, ("first B", "second B")):
+        reader.on_event(message("kid", tag, text, phase="final_answer"))
+    _stage(reader, stage)
+    reader.on_event(anonymous("turn/completed", "a", status="completed") if threadless
+                    else turn("turn/completed", "kid", "a", status="completed"))
+    first = ("finished", "completed", "answer A")
+    second = "first B\n\nsecond B"
+    assert _results(reader) == [first] + ([("cut", "", second)] if stage == "off" else [])
+    assert reader.subs.open_threads() == ({} if stage == "off" else {"kid": ""})
+    assert not reader.subs.pending_interrupts()
+    prompt = reader.subs.retry_prompt("", "w", 0)
+    assert "answer A" in prompt.text and ("first B" in prompt.text) == (stage == "off")
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert not reader.subs.open_threads()
+    assert _results(reader) == [first, ("finished", "completed", second)]
+    prompt = reader.subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.DONE_TURN and second in prompt.text
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
