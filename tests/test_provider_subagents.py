@@ -273,6 +273,44 @@ def test_initial_pre_reply_continuation_during_wait():
     assert events[-1] == {"type": "turn.completed"}
 
 
+@pytest.mark.parametrize("cut", range(1, 8))
+def test_initial_buffer_wait_drains_work_before_follow_up(cut):
+    server = Server("completed")
+    buffered = [server.events.popleft() for _ in range(3)]
+    tail = [
+        turn("turn/started", "root", "auto"),
+        *server.events,  # The last child ends while the automatic turn is open.
+        {"method": "item/completed", "params": {"threadId": "root", "turnId": "auto",
+            "item": {"type": "commandExecution", "command": "test", "exitCode": 0}}},
+        {"method": "item/completed", "params": {"threadId": "root", "turnId": "auto",
+            "item": {"type": "fileChange", "changes": [{"path": "edited.py", "kind": "update"}]}}},
+        {"method": "thread/tokenUsage/updated", "params": {"threadId": "root", "turnId": "auto",
+            "tokenUsage": {"total": {"inputTokens": 9}}}},
+        turn("turn/completed", "root", "auto", status="completed"),
+    ]
+    server.events = deque(tail[cut:])
+    proc = providers._CodexAppProcess(server, buffered + tail[:cut], "root", "first")
+    original = server.request
+    taken = server.take
+
+    def take(*args):
+        if server.events:
+            assert proc.turn_id == "auto"
+        return taken(*args)
+
+    def request(*args, **kwargs):
+        assert not server.events and not proc.stdout._wait.turns.active
+        return original(*args, **kwargs)
+
+    server.take = take
+    server.request = request
+    events = list(proc.stdout)
+    kinds = [event.get("item", {}).get("type") for event in events]
+    assert kinds.count("command_execution") == kinds.count("file_change") == 1
+    assert events[-1]["type"] == "turn.completed"
+    assert events[-1]["usage"]["input_tokens"] == 9
+
+
 def test_worker_pre_reply_error_diagnostic():
     from llm_agents.codex.turn import TurnRunner
 

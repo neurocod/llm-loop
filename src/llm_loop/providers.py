@@ -152,6 +152,13 @@ class _CodexEventStream:
         if buffered:
             self._wait.turns.finish_request(turn_id)
 
+    def drain_initial(self, on_event):
+        """Consume only the finite startup buffer, including its reply boundary."""
+        for item in self._buffered:
+            self._wait.check_stop()
+            if not self._owner.connection.resolve(item):
+                on_event(item)
+
     def __iter__(self):
         return self
 

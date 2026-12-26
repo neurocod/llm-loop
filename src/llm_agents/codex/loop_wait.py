@@ -45,6 +45,7 @@ class WaitStream(Protocol):
     def finished(self) -> bool: ...
 
     def follow_turn(self, turn_id: str) -> None: ...
+    def drain_initial(self, on_event: Callable) -> None: ...
     def next_event(self, deadline: float) -> dict | str | None: ...
     def request(self, method: str, params: dict, *,
                 on_event: Callable, on_poll: Callable) -> dict: ...
@@ -117,6 +118,15 @@ class LoopWait(MainAttempt):
         return self.stream.finished
 
     def pump(self, deadline, on_event):
+        if self.turns.awaiting_reply and not self.settling:
+            # Even the last child's verdict cannot make the stream idle
+            # halfway through the buffer. Only a turn still running at the
+            # reply needs the normal continuation wait and steer target.
+            self.stream.drain_initial(on_event)
+            if self.turns.active:
+                self.stream.follow_turn(self.turns.active)
+                self.main_started()
+            return
         while True:
             self.check_stop()
             limit = min(deadline, time.monotonic() + stopchannel.STOP_RECHECK_SECONDS)
