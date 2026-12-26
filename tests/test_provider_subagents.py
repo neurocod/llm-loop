@@ -1366,6 +1366,27 @@ def test_nested_child_edit(reader_name):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("nested", [False, True], ids=["direct", "nested"])
+@pytest.mark.parametrize("competing", [False, True], ids=["spawn", "message-owner"])
+def test_child_edit_before_start(reader_name, nested, competing):
+    reader = _spawn_reader(reader_name)
+    params = {"threadId": "kid", "item": {"type": "fileChange", "changes": [{"path": "edit.py"}]}}
+    params.update({"turn": {"id": "b"}} if nested else {"turnId": "b"})
+    reader.on_event({"method": "item/completed", "params": params})
+    assert reader.subs.open_threads() == {"kid": ""}
+    if competing:
+        reader.on_event(message("kid", "a", "answer A"))
+    reader.on_event(anonymous("turn/completed", "b", status="completed"))
+    assert [(f.thread_id, f.files, f.answer) for f in reader.subs.fates()] == [
+        ("kid", ["edit.py"], "")]
+    if competing:
+        assert reader.subs.open_threads() == {"kid": ""}
+        reader.on_event(anonymous("turn/completed", "a", status="completed"))
+        assert [f.answer for f in reader.subs.fates()] == ["", "answer A"]
+    assert not reader.subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("timing", ["late", "restart", "during"])
 @pytest.mark.parametrize("changed", [False, True])
 def test_repeated_cut_after_late_start(reader_name, timing, changed):

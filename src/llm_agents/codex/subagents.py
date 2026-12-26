@@ -666,7 +666,9 @@ class SubAgentTracker:
 
     def __init__(self) -> None:
         self._children: dict[ChildKey, _Child] = {}
-        self._activity_threads: dict[str, str] = {}
+        # An edit or parent record can identify a thread before turn/started
+        # without claiming the spawn's messages or opening a turn.
+        self._linked_threads: dict[str, str] = {}
         # What the prompt sent last says, until its turn has answered.
         self._carried: dict[_Result, _Sent] = {}
         self._carried_in: Optional[int] = None
@@ -952,6 +954,8 @@ class SubAgentTracker:
                 turn_id = event_turn_id(params)
                 if turn_id is None:
                     return
+                if item.get("type") == "fileChange" and thread and turn_id:
+                    self._linked_threads.setdefault(turn_id, thread)
             else:
                 turn_id = str(params.get("turnId") or "")
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
@@ -975,7 +979,7 @@ class SubAgentTracker:
                 if (child.turn_id == turn_id or child.past(turn_id) or turn_id in child.early
                         or (turn_id and child.running and child.owner == turn_id)):
                     return key
-            return self._activity_threads.get(turn_id) or anonymous
+            return self._linked_threads.get(turn_id) or anonymous
         if turn_id and anonymous in self._children:
             child = self._children.pop(anonymous)
             known = self._children.get(thread)
@@ -1230,7 +1234,7 @@ class SubAgentTracker:
         if item.get("kind") != "started":
             # A duplicate can supply identity, never the verdict itself.
             if turn_id := activity_turn(item):
-                self._activity_threads[turn_id] = thread
+                self._linked_threads[turn_id] = thread
                 self._turn_key(thread, turn_id)
                 child = self._child(thread)
                 if child.path == "?":
