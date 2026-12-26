@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from kit_support import checkout_with_submodule, kit_env, out as git, run_kit
+from kit_support import checkout_with_submodule, isolate_git_home, kit_env, out as git, run_kit
 from llm_agents.git import commit
 from llm_agents.git.commit_identity import ENV, write_approval
 
@@ -14,6 +14,7 @@ from llm_agents.git.commit_identity import ENV, write_approval
 @pytest.fixture
 def checkout(tmp_path, monkeypatch):
     monkeypatch.delenv(ENV, raising=False)
+    isolate_git_home(tmp_path, monkeypatch)
     slot, sub, source = checkout_with_submodule(tmp_path, "lib/sub")
     git(sub, "config", "--local", "commit.gpgsign", "false")
     return slot, sub, source

@@ -5,7 +5,7 @@ import json
 
 import pytest
 
-from kit_support import git, out, repo as make_repo, run_kit
+from kit_support import git, isolate_git_home, out, repo as make_repo, run_kit
 from llm_agents.git import check_gitlinks, slots, union_conflicts
 
 
@@ -60,7 +60,19 @@ def test_an_undeclared_gitlink_is_named(tmp_path):
     assert len(problems) == 1 and problems[0].startswith("vendor: recorded as a submodule")
 
 
-def test_the_overlap_report_names_files_both_sides_touched(tmp_path):
+def test_fixture_git_drops_inherited_command_line_filters(tmp_path, monkeypatch):
+    # Outside the pool, no fixture-specific parameters replace inherited ones.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "filter.user.clean")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "false")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'filter.user.required'='true'")
+    isolate_git_home(tmp_path, monkeypatch)
+    for key in ("filter.user.clean", "filter.user.required"):
+        assert out(tmp_path, "config", "--default", "none", key) == "none"
+
+
+def test_the_overlap_report_names_files_both_sides_touched(tmp_path, monkeypatch):
+    isolate_git_home(tmp_path, monkeypatch)
     repo = make_repo(tmp_path)
     for name in ("both.txt", "moved.txt"):
         (repo / name).write_text("base\n" * 20, encoding="utf-8")

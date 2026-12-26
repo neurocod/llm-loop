@@ -9,6 +9,7 @@ import subprocess
 
 import pytest
 
+from llm_agents.git import worktree
 from pool_support import (
     MAIN, SLOT, UPSTREAM, _spellings, build_pool, bump_in_main, bump_in_slot, commit_file,
     copy_pool, hidden, move_paths, run, set_git_config)
@@ -76,7 +77,9 @@ def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
     (home / ".gitconfig").write_text(
         '[filter "user"]\n\tclean = false\n\trequired = true\n', encoding="utf-8")
     (xdg / "git" / "attributes").write_text("*.txt filter=user\n", encoding="utf-8")
-    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
 
@@ -86,10 +89,14 @@ def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
         run(tmp_path, "init", "-q", UPSTREAM)
         commit_file(repo, "a.txt", "one")
         assert run(repo, "show", "HEAD:a.txt") == "one"
-        assert run(repo, "check-attr", "filter", "--", "a.txt") == "a.txt: filter: unspecified"
-        assert run(repo, "config", "--default", "none", "filter.user.clean") == "none"
+        for env in (None, worktree.Pinned.environment()):
+            assert run(repo, "check-attr", "filter", "--", "a.txt", env=env) == "a.txt: filter: unspecified"
+            assert run(repo, "config", "--default", "none", "filter.user.clean", env=env) == "none"
     assert run(repo, "check-attr", "filter", "--", "a.txt") == "a.txt: filter: user"
     assert run(repo, "config", "filter.user.clean") == "false"
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        run(repo, "hash-object", "a.txt")
+    assert "user" in failed.value.stderr
 
 
 def test_the_user_s_git_settings_stay_out_of_a_pool(tmp_path, monkeypatch):

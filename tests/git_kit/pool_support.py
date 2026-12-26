@@ -47,8 +47,8 @@ _ENVIRONMENT = {
 UPSTREAM, MAIN, SLOT = "upstream", "main", "main-wt2"
 
 
-def run(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
+def run(cwd, *args, env=None):
+    return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True,
                           text=True).stdout.strip()
 
 
