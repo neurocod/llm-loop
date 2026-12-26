@@ -687,11 +687,12 @@ def _child_messages(store: AgentStore, path: str) -> int:
         item = completed_item(message)
         if item is not None and item.get("type") == "subAgentActivity":
             child = str(item.get("agentThreadId") or "")
+            child_turn = activity_turn(item)
             if child and item.get("agentPath") == path and (
-                    item.get("kind") == "started" or activity_turn(item)):
+                    item.get("kind") == "started" or child_turn):
                 threads.add(child)
-            if child and (tag := activity_turn(item)):
-                owners.setdefault(tag, set()).add(child)
+            if child and child_turn:
+                owners.setdefault(child_turn, set()).add(child)
             continue
         thread = codex_app_event_thread(message)
         if thread and tag:
