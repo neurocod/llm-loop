@@ -66,6 +66,12 @@ def anonymous(method, name, **fields):
     return event
 
 
+def anonymous_message(name, text, **fields):
+    event = message("", name, text, **fields)
+    event["params"]["turn"] = {"id": name, "rootTurnId": "first"}
+    return event
+
+
 @pytest.mark.parametrize("threadless", [False, True])
 def test_provider_replay_and_late_child(threadless):
     server = Server("completed")
@@ -404,8 +410,7 @@ def test_late_identity_keeps_live_final():
     subs.on_child_message(turn("turn/started", "kid", "old"))
     subs.on_child_message(turn("turn/completed", "kid", "old"))
     subs.on_child_message(anonymous("turn/started", "a"))
-    live = message("", "a", "live", phase="final_answer")
-    live["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+    live = anonymous_message("a", "live", phase="final_answer")
     subs.on_child_message(live)
     subs.on_child_message(turn("turn/completed", "kid", "a"))
     assert [f.answer for f in subs.fates()] == ["", "live"]
@@ -428,9 +433,8 @@ def test_late_identity_without_start(phase, spawn, streamed):
         if phase == "pinned":
             loop.extra_turn_id = "auto"
         receive = reader.on_sub_agent_event if phase == "drain" else reader.on_event
-        live = message("", "a", "answer", phase="final_answer")
+        live = anonymous_message("a", "answer", phase="final_answer")
         if streamed:
-            live["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
             receive(live)
         receive(anonymous("turn/completed", "a", status="failed",
                           items=[] if streamed else [live["params"]["item"]]))
@@ -451,8 +455,7 @@ def test_missing_child_start(order, named, previous):
         tracker.on_turn_started("kid", "b")
         if previous == "done":
             tracker.on_turn_completed("kid", {"id": "b"})
-    live = message("", "a", "live", phase="final_answer")
-    live["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+    live = anonymous_message("a", "live", phase="final_answer")
     verdict = (turn("turn/completed", "kid", "a", status="failed") if named
                else anonymous("turn/completed", "a", status="failed"))
     for event in order:
@@ -579,8 +582,7 @@ def test_write_off_stream_order(phase, expected, link):
         if link == "before":
             reader.on_event(link_record())
         fields = {"phase": phase} if phase else {}
-        first = message("", "a", "first", **fields)
-        first["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+        first = anonymous_message("a", "first", **fields)
         reader.on_event(first)
         reader.subs.interrupt_open(0)
         reader.subs.write_off(0)
@@ -758,15 +760,13 @@ def test_started_turn_late_link(reader_name, final, stage):
     reader = _spawn_reader(reader_name)
     fields = {"phase": "final_answer"} if final else {}
     reader.on_event(anonymous("turn/started", "a"))
-    first = message("", "a", "first", **fields)
-    first["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+    first = anonymous_message("a", "first", **fields)
     reader.on_event(first)
     second = message("kid", "", "second", **fields)
     del second["params"]["turnId"]
     reader.on_event(second)
     if final:
-        third = message("", "a", "third", **fields)
-        third["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+        third = anonymous_message("a", "third", **fields)
         reader.on_event(third)
     if stage == "completed":
         items = [first["params"]["item"], third["params"]["item"]] if final else []

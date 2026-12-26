@@ -508,14 +508,13 @@ class SubAgentTracker:
             late=child.late_since is not None, main_turn=self._main_turn(),
             order=self._ends))
         child.observed = child.results[-1]
-        self._inherit_delivery(child, child.observed)
+        self._inherit_delivery(child.provisional, child.observed)
+        child.provisional = None
         return child.observed
 
-    def _inherit_delivery(self, child: _Child, result: _Result) -> None:
-        provisional = child.provisional
+    def _inherit_delivery(self, provisional: Optional[_Result], result: _Result) -> None:
         if provisional is None:
             return
-        child.provisional = None
         sent = self._carried.pop(provisional, None)
         if result.cut:
             result.told = result.cut_delivery(result.told, provisional.told)
@@ -618,7 +617,8 @@ class SubAgentTracker:
                 known.running = False
                 known.observed = child.last
                 self._replay_early(known, turn_id, child.results[-1])
-                self._inherit_delivery(known, child.results[-1])
+                self._inherit_delivery(known.provisional, child.results[-1])
+                known.provisional = None
         elif child.cut_by is not None and child.running:
             self._end(child)
         elif child.running:
@@ -654,8 +654,8 @@ class SubAgentTracker:
                 if known.observed is provisional:
                     known.observed = result
                     known.may_replace_owner = False
-                known.provisional = provisional
-            self._inherit_delivery(known, result)
+            self._inherit_delivery(provisional or known.provisional, result)
+            known.provisional = None
         if not provisional:
             self._append_verdict(known, result, resolved=resolved)
         known.ended.add(turn_id)
