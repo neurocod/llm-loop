@@ -564,10 +564,16 @@ def test_ctrl_c_while_queued_starts_nothing_and_holds_nothing(wire):
 
 
 @windows_only
-def test_repeated_ctrl_c_ends_the_child_before_the_lease_goes(wire):
+@pytest.mark.parametrize("refused", [False, True])
+def test_repeated_ctrl_c_ends_the_child_before_the_lease_goes(wire, refused):
     """The first Ctrl+C is the child's; the second ends it; the wait goes on
     through a third, and the lease is returned only once the child is reaped."""
-    counter = FakeCounter(_grant(2))
+    from unittest.mock import Mock
+
+    job = Mock()
+    job.name = "refused"
+    job.start.side_effect = OSError("assignment denied")
+    counter = FakeCounter(dict(_grant(2), shrink=True))
     child = _Child([KeyboardInterrupt, KeyboardInterrupt, KeyboardInterrupt, 1])
     open_while_waiting = []
     original_wait = child.wait
@@ -577,8 +583,13 @@ def test_repeated_ctrl_c_ends_the_child_before_the_lease_goes(wire):
         return original_wait()
 
     child.wait = wait
-    code = cores.run(["x"], want=2, popen=lambda *a, **k: child, make_job=lambda say: None,
-                     **wire["options"](counter))
+    plain = Mock(return_value=child)
+    code = cores.run(["x"], want=2, popen=plain, make_job=lambda say: job if refused else None,
+                     allow_shrink=True, **wire["options"](counter))
+    assert cores.SHRINK_ENV not in plain.call_args.kwargs["env"]
+    if refused:
+        job.close.assert_called_once()
+        job.terminate.assert_not_called()
     assert code == 1 and child.killed == 1
     assert open_while_waiting == [True] * 4 and counter.closed
 

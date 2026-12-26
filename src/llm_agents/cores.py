@@ -789,24 +789,25 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
                 # are non-inheritable, PEP 446, and nothing here passes it on):
                 # a child holding it would keep the lease alive after this
                 # wrapper is killed.
-                child = None
+                child_job = None
                 if job is not None and cores is not None:
                     try:
                         child = job.start(argv, env, popen)
+                        child_job = job
                     except OSError as exc:
                         say(f"cannot put {command[0]} in a job ({exc}); started plainly")
                         env.pop(SHRINK_ENV, None)
                         drain.close()
-                if child is None:
+                if child_job is None:
                     try:
                         child = popen(argv, env=env)
                     except OSError as exc:
                         say(f"cannot start {command[0]}: {exc}")
                         return 127
-                code, left_alone = _wait(child, job if cores is not None else None, say, drain)
-                if job is not None and keep_descendants and left_alone:
+                code, left_alone = _wait(child, child_job, say, drain)
+                if child_job is not None and keep_descendants and left_alone:
                     try:
-                        job.disarm()
+                        child_job.disarm()
                     except OSError as exc:
                         say(f"the job of {label} could not be disarmed ({exc}): what it "
                             f"left running ends now")
