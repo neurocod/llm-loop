@@ -73,22 +73,27 @@ def _pin(tmp_path: Path, repository=None) -> None:
     commit_broker._pin(commit_broker.Grant(Path("git"), hooks, hooks), hooks, repository)
 
 
-def _hijacked(work: Path, tmp_path: Path, marker: Path) -> tuple[gitlib.Repository, Path, Path]:
-    """`work`'s own repository, moved where the worker cannot write (the
-    returned binding), and in its place a `.git` file pointing discovery at
-    a worker repository with separate fsmonitor, external diff and filter markers."""
+def _redirect_discovery(work: Path, tmp_path: Path) -> gitlib.Repository:
+    """Keep the trusted index outside the worktree and point .git at an empty one."""
     trusted = tmp_path / "trusted.git"
     (work / ".git").rename(trusted)
     planted = tmp_path / "planted.git"
     gitlib.git(["init", "--quiet", "--bare", str(planted)], cwd=tmp_path)
+    gitlib.git(["config", "--file", str(planted / "config"), "core.bare", "false"], cwd=tmp_path)
+    (work / ".git").write_text(f"gitdir: {planted}\n", encoding="utf-8")
+    return gitlib.Repository(trusted, work)
+
+
+def _hijacked(work: Path, tmp_path: Path, marker: Path) -> tuple[gitlib.Repository, Path, Path]:
+    """Give the worker repository separate fsmonitor, external diff and filter markers."""
+    trusted = _redirect_discovery(work, tmp_path)
     filtered = marker.with_name("filter.txt")
     external = marker.with_name("external.txt")
-    for key, value in (("core.bare", "false"), ("core.fsmonitor", _program(marker)),
+    for key, value in (("core.fsmonitor", _program(marker)),
                        ("diff.external", _program(external)), ("filter.evil.clean", _program(filtered))):
-        gitlib.git(["config", "--file", str(planted / "config"), key, value], cwd=tmp_path)
-    (work / ".git").write_text(f"gitdir: {planted}\n", encoding="utf-8")
+        gitlib.git(["config", "--local", key, value], cwd=work)
     (work / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
-    return gitlib.Repository(trusted, work), filtered, external
+    return trusted, filtered, external
 
 
 def test_the_repository_s_fsmonitor_does_not_run(repo, tmp_path):
@@ -104,7 +109,7 @@ def test_the_repository_s_fsmonitor_does_not_run(repo, tmp_path):
 
 @pytest.mark.parametrize("question", [
     ["status", "--porcelain"],
-    ["ls-files", "-co", "--exclude-standard", "-z"],
+    ["ls-files", "-co", "--exclude-standard", "-z", "-t"],
     ["diff"],
     ["add", "a.txt"],
 ])
@@ -123,6 +128,8 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     assert marker.exists()  # the control: discovery runs the planted programs
     if question[0] == "status":
         assert "?? a.txt" in control.stdout.splitlines()
+    if question[0] == "ls-files":
+        assert "? a.txt" in control.stdout.split("\0")
     if question[0] == "add":
         assert filtered.exists(), control.stderr
         # The control cached the old contents in the planted index.
@@ -139,10 +146,25 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     assert not external.exists()
     if question[0] == "status":
         assert " M a.txt" in done.stdout.splitlines()
+    if question[0] == "ls-files":
+        assert "H a.txt" in done.stdout.split("\0")
     if question[0] == "add":
         assert gitlib.git(["show", ":a.txt"], cwd=work).stdout == "after control\n"
     where = gitlib.git(["rev-parse", "--absolute-git-dir"], cwd=work).stdout.strip()
     assert Path(where).resolve() == trusted.git_dir.resolve()
+
+
+def test_bound_diff_reads_the_trusted_index(repo, tmp_path):
+    """With no external diff or filter, only the removed line identifies the index."""
+    work, _ = repo
+    trusted = _redirect_discovery(work, tmp_path)
+    gitlib.git(["add", "a.txt"], cwd=work)
+    (work / "a.txt").write_text("changed\n", encoding="utf-8")
+    control = gitlib.git(["diff"], cwd=work)
+    assert control.stdout.splitlines()[-2:] == ["-modified", "+changed"]
+    _pin(tmp_path, trusted)
+    done = gitlib.git(["diff"], cwd=work)
+    assert done.stdout.splitlines()[-2:] == ["-one", "+changed"]
 
 
 def test_a_per_call_pin_binds_that_call_alone(repo, tmp_path):
