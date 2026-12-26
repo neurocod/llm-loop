@@ -1206,10 +1206,10 @@ class SubAgentTracker:
 
     def _resolve_running(self, child: _Child, turn_id: str) -> bool:
         """Can this verdict close the live turn? Retire a superseded drain first."""
-        if (child.pending_start and child.cut_by is not None
+        if (child.pending_start and (child.cut_by is not None or not child.running)
                 and turn_id and turn_id != child.owner):
-            # A verdict can name the replacement even after the old drain
-            # timed out. Give it the same opening as an explicit start.
+            # A late link can restore the replacement's opening after the
+            # owner finished. Consume it here, before another turn starts.
             self._open(child, turn_id, verdict=True)
             return True
         if not child.running or child.turn_id not in ("", turn_id):

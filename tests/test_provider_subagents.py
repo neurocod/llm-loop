@@ -539,27 +539,35 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
     assert run(False) == run(True)
 
 
-@pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("status", ["interrupted", "completed"])
-def test_link_before_interrupt(reader_name, status, monkeypatch):
+def _continuation_before_interrupt(reader_name, monkeypatch):
     from types import SimpleNamespace
     from llm_agents.codex import subagent_wait
 
     monkeypatch.setattr(subagent_wait, "time",
                         SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
+    server = Server("timeout")
+    calls = []
+    server.send_request = lambda method, params: calls.append((method, params))
+    reader = _spawn_reader(reader_name, server)
+    subs = reader.subs
+    receive = reader.on_event
+    subs.main_answered()
+    receive(turn("turn/started", "kid", "a"))
+    subs.open_window(100)
+    receive(turn("turn/started", "kid", ""))
+    receive(turn("turn/started", "root", "continuation"))
+    return reader, server, calls
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("status", ["interrupted", "completed"])
+def test_link_before_interrupt(reader_name, status, monkeypatch):
+    from llm_agents.codex import subagent_wait
 
     def run(delayed):
-        server = Server("timeout")
-        calls = []
-        server.send_request = lambda method, params: calls.append((method, params))
-        reader = _spawn_reader(reader_name, server)
+        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch)
         subs = reader.subs
         receive = reader.on_event
-        subs.main_answered()
-        receive(turn("turn/started", "kid", "a"))
-        subs.open_window(100)
-        receive(turn("turn/started", "kid", ""))
-        receive(turn("turn/started", "root", "continuation"))
         receive(anonymous("turn/started", "b"))
         if not delayed:
             receive(link_record("b"))
@@ -591,6 +599,45 @@ def test_link_before_interrupt(reader_name, status, monkeypatch):
         else:
             assert fate.state == "finished" and fate.maybe_read
             assert prompt is None
+        return fate, subs.fates()
+
+    assert run(False) == run(True)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("follow_up", [False, True])
+def test_verdict_before_owner_finishes(reader_name, follow_up, monkeypatch):
+    from llm_agents.codex import subagent_wait
+
+    def run(delayed):
+        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch)
+        subs = reader.subs
+        receive = reader.on_event
+        if not delayed:
+            receive(link_record("b"))
+        receive(anonymous("turn/completed", "b", status="completed",
+                          items=[message("kid", "b", "B")["params"]["item"]]))
+        receive(turn("turn/completed", "kid", "a", status="completed"))
+        if delayed:
+            receive(link_record("b"))
+        assert not subs.open_threads() and subs.next_due() is None
+        if follow_up:
+            receive(turn("turn/started", "kid", "c"))
+            assert subs.open_threads() == {"kid": "c"}
+            due = subs.next_due()
+            wait = subagent_wait.SubAgentWait(lambda event: None, None)
+            subagent_wait.enforce_deadlines(server, reader, wait)
+            assert (due, calls) == (None, [])
+            receive(message("kid", "c", "C"))
+            receive(turn("turn/completed", "kid", "c", status="completed"))
+        receive(turn("turn/completed", "root", "continuation", status="completed"))
+        subs.main_answered()
+        assert subs.turn_prompt("", "w") is None
+        fate, = subs.fates(["kid"])
+        assert fate.state == "finished" and fate.maybe_read and not fate.told
+        assert fate.answer == ("C" if follow_up else "B")
+        assert fate.late == (not follow_up)
+        assert subs.fates() == ([] if follow_up else [fate])
         return fate, subs.fates()
 
     assert run(False) == run(True)
