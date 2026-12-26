@@ -752,7 +752,7 @@ class SubAgentTracker:
         result.said.replay(turn.get("items") or [])
         result.status = str(turn.get("status") or "completed")
         # A write-off leaves the nameless start ambiguous until its owner answers.
-        if result is child.observed:
+        if result is child.last:
             child.may_replace_owner = False
         result.cut = result.cut and result.status != "completed"
         result.error = str((error.get("message") if isinstance(error, dict)

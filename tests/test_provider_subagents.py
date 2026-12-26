@@ -920,6 +920,25 @@ def test_unstarted_verdict_during_restart_prompt(reader_name, linked, started, c
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("stage", ["live", "draining"])
+def test_late_interruption_preserves_newer_nameless_start(reader_name, stage):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    _stage(reader, stage)
+    reader.on_event(turn("turn/completed", "kid", "a", status="interrupted"))
+    item = message("kid", "c", "answer C")["params"]["item"]
+    reader.on_event(turn("turn/completed", "kid", "c", status="completed", items=[item]))
+    assert not reader.subs.open_threads()
+    expected = [("cut", "interrupted", "")]
+    if stage == "draining":
+        expected.append(("cut", "", ""))
+    assert _results(reader) == expected + [("finished", "completed", "answer C")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("linked", [False, True])
 @pytest.mark.parametrize("written_off", [False, True])
 def test_confirmed_interruption_after_nameless_start(reader_name, linked, written_off):
