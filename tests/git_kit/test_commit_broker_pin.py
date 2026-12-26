@@ -37,7 +37,8 @@ def repo(tmp_path, monkeypatch):
     (work / "a.txt").write_text("one\n", encoding="utf-8")
     gitlib.git(["add", "a.txt"], cwd=work)
     gitlib.git(["commit", "--quiet", "-m", "initial"], cwd=work)
-    (work / "a.txt").write_text("two\n", encoding="utf-8")
+    # A size change keeps the modification visible even with identical timestamps.
+    (work / "a.txt").write_text("modified\n", encoding="utf-8")
     records = tmp_path / "worker's records"
     records.mkdir()
     return work, records / "marker.txt"
@@ -120,6 +121,8 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
             record.unlink(missing_ok=True)
     control = gitlib.git(question, cwd=work)
     assert marker.exists()  # the control: discovery runs the planted programs
+    if question[0] == "status":
+        assert "?? a.txt" in control.stdout.splitlines()
     if question[0] == "add":
         assert filtered.exists(), control.stderr
         # The control cached the old contents in the planted index.
@@ -134,6 +137,8 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     assert not marker.exists()
     assert not filtered.exists()
     assert not external.exists()
+    if question[0] == "status":
+        assert " M a.txt" in done.stdout.splitlines()
     if question[0] == "add":
         assert gitlib.git(["show", ":a.txt"], cwd=work).stdout == "after control\n"
     where = gitlib.git(["rev-parse", "--absolute-git-dir"], cwd=work).stdout.strip()
@@ -152,9 +157,10 @@ def test_a_per_call_pin_binds_that_call_alone(repo, tmp_path):
     assert not marker.exists()
     assert not filtered.exists()
     assert not external.exists()
-    assert "a.txt" in done.stdout
-    gitlib.git(["status", "--porcelain"], cwd=work, check=False)
+    assert " M a.txt" in done.stdout.splitlines()
+    control = gitlib.git(["status", "--porcelain"], cwd=work)
     assert marker.exists()  # the next call unpinned: the control
+    assert "?? a.txt" in control.stdout.splitlines()
 
 
 def test_the_repository_s_editor_is_not_the_editor(repo, tmp_path):
