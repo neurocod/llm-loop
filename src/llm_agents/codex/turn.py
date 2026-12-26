@@ -30,7 +30,7 @@ from ..answer_contract import (
 from . import gates as gates_module
 from . import sandbox
 from .subagent_wait import (
-    DRAIN_QUEUED_S, SubAgentWait, await_main_and_sub_agents, enforce_deadlines,
+    DRAIN_QUEUED_S, MainAttempt, SubAgentWait, await_main_and_sub_agents, enforce_deadlines,
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
     settle_sub_agents,
 )
@@ -258,7 +258,7 @@ class TurnOutcome:
     steer_left: list[str] = field(default_factory=list)
 
 
-class TurnRunner:
+class TurnRunner(MainAttempt):
     """Collects one turn's events into a TurnOutcome.
 
     Only the MAIN thread's events decide the outcome: its `turn/completed` ends
@@ -397,7 +397,7 @@ class TurnRunner:
             # (`subagent_wait.await_main_and_sub_agents`): either way the
             # turn is not over.
             if self.turns.started(turn_id_of(params)):
-                self.subs.main_started()
+                self.main_started()
                 self._report()
         elif item is not None:
             self._on_item(item)
@@ -419,9 +419,9 @@ class TurnRunner:
         # round; an unannounced one is a replay until a reply names it.
         if turn.ended and (turn is self.turns.reported
                            or (turn.announced and not self.turns.active)):
-            self.subs.main_completed()
+            self.main_completed()
             if self.turns.active:
-                self.subs.main_started()
+                self.main_started()
         self._report()
 
     def _report(self) -> None:
@@ -430,6 +430,8 @@ class TurnRunner:
         continuation, a silent turn about the children)."""
         turn = self.turns.reported
         if turn is None:
+            # A completion while awaiting the start reply need not be ours.
+            self.done = False
             return
         self.outcome.status = turn.status
         self.outcome.error = turn.error
@@ -450,16 +452,16 @@ class TurnRunner:
 
     def turn_start_sent(self) -> None:
         self.turns.asked()
-        self.done = False
+        self.main_started()
 
     def turn_start_answered(self, turn_id: str) -> None:
         turn = self.turns.answered(turn_id)
         if not turn.ended:
-            self.subs.main_started()
+            self.main_started()
         elif not turn.announced:
             # It came and went unannounced: only the reply says it was ours.
-            self.subs.main_started()
-            self.subs.main_completed()
+            self.main_started()
+            self.main_completed()
         self._report()
 
     def turn_start_unanswered(self) -> Optional[str]:
@@ -531,22 +533,12 @@ class TurnRunner:
         What it says about its own lifetime is kept, though — see `subs`: the
         main thread may answer before it is done. A grandchild's spawn is
         recorded on its parent's thread, so records count from any thread."""
-        method = message.get("method")
-        thread = codex_app_event_thread(message)
+        self.subs.on_child_message(message)
         if item is not None:
             self._count_work(item)
-            self.subs.on_record(item)
-            params = message.get("params") or {}
-            self.subs.on_item(thread, str(params.get("turnId") or ""), item)
-        elif method == N_TOKEN_USAGE:
-            self._on_usage(message.get("params") or {}, thread,
+        elif message.get("method") == N_TOKEN_USAGE:
+            self._on_usage(message.get("params") or {}, codex_app_event_thread(message),
                            occupancy=False)
-        elif method == N_TURN_STARTED and thread:
-            turn = (message.get("params") or {}).get("turn") or {}
-            self.subs.on_turn_started(thread, str(turn.get("id") or ""))
-        elif method == N_TURN_COMPLETED and thread:
-            self.subs.on_turn_completed(
-                thread, (message.get("params") or {}).get("turn") or {})
 
     def _on_usage(self, params: dict, thread: str = "", *,
                   occupancy: bool = True) -> None:
@@ -931,7 +923,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     the first that completes, and their account is the last attempt's."""
     ended = attempts[-1]
     # A turn that timed out never said that it ended.
-    ended.subs.main_completed()
+    ended.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended)
     runner.subs = ended.subs
@@ -1346,9 +1338,6 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             steering = SteeringServer(server, inbox, runner, log,
                                       fresh=not resent_here)
             session.steering = steering
-            # As for the turn about the children (`subagent_wait`): a child
-            # that ends before `turn/started` ends inside this turn.
-            runner.subs.main_started()
             mark_sending(carried)
             try:
                 started = steering.request(

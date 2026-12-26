@@ -1,8 +1,8 @@
 """Sub-agents of a turn's main thread: which still run, what they touched,
 what the main thread has been told about them.
 
-Bookkeeping only, fed event by event by `turn.TurnRunner`, with outcomes in
-`subagent_report`. Waiting for them, interrupting
+Bookkeeping only, fed event by event by `turn.TurnRunner` and `loop_wait.LoopWait`,
+with outcomes in `subagent_report`. Waiting for them, interrupting
 them and the turns sent about them are `subagent_wait`'s, which reads the
 bounds below at call time — tests shorten them by patching this module.
 """
@@ -12,8 +12,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Collection, Optional
 
+from llm_loop.wire import codex_app_event_thread
+
+from .protocol import N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
-from .events import text_of, changed_paths
+from .events import text_of, changed_paths, completed_item
 from .subagent_report import (
     ANSWER_CHARS, PROMPT_CHARS, SubAgentFate, _capped, _verdict, full_text_command,
 )
@@ -371,6 +374,20 @@ class SubAgentTracker:
                           and not (turn_id and result.turn_id))), None)
 
     # --- events
+
+    def on_child_message(self, message: dict) -> None:
+        """A notification already classified as a child's, including records
+        of grandchildren on their parent's thread."""
+        thread = codex_app_event_thread(message)
+        params = message.get("params") or {}
+        item = completed_item(message)
+        if item:
+            self.on_record(item)
+            self.on_item(thread, str(params.get("turnId") or ""), item)
+        elif thread and message.get("method") == N_TURN_STARTED:
+            self.on_turn_started(thread, str((params.get("turn") or {}).get("id") or ""))
+        elif thread and message.get("method") == N_TURN_COMPLETED:
+            self.on_turn_completed(thread, params.get("turn") or {})
 
     def on_record(self, item: dict) -> None:
         """A parent's `subAgentActivity` record (on the parent's thread).

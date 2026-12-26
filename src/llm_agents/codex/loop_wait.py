@@ -11,7 +11,7 @@ from llm_loop import wire, stopchannel
 from .service import NetworkWait, error_kind
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
-from .subagent_wait import SubAgentWait, await_main_and_sub_agents, settle_sub_agents
+from .subagent_wait import MainAttempt, SubAgentWait, await_main_and_sub_agents, settle_sub_agents
 from . import subagents
 
 
@@ -56,7 +56,7 @@ class WaitStopped(RuntimeError):
     """The run requested an end after its initial answer."""
 
 
-class LoopWait:
+class LoopWait(MainAttempt):
     """Keep terminal events private until children and the follow-up settle.
 
     The initial turn still streams normally. Only the phase after its answer
@@ -67,10 +67,9 @@ class LoopWait:
     def __init__(self, stream: WaitStream):
         self.stream = stream
         self.subs = SubAgentTracker()
-        self.subs.main_started()
+        self.main_started()
         self.sub_agents = SubAgentAccount()
         self.network = NetworkWait()
-        self.done = False
         self.terminal = None
         self.terminal_kind = ""
         self.text = ""
@@ -160,21 +159,13 @@ class LoopWait:
         turn = params.get("turn") or {}
         item = params.get("item") if method == "item/completed" else None
         if child:
-            thread = wire.codex_app_event_thread(message)
-            if item:
-                self.subs.on_record(item)
-                self.subs.on_item(thread, str(params.get("turnId") or ""), item)
-            elif method == wire.APP_TURN_STARTED:
-                self.subs.on_turn_started(thread, str(turn.get("id") or ""))
-            elif method == wire.APP_TURN_COMPLETED:
-                self.subs.on_turn_completed(thread, turn)
+            self.subs.on_child_message(message)
             self.stream.observe_usage(message)
             return None
         if continuing and method == wire.APP_TURN_STARTED and turn.get("id"):
             self.extra_turn_id = str(turn["id"])
             self.stream.follow_turn(self.extra_turn_id)
-            self.done = False
-            self.subs.main_started()
+            self.main_started()
         if not wire.codex_app_in_turn(message, self.stream.turn_id):
             return None
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
@@ -187,10 +178,9 @@ class LoopWait:
         if method == wire.APP_TURN_COMPLETED:
             if str(turn.get("id") or "") == self.extra_turn_id:
                 self.extra_done = True
-            self.done = True
             self.terminal = event
             self.terminal_kind = error_kind(turn.get("error"))
-            self.subs.main_completed()
+            self.main_completed()
         return event
 
     def _observe_text(self, item):

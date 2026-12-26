@@ -58,20 +58,37 @@ class Server(Protocol):
         ...
 
 
+class MainAttempt:
+    """Pair the waiter's state with the boundaries seen by children."""
+    subs: SubAgentTracker
+
+    def main_started(self) -> None:
+        # A child ending before turn/started already ends inside this turn.
+        self.done = False
+        self.subs.main_started()
+
+    def main_completed(self) -> None:
+        self.done = True
+        self.subs.main_completed()
+
+
 class Attempt(Protocol):
     """What the phase needs of one attempt: its children, its main thread's
     state, its account, and a way to put a complete answer back when a
     later main turn of the same attempt fails."""
     # Fed by `on_event`.
     subs: SubAgentTracker
-    # The main thread's current turn has completed. The phase clears it
-    # before a turn it sends and sets it when it stops waiting for one.
+    # We no longer wait for the main turn. After a timeout _keep_first_answer
+    # sets this even though the server may still run it (subs.main_running).
     done: bool
     network: NetworkWait
 
     @property
     def sub_agents(self) -> SubAgentAccount:
         ...
+
+    def main_started(self) -> None: ...
+    def main_completed(self) -> None: ...
 
     def on_event(self, message: dict) -> None:
         ...
@@ -421,8 +438,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     saved = _set_report_aside(report)
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
-    attempt.done = False
-    attempt.subs.main_started()
+    attempt.main_started()
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
     if not reason:
