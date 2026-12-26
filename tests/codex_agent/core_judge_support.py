@@ -74,17 +74,18 @@ def build_slot(tmp_path, name=_SLOT):
 def pool_slot(tmp_path, name=_SLOT):
     """Copy the first detached slot. Let git register siblings against the
     current main and choose the admin directory for nonstandard names."""
-    if (_slot_template is None or name != _SLOT or (tmp_path / "main").exists()
-            or (tmp_path / name).exists()):
+    names = ("main", name)
+    if (_slot_template is None or name != _SLOT
+            or any((tmp_path / repo).exists() for repo in names)):
         return build_slot(tmp_path, name)
 
     from pool_support import copy_checkouts
     # .gitmodules has only a relative URL. Refresh both stat caches without
     # resetting the staged deletion in the slot.
-    copy_checkouts(_slot_template(), tmp_path, ("main", name))
+    copy_checkouts(_slot_template(), tmp_path, names)
     with _slot_git():
-        for repo in (tmp_path / "main", tmp_path / name):
-            git_in(repo, "update-index", "--refresh")
+        for repo in names:
+            git_in(tmp_path / repo, "update-index", "--refresh")
     return tmp_path / name
 
 
