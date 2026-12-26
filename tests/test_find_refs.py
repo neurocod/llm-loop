@@ -1,6 +1,7 @@
 """agent-tools/find_refs.py and rename_gate.py on a throwaway repository."""
 
 import io
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,19 @@ TOOLS = Path(__file__).resolve().parents[1] / "agent-tools"
 # Each run is two git greps over a three-file repository, well under a second;
 # the cap only stops a hung git from stalling the suite.
 CAP_S = 60
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(monkeypatch, tmp_path):
+    # Cover setup, in-process searches and CLI children, including tests
+    # without the repo fixture. Keep the repository's own grep.patternType.
+    for key in list(os.environ):
+        if key.upper().startswith("GIT_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.longpaths'='true'")
 
 
 @pytest.fixture
@@ -277,7 +291,7 @@ def test_moving_a_call_between_batches_keeps_its_latest_location(
     relative = "live.txt"
     if nested:
         source = tmp_path / "source"
-        subprocess.run(["git", "init", "--quiet", str(source)], check=True)
+        subprocess.run(["git", "init", "--quiet", str(source)], cwd=tmp_path, check=True)
         (source / "live.txt").write_text("staleName\n", encoding="utf-8")
         subprocess.run(["git", "add", "live.txt"], cwd=source, check=True)
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -285,6 +299,8 @@ def test_moving_a_call_between_batches_keeps_its_latest_location(
                        cwd=source, check=True)
         subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add",
                         "--quiet", str(source), "nested"], cwd=repo, check=True)
+        entry = subprocess.check_output(["git", "ls-files", "--stage", "--", "nested"], cwd=repo)
+        assert entry.startswith(b"160000 "), entry
         (repo / "live.txt").write_text("fresh\n", encoding="utf-8")
         relative = "nested/live.txt"
 
