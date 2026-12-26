@@ -494,11 +494,29 @@ def test_limit_advice_for_unread_child(capsys):
     failed = TurnOutcome(status="failed", text=text, sub_agents=account, error="Usage limit reached")
     assert cli.print_outcome("w", failed, quiet=True) == 1
     assert capsys.readouterr().out.count("consider pausing") == 1
+    fate.told = True
+    assert "consider pausing" not in account.under_answer("first", "w")
+
+
+@pytest.mark.parametrize("maybe_read", [False, True])
+@pytest.mark.parametrize("limited", [False, True])
+def test_only_undelivered_child_limit_prompts_advice_in_mixed_results(maybe_read, limited):
+    delivered = subagent_report.SubAgentFate(
+        "sent", "a", told=True, restarted=True, status="failed", error="Usage limit reached")
+    pending = subagent_report.SubAgentFate(
+        "pending", "b", maybe_read=maybe_read, status="failed",
+        error="Usage limit reached" if limited else "transport stopped")
+    account = subagent_report.SubAgentAccount(late=[delivered, pending])
+    text = account.under_answer("answer", "w")
+    assert "sent: restarted by the main thread" in text
+    assert text.count("(failed: Usage limit reached)") == 1 + int(limited)
+    assert text.count("consider pausing") == int(limited)
+    assert account.shows_limit is limited
 
 
 @pytest.mark.parametrize("state,told,status,visible", [
     ("finished", False, "failed", True),
-    ("finished", True, "failed", True),
+    ("finished", True, "failed", False),
     ("cut", False, "failed", False),
     ("finished", False, "completed", False),
 ])

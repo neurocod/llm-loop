@@ -20,6 +20,7 @@ from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread
 
 from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED
 from .service import error_kind
+from .subagent_report import logged_fates
 
 # The bookkeeping lines `turn.run_turn` writes into `events.jsonl` around the
 # server's own traffic, keyed by `_meta`. `TURN_META` opens a turn (prompt,
@@ -490,11 +491,12 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             if phase == SUB_AGENTS_END:
                 trace.sub_agent_phase = False
                 trace.waiting_sub_agents = 0
-                for child in message.get("finished") or []:
-                    cut.pop(str(child.get("thread") or child.get("path")), None)
-                for child in message.get("cut") or []:
-                    cut[str(child.get("thread") or child.get("path"))] = str(
-                        child.get("path") or "?")
+                for fate in logged_fates(message):
+                    key = str(fate.thread_id or fate.path)
+                    if fate.state == "cut":
+                        cut[key] = str(fate.path or "?")
+                    else:
+                        cut.pop(key, None)
                 trace.cut_sub_agents = tuple(cut.values())
                 continue
             # The main thread's `turn/completed` above is not the end of this

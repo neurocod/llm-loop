@@ -670,6 +670,24 @@ def _waiting_log(store, *more):
         *more])
 
 
+def test_partial_legacy_records_in_status_and_logs(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("wait")
+    end = {"_meta": events.SUB_AGENTS_META, "phase": events.SUB_AGENTS_END}
+    _waiting_log(store, dict(end, cut=[{"path": "a"}, {"thread": "b"}, {"path": "c"}]))
+    assert store.last_turn().cut_sub_agents == ("a", "?", "c")
+    update = dict(end, finished=[{"path": "a", "told": True, "told_part": True},
+                                 {"thread": "b", "path": "renamed"}])
+    store.append_events([update])
+    assert store.last_turn().cut_sub_agents == ("c",)
+    assert cli._sub_agents_lines(update) == [
+        "--- sub-agent a finished after a main turn had ended; "
+        "the start of its result passed to the main thread",
+        "--- sub-agent renamed finished after a main turn had ended; "
+        "UNREAD by the main thread (quoted under the answer)",
+    ]
+
+
 def test_a_turn_waiting_for_sub_agents_is_running_for_as_long_as_it_said(
         tmp_path, monkeypatch, capsys):
     """While the wrapper waits, the log may stay silent past the turn's

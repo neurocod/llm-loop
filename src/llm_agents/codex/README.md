@@ -11,8 +11,10 @@ to its running turn), `result`, `logs` (one line per agent action), `status`,
 The package: `protocol` — the wire, `registry` — the state, `gates` — gates
 read from the prompt, `events` — the log and event shapes, `turn` — one turn,
 `main_turns` — what each turn of the main thread said,
-`subagents` — its sub-agents and their outcome, `subagent_wait` — waiting for
-them, `steer` — notes for a running turn (queued by the caller, sent by the turn), `sandbox` — permissions, `commands` — command parsing and the worker's
+`subagents` — sub-agent bookkeeping, `subagent_wait` — waiting for them,
+`subagent_report` — outcomes and their wording in answers and logs,
+`steer` — notes for a running turn (queued by the caller, sent by the turn),
+`sandbox` — permissions, `commands` — command parsing and the worker's
 command shapes, `service` — the service on the far end, `cli` — commands and
 output, `paths` — the leaf the others stand on.
 

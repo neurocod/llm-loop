@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import Optional
+from typing import Iterator, Optional
 
 from ..answer_contract import LIMIT_ADVICE
 from .paths import bridge_command
@@ -108,6 +108,13 @@ _LOG_FIELDS = {
 assert set(_LOG_FIELDS.values()) | {"state", "answer", "error", "error_kind"} == {
     item.name for item in dataclasses.fields(SubAgentFate)
 }
+
+
+def logged_fates(message: dict) -> Iterator[SubAgentFate]:
+    """Read finished results before cuts, so a cut on the same thread wins."""
+    for state in ("finished", "cut"):
+        for child in message.get(state) or []:
+            yield SubAgentFate.from_log(state, child)
 
 
 @dataclass(frozen=True)
@@ -270,7 +277,8 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                  verdicts: Optional[list[SubAgentFate]] = None) -> str:
     """The account put under the answer (`SubAgentAccount.under_answer`), with the
     note of a turn about them that failed — `result` must say it too.
-    Collect only printed verdicts for advice, never quoted child answers."""
+    Only undelivered verdicts count for advice. A delivered result already
+    reached a main turn that completed despite the child's failure."""
     lines = [BLOCK_HEADING]
     for fate in fates:
         touched = (f"; touched {', '.join(fate.files)}" if fate.files
@@ -306,10 +314,10 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
             if fate.restarted:
                 how = "restarted by the main thread after its cut, " + how
             verdict = _verdict(fate)
-            if verdict and verdicts is not None:
-                verdicts.append(fate)
             line = f"- {fate.path}: {how}{verdict}{touched}."
             if case in (_Case.UNREAD, _Case.MAYBE_READ):
+                if verdict and verdicts is not None:
+                    verdicts.append(fate)
                 line += (" Its answer" + (" (PARTIAL)" if verdict else "")
                          + ":" if fate.answer.strip() else " It left no message.")
             lines.append(line)
