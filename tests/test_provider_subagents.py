@@ -644,6 +644,9 @@ def test_write_off_missing_turn_identity(reader_name, final, missing):
     if missing == "start_with_candidate":
         ambiguous, = reader.subs.fates()
         assert not ambiguous.answer
+    elif missing == "start_after_named":
+        pending, = reader.subs.fates()
+        assert pending.answer == "answer A"
     end = turn("turn/completed", "kid", "a", status="completed", items=[])
     if missing == "verdict":
         del end["params"]["turn"]["id"]
@@ -654,6 +657,39 @@ def test_write_off_missing_turn_identity(reader_name, final, missing):
         ("finished", "completed", "answer A"),
         ("finished", "completed", "answer B"),
     ]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("later", ["a", "b"])
+def test_nameless_start_owner(reader_name, final, later):
+    reader = _spawn_reader(reader_name)
+    fields = {"phase": "final_answer"} if final else {}
+    reader.on_event(message("kid", "a", "first", **fields))
+    start = turn("turn/started", "kid", None)
+    del start["params"]["turn"]["id"]
+    reader.on_event(start)
+    reader.subs.interrupt_open(0)
+    assert not reader.subs.pending_interrupts()
+    reader.subs.write_off(0)
+    reader.on_event(message("kid", later, "second", **fields))
+    expected = "first" if later == "b" else ("first\n\nsecond" if final else "second")
+    partial, = reader.subs.fates()
+    assert (partial.state, partial.answer) == ("cut", expected)
+    prompt = reader.subs.turn_prompt("", "w").text
+    assert expected in prompt
+    if later == "b":
+        assert "second" not in prompt
+
+    end = turn("turn/completed", "kid", None, status="completed", items=[])
+    del end["params"]["turn"]["id"]
+    reader.on_event(end)
+    finished, = reader.subs.fates()
+    assert (finished.state, finished.status, finished.answer) == ("finished", "completed", expected)
+    if later == "b":
+        reader.on_event(turn("turn/started", "kid", "b"))
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed", items=[]))
+        assert [f.answer for f in reader.subs.fates()] == ["first", "second"]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

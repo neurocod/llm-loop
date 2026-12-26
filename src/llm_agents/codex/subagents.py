@@ -325,8 +325,7 @@ class _Result:
     @property
     def text(self) -> str:
         partial = self.cut or self.status in ("failed", "interrupted")
-        # A nameless start can leave an earlier named message in said.
-        if self.written_off and not self.turn_id and self is self.child.last and self.child.early:
+        if self.written_off and not self.turn_id and self is self.child.last:
             candidate = self.child.early_messages("", consume=False)
             return candidate.answer or candidate.commentary
         return self.said.answer or (self.said.commentary if partial else "")
@@ -451,8 +450,11 @@ class SubAgentTracker:
             self._starts += bool(turn_id)
             child.opened = self._starts if turn_id else 0
             child.opened_in = opened_in
+        # A nameless start cannot reassign messages already tagged on this
+        # running child. Only a named start sets opened for turn/interrupt.
+        if turn_id or not child.running:
+            child.turn_id = turn_id
         child.running = True
-        child.turn_id = turn_id
 
     def _end(self, child: _Child) -> _Result:
         """The child's current turn is over: a cut if it was interrupted, until
