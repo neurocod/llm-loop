@@ -25,7 +25,9 @@ with it: `run` puts it in a kill-on-close job object (`Job`), so a wrapper
 killed without `/T` does not leave a child burning K cores nobody holds.
 The job closes armed after a normal exit too, unless the caller opts in to
 keeping what a build leaves behind (`run`'s `keep_descendants`,
-`--keep-descendants`).
+`--keep-descendants`). With `--allow-shrink` a supporting broker lets the
+direct child lower its ceiling via `LLM_CORES_SHRINK` and `write_shrink`.
+Nested runs never receive this channel.
 
 Nested runs do not lease again: an inner `run` (one whose environment already
 carries `LEASE_ENV`) takes min(want, outer K) of the OUTER lease. Several
@@ -83,11 +85,27 @@ LEASE_ENV = "LLM_CORES"
 SHRINK_ENV = "LLM_CORES_SHRINK"
 
 
+def write_shrink(path: Path, request: bytes) -> None:
+    """Share delete access with the Windows owner. Never recreate a dead channel."""
+    import _winapi
+
+    # O_TEMPORARY on a writer would mark the file for deletion on its
+    # first close, preventing subsequent updates.
+    share = 1 | 2 | 4  # FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_WRITE, share, 0,
+                                5, 0, 0)  # TRUNCATE_EXISTING
+    try:
+        _winapi.WriteFile(handle, request)
+    finally:
+        _winapi.CloseHandle(handle)
+
+
 class _Drain:
     """One direct child's monotonically decreasing ceiling. Only the wrapper
     owns the pipe. A missing or partial file update leaves the grant intact."""
 
     def __init__(self):
+        self.channel = None
         self.path = None
         self.transport = None
         self.held = 0
@@ -96,15 +114,16 @@ class _Drain:
         if self.transport is None:
             return
         try:
-            with tempfile.NamedTemporaryFile(delete=False) as channel:
-                self.path = Path(channel.name)
+            self.channel = tempfile.NamedTemporaryFile()
+            self.path = Path(self.channel.name)
             env[SHRINK_ENV] = str(self.path)
         except OSError as exc:
             say(f"cannot offer lease reduction: {exc}")
 
     def update(self, say):
         try:
-            raw = self.path.read_bytes()
+            self.channel.seek(0)
+            raw = self.channel.read()
             if not raw.endswith(b"\n") or not raw[:-1].isdigit():
                 return
             keep = int(raw)
@@ -119,7 +138,7 @@ class _Drain:
     def close(self):
         if self.path is not None:
             try:
-                self.path.unlink()
+                self.channel.close()
             except OSError:
                 pass
             self.path = None

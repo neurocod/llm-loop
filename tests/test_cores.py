@@ -524,7 +524,7 @@ def test_only_direct_supported_runs_can_return_cores_before_interrupt(wire, monk
         if mode in ("legacy", "nested"):
             assert cores.SHRINK_ENV not in env
         elif timeout is not None and (raw := next(updates, None)) is not None:
-            Path(env[cores.SHRINK_ENV]).write_bytes(raw)
+            cores.write_shrink(Path(env[cores.SHRINK_ENV]), raw)
             if mode == "disconnect":
                 counter.send = Mock(side_effect=BrokenPipeError)
             raise cores.subprocess.TimeoutExpired("x", timeout)
@@ -540,6 +540,11 @@ def test_only_direct_supported_runs_can_return_cores_before_interrupt(wire, monk
     job.disarm.assert_not_called()
     job.close.assert_called_once()
     assert counter.closed == (mode != "nested")
+    if mode in ("direct", "disconnect"):
+        path = Path(job.start.call_args.args[1][cores.SHRINK_ENV])
+        assert not path.exists()
+        with pytest.raises(FileNotFoundError):
+            cores.write_shrink(path, b"1\n")
     assert counter.sent[1:] == ([{"op": "shrink", "cores": n} for n in (3, 1)]
                                 if mode == "direct" else [])
 
