@@ -112,6 +112,19 @@ def follow_up_kind(message: dict) -> str:
     return kind
 
 
+def event_turn_id(params: dict) -> Optional[str]:
+    """Return the notification's turn ID, "" if absent, or None on conflict.
+
+    Only an absent ID may fall back to the active turn.
+    """
+    turn = params.get("turn")
+    nested = str(turn.get("id") or "") if isinstance(turn, dict) else ""
+    direct = str(params.get("turnId") or "")
+    if direct and nested and direct != nested:
+        return None
+    return direct or nested
+
+
 def completed_item(message: dict) -> Optional[dict]:
     """Return an `item/completed` payload, or None for another event."""
     if message.get("method") != N_ITEM_COMPLETED:

@@ -1305,23 +1305,24 @@ def test_tracker_rejects_conflicting_child_ids():
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("conflict", [False, True])
-def test_nested_child_message_id(reader_name, conflict):
+@pytest.mark.parametrize("direct, expected", [
+    ("a", ""), ("b", "for B"), (None, "for B"),
+], ids=["conflict", "matching", "nested-only"])
+def test_nested_child_message_id(reader_name, direct, expected):
     reader = _spawn_reader(reader_name)
     spawn = link_record("b")
     spawn["params"]["item"].update(kind="started", agentThreadId="other", agentPath="/root/other")
     reader.on_event(spawn)
     event = anonymous_message("b", "for B")
-    del event["params"]["turnId"]
+    if direct is None:
+        del event["params"]["turnId"]
+    else:
+        event["params"]["turnId"] = direct
     reader.on_event(event)
-    if conflict:
-        invalid = anonymous_message("b", "conflicting")
-        invalid["params"]["turnId"] = "a"
-        reader.on_event(invalid)
     reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
     reader.on_event(turn("turn/completed", "other", "b", status="completed"))
     assert [(f.thread_id, f.answer) for f in reader.subs.fates()] == [
-        ("kid", ""), ("other", "for B")]
+        ("kid", ""), ("other", expected)]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

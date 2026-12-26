@@ -8,7 +8,8 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .main_turns import MainTurns, conflicting_turn_ids
+from .events import event_turn_id
+from .main_turns import MainTurns
 from .steer import start_reply_id
 from .service import NetworkWait, error_kind
 from .subagent_report import SubAgentAccount, TurnFailure
@@ -176,7 +177,7 @@ class LoopWait(MainAttempt):
     def on_sub_agent_event(self, message):
         if wire.codex_app_from_sub_agent(message, self.stream.thread_id):
             self.observe(message)
-        elif not conflicting_turn_ids(message.get("params") or {}):
+        elif event_turn_id(message.get("params") or {}) is not None:
             self.subs.identity_record(message)
 
     def on_event(self, message):
@@ -190,7 +191,8 @@ class LoopWait(MainAttempt):
 
     def observe(self, message, continuing=False):
         params = message.get("params") or {}
-        if conflicting_turn_ids(params):
+        name = event_turn_id(params)
+        if name is None:
             return None
         method = message.get("method")
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
@@ -201,7 +203,6 @@ class LoopWait(MainAttempt):
             self.stream.observe_usage(message)
             return None
         if self.replaying:
-            name = str(turn.get("id") or params.get("turnId") or "")
             if not self.turns.ended(name) and (
                     method in (wire.APP_TURN_STARTED, wire.APP_TURN_COMPLETED)
                     or (item and item.get("type"))):
@@ -210,10 +211,10 @@ class LoopWait(MainAttempt):
         linked = self.subs.identity_record(message)
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
-            if self.turns.ended(str(turn.get("id") or params.get("turnId") or "")):
+            if self.turns.ended(name):
                 return None
             if method == wire.APP_TURN_COMPLETED and turn.get("id"):
-                self.turns.heard(method, params)
+                self.turns.heard(method, params, name)
             # An automatic continuation cannot acknowledge the prompt. Keep
             # its usage, work and spawn records without publishing its answer.
             self.stream.observe_usage(message)
@@ -231,7 +232,7 @@ class LoopWait(MainAttempt):
                 self.text = self.turns.reported.text
         if not wire.codex_app_in_turn(message, self.stream.turn_id):
             if continuing and item and item.get("type") == "agentMessage" and params.get("turnId"):
-                self.turns.heard(method, params)
+                self.turns.heard(method, params, name)
             return None
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         self.stream.observe_usage(message)
@@ -240,7 +241,7 @@ class LoopWait(MainAttempt):
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
             # answer through silent turns and ignore replays after completion.
-            heard = self.turns.heard(method, params)
+            heard = self.turns.heard(method, params, name)
             if heard is None:
                 return None
             if heard.text:

@@ -34,7 +34,7 @@ from .subagent_wait import (
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
     settle_sub_agents,
 )
-from .main_turns import MainTurn, MainTurns, conflicting_turn_ids
+from .main_turns import MainTurn, MainTurns
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
 from .steer import (
@@ -45,7 +45,7 @@ from .beacon import announce
 from .events import (
     CONTEXT_META, END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
     OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
-    update_context,
+    event_turn_id, update_context,
 )
 from .paths import host_root
 from .protocol import (
@@ -357,7 +357,7 @@ class TurnRunner(MainAttempt):
         send the attempt to `_retry_service_drops`."""
         if codex_app_from_sub_agent(message, self.outcome.thread_id):
             self.on_event(message)
-        elif not conflicting_turn_ids(message.get("params") or {}):
+        elif event_turn_id(message.get("params") or {}) is not None:
             self.subs.identity_record(message)
 
     def on_held_event(self, message: dict) -> None:
@@ -378,7 +378,8 @@ class TurnRunner(MainAttempt):
     def on_event(self, message: dict) -> None:
         method = message.get("method")
         params = message.get("params") or {}
-        if conflicting_turn_ids(params):
+        name = event_turn_id(params)
+        if name is None:
             return
         if self.network.observe(message, time.monotonic(),
                                 time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -405,27 +406,25 @@ class TurnRunner(MainAttempt):
                 self.main_started()
                 self._report()
         elif item is not None:
-            name = turn_id_of(params) or str(params.get("turnId") or "")
             if (item.get("type") and item["type"] != "agentMessage"
                     and name and not self.turns.ended(name)):
                 self.subs._request_event(name)
             self._on_item(item)
             if item.get("type") == "agentMessage":
-                self._on_answer(method, params)
+                self._on_answer(method, params, name)
         elif method == N_TOKEN_USAGE:
             self._on_usage(params, codex_app_event_thread(message))
         elif method in (N_ERROR, N_TURN_COMPLETED):
-            self._on_answer(method, params)
+            self._on_answer(method, params, name)
 
-    def _on_answer(self, method: str, params: dict) -> None:
+    def _on_answer(self, method: str, params: dict, turn_id: str) -> None:
         # A retryable error is already being handled by the server.
         if method == N_ERROR and params.get("willRetry"):
             return
-        turn = self.turns.heard(method, params)
+        turn = self.turns.heard(method, params, turn_id)
         if turn is None:
             return
-        self.subs._request_event(turn_id_of(params) or str(params.get("turnId") or ""),
-                                 ended=turn.ended)
+        self.subs._request_event(turn_id, ended=turn.ended)
         if turn.ended:
             # While turn/start is pending even an announced completion may
             # be automatic. Keep the request open until the reply selects

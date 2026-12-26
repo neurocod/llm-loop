@@ -17,15 +17,6 @@ from typing import Optional
 from .subagents import select_answer
 from .protocol import N_ERROR, N_TURN_COMPLETED
 from .service import error_kind
-from .steer import turn_id_of
-
-
-def conflicting_turn_ids(params: dict) -> bool:
-    """A malformed notification cannot start or retire either turn."""
-    turn = params.get("turn") or {}
-    nested = turn.get("id") if isinstance(turn, dict) else None
-    direct = params.get("turnId")
-    return bool(nested and direct and str(nested) != str(direct))
 
 
 @dataclass
@@ -159,10 +150,10 @@ class MainTurns:
             self._reported = turn_id
         return True
 
-    def heard(self, method: str, params: dict) -> Optional[MainTurn]:
+    def heard(self, method: str, params: dict, turn_id: str) -> Optional[MainTurn]:
         """Keep an answer, an error or a verdict under its turn, and return
         that turn; None when it is over."""
-        turn_id = turn_id_of(params) or str(params.get("turnId") or "") or self.active
+        turn_id = turn_id or self.active
         if turn_id in self._over:
             return None
         turn = self._turns.setdefault(turn_id, MainTurn())

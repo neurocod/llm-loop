@@ -17,7 +17,7 @@ from llm_loop.wire import codex_app_event_thread
 
 from .protocol import N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
-from .events import text_of, changed_paths, completed_item
+from .events import text_of, changed_paths, completed_item, event_turn_id
 from .subagent_report import (
     ANSWER_CHARS, PROMPT_CHARS, SubAgentFate, _capped, _verdict, full_text_hint,
 )
@@ -948,13 +948,12 @@ class SubAgentTracker:
         item = completed_item(message)
         if item:
             self.on_record(item)
-            turn_id = str(params.get("turnId") or "")
             if item.get("type") == "agentMessage":
-                turn = params.get("turn")
-                nested = str(turn.get("id") or "") if isinstance(turn, dict) else ""
-                if turn_id and nested and turn_id != nested:
+                turn_id = event_turn_id(params)
+                if turn_id is None:
                     return
-                turn_id = turn_id or nested
+            else:
+                turn_id = str(params.get("turnId") or "")
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED):
             turn = params.get("turn") or {}

@@ -29,7 +29,7 @@ from .events import (
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
     TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
-    item_work, text_of,
+    event_turn_id, item_work, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
@@ -47,7 +47,6 @@ from .service import (
     NETWORK_WAIT_GAP_S, network_wait_note, reconnecting_note, retried_note,
     usage_limited,
 )
-from .main_turns import conflicting_turn_ids
 from .subagent_report import logged_fates, render_log_line
 from .subagents import (
     activity_turn,
@@ -682,7 +681,8 @@ def _child_messages(store: AgentStore, path: str) -> int:
     out: list[str] = []
     for message in store.events():
         params = message.get("params") or {}
-        if conflicting_turn_ids(params):
+        tag = event_turn_id(params)
+        if tag is None:
             continue
         item = completed_item(message)
         if item is not None and item.get("type") == "subAgentActivity":
@@ -694,7 +694,6 @@ def _child_messages(store: AgentStore, path: str) -> int:
                 owners.setdefault(tag, set()).add(child)
             continue
         thread = codex_app_event_thread(message)
-        tag = str(params.get("turnId") or (params.get("turn") or {}).get("id") or "")
         if thread and tag:
             owners.setdefault(tag, set()).add(thread)
         texts = []
