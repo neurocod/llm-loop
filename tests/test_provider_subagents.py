@@ -921,6 +921,31 @@ def test_unstarted_verdict_during_restart_prompt(reader_name, linked, started, c
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("written_off", [False, True])
+def test_confirmed_interruption_after_nameless_start(reader_name, linked, written_off):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "a", "partial A"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    subs.interrupt_open(0)
+    if written_off:
+        subs.write_off(0)
+    reader.on_event(turn("turn/completed", "kid", "a", status="interrupted"))
+    assert "partial A" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    if linked:
+        reader.on_event(anonymous("turn/completed", "b", status="completed"))
+        reader.on_event(link_record("b"))
+    else:
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    subs.main_completed()
+    subs.main_answered()
+    fate, = subs.fates()
+    assert (fate.state, fate.status, fate.told, fate.restarted) == ("cut", "interrupted", True, False)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("linked", [False, True])
 @pytest.mark.parametrize("stage", ["draining", "off", "late"])
 def test_spawn_identified_by_verdict(reader_name, linked, stage):
     reader = _spawn_reader(reader_name)

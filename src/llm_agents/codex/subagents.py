@@ -624,6 +624,7 @@ class SubAgentTracker:
                 known.results[known.results.index(provisional)] = result
                 if known.observed is provisional:
                     known.observed = result
+                    known.may_replace_owner = False
                 sent = self._carried.pop(provisional, None)
                 if result.cut:
                     result.told = result.cut_delivery(result.told, provisional.told)
@@ -750,6 +751,9 @@ class SubAgentTracker:
         error = turn.get("error")
         result.said.replay(turn.get("items") or [])
         result.status = str(turn.get("status") or "completed")
+        # A write-off leaves the nameless start ambiguous until its owner answers.
+        if result is child.observed:
+            child.may_replace_owner = False
         result.cut = result.cut and result.status != "completed"
         result.error = str((error.get("message") if isinstance(error, dict)
                             else error) or "")
