@@ -1211,15 +1211,16 @@ class SubAgentTracker:
             if written_off is not None and written_off.turn_id and (turn_id or child.pending_start):
                 written_off.said.receive(self._event_order, item)
             elif turn_id not in child.ended and (turn_id or child.running or child.last):
-                # Between a verdict and the next start, keep untagged items
-                # unassigned. A closed turn cannot claim them on a late link.
-                if child.running:
-                    if not child.owner:
-                        if turn_id and not child.opened:
+                # A tentative start keeps the previous owner's stream until
+                # confirmed. Otherwise a late link can still insert a successor
+                # even while a named turn appears live.
+                if child.running and child.pending_start and not turn_id:
+                    turn_id = child.owner
+                if turn_id:
+                    if child.running and not child.owner:
+                        if not child.opened:
                             child.claims[turn_id] = self._event_order
                         child.owner = turn_id
-                    turn_id = turn_id or child.owner
-                if turn_id:
                     child.early.setdefault(turn_id, []).append((self._event_order, item))
                 else:
                     child.unassigned.append((self._event_order, item))

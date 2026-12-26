@@ -1506,6 +1506,28 @@ def test_write_off_linked_after_successor_start(reader_name, link, verdict, name
     assert [f.answer for f in reader.subs.fates()] == ["original", "second", "third"]
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("tagged", [False, True])
+def test_successor_link_after_idle_message(reader_name, tagged):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(message("kid", "x", "original", phase="final_answer"))
+    reader.subs.interrupt_open(1)
+    reader.on_event(anonymous("turn/started", "b"))
+    reader.on_event(anonymous_message("b", "second", phase="final_answer") if tagged
+                    else message("kid", "", "second", phase="final_answer"))
+    reader.on_event(anonymous("turn/completed", "b", status="completed"))
+    reader.on_event(message("kid", "", "third", phase="final_answer"))
+    reader.on_event(link_record("b"))
+    reader.on_event(turn("turn/started", "kid", "c"))
+    reader.on_event(turn("turn/completed", "kid", "c", status="completed"))
+    assert _results(reader) == [
+        ("cut", "", "original"),
+        ("finished", "completed", "second"),
+        ("finished", "completed", "third"),
+    ]
+
+
 def _link_schedules():
     # Lowercase is the verdict, uppercase its identity link. Keep all
     # interleavings with the same turn order and a link after each verdict.
