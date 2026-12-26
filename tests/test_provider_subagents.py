@@ -22,6 +22,43 @@ def message(thread, turn_id, text, **fields):
         "item": {"type": "agentMessage", "text": text, **fields}}}
 
 
+@pytest.mark.parametrize("parts, expected, replay", [
+    ([(None, "draft"), ("commentary", "progress"), (None, "answer")], "answer", False),
+    ([(None, "answer"), (None, " \t")], "answer", False),
+    ([("final_answer", " first "), ("final_answer", "first"),
+      ("final_answer", "second"), (None, "draft")], " first \n\nsecond", False),
+    ([("final_answer", " "), (None, "legacy"), ("commentary", "progress")], "legacy", False),
+    ([("final_answer", "answer")], "answer", True),
+])
+def test_shared_main_and_child_events(parts, expected, replay):
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    loop = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+    events = [turn("turn/started", "root", "first"),
+              turn("turn/started", "child", "child-turn")]
+    for phase, text in parts:
+        for thread, name in (("root", "first"), ("child", "child-turn")):
+            events.append(message(thread, name, text, phase=phase))
+    events.append(turn("turn/completed", "root", "first", status="completed"))
+    if replay:
+        events.append(turn("turn/started", "root", "first"))
+    # Completion may repeat the live finals with different outer whitespace.
+    items = [message("child", "child-turn", text.strip(), phase=phase)["params"]["item"]
+             for phase, text in parts if phase == "final_answer"]
+    events.append(turn("turn/completed", "child", "child-turn", status="completed", items=items))
+    for event in events:
+        worker.on_event(event)
+        loop.on_event(event)
+    assert worker.message() == loop.message() == expected
+    for attempt in (worker, loop):
+        assert attempt.done and not attempt.subs.main_running
+        attempt.subs.main_answered()
+        fate, = attempt.subs.fates()
+        assert fate.answer == expected and fate.late and not fate.told
+
+
 class Server:
     def __init__(self, outcome):
         self.proc = self

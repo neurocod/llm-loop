@@ -8,6 +8,7 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
+from .main_turns import MainTurns
 from .service import NetworkWait, error_kind
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -73,8 +74,7 @@ class LoopWait(MainAttempt):
         self.terminal = None
         self.terminal_kind = ""
         self.text = ""
-        self.text_turn = ""
-        self.finals = ()
+        self.turns = MainTurns()
         self.events = []
         self.settling = False
         self.stopped = False
@@ -163,6 +163,8 @@ class LoopWait(MainAttempt):
             self.stream.observe_usage(message)
             return None
         if continuing and method == wire.APP_TURN_STARTED and turn.get("id"):
+            if not self.turns.started(str(turn["id"])):
+                return None
             self.extra_turn_id = str(turn["id"])
             self.stream.follow_turn(self.extra_turn_id)
             self.main_started()
@@ -172,8 +174,14 @@ class LoopWait(MainAttempt):
         self.stream.observe_usage(message)
         if item:
             self.subs.on_record(item)
-            if item.get("type") == "agentMessage":
-                self._observe_text(item)
+        if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
+            # A follow-up may speak before its RPC reply. Keep the previous
+            # answer through silent turns and ignore replays after completion.
+            heard = self.turns.heard(method, params)
+            if heard is None:
+                return None
+            if heard.text:
+                self.text = heard.text
         event = wire.codex_app_event(message, self.stream.aggregate_usage())
         if method == wire.APP_TURN_COMPLETED:
             if str(turn.get("id") or "") == self.extra_turn_id:
@@ -183,14 +191,6 @@ class LoopWait(MainAttempt):
             self.main_completed()
         return event
 
-    def _observe_text(self, item):
-        # A follow-up can start before its RPC reply. Scope the summary to
-        # the accepted message's turn, keeping the answer through silent turns.
-        if self.text_turn != self.stream.turn_id:
-            self.text_turn = self.stream.turn_id
-            self.finals = ()
-        self.text, self.finals = subagents.select_answer(item, self.text, self.finals)
-
     def main_verdict(self):
         if self.terminal and wire.event_type(self.terminal) == wire.TURN_COMPLETED:
             return None
@@ -198,12 +198,10 @@ class LoopWait(MainAttempt):
                            self.terminal_kind)
 
     def answer(self):
-        return (self.terminal, self.terminal_kind, self.text, self.text_turn,
-                self.finals, len(self.events))
+        return self.terminal, self.terminal_kind, self.text, len(self.events)
 
     def restore_answer(self, kept):
-        (self.terminal, self.terminal_kind, self.text, self.text_turn,
-         self.finals, count) = kept
+        self.terminal, self.terminal_kind, self.text, count = kept
         self.events[count:] = [event for event in self.events[count:]
                                if not (isinstance(event, dict) and
                                        wire.codex_item_type(wire.codex_item(event))

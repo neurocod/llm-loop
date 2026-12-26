@@ -111,11 +111,13 @@ RETRY_OPEN_PROMPT = (
 
 def select_answer(item: dict, previous: str, finals: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
     """Prefer distinct finals from this turn, falling back to its last
-    unphased answer. Keep the previous answer until real text arrives."""
+    unphased answer. Ignore outer whitespace for comparison only, keeping
+    the first spelling of each final. Blank messages never replace an answer."""
     phase = item.get("phase")
     text = text_of(item)
-    if text.strip():
-        if phase == "final_answer" and text not in finals:
+    key = text.strip()
+    if key:
+        if phase == "final_answer" and all(part.strip() != key for part in finals):
             finals += (text,)
             return "\n\n".join(finals), finals
         if not phase and not finals:
@@ -150,6 +152,9 @@ class _Messages:
                 self.observe(item)
         self.commentary = progress or self.commentary
         if live:
+            # Anchor the replay to the original spelling of each live final.
+            original = {text.strip(): text for text in live}
+            self.finals = tuple(original.get(text.strip(), text) for text in self.finals)
             # A live suffix can see a repeated final first. Order shared
             # slots by first occurrence in the replay, keeping live-only slots.
             shared = iter(text for text in self.finals if text in live)

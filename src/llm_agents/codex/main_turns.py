@@ -11,10 +11,10 @@ has ended, the one the main thread goes on with.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Optional
 
-from .events import text_of
+from .subagents import select_answer
 from .protocol import N_ERROR, N_TURN_COMPLETED
 from .service import error_kind
 from .steer import turn_id_of
@@ -30,7 +30,7 @@ class MainTurn:
     error: str = ""
     error_kind: str = ""
     text: str = ""
-    _finals: dict[str, str] = field(default_factory=dict)
+    _finals: tuple[str, ...] = ()
 
     def hear(self, method: str, params: dict) -> None:
         if method == N_ERROR:
@@ -61,15 +61,7 @@ class MainTurn:
         self.error_kind = error_kind(error) or self.error_kind
 
     def _on_message(self, item: dict) -> None:
-        text = text_of(item)
-        phase = item.get("phase")
-        if phase == "final_answer" and text.strip():
-            self._finals.setdefault(text.strip(), text)
-            self.text = "\n\n".join(self._finals.values())
-        elif phase is None and text and not self._finals:
-            # Older servers leave the phase unset. Only the last such
-            # message counts, and an explicit final takes precedence.
-            self.text = text
+        self.text, self._finals = select_answer(item, self.text, self._finals)
 
 
 class MainTurns:
