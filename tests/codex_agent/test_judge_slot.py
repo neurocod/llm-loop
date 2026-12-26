@@ -1,7 +1,10 @@
 """The judge's copied worktrees, before any broker touches them."""
 
+import os
 from pathlib import Path
+from unittest.mock import patch
 
+import core_judge_support
 from core_judge_support import git_in, pool_slot
 from pool_support import _spellings, hidden
 
@@ -15,8 +18,9 @@ def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template
     template = judge_slot_template
     before = _files(template)
     first, second = tmp_path / "a space Ω", tmp_path / "b"
-    slot = pool_slot(first)
-    other = pool_slot(second)
+    with patch.object(core_judge_support, "build_slot", side_effect=AssertionError("rebuilt slot")):
+        slot = pool_slot(first)
+        other = pool_slot(second)
     main = first / "main"
     assert hidden(first) == hidden(template)
     old_paths = _spellings(template)
@@ -51,3 +55,40 @@ def test_judge_slot_added_to_existing_main_uses_its_current_head(tmp_path):
     second = pool_slot(tmp_path)
     assert git_in(second, "log", "-1", "--format=%s").stdout.strip() == "later"
     assert git_in(first, "log", "-1", "--format=%s").stdout.strip() == "fixture"
+
+
+def test_worker_git_settings_cannot_seed_the_template_or_redirect_a_copy(tmp_path, monkeypatch):
+    foreign = tmp_path / "foreign"
+    hooks = foreign / "hooks"
+    hooks.mkdir(parents=True)
+    hook = hooks / "post-checkout"
+    hook.write_bytes(b"#!/bin/sh\nexit 1\n")
+    hook.chmod(0o755)
+    (foreign / "unwanted").touch()
+    config = tmp_path / "global"
+    config.write_text(f'[core]\n\thooksPath = "{hooks.as_posix()}"\n'
+                      '[worktree]\n\tuseRelativePaths = true\n', encoding="utf-8")
+    template = tmp_path / "template"
+    with monkeypatch.context() as worker:
+        worker.setenv("GIT_TEMPLATE_DIR", str(foreign))
+        worker.setenv("GIT_CONFIG_GLOBAL", str(config))
+        worker.setenv("GIT_CONFIG_PARAMETERS", "'init.defaultBranch'='trunk'")
+        worker.setenv("GIT_CONFIG_COUNT", "1")
+        worker.setenv("GIT_CONFIG_KEY_0", "core.splitIndex")
+        worker.setenv("GIT_CONFIG_VALUE_0", "true")
+        original = dict(os.environ)
+        core_judge_support.build_slot(template)
+        assert dict(os.environ) == original
+        worker.setattr(core_judge_support, "_slot_template", lambda: template)
+        worker.setenv("GIT_DIR", str(tmp_path / "wrong"))
+        worker.setenv("GIT_INDEX_FILE", str(tmp_path / "wrong-index"))
+        inherited = dict(os.environ)
+        slot = pool_slot(tmp_path / "copy")
+        assert dict(os.environ) == inherited
+    assert not (tmp_path / "wrong-index").exists()
+    assert not (template / "main/.git/unwanted").exists()
+    assert (template / "main/.git/HEAD").read_text().strip() == "ref: refs/heads/main"
+    assert not list(template.rglob("sharedindex.*"))
+    for root in (template, slot.parent):
+        admin = root / "main/.git/worktrees/main-wt1"
+        assert Path((admin / "gitdir").read_text(encoding="utf-8").strip()) == root / "main-wt1/.git"
