@@ -521,30 +521,7 @@ class SubAgentTracker:
             # unidentified spawn can be closed by this verdict.
             if child.results:
                 result, = child.results
-                provisional = self._written_off(known, turn_id)
-                if provisional or (known.running and known.turn_id in ("", turn_id)):
-                    known.running = False
-                    known.turn_id = turn_id
-                    known.said.merge(result.said)
-                    result.said = known.said
-                    result.late |= known.late_since is not None
-                    result.cut = (known.cut_by is not None and known.cut_after < result.order
-                                  and result.status != "completed")
-                    if result.cut:
-                        result.maybe_read = False
-                    if provisional:
-                        # Keep the prompt reference for the classification
-                        # that survived reconciliation.
-                        known.results.remove(provisional)
-                        sent = self._carried.pop(provisional, None)
-                        if result.cut:
-                            result.told = provisional.told
-                            if sent:
-                                self._carried[result] = sent
-                result.child = known
-                known.results.append(result)
-                known.ended.add(turn_id)
-                self._order_history(known)
+                self._join_unstarted(known, result, turn_id)
             return
         older = bool(known.turn_id and known.opened > child.opened)
         if not older:
@@ -568,6 +545,32 @@ class SubAgentTracker:
             if older and result.cut and known.opened_in is not None:
                 result.reopened_in = known.opened_in
                 result.settled |= self._covered(known.opened_in)
+        self._order_history(known)
+
+    def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:
+        provisional = self._written_off(known, turn_id)
+        if provisional or (known.running and known.turn_id in ("", turn_id)):
+            known.running = False
+            known.turn_id = turn_id
+            known.said.merge(result.said)
+            result.said = known.said
+            result.late |= known.late_since is not None
+            result.cut = (known.cut_by is not None and known.cut_after < result.order
+                          and result.status != "completed")
+            if result.cut:
+                result.maybe_read = False
+            if provisional:
+                # Keep the prompt reference for the classification
+                # that survived reconciliation.
+                known.results.remove(provisional)
+                sent = self._carried.pop(provisional, None)
+                if result.cut:
+                    result.told = provisional.told
+                    if sent:
+                        self._carried[result] = sent
+        result.child = known
+        known.results.append(result)
+        known.ended.add(turn_id)
         self._order_history(known)
 
     @staticmethod
