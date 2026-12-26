@@ -661,35 +661,97 @@ def test_write_off_missing_turn_identity(reader_name, final, missing):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("final", [False, True])
-@pytest.mark.parametrize("later", ["a", "b"])
-def test_nameless_start_owner(reader_name, final, later):
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("later", ["a", "b", None])
+@pytest.mark.parametrize("verdict", ["a", "b", None])
+@pytest.mark.parametrize("stage", ["live", "draining", "off"])
+def test_nameless_start_owner(reader_name, final, started, later, verdict, stage):
     reader = _spawn_reader(reader_name)
     fields = {"phase": "final_answer"} if final else {}
+    if started:
+        reader.on_event(turn("turn/started", "kid", "a"))
     reader.on_event(message("kid", "a", "first", **fields))
     start = turn("turn/started", "kid", None)
     del start["params"]["turn"]["id"]
     reader.on_event(start)
-    reader.subs.interrupt_open(0)
+    if stage != "live":
+        reader.subs.interrupt_open(0)
+        assert not reader.subs.pending_interrupts()
+    if stage == "off":
+        reader.subs.write_off(0)
+    update = message("kid", later, "second", **fields)
+    if later is None:
+        del update["params"]["turnId"]
+    reader.on_event(update)
     assert not reader.subs.pending_interrupts()
-    reader.subs.write_off(0)
-    reader.on_event(message("kid", later, "second", **fields))
-    expected = "first" if later == "b" else ("first\n\nsecond" if final else "second")
-    partial, = reader.subs.fates()
-    assert (partial.state, partial.answer) == ("cut", expected)
-    prompt = reader.subs.turn_prompt("", "w").text
-    assert expected in prompt
-    if later == "b":
-        assert "second" not in prompt
+    preview = "first" if later == "b" else ("first\n\nsecond" if final else "second")
+    if stage == "off":
+        partial, = reader.subs.fates()
+        assert (partial.state, partial.answer) == ("cut", preview)
+        prompt = reader.subs.turn_prompt("", "w").text
+        assert preview in prompt
+        if later == "b":
+            assert "second" not in prompt
 
-    end = turn("turn/completed", "kid", None, status="completed", items=[])
-    del end["params"]["turn"]["id"]
+    end = turn("turn/completed", "kid", verdict, status="completed", items=[])
+    if verdict is None:
+        del end["params"]["turn"]["id"]
     reader.on_event(end)
+    assert not reader.subs.open_threads()
+    assert reader.subs.turn_prompt("", "w").kind == subagents.DONE_TURN
+    expected = preview if verdict != "b" else ("second" if later != "a" else "")
     finished, = reader.subs.fates()
     assert (finished.state, finished.status, finished.answer) == ("finished", "completed", expected)
-    if later == "b":
+    reader.on_event(turn("turn/started", "kid", verdict or "a"))
+    assert not reader.subs.open_threads()
+    if later == "b" and verdict != "b":
         reader.on_event(turn("turn/started", "kid", "b"))
         reader.on_event(turn("turn/completed", "kid", "b", status="completed", items=[]))
         assert [f.answer for f in reader.subs.fates()] == ["first", "second"]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("stage", ["live", "draining", "off"])
+def test_start_after_payload(reader_name, named, stage):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(message("kid", "a", "answer A"))
+    reader.on_event(turn("turn/started", "kid", "a" if named else ""))
+    if stage != "live":
+        reader.subs.interrupt_open(0)
+        assert reader.subs.pending_interrupts() == ({"kid": "a"} if named else {})
+    if stage == "off":
+        reader.subs.write_off(0)
+        reader.on_event(turn("turn/started", "kid", "a"))
+        assert not reader.subs.open_threads()
+    if named:
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+        if stage != "off":
+            assert reader.subs.open_threads() == {"kid": "a"}
+    reader.on_event(turn("turn/completed", "kid", "a" if named else "", status="completed"))
+    assert not reader.subs.open_threads()
+    assert [(f.state, f.answer) for f in reader.subs.fates() if f.answer] == [
+        ("finished", "answer A")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("off", [False, True])
+def test_superseding_start_preserves_partial(reader_name, off):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(message("kid", "a", "partial A"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.subs.interrupt_open(0)
+    if off:
+        reader.subs.write_off(0)
+    reader.on_event(turn("turn/started", "kid", "b"))
+    assert not reader.subs.being_cut()
+    reader.subs.write_off(0)
+    assert reader.subs.open_threads() == {"kid": "b"}
+    assert "partial A" in reader.subs.retry_prompt("", "w", 0).text
+    reader.on_event(message("kid", "b", "answer B"))
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert [(f.state, f.answer) for f in reader.subs.fates()] == [
+        ("cut", "partial A"), ("finished", "answer B")]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
