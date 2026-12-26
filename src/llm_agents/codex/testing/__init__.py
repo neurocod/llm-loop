@@ -103,13 +103,27 @@ def _fixture_git_env() -> dict[str, str]:
     # An empty template directory suppresses even Git's sample files.
     # Empty environment values don't survive on Windows.
     env.update(
-        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ATTR_NOSYSTEM="1",
         GIT_DEFAULT_REF_FORMAT="files", GIT_DEFAULT_HASH="sha1",
         GIT_CONFIG_PARAMETERS=(
+            # Git still consults XDG ignore and attributes without a global config.
+            f"'core.excludesFile'='{os.devnull}' 'core.attributesFile'='{os.devnull}' "
             "'init.templateDir'='' 'core.hooksPath'='/dev/null' "
             "'worktree.useRelativePaths'='false' 'core.splitIndex'='false' "
             "'init.defaultBranch'='main' 'commit.gpgSign'='false'"))
     return env
+
+
+def isolate_fixture_git(tmp_path: Path, monkeypatch: Any) -> None:
+    """Apply fixture settings to setup, in-process searches and CLI descendants."""
+    env = _fixture_git_env()
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp_path)
+    env["GIT_CONFIG_PARAMETERS"] += " 'core.longpaths'='true'"
+    for key in os.environ.keys() - env.keys():
+        monkeypatch.delenv(key)
+    for key, value in env.items():
+        if key.upper().startswith("GIT_"):
+            monkeypatch.setenv(key, value)
 
 
 def control_git_env() -> dict[str, str]:
@@ -170,23 +184,45 @@ def foreign_repository(tmp_path):
     return foreign, routes
 
 
-@contextmanager
-def redirected_control(tmp_path: Path, monkeypatch: Any):
-    """Exercise one control with real redirects and a worker setting that
-    leaves evidence even when another program starts Git."""
+def _redirect_git(tmp_path: Path, monkeypatch: Any):
+    """Install redirects and return a check covering the index, objects and worktree."""
     foreign, routes = foreign_repository(tmp_path)
 
     def snapshot():
         return {p.relative_to(foreign): p.read_bytes() for p in foreign.rglob("*") if p.is_file()}
 
     before = snapshot()
+    assert before[Path(".git/index")]
+    for key, value in routes.items():
+        monkeypatch.setenv(key, value)
+
+    def check_unchanged():
+        after = snapshot()
+        changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+        assert not changed, f"Foreign repository files changed: {changed}"
+
+    return foreign, check_unchanged
+
+
+def redirected_fixture(tmp_path: Path, monkeypatch: Any) -> Callable[[], None]:
+    """Challenge both foreign repo setup and the subsequent search fixture."""
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    write_tree(tmp_path, {"git/ignore": "*.txt\n", "git/attributes": "*.txt binary\n"})
+    foreign, check_unchanged = _redirect_git(tmp_path, monkeypatch)
+    monkeypatch.setenv("GIT_CONFIG", str(foreign / ".git/config"))
+    return check_unchanged
+
+
+@contextmanager
+def redirected_control(tmp_path: Path, monkeypatch: Any):
+    """Exercise one control with real redirects and a worker setting that
+    leaves evidence even when another program starts Git."""
     trace = tmp_path / "control.trace"
     with monkeypatch.context() as worker:
-        for key, value in routes.items():
-            worker.setenv(key, value)
+        _, check_unchanged = _redirect_git(tmp_path, worker)
         worker.setenv("GIT_TRACE", trace.as_posix())
         yield
-    assert snapshot() == before
+    check_unchanged()
     assert trace.is_file() and trace.stat().st_size, "Git did not inherit the worker's GIT_TRACE"
 
 

@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 import find_refs
-from llm_agents.codex.testing import foreign_repository
+from llm_agents.codex.testing import isolate_fixture_git, redirected_fixture
 
 TOOLS = Path(__file__).resolve().parents[1] / "agent-tools"
 # Each run is two git greps over a three-file repository, well under a second;
@@ -20,17 +20,7 @@ CAP_S = 60
 
 @pytest.fixture
 def isolated_git(monkeypatch, tmp_path):
-    # Cover setup, in-process searches and CLI children, including tests
-    # without the repo fixture. Keep the repository's own grep.patternType.
-    for key in list(os.environ):
-        if key.upper().startswith("GIT_"):
-            monkeypatch.delenv(key)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    # Git also reads XDG's git/ignore without any global config file.
-    monkeypatch.setenv("GIT_CONFIG_PARAMETERS",
-                       f"'core.longpaths'='true' 'core.excludesFile'='{os.devnull}'")
+    isolate_fixture_git(tmp_path, monkeypatch)
 
 
 @pytest.fixture
@@ -53,30 +43,19 @@ def _gate(*args: str, cwd: Path) -> subprocess.CompletedProcess:
 
 
 def test_fixture_ignores_foreign_git_routes_and_global_ignore(tmp_path, monkeypatch, request, capsys):
-    foreign, routes = foreign_repository(tmp_path)
-
-    def snapshot():
-        return {p.relative_to(foreign): p.read_bytes() for p in foreign.rglob("*") if p.is_file()}
-
-    before = snapshot()
-    assert before[Path(".git/index")]
-    for key, value in routes.items():
-        monkeypatch.setenv(key, value)
-    monkeypatch.setenv("GIT_CONFIG", str(foreign / ".git/config"))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
-    (tmp_path / "git").mkdir()
-    (tmp_path / "git/ignore").write_bytes(b"live.txt\n")
+    check_unchanged = redirected_fixture(tmp_path, monkeypatch)
 
     # Request setup only after installing the inherited environment.
     root = request.getfixturevalue("repo")
+    assert os.environ.get("GIT_ATTR_NOSYSTEM") == "1"
     subprocess.run(["git", "config", "grep.patternType", "fixed"], cwd=root, check=True)
     subprocess.run(["git", "add", "notes"], cwd=root, check=True)
-    assert snapshot() == before
+    check_unchanged()
     assert find_refs.run(["staleName"], False, False, [], gate=True, repo=str(root)) == 1
     assert "live.txt:1:staleName" in capsys.readouterr().out
     done = _gate("staleName", cwd=root)
     assert done.returncode == 1 and "live.txt:1:staleName" in done.stdout
-    assert snapshot() == before
+    check_unchanged()
 
 
 def test_an_excluded_glob_is_never_a_hit(repo, capsys):
