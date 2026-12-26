@@ -277,21 +277,21 @@ def test_restart_window_across_main_turns(case, linked):
     tracker.open_window(100)
     assert tracker.interrupt_overdue(100, 110) == {"kid": "a"}
     tracker.on_turn_started("kid", "")
+    thread = "" if linked else "kid"
     if case == "tagged":
-        tracker.on_item("kid", "b", _says("early")["items"][0])
+        tracker.on_child_message({"method": "item/completed", "params": {
+            "threadId": thread, "turnId": "b", "item": _says("early")["items"][0]}})
     if case != "draining":
         tracker.write_off(110)
         if case == "retry":
-            tracker.window = None
-            tracker.retry_prompt("", "w", 110)
+            assert "restart it" in tracker.retry_prompt("", "w", 110).text
+            tracker.begin_resend(held=True)
         else:
             assert tracker.turn_prompt("", "w").kind == subagents.RESTART_TURN
     tracker.main_started()
-    key = ("b",) if linked else "kid"
-    if case == "verdict":
-        tracker.on_turn_completed(key, {"id": "b", **_says("whole")})
-    else:
-        tracker.on_turn_started(key, "b")
+    tracker.on_child_message({
+        "method": "turn/completed" if case == "verdict" else "turn/started",
+        "params": {"threadId": thread, "turn": {"id": "b"}}})
     if linked:
         tracker.on_record({"type": "subAgentActivity", "kind": "completed",
                            "agentThreadId": "kid", "id": "subagent-completed-b"})
@@ -300,7 +300,7 @@ def test_restart_window_across_main_turns(case, linked):
         tracker.main_answered()
         fate, = tracker.fates()
         assert fate.late and fate.maybe_read
-    elif case == "requested":
+    elif case in ("requested", "retry"):
         assert tracker.next_due() is None
         assert tracker.interrupt_overdue(110, 120) == {}
         _ended(tracker, "b", "whole")

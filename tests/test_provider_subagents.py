@@ -393,6 +393,78 @@ def link_record(name="a"):
             "id": "subagent-completed-" + name}}}
 
 
+@pytest.mark.parametrize("prompt", ["restart", "resend", "fresh"])
+@pytest.mark.parametrize("tagged", [False, True])
+@pytest.mark.parametrize("link", ["before", "started", "completed", "answered"])
+def test_restart_evidence_across_link_order(prompt, tagged, link):
+    from types import SimpleNamespace
+    from llm_agents.codex.subagent_wait import SubAgentWait
+    from llm_agents.codex.turn import TurnRunner, _next_attempt
+
+    servers = SimpleNamespace(wait=SubAgentWait(log=lambda _: None, name="w"),
+                              session=None if prompt == "fresh" else object())
+    runner = TurnRunner(servers=servers)
+    runner.outcome.thread_id = "root"
+    runner.main_started()
+    subs = runner.subs
+    runner.on_event(turn("turn/started", "kid", "a"))
+    runner.main_completed()
+    if prompt == "restart":
+        subs.main_answered()
+    subs.open_window(100)
+    assert subs.interrupt_overdue(100, 110) == {"kid": "a"}
+    runner.on_event(turn("turn/started", "kid", ""))
+    if tagged:
+        subs.on_child_message(anonymous_message("b", "early", phase="final_answer"))
+    subs.write_off(110)
+    if prompt == "restart":
+        assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+    else:
+        attempts = [runner]
+        assert "restart it" in _next_attempt(attempts, "resume")
+        runner = attempts[-1]
+        assert subs.window is None
+    runner.main_started()
+    if link == "before":
+        subs.on_record(link_record("b")["params"]["item"])
+    subs.on_child_message(anonymous("turn/started", "b"))
+    if link == "started":
+        subs.on_record(link_record("b")["params"]["item"])
+    earlier = tagged and prompt != "fresh"
+    if link in ("before", "started"):
+        assert subs.next_due() == (100 if earlier else None)
+    subs.on_child_message(anonymous_message("b", "whole", phase="final_answer"))
+    subs.on_child_message(anonymous("turn/completed", "b", status="completed"))
+    if link == "completed":
+        subs.on_record(link_record("b")["params"]["item"])
+    runner.main_completed()
+    subs.main_answered()
+    if link == "answered":
+        subs.on_record(link_record("b")["params"]["item"])
+    subs.on_child_message(turn("turn/completed", "kid", "a", status="interrupted",
+                               items=[message("kid", "a", "late partial")["params"]["item"]]))
+    fates = subs.fates()
+    assert [f.answer for f in fates] == (["late partial"] if earlier else []) + [
+        "early\n\nwhole" if tagged else "whole"]
+    assert fates[-1].late == earlier
+
+
+@pytest.mark.parametrize("spawn", [False, True])
+def test_timely_anonymous_verdict_linked_after_answer(spawn):
+    subs = subagents.SubAgentTracker()
+    subs.main_started()
+    if spawn:
+        record = link_record()["params"]["item"]
+        subs.on_record(dict(record, kind="started"))
+    else:
+        subs.on_child_message(turn("turn/started", "kid", ""))
+    subs.on_child_message(anonymous("turn/completed", "b", status="completed"))
+    subs.main_completed()
+    subs.main_answered()
+    subs.on_record(link_record("b")["params"]["item"])
+    assert subs.fates() == []
+
+
 def test_late_identity_replay_cannot_supersede_newer_turn():
     subs = subagents.SubAgentTracker()
     subs.on_child_message(anonymous("turn/started", "a"))

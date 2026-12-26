@@ -488,6 +488,13 @@ class _Result:
     def interrupted_after(self, cut_after: int) -> bool:
         return cut_after < self.order and self.status != "completed"
 
+    def bind_opening(self, child: _Child) -> None:
+        """Compare the opening and verdict, regardless of when the address arrived."""
+        self.opened = child.opened
+        inside = (child.opened_in and self.main_turn
+                  and child.opened_in[0] == self.main_turn[0])
+        self.late |= child.late_since is not None and not inside
+
     @property
     def written_off(self) -> bool:
         return self.cut and not self.status
@@ -649,8 +656,11 @@ class SubAgentTracker:
             # A named start in the requested restart can be fresh. A verdict
             # alone only identifies a start, as does a tag seen before the request.
             boundary = child.last.restart_after.get(opened_in[0])
+            # Linking a completed turn finds its tagged stream in the result.
+            stream = source.last.said.live if source and source.last else ()
             if (boundary is not None and pending.after <= boundary
-                    and not any(order <= boundary for order, _ in child.early.get(turn_id, ()))):
+                    and not any(order <= boundary for items in (child.early.get(turn_id, ()), stream)
+                                for order, _ in items)):
                 pending = None
         if superseded:
             self._retire_drain(child, turn_id)
@@ -735,7 +745,9 @@ class SubAgentTracker:
         # message boundary and main-turn stamp together through the link.
         start = pending or _Opening(opened, opened_at, opened_in, self._main_turns,
                                     None if self.main_running else self.window)
-        if new_start and not spawn:
+        if spawn:
+            child.opened_in = opened_in
+        elif new_start:
             self._confirm_start(child, start)
         child.pending_start = start if not turn_id and child.owner else None
         child.turn_id = turn_id
@@ -918,7 +930,7 @@ class SubAgentTracker:
                 known.running = False
                 result = child.results[-1]
                 known.observed = result
-                result.opened = known.opened
+                result.bind_opening(known)
                 if known.spawn_drain and known.spawn_drain.opening == result.opened:
                     known.spawn_drain.apply_to(result)
                 self._replay_early(known, turn_id, result)
@@ -1063,18 +1075,14 @@ class SubAgentTracker:
             known.ended.add(turn_id)
             self._order_history(known)
             return
-        pending = known.pending_start
         resolved = provisional is not None or self._resolve_running(known, turn_id)
         if resolved:
-            result.opened = provisional.opened if provisional else known.opened
+            result.bind_opening(known)
+            if provisional:
+                result.opened = provisional.opened
             known.running = False
             known.turn_id = turn_id
             self._replay_early(known, turn_id, result)
-            # A delayed link can reopen a drain after the replacement
-            # already finished within its original main turn.
-            if not (pending and pending.order == result.opened and pending.stamp
-                    and result.main_turn and pending.generation == result.main_turn[0]):
-                result.late |= known.late_since is not None
             result.cut = known.cut_by is not None and result.interrupted_after(known.cut_after)
             if result.cut:
                 result.maybe_read = False
@@ -1302,6 +1310,13 @@ class SubAgentTracker:
                 if not result.cut and result.owed:
                     result.maybe_read = self._covered(result.main_turn)
 
+    def begin_resend(self, *, held: bool) -> None:
+        """Held children keep their deadlines. A dead server cannot resume a start."""
+        self.window = None
+        if not held:
+            for child in self._children.values():
+                child.pending_start = None
+
     def open_window(self, end: float) -> None:
         """The attempt starts waiting: `end` is the deadline of every late child
         that has none yet, now or later. Only the first call counts."""
@@ -1436,7 +1451,7 @@ class SubAgentTracker:
         return self._prompt(RETRY_TURN, prompt)
 
     def _prompt(self, kind: str, text: str) -> Prompt:
-        self._restart_prompt = kind == RESTART_TURN
+        self._restart_prompt = kind in (RESTART_TURN, RETRY_TURN)
         return Prompt(kind, text, *(
             [result.child.path for result in self._carried if result.cut is cut]
             for cut in (False, True)))

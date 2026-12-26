@@ -952,7 +952,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended)
     runner.subs = ended.subs
-    runner.subs.window = None  # its own; the children held keep their deadlines
+    runner.subs.begin_resend(held=ended.servers.session is not None)
     attempts.append(runner)
     ended.sub_agents.late = []
     return text
