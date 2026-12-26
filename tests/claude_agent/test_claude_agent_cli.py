@@ -527,14 +527,15 @@ class CliWorkerTests(unittest.TestCase):
         self.spawn()
         self.store.claim("review", "owner")
         self.store.next_turn("review", "owner")
+        command = "busy-profile-denied-command-7f39"
         self.store.finish("review", "owner", 1, {"answer": "saved answer",
-            "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "private"}}]})
+            "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": command}}]})
         with closing(sqlite3.connect(self.store.path)) as writer:
             self.launch.side_effect = lambda *a, **kw: writer.execute("BEGIN EXCLUSIVE")
             code, output, _ = self.invoke("wait", "review", "--timeout", "0")
         self.assertEqual(code, 0)
         self.assertIn("saved answer", output)
-        self.assertNotIn("private", output)
+        self.assertNotIn(command, output)
 
     def test_zero_wait_caps_every_registry_connection(self):
         self.spawn()
