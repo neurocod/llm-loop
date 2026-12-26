@@ -471,6 +471,20 @@ def test_a_sub_agent_account_field_without_a_fold_rule_fails_the_fold():
         Wider.fold([Wider(extra=1)])
 
 
+@pytest.mark.parametrize("partial", [False, True])
+def test_delivered_result_shows_restart_and_verdict_in_both_views(partial):
+    fate = subagent_report.SubAgentFate(
+        "child", "id", told=True, told_part=partial, restarted=True,
+        status="failed", error="child broke")
+    block = subagent_report.render_block([fate], "", "w")
+    assert "restarted by the main thread after its cut" in block
+    assert "(failed: child broke)" in block
+    assert "It left no message" not in block
+    line, = cli._sub_agents_lines({"phase": "end", "finished": [fate.to_log()]})
+    assert "(restarted after a cut)" in line and "[failed]" in line
+    assert ("the start of its result" in line) == partial
+
+
 def test_limit_advice_for_unread_child(capsys):
     fate = subagent_report.SubAgentFate("child", "id", status="failed", error="Usage limit reached")
     account = subagent_report.SubAgentAccount(late=[fate])
@@ -480,13 +494,11 @@ def test_limit_advice_for_unread_child(capsys):
     failed = TurnOutcome(status="failed", text=text, sub_agents=account, error="Usage limit reached")
     assert cli.print_outcome("w", failed, quiet=True) == 1
     assert capsys.readouterr().out.count("consider pausing") == 1
-    fate.told = True
-    assert "consider pausing" not in account.under_answer("first", "w")
 
 
 @pytest.mark.parametrize("state,told,status,visible", [
     ("finished", False, "failed", True),
-    ("finished", True, "failed", False),
+    ("finished", True, "failed", True),
     ("cut", False, "failed", False),
     ("finished", False, "completed", False),
 ])

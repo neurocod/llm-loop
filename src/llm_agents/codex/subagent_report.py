@@ -291,25 +291,28 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                          f"them.")
             if fate.answer.strip():
                 lines.append("  Its last message (PARTIAL):")
-        elif case in (_Case.PASSED, _Case.PASSED_PART):
-            passed = (f"the first {ANSWER_CHARS} characters of its result were "
-                      f"passed to the main thread "
-                      f"({full_text_command(agent, fate.path)} prints it whole)"
-                      if case == _Case.PASSED_PART else
-                      "its result was passed to the main thread")
-            lines.append(f"- {fate.path}: {fate.ended()}; {passed}{touched}.")
         else:
-            how = (_MAYBE_READ if case == _Case.MAYBE_READ else
-                   fate.ended() + ", UNREAD by the main thread")
+            how = fate.ended()
+            if case == _Case.PASSED_PART:
+                how += (f"; the first {ANSWER_CHARS} characters of its result were "
+                        f"passed to the main thread "
+                        f"({full_text_command(agent, fate.path)} prints it whole)")
+            elif case == _Case.PASSED:
+                how += "; its result was passed to the main thread"
+            elif case == _Case.MAYBE_READ:
+                how = _MAYBE_READ
+            else:
+                how += ", UNREAD by the main thread"
             if fate.restarted:
                 how = "restarted by the main thread after its cut, " + how
             verdict = _verdict(fate)
             if verdict and verdicts is not None:
                 verdicts.append(fate)
-            lines.append(f"- {fate.path}: {how}{verdict}{touched}."
-                         + (" Its answer" + (" (PARTIAL)" if verdict else "")
-                            + ":" if fate.answer.strip()
-                            else " It left no message."))
+            line = f"- {fate.path}: {how}{verdict}{touched}."
+            if case in (_Case.UNREAD, _Case.MAYBE_READ):
+                line += (" Its answer" + (" (PARTIAL)" if verdict else "")
+                         + ":" if fate.answer.strip() else " It left no message.")
+            lines.append(line)
         if fate.answer.strip():
             lines += ["  > " + line for line in
                       _capped(fate.answer, ANSWER_CHARS, agent,
