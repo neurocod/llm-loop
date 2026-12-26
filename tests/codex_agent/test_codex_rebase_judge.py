@@ -328,12 +328,13 @@ def test_a_resumed_rebase_runs_no_filter_a_submodule_s_git_file_names(tmp_path, 
     assert git_in(slot, "show", "HEAD:app/src/b.ts").stdout == "resolved\n"
     # The control: plain git's same resume runs the filter.
     git_in(slot, "reset", "--quiet", "--hard", "ORIG_HEAD")
-    assert _plain_git(slot, "rebase", "trunk").returncode != 0
+    # Git saves the signing option at rebase start and reuses it on --continue.
+    assert _plain_git(slot, "-c", "commit.gpgSign=false", "rebase", "trunk").returncode != 0
     (slot / "app/src/b.ts").write_text("resolved\n", encoding="utf-8")
     git_in(slot, "add", "app/src/b.ts")
     marker.unlink(missing_ok=True)
     _touch(sub / "work.txt", 30)
-    resumed = _plain_git(slot, "rebase", "--continue")
+    resumed = _plain_git(slot, "-c", "commit.gpgSign=false", "rebase", "--continue")
     assert resumed.returncode == 0, resumed.stdout + resumed.stderr
     assert marker.exists()
 
@@ -357,7 +358,7 @@ def test_the_broker_ignores_update_refs_and_autostash_config(tmp_path, monkeypat
     # The control: plain git with that config moves `side`.
     git_in(slot, "reset", "--quiet", "--hard", "ORIG_HEAD")
     with redirected_control(tmp_path, monkeypatch):
-        plain = _plain_git(slot, "rebase", "trunk")
+        plain = _plain_git(slot, "-c", "commit.gpgSign=false", "rebase", "trunk")
     assert plain.returncode == 0, plain.stdout + plain.stderr
     assert git_in(slot, "rev-parse", "side").stdout != side
 

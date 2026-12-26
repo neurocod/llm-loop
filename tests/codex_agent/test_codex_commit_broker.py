@@ -573,7 +573,7 @@ def test_plain_commit_keeps_worker_settings_but_cannot_commit_elsewhere(tmp_path
     assert not (slot / "worker-hook-ran").exists()
     assert not marker.exists()
     with patch.object(subprocess, "run", wraps=subprocess.run) as launch:
-        git_in(slot, "commit", "--allow-empty", "-qm", "control", control=True)
+        git_in(slot, "commit", "--no-gpg-sign", "--allow-empty", "-qm", "control", control=True)
         env = launch.call_args.kwargs["env"]
     assert snapshot() == before
     for key, value in worker.items():
