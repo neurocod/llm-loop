@@ -6,7 +6,9 @@ from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from llm_agents.claude import state
 from llm_agents.claude.state import Store
 
 
@@ -218,6 +220,7 @@ class StateTests(unittest.TestCase):
         db = sqlite3.connect(self.store.path)
         try:
             db.execute("BEGIN IMMEDIATE")
+            self.assertEqual(Store(self.root).get("review")["name"], "review")
             self.assertEqual(self.store.get("review")["name"], "review")
             self.assertEqual(len(self.store.list()), 1)
             self.assertEqual(self.store.result("review")["status"], "queued")
@@ -225,6 +228,31 @@ class StateTests(unittest.TestCase):
         finally:
             db.rollback()
             db.close()
+
+    def test_lock_expiry_surfaces_and_rolls_back_finish(self):
+        self.store.claim("review", "worker")
+        self.store.next_turn("review", "worker")
+        with closing(sqlite3.connect(self.store.path)) as db, patch.object(state, "_BUSY_TIMEOUT_S", 0):
+            # A reader lets finish write both rows but prevents COMMIT.
+            db.execute("BEGIN")
+            db.execute("SELECT * FROM agents").fetchall()
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                self.complete()
+            db.rollback()
+            db.execute("BEGIN EXCLUSIVE")
+            with self.assertRaisesRegex(sqlite3.OperationalError, "database is locked"):
+                self.store.cancelled("review", "worker")
+        self.assertEqual(self.store.result("review")["status"], "running")
+        self.assertIsNone(self.store.get("review")["answer"])
+        self.assertFalse(self.store.cancelled("review", "worker"))
+        self.store.interrupt("review")
+        self.assertTrue(self.store.cancelled("review", "worker"))
+
+    def test_poll_propagates_registry_errors(self):
+        with closing(sqlite3.connect(self.store.path)) as db:
+            db.execute("DROP TABLE agents")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "no such table"):
+            self.store.cancelled("review", "worker")
 
     def test_missing_names_and_turns(self):
         with self.assertRaisesRegex(KeyError, "Unknown agent: missing"):

@@ -1,7 +1,10 @@
 """Offline transport regressions using a real Python child, never live Claude."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import time
@@ -505,6 +508,38 @@ def test_a_passed_deadline_replaces_a_fresh_turn_timeout(fake_cli):
     assert outcome["status"] == "failed", outcome
     assert outcome["error"] == "Turn exceeded caller deadline (600s)"
     assert time.monotonic() - started < 60
+
+
+def test_busy_registry_keeps_the_stream_and_its_answer(fake_cli):
+    run, root, _ = fake_cli
+    store = cli.Store(root)
+    store.create("review", root, {}, "first")
+    assert store.claim("review", "worker")
+    store.next_turn("review", "worker")
+
+    def save(snapshot):
+        if not snapshots:
+            # Hold a competing writer past sqlite3's default five seconds.
+            # Start the hold here so child startup cannot consume the delay.
+            with closing(sqlite3.connect(store.path)) as db, ThreadPoolExecutor(1) as pool:
+                db.execute("BEGIN IMMEDIATE")
+                pending = pool.submit(store.context_ready, "review", "worker", snapshot)
+                time.sleep(8)
+                db.rollback()
+                pending.result()
+        else:
+            store.context_ready("review", "worker", snapshot)
+        snapshots.append(snapshot)
+
+    snapshots = []
+    outcome = run("context", cancel=lambda: store.cancelled("review", "worker"),
+                  on_context=save)
+    assert outcome["status"] == "completed", outcome["error"]
+    assert outcome["answer"]
+    store.finish("review", "worker", 1, outcome)
+    reopened = cli.Store(root)
+    assert reopened.get("review")["context"] == snapshots[-1] == outcome["context"]
+    assert reopened.result("review")["answer"] == outcome["answer"]
 
 
 def test_context_callback_reports_live_input_then_measured_capacity(fake_cli):

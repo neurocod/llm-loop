@@ -11,6 +11,12 @@ import time
 import uuid
 
 
+# An 8 s competing write killed a live stream at its context callback
+# (5.7 s measured before SQLITE_BUSY on Windows). Let SQLite wait at the
+# contested operation, including COMMIT, without replaying the transaction.
+_BUSY_TIMEOUT_S = 20
+
+
 def validate_name(name: str) -> str:
     """Names also become log directories, including on Windows."""
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", name):
@@ -33,6 +39,14 @@ class Store:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "agents.sqlite3"
+        # Status and result commands open a fresh Store too. Keep those
+        # readers out of the writer queue once the schema is current.
+        with self._transaction(write=False) as db:
+            tables = {row["name"] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'")}
+            if {"agents", "turns", "agent_context"} <= tables and self._has_expect(db):
+                return
+        # Another opener may have migrated while we waited for the write lock.
         with self._transaction() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS agents (
                 name TEXT PRIMARY KEY COLLATE NOCASE, cwd TEXT NOT NULL,
@@ -47,15 +61,19 @@ class Store:
                 expect TEXT, PRIMARY KEY (name, turn))""")
             # A registry created before `--expect` existed lacks the column;
             # its old turns read back as NULL, i.e. no answer contract.
-            columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
-            if "expect" not in columns:
+            if not self._has_expect(db):
                 db.execute("ALTER TABLE turns ADD COLUMN expect TEXT")
             db.execute("""CREATE TABLE IF NOT EXISTS agent_context (
                 name TEXT PRIMARY KEY COLLATE NOCASE, snapshot TEXT NOT NULL)""")
 
+    @staticmethod
+    def _has_expect(db):
+        columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
+        return "expect" in columns
+
     @contextmanager
     def _transaction(self, *, write=True):
-        db = sqlite3.connect(self.path)
+        db = sqlite3.connect(self.path, timeout=_BUSY_TIMEOUT_S)
         db.row_factory = sqlite3.Row
         try:
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -197,8 +215,14 @@ class Store:
                        (bool(agent["owner"]), time.time(), name))
 
     def cancelled(self, name, owner) -> bool:
-        agent = self.get(name)
-        return agent["owner"] != owner or agent["cancelled"]
+        # Polled on every stream event and idle tick. Keep the read lock
+        # short even when a previous answer and its context are large.
+        validate_name(name)
+        with self._transaction(write=False) as db:
+            agent = db.execute("SELECT owner, cancelled FROM agents WHERE name = ?", (name,)).fetchone()
+        if agent is None:
+            raise UnknownAgent(f"Unknown agent: {name}")
+        return agent["owner"] != owner or bool(agent["cancelled"])
 
     def session_ready(self, name, owner, session_id: str) -> None:
         """Persist provider session creation before the first answer arrives."""
