@@ -507,11 +507,8 @@ void Registry::releaseLease(quint64 leaseId) {
 	m_leaseSockets.remove(leaseId);
 	const auto use = m_leaseUse.find(leaseId);
 	if (use != m_leaseUse.end()) {
-		// Its stretch since the last meter step, by the wall clock (capped
-		// at one interval: longer is the timer having stalled, and the
-		// machine's next sample covers no more than one).
-		const double stretchS =
-		    std::clamp((m_clock.elapsed() - use->accountedMs) / 1000.0, 0.0, kMeterMs / 1000.0);
+		// CpuMeter samples the actual interval, including a delayed timer tick.
+		const double stretchS = (m_clock.elapsed() - use->accountedMs) / 1000.0;
 		const QDateTime now = QDateTime::currentDateTime();
 		for (const CoreLease& lease : m_broker.leases()) {
 			if (lease.id != leaseId)
@@ -684,8 +681,7 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 			// Only an accepted change splits the reading. Charge the elapsed
 			// part under the old ceiling before settling the waiting queue.
 			LeaseUse& use = m_leaseUse[id];
-			const double elapsed = std::clamp((m_clock.elapsed() - use.accountedMs) / 1000.0,
-			                                  0.0, kMeterMs / 1000.0);
+			const double elapsed = (m_clock.elapsed() - use.accountedMs) / 1000.0;
 			m_departedSeconds += accountLease(id, keep + returned, elapsed);
 			use.settledS += elapsed;
 			logEvent(QStringLiteral("shrink id=%1 cores=%2 returned=%3").arg(id).arg(keep).arg(returned));
