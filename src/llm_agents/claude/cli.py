@@ -234,10 +234,7 @@ def wait_result(store: Store, name: str, turn: int | None, timeout: float | None
         return _wait_result(store, name, turn, started, deadline, queued=queued)
 
 
-def _launch_for_wait(store, agent, turn, args):
-    # A committed submission must reach Popen even when --wait 0 leaves
-    # no budget for another registry read. Only the subsequent polls can expire.
-    launch(store, agent["name"], cwd=agent["cwd"])
+def _wait_and_emit(store, agent, turn, args):
     result = wait_result(store, agent["name"], turn, args.wait, queued=True)
     return emit_result(store, result, args.json, waiting=True,
                        profile=agent["options"].get("profile", "configured"))
@@ -430,9 +427,10 @@ def _run(args, review_hint=None) -> int:
             expected = expected_answer(args.profile, args.expect, message)
             _check_profile(args.profile, state, cwd, review_hint)
             agent = store.create(args.name, str(cwd), options, message, expected)
-            if args.wait is not None:
-                return _launch_for_wait(store, agent, agent["turn"], args)
+            # Launch even when --wait 0 leaves no budget for another registry read.
             launch(store, agent["name"], cwd=agent["cwd"])
+            if args.wait is not None:
+                return _wait_and_emit(store, agent, agent["turn"], args)
             emit(brief(agent, store), args.json, wait_hint=store.root)
         elif args.action == "send":
             agent = store.get(args.name)
@@ -442,9 +440,9 @@ def _run(args, review_hint=None) -> int:
             expected = expected_answer(profile, args.expect, message)
             _check_profile(profile, store.root, None, review_hint)
             turn = store.enqueue(args.name, message, expected)
-            if args.wait is not None:
-                return _launch_for_wait(store, agent, turn, args)
             launch(store, agent["name"], cwd=agent["cwd"])
+            if args.wait is not None:
+                return _wait_and_emit(store, agent, turn, args)
             value = brief(store.get(args.name), store)
             value.update(turn=turn, status="queued")
             emit(value, args.json, wait_hint=store.root)
