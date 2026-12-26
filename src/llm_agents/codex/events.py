@@ -34,6 +34,7 @@ from .subagent_report import logged_fates
 TURN_META = "turn"
 # A reply-only start need not announce the main thread in a notification.
 TURN_REQUEST_META = "turn_request"
+TURN_REPLY_META = "turn_reply"
 # Raw notifications include replays and main events ignored during child-only
 # drains. Only the runner knows which readings reached the outcome.
 CONTEXT_META = "context"
@@ -412,6 +413,42 @@ def ends_with_turn_close(path: Path) -> bool:
     return isinstance(message, dict) and message.get("_meta") == END_META
 
 
+class MainTurnActivity:
+    """Route untagged events during overlapping main turns, including the
+    interval before the reply tells us which open turn was requested."""
+
+    def __init__(self) -> None:
+        self._open: dict[str, None] = {}
+        self._ended: set[str] = set()
+        self._requested = ""
+
+    @property
+    def current(self) -> str:
+        return next(reversed(self._open), "")
+
+    def asked(self) -> None:
+        self._requested = ""
+        self._ended.clear()
+
+    def started(self, name: str) -> None:
+        if name and name not in self._ended:
+            self._open.pop(name, None)
+            self._open[name] = None
+
+    def answered(self, name: str) -> None:
+        self._requested = name
+        self.started(name)
+
+    def completed(self, name: str) -> None:
+        if not name:
+            return
+        current = self.current
+        self._ended.add(name)
+        self._open.pop(name, None)
+        if name == current and self._requested in self._open:
+            self.started(self._requested)
+
+
 def last_turn_trace(path: Path) -> Optional[TurnTrace]:
     """The trace of the last turn in `path`, or None without a log or a turn.
 
@@ -426,7 +463,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         return None
     trace: Optional[TurnTrace] = None
     main = ""  # this turn's main thread (`codex_app_learn_main_thread`)
-    active = ""
+    active = MainTurnActivity()
     errors: set[str] = set()
     cut: dict[str, str] = {}  # thread -> path, by the last line that names it
     # From the last opening line, not from the top: everything before it
@@ -438,7 +475,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                               timeout_s=float(message.get("timeout") or 0),
                               owned=bool(message.get("owned")))
             main = ""
-            active = ""
+            active = MainTurnActivity()
             errors.clear()
             cut = {}
             continue
@@ -449,24 +486,31 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             continue
         method = message.get("method")
         if meta == TURN_REQUEST_META:
+            active.asked()
             main = str(message.get("threadId") or main)
+        elif meta == TURN_REPLY_META:
+            active.answered(str(message.get("turnId") or ""))
+            # An automatic turn may already have completed before this reply.
+            if active.current:
+                trace.ended = False
+                trace.status = ""
         elif meta == CONTEXT_META:
             set_context(trace, message.get("tokens"), message.get("window"))
         # Network accounting follows the error it observed and may cover a
         # different thread. Only main-thread progress ends a capacity retry.
         if meta in (END_META, RETRY_META, FOLLOWUP_META):
             trace.capacity_retry = ""
-            active = ""
+            active = MainTurnActivity()
             errors.clear()
         elif method == N_TURN_STARTED and not codex_app_from_sub_agent(message, main):
-            active = logged_turn_id(message) or active
+            active.started(logged_turn_id(message) or "")
             trace.capacity_retry = ""
         elif method == N_ERROR or trace.capacity_retry:
             if not codex_app_from_sub_agent(message, main):
                 if method == N_ERROR:
                     trace.capacity_retry = capacity_retry_note(message)
                     if not (message.get("params") or {}).get("willRetry"):
-                        errors.add(logged_turn_id(message) or active)
+                        errors.add(logged_turn_id(message) or active.current)
                 elif str(method).startswith(("item/", "turn/")):
                     trace.capacity_retry = ""
         if meta == NETWORK_WAIT_META:
@@ -547,13 +591,12 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             # A main turn inside the sub-agent phase (a continuation, or the
             # turn sent about the children) ends nothing: the wrapper may
             # still wait, interrupt or send.
-            trace.ended = not trace.sub_agent_phase
-            name = logged_turn_id(message) or active
+            name = logged_turn_id(message) or active.current
+            active.completed(name)
+            trace.ended = not trace.sub_agent_phase and not active.current
             turn = codex_app_verdict(message.get("params") or {}, prior_error=name in errors)
             trace.status = str(turn["status"]) if trace.ended else ""
             errors.discard(name)
-            if active == name:
-                active = ""
             continue
         item = completed_item(message)
         if item is None:

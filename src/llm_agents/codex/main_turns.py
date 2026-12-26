@@ -16,6 +16,7 @@ from typing import Optional
 
 from llm_loop.wire import codex_app_verdict
 
+from .events import MainTurnActivity
 from .subagents import SubAgentTracker, select_answer
 from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
@@ -76,7 +77,7 @@ class MainTurns:
     def __init__(self, earlier: Optional["MainTurns"] = None) -> None:
         # The turn in progress, "" between turns: the one a `steer` note is
         # sent into.
-        self.active = ""
+        self._activity = MainTurnActivity()
         self._turns: dict[str, MainTurn] = {}
         # Turns that ended before the last `turn/start`, those of `earlier`
         # attempts included: a late or replayed event of one, on the same
@@ -86,6 +87,10 @@ class MainTurns:
         # awaits its reply: until then no turn is known to be ours.
         self._reported: Optional[str] = ""
         self._pending: Optional[SubAgentTracker] = None
+
+    @property
+    def active(self) -> str:
+        return self._activity.current
 
     def _ended(self) -> set[str]:
         return self._over | {turn_id for turn_id, turn in self._turns.items()
@@ -108,6 +113,7 @@ class MainTurns:
     def asked(self, subs: SubAgentTracker) -> None:
         """A `turn/start` is on its way."""
         self._pending = subs
+        self._activity.asked()
         subs._request_sent()
         self._over = self._ended()
         self._turns = {turn_id: turn for turn_id, turn in self._turns.items()
@@ -149,7 +155,7 @@ class MainTurns:
         turn.named = named
         self._reported = turn_id
         if not turn.ended:
-            self.active = turn_id
+            self._activity.answered(turn_id)
         return turn
 
     def last_announced(self) -> str:
@@ -171,7 +177,7 @@ class MainTurns:
         if turn is None or turn.ended:
             turn = self._turns[turn_id] = MainTurn()
         turn.announced = True
-        self.active = turn_id
+        self._activity.started(turn_id)
         ours = self.reported
         if self._reported is not None and not (
                 ours is not None and ours.named and not ours.ended):
@@ -188,9 +194,6 @@ class MainTurns:
         if turn.ended:
             return None
         turn.hear(method, params)
-        if turn.ended and turn_id == self.active:
-            ours = self.reported
-            self.active = ""
-            if ours is not None and ours.named and not ours.ended:
-                self.active = self._reported or ""
+        if turn.ended:
+            self._activity.completed(turn_id)
         return turn

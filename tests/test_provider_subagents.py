@@ -126,6 +126,7 @@ def test_null_nested_fields(reader_name, fields):
     ({"turn": None}, False, "lost connection"),
     ({}, "untagged", "lost connection"),
     ({}, "auto", None),
+    ({}, "after_auto", "lost connection"),
     ({"turn": {}}, None, None),
     ({"turn": {"id": "next"}}, None, None),
     ({"turn": {"status": "completed"}}, True, None),
@@ -146,16 +147,16 @@ def test_direct_verdict(reader_name, early, fields, loose, expected, tmp_path):
     reader = _spawn_reader(reader_name, server)
     params = {"threadId": "root", "turnId": "next"}
     notifications = [turn("turn/started", "root", "next")]
-    if loose == "auto":
+    if loose in ("auto", "after_auto"):
         notifications.extend([
             turn("turn/started", "root", "auto"),
             {"method": "error", "params": {"threadId": "root", "error": "auto failed"}},
             turn("turn/completed", "root", "auto", status="failed"),
             {"method": "error", "params": {"threadId": "kid", "turnId": "next", "error": "kid"}},
         ])
-    elif loose is not None:
+    if loose is not None and loose != "auto":
         notifications.append({"method": "error", "params": {
-            **({"threadId": "root"} if loose == "untagged" else params),
+            **({"threadId": "root"} if loose in ("untagged", "after_auto") else params),
             "error": {"message": "lost connection", "codexErrorInfo": "serverOverloaded"},
             "willRetry": loose is True}})
     notifications.append({"method": "turn/completed", "params": {**params, **fields}})
@@ -187,6 +188,69 @@ def test_direct_verdict(reader_name, early, fields, loose, expected, tmp_path):
     log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
     trace = codex_events.last_turn_trace(log)
     assert trace.ended and trace.status == status
+
+
+@pytest.mark.parametrize("early", [False, True])
+def test_reply_only_trace_after_auto(tmp_path, early):
+    import json
+    from llm_agents.codex import steer
+
+    server = Server("completed")
+    reader = _spawn_reader("worker", server)
+    records = [{"_meta": codex_events.TURN_META}]
+    auto = [turn("turn/started", "root", "auto"),
+            turn("turn/completed", "root", "auto", status="completed")]
+
+    def request(*args, on_event, **kwargs):
+        if early:
+            for event in auto:
+                records.append(event)
+                on_event(event)
+        return {"turn": {"id": "next"}}
+
+    server.request = request
+    transport = steer.SteeringServer(server, None, reader, records.append)
+    transport.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
+    log = tmp_path / "events.jsonl"
+
+    def replay(*notifications):
+        for event in notifications:
+            reader.on_event(event)
+            records.append(event)
+        log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+        return codex_events.last_turn_trace(log)
+
+    trace = replay() if early else replay(*auto)
+    assert not reader.done and not trace.ended
+    trace = replay({"method": "error", "params": {"threadId": "root", "error": "lost"}},
+                   turn("turn/completed", "root", "next"))
+    assert reader.done and trace.ended and trace.status == reader.outcome.status == "failed"
+
+
+@pytest.mark.parametrize("buffered", [False, True])
+@pytest.mark.parametrize("announced", [False, True])
+@pytest.mark.parametrize("after", [False, True])
+def test_initial_stream_automatic_error(buffered, announced, after):
+    server = Server("completed")
+    notifications = [turn("turn/started", "root", "first")] if announced else []
+    notifications.extend([
+        turn("turn/started", "root", "auto"),
+        message("root", "auto", "unrelated"),
+        {"method": "error", "params": {"threadId": "root", "error": "auto failed"}},
+        turn("turn/completed", "root", "auto", status="failed"),
+    ])
+    if after:
+        notifications.append({"method": "error", "params": {
+            "threadId": "root", "error": "requested failed"}})
+    notifications.extend([message("root", "first", "ours"),
+                          {"method": "turn/completed", "params": {
+                              "threadId": "root", "turnId": "first"}}])
+    server.events = deque([] if buffered else notifications)
+    proc = providers._CodexAppProcess(server, notifications if buffered else [], "root", "first")
+    assert next(proc.stdout)["item"]["text"] == "ours"
+    assert proc.turn_id == proc.stdout._wait.turns.active == "first"
+    assert next(proc.stdout) == ({"type": "turn.failed", "error": "requested failed"}
+                                 if after else {"type": "turn.completed"})
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

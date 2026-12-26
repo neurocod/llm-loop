@@ -77,6 +77,7 @@ class LoopWait(MainAttempt):
         self.terminal_kind = ""
         self.text = ""
         self.turns = MainTurns()
+        self.turns.answered(stream.turn_id)
         self.events = []
         self.settling = False
         self.stopped = False
@@ -206,14 +207,20 @@ class LoopWait(MainAttempt):
         if method == wire.APP_ERROR and not params.get("willRetry"):
             self.turns.heard(method, params, name or self.turns.active or self.stream.turn_id)
         linked = self.subs.identity_record(message)
+        # Track every main start even when the stream stays on the requested
+        # turn. Only the continuing reader can follow another turn's output.
+        starting = method == wire.APP_TURN_STARTED and name
+        if starting and not self.turns.started(name):
+            return None
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
-        if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
+        target = self.extra_turn_id if pinned else self.stream.turn_id
+        if (pinned or not continuing) and not wire.codex_app_in_turn(message, target):
             if self.turns.ended(name):
                 return None
-            if method == wire.APP_TURN_STARTED and name:
-                self.turns.started(name)
-            elif method == wire.APP_TURN_COMPLETED and name:
+            if method == wire.APP_TURN_COMPLETED and name:
                 self.turns.heard(method, params, name)
+            if not continuing:
+                return None
             # An automatic continuation cannot acknowledge the prompt. Keep
             # its usage, work and spawn records without publishing its answer.
             self.stream.observe_usage(message)
@@ -222,9 +229,7 @@ class LoopWait(MainAttempt):
                     self.subs.on_record(item)
                 return wire.codex_app_event(message, self.stream.aggregate_usage())
             return None
-        if continuing and method == wire.APP_TURN_STARTED and name:
-            if not self.turns.started(name):
-                return None
+        if continuing and starting:
             self.stream.follow_turn(name)
             self.main_started()
             if self.turns.reported and self.turns.reported.text:
