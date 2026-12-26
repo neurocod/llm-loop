@@ -199,12 +199,10 @@ class _Child:
     path: str = "?"
     # Only the latest start identifies a live turn. A spawn has no start yet.
     turn_id: str = ""
-    started: bool = False
     # Prefer the first directly tagged stream for a preview or a nameless
     # verdict. A named verdict can still select a different stream.
     owner: str = ""
-    # Order of observed turn starts. Neither a spawn nor a tagged message
-    # confirms which turn to interrupt.
+    # Chronology includes nameless starts. Only turn_id supplies an RPC address.
     opened: int = 0
     opened_in: Optional[tuple[int, int]] = None
     # Arrival numbers survive a delayed link between two streams. The empty
@@ -232,9 +230,17 @@ class _Child:
     # Last result already received when this drain began. A late link
     # cannot turn a failure received before the drain into an interruption.
     cut_after: int = 0
+    # A spawn may already have competing tags when its drain begins.
+    # Its first named start can identify one of those candidates.
+    cut_candidates: frozenset[str] = frozenset()
     interrupt_sent: bool = False
     # Across turns: it was cut and then reopened.
     restarted: bool = False
+
+    def begin_drain(self, cut_by: float, ends: int) -> None:
+        self.cut_by = cut_by
+        self.cut_after = ends
+        self.cut_candidates = frozenset(self.early) if not self.opened else frozenset()
 
     def bind_owner(self, turn_id: str) -> None:
         """Keep untagged messages with the stream that claimed them."""
@@ -409,13 +415,16 @@ class SubAgentTracker:
         address = thread if isinstance(thread, str) else ""
         return self._children.setdefault(thread, _Child(address))
 
+    def _retire_drain(self, child: _Child, turn_id: str) -> None:
+        if child.running and child.cut_by is not None and (
+                child.opened or turn_id not in child.cut_candidates):
+            self._end(child, child.owner)
+
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
-        # A spawn's first start inherits its drain. A replacement start
-        # leaves the drain and the partial answer with the previous turn.
-        if superseded and child.started and child.running and child.cut_by is not None:
-            self._end(child, child.owner)
+        if superseded:
+            self._retire_drain(child, turn_id)
         opened_in = source.opened_in if source else self._main_turn()
         if not child.running:
             last = child.last
@@ -448,15 +457,14 @@ class SubAgentTracker:
                 child.deadline = source.deadline
             if source.cut_by is not None and (
                     child.cut_by is None or source.cut_by < child.cut_by):
-                child.cut_by = source.cut_by
-                child.cut_after = source.cut_after
+                child.begin_drain(source.cut_by, source.cut_after)
             child.opened = source.opened
             child.opened_in = opened_in
-        elif not child.running or child.turn_id != turn_id or not child.opened:
-            self._starts += bool(turn_id)
-            child.opened = self._starts if turn_id else 0
+        elif not turn_id or not child.running or child.turn_id != turn_id:
+            if not spawn:
+                self._starts += 1
+                child.opened = self._starts
             child.opened_in = opened_in
-        child.started = not spawn
         child.turn_id = turn_id
         child.bind_owner(turn_id or child.owner)
         child.running = True
@@ -563,8 +571,6 @@ class SubAgentTracker:
                 self._join_unstarted(known, result, turn_id)
             return
         if not older:
-            # Use the normal restart path, including settlement of earlier
-            # cuts. A spawn may already have a tighter wait or drain bound.
             self._open(known, turn_id, source=child)
             if child.results:
                 known.running = False
@@ -607,10 +613,23 @@ class SubAgentTracker:
                         delivery = result.cut_delivery(carried, sent, result.told)
                         assert delivery is not None
                         self._carried[result] = delivery
-        result.child = known
-        known.results.append(result)
+        self._append_verdict(known, result)
         known.ended.add(turn_id)
         self._order_history(known)
+
+    def _append_verdict(self, child: _Child, result: _Result) -> None:
+        """A replacement can finish before its named start is observed."""
+        last = child.last
+        if last and last.cut and result.order > child.cut_after:
+            child.restarted = True
+            result.late |= child.late_since is not None
+            # A late link may have just retired the previous drain after
+            # the replacement's verdict had already received its number.
+            if last.order > result.order:
+                self._ends += 1
+                result.order = self._ends
+        result.child = child
+        child.results.append(result)
 
     @staticmethod
     def _order_history(child: _Child) -> None:
@@ -667,12 +686,10 @@ class SubAgentTracker:
         if turn_id and child.owner and turn_id != child.owner:
             # Only a nameless start can introduce a replacement. Preserve
             # the previous owner's partial if its drain is still underway.
-            if not child.started:
+            if not child.opened:
                 return False
-            if child.cut_by is not None:
-                self._end(child, child.owner)
-                return False
-        return True
+            self._retire_drain(child, turn_id)
+        return child.running
 
     def on_turn_completed(self, thread: ChildKey, turn: dict) -> None:
         """Keep unseen verdicts in history. A superseded or repeated
@@ -693,7 +710,7 @@ class SubAgentTracker:
                 result = _Result(child, 0, turn_id, _Messages(),
                                  cut=False, late=not self.main_running,
                                  main_turn=self._main_turn(), order=self._ends)
-                child.results.append(result)
+                self._append_verdict(child, result)
             result.main_turn = self._main_turn()
             result.turn_id = turn_id or result.turn_id or child.message_owner()
             self._replay_early(child, result.turn_id, result, current=current)
@@ -792,9 +809,9 @@ class SubAgentTracker:
         for thread, child in self._children.items():
             if (child.running and child.cut_by is None
                     and child.deadline is not None and now >= child.deadline):
-                child.cut_by = self._drains.setdefault(
+                deadline = self._drains.setdefault(
                     (child.deadline, child.late_since), cut_by)
-                child.cut_after = self._ends
+                child.begin_drain(deadline, self._ends)
                 overdue[thread] = child.turn_id
         return overdue
 
@@ -803,8 +820,7 @@ class SubAgentTracker:
         threads = {thread: child.turn_id for thread, child in self._children.items()
                    if child.running and child.cut_by is None}
         for thread in threads:
-            self._children[thread].cut_by = cut_by
-            self._children[thread].cut_after = self._ends
+            self._children[thread].begin_drain(cut_by, self._ends)
         return threads
 
     def being_cut(self) -> bool:
@@ -814,7 +830,7 @@ class SubAgentTracker:
     def pending_interrupts(self) -> dict[str, str]:
         """A drain may have begun before the server gave us an address."""
         return {c.thread: c.turn_id for c in self._children.values()
-                if c.running and c.cut_by is not None and c.thread and c.opened and c.turn_id
+                if c.running and c.cut_by is not None and c.thread and c.turn_id
                 and not c.interrupt_sent}
 
     def mark_interrupted(self, thread: str) -> None:

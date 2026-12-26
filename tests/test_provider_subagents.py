@@ -791,6 +791,8 @@ def test_spawn_owner_competing_verdict(reader_name, stage, route):
     _stage(reader, stage)
     if route == "start":
         reader.on_event(turn("turn/started", "kid", "b"))
+        assert not reader.subs.being_cut()
+        assert not reader.subs.pending_interrupts()
     if route == "linked":
         reader.on_event(anonymous("turn/completed", "b", status="completed"))
         reader.on_event(link_record("b"))
@@ -799,7 +801,7 @@ def test_spawn_owner_competing_verdict(reader_name, stage, route):
     other = ("finished", "completed", "")
     partial = "partial A\n\nextra A"
     assert not reader.subs.pending_interrupts()
-    if stage == "off":
+    if stage == "off" or (route == "start" and stage == "draining"):
         assert not reader.subs.open_threads()
         assert _results(reader) == [("cut", "", partial), other]
         prompt = reader.subs.turn_prompt("", "w")
@@ -813,6 +815,101 @@ def test_spawn_owner_competing_verdict(reader_name, stage, route):
         reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
         assert _results(reader) == [other, ("finished", "completed", partial)]
         assert not reader.subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("overdue", [False, True])
+def test_spawn_drain_replacement_start(reader_name, linked, overdue):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "a", "partial A"))
+    if overdue:
+        subs.open_window(0)
+        subs.interrupt_overdue(0, 1)
+    else:
+        subs.interrupt_open(1)
+    assert not subs.pending_interrupts()
+    if linked:
+        reader.on_event(anonymous("turn/started", "b"))
+        reader.on_event(message("kid", "b", "answer B"))
+    else:
+        reader.on_event(message("kid", "b", "answer B"))
+        reader.on_event(turn("turn/started", "kid", "b"))
+    assert not subs.being_cut() and not subs.pending_interrupts()
+    subs.write_off(1)
+    assert subs.open_threads() == {"kid": "b"}
+    reader.on_event(turn("turn/completed", "kid", "b"))
+    assert _results(reader) == [("cut", "", "partial A"), ("finished", "completed", "answer B")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("stage", ["draining", "off"])
+@pytest.mark.parametrize("link", ["direct", "before", "after"])
+@pytest.mark.parametrize("during_main", [False, True])
+def test_replacement_verdict_history(reader_name, stage, link, during_main):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "partial A"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    _stage(reader, stage)
+    if during_main:
+        if stage == "off":
+            assert "partial A" in subs.turn_prompt("", "w").text
+        subs.main_started()
+    if link == "before":
+        reader.on_event(link_record("b"))
+    item = message("kid", "b", "answer B")["params"]["item"]
+    if link == "direct":
+        reader.on_event(turn("turn/completed", "kid", "b", items=[item]))
+    else:
+        reader.on_event(anonymous("turn/completed", "b", items=[item]))
+    if link == "after":
+        reader.on_event(link_record("b"))
+    assert not subs.open_threads() and not subs.pending_interrupts()
+    assert _results(reader) == [("cut", "", "partial A"), ("finished", "completed", "answer B")]
+    if not during_main:
+        prompt = subs.turn_prompt("", "w")
+        assert "partial A" in prompt.text and "answer B" in prompt.text
+        subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    if during_main and stage == "draining":
+        assert _results(reader) == [("cut", "", "partial A"), ("finished", "completed", "answer B")]
+        assert "partial A" in subs.turn_prompt("", "w").text
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+    fate, = subs.fates()
+    assert (fate.thread_id, fate.state, fate.status) == ("kid", "finished", "completed")
+    assert (fate.late, fate.restarted, fate.maybe_read) == (True, True, during_main)
+    assert fate.answer == ("answer B" if during_main else "")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["direct", "before", "after"])
+@pytest.mark.parametrize("stage", ["live", "draining", "off"])
+def test_older_start_linked_after_nameless_restart(reader_name, link, stage):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(anonymous("turn/started", "a"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(message("kid", "b", "answer B"))
+    _stage(reader, stage)
+    if link == "before":
+        reader.on_event(link_record("a"))
+    if link == "direct":
+        reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    else:
+        reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if link == "after":
+        reader.on_event(link_record("a"))
+    assert reader.subs.open_threads() == ({} if stage == "off" else {"kid": ""})
+    assert not reader.subs.pending_interrupts()
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert not reader.subs.open_threads()
+    assert _results(reader) == [("finished", "completed", ""), ("finished", "completed", "answer B")]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
