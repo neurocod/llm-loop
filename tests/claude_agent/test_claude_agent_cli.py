@@ -260,8 +260,9 @@ class CliWorkerTests(unittest.TestCase):
             self.run_turn.side_effect = running
             worker.work(self.store, "review")
             # The worker catches callback failures and records them in the result.
-            result = self.store.result("review")
-            self.assertEqual(result["status"], "completed", result)
+            for number in (1, 2):
+                result = self.store.result("review", number)
+                self.assertEqual(result["status"], "completed", result)
             self.assertEqual(connections, [])
             hello = {"op": "hello", "label": f"claude:review@{self.cwd.name}", "agent_type": "claude"}
             self.assertEqual(sent, [hello, hello])
