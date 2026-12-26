@@ -499,12 +499,14 @@ def test_the_bridge_path_carries_git_bash_s_bare_git(tmp_path, monkeypatch):
     set_bridge_path(monkeypatch)
     assert Path(shutil.which("git")).resolve() == bare.resolve()
     with planted_hook_control(monkeypatch):
-        git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "hooked", control=True)
+        git_in(slot, "commit", "--no-gpg-sign", "--quiet", "--allow-empty", "-m", "hooked",
+               control=True)
     assert "pre-commit" in marker.read_text(encoding="utf-8")
     git_in(slot, "submodule", "status", control=True)
 
 
-def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeypatch):
+@pytest.mark.parametrize("channel", ["parameters", "count"])
+def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeypatch, channel):
     slot, marker = _slot(tmp_path)
     with _host(tmp_path, commit_hooks="hooks"):
         ask = commit_judge(tmp_path, monkeypatch, slot)
@@ -519,9 +521,23 @@ def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeyp
     assert "Host-Hook: ran" in _head_message(slot)
     assert not marker.exists(), marker.read_text(encoding="utf-8")
     # The control: the same planted hooks DO run under a plain commit here.
+    git_in(slot, "config", "commit.gpgSign", "true")
+    git_in(slot, "config", "gpg.format", "openpgp")
+    git_in(slot, "config", "gpg.program", (tmp_path / "missing-gpg").as_posix())
+    if channel == "parameters":
+        monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.hooksPath'='empty-hooks'")
+    else:
+        monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.hooksPath")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "empty-hooks")
+    assert git_in(slot, "config", "core.hooksPath", control=True).stdout.strip() == "empty-hooks"
     with planted_hook_control(monkeypatch):
-        git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "control", control=True)
-    assert "pre-commit" in marker.read_text(encoding="utf-8")
+        git_in(slot, "commit", "--no-gpg-sign", "--quiet", "--allow-empty", "-m", "control",
+               control=True)
+    assert marker.is_file() and "pre-commit" in marker.read_text(encoding="utf-8")
+    assert git_in(slot, "config", "core.hooksPath", control=True).stdout.strip() == "empty-hooks"
 
 
 def test_plain_commit_keeps_worker_settings_but_cannot_commit_elsewhere(tmp_path, monkeypatch):
