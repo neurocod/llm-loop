@@ -83,20 +83,20 @@ def scratch_message(tmp_path: Path, text: str = "Slot work\n") -> Path:
     return message
 
 
-def planted_gitdir(tmp_path: Path, sub: Path, marker: Path) -> Path:
-    """A copy of `sub`'s repository where the worker could write it (its
-    scratch) whose config names a program as fsmonitor and as the `evil`
-    clean filter; the program appends to `marker` and passes its input
-    through."""
-    script = tmp_path / "scratch" / "planted.sh"
+def _recorder(marker: Path) -> str:
+    script = marker.parent / "scratch" / (marker.stem + ".sh")
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_bytes(f"#!/bin/sh\necho ran >> '{marker.as_posix()}'\ncat\n".encode("utf-8"))
     script.chmod(0o755)
+    return script.as_posix()
+
+
+def planted_gitdir(tmp_path: Path, sub: Path, marker: Path) -> Path:
+    """A worker-writable copy of the repository with a recording fsmonitor."""
     real = git_in(sub, "rev-parse", "--absolute-git-dir").stdout.strip()
     planted = tmp_path / "scratch" / "planted.git"
     shutil.copytree(real, planted)
-    for key, value in (("core.worktree", sub.as_posix()), ("core.fsmonitor", script.as_posix()),
-                       ("filter.evil.clean", script.as_posix())):
+    for key, value in (("core.worktree", sub.as_posix()), ("core.fsmonitor", _recorder(marker))):
         git_in(tmp_path, "config", "--file", str(planted / "config"), key, value)
     return planted
 
@@ -108,14 +108,18 @@ def point(git_file: Path, gitdir: Path) -> None:
         stream.truncate()
 
 
-def nested_filter(tmp_path: Path, sub: Path) -> Path:
+def nested_filter(tmp_path: Path, sub: Path) -> tuple[Path, Path]:
     """`sub/.git` pointed at `planted_gitdir`, every file
     of `sub` filtered `evil`, and its tracked `work.txt` touched (same size,
     new mtime), so the next git that asks whether `sub` is dirty runs the
-    planted filter. The marker the filter writes."""
+    planted filter. Return separate markers so fsmonitor alone cannot
+    satisfy the filter control."""
     marker = tmp_path / "nested-filter.txt"
-    point(sub / ".git", planted_gitdir(tmp_path, sub, marker))
+    monitor = tmp_path / "fsmonitor.txt"
+    planted = planted_gitdir(tmp_path, sub, monitor)
+    git_in(tmp_path, "config", "--file", str(planted / "config"), "filter.evil.clean", _recorder(marker))
+    point(sub / ".git", planted)
     (sub / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
     later = time.time() + 10
     os.utime(sub / "work.txt", (later, later))
-    return marker
+    return marker, monitor

@@ -25,7 +25,7 @@ from llm_agents import host_policy
 from llm_agents.codex import command_brokers, sandbox
 from llm_agents.codex.command_commit import BROKER
 from llm_agents.codex.testing import (
-    PS, control_git_env, junction, planted_hook_control, redirected_control)
+    PS, control_git_env, isolate_fixture_git, junction, planted_hook_control, redirected_control)
 from llm_agents.git import commit_broker
 from llm_agents.git.commit_identity import ENV as APPROVALS
 from core_judge_support import (commit_judge, foreign_repository, git_in, nested_filter,
@@ -829,14 +829,14 @@ def test_a_commit_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypa
     git_in(main, "config", "user.name", "t")
     git_in(main, "config", "user.email", "t@example.invalid")
     ask = commit_judge(tmp_path, monkeypatch, slot)
-    marker = nested_filter(tmp_path, sub)
+    marker, monitor = nested_filter(tmp_path, sub)
     (slot / "src/a.ts").write_text("work\n", encoding="utf-8")
     message = _message(tmp_path)
     _granted(ask, f"{RUN} -F {message} src/a.ts")
     done = _commit(ask, slot, "-F", str(message), "src/a.ts")
     assert done.returncode == 0, done.stdout + done.stderr
     assert git_in(slot, "show", "HEAD:src/a.ts").stdout == "work\n"
-    assert not marker.exists(), done.stdout + done.stderr
+    assert not marker.exists() and not monitor.exists(), done.stdout + done.stderr
     git_in(slot, "status", "--short")
     assert marker.exists()  # the control: a plain status runs it
 
@@ -854,13 +854,16 @@ def test_a_commit_of_an_unchanged_path_runs_no_submodule_filter(tmp_path, monkey
     ask = commit_judge(tmp_path, monkeypatch, slot)
     git_in(slot, "config", "--file", ".gitmodules", "submodule.vendor.ignore", "none")
     git_in(slot, "commit", "--quiet", "-m", "worker's gitmodules", "--", ".gitmodules")
-    marker = nested_filter(tmp_path, sub)
+    marker, monitor = nested_filter(tmp_path, sub)
     message = _message(tmp_path)
     _granted(ask, f"{RUN} -F {message} src/a.ts")
     done = _commit(ask, slot, "-F", str(message), "src/a.ts")
     assert done.returncode == 1 and "nothing to commit" in done.stderr, done.stdout + done.stderr
-    assert not marker.exists(), done.stdout + done.stderr
+    assert not marker.exists() and not monitor.exists(), done.stdout + done.stderr
     # The control: the forced settings alone do not stop git's own answer.
+    # A hook's per-submodule override would mask the worker's .gitmodules.
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'submodule.vendor.ignore'='all'")
+    isolate_fixture_git(tmp_path, monkeypatch)
     with redirected_control(tmp_path, monkeypatch):
         plain = subprocess.run(
             ["git", "-c", "diff.ignoreSubmodules=all", "-c", "commit.status=false", "-C", str(slot),

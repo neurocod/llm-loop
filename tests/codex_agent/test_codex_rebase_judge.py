@@ -278,12 +278,12 @@ def test_status_and_diff_run_no_filter_a_submodule_s_git_file_names(tmp_path, mo
     slot, sub, _ = slot_with_submodule(tmp_path)
     git_in(tmp_path / "main", "branch", "trunk")
     ask = commit_judge(tmp_path, monkeypatch, slot)
-    marker = nested_filter(tmp_path, sub)
+    marker, monitor = nested_filter(tmp_path, sub)
     for request in (["status"], ["diff"], ["diff", "--stat"], ["diff", "--name-only"]):
         _granted(ask, f"{RUN} {' '.join(request)}")
         done = _broker(ask, slot, *request)
         assert done.returncode == 0, (request, done.stdout + done.stderr)
-        assert not marker.exists(), request
+        assert not marker.exists() and not monitor.exists(), request
     git_in(slot, "diff", "--name-only")
     assert marker.exists()  # the control: a plain diff runs it
 
@@ -314,18 +314,18 @@ def test_a_resumed_rebase_runs_no_filter_a_submodule_s_git_file_names(tmp_path, 
     git_in(slot, "commit", "--quiet", "-am", "slot work")
     _trunk_commit(tmp_path, lambda m: (m / "app/src/b.ts").write_text("trunk\n", encoding="utf-8"))
     ask = commit_judge(tmp_path, monkeypatch, slot)
-    marker = nested_filter(tmp_path, sub)
+    marker, monitor = nested_filter(tmp_path, sub)
     started = _broker(ask, slot, "start")
     assert started.returncode != 0 and "CONFLICT" in started.stdout + started.stderr, (
         started.stdout + started.stderr)
-    assert not marker.exists(), "start"
+    assert not marker.exists() and not monitor.exists(), "start"
     (slot / "app/src/b.ts").write_text("resolved\n", encoding="utf-8")
     _touch(sub / "work.txt", 20)
     for request in (["add", "app/src/b.ts"], ["continue"]):
         _granted(ask, f"{RUN} {' '.join(request)}")
         done = _broker(ask, slot, *request)
         assert done.returncode == 0, (request, done.stdout + done.stderr)
-        assert not marker.exists(), request
+        assert not marker.exists() and not monitor.exists(), request
     assert git_in(slot, "show", "HEAD:app/src/b.ts").stdout == "resolved\n"
     # A hook can inherit commit.status=false, suppressing the editor template
     # even with ignore=none. Isolate only the plain Git replay from here on.

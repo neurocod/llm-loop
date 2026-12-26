@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 from llm_agents import gitlib
+from llm_agents.codex.testing import isolate_fixture_git, redirected_fixture
 from llm_agents.git import commit_broker
 
 
@@ -24,9 +25,8 @@ from llm_agents.git import commit_broker
 def repo(tmp_path, monkeypatch):
     """A repository with one commit and a modified file, git unpinned (the
     test pins it), and `marker` a file a planted program appends to."""
+    isolate_fixture_git(tmp_path, monkeypatch)
     monkeypatch.setattr(gitlib, "_pinned", None)
-    # An inherited editor would mask the repository's in the control.
-    monkeypatch.delenv("GIT_EDITOR", raising=False)
     work = tmp_path / "repo"
     work.mkdir()
     for args in (["init", "--quiet"], ["config", "user.name", "t"],
@@ -38,6 +38,21 @@ def repo(tmp_path, monkeypatch):
     gitlib.git(["commit", "--quiet", "-m", "initial"], cwd=work)
     (work / "a.txt").write_text("two\n", encoding="utf-8")
     return work, tmp_path / "marker.txt"
+
+
+def test_repo_setup_ignores_hook_redirects_and_options(tmp_path, monkeypatch, request):
+    check_unchanged = redirected_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.fsmonitor'='false'")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.ignoreSubmodules")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "all")
+    try:
+        work, _ = request.getfixturevalue("repo")
+        assert (work / ".git").is_dir()
+        for key in ("core.fsmonitor", "diff.ignoreSubmodules"):
+            assert gitlib.git(["config", "--get", key], cwd=work, check=False).returncode == 1
+    finally:
+        check_unchanged()
 
 
 def _program(tmp_path: Path, marker: Path) -> str:
