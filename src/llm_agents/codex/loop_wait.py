@@ -45,7 +45,7 @@ class WaitStream(Protocol):
     def finished(self) -> bool: ...
 
     def follow_turn(self, turn_id: str) -> None: ...
-    def drain_initial(self, deadline: float, on_event: Callable) -> None: ...
+    def drain_initial(self, before_next: Callable, on_event: Callable) -> None: ...
     def next_event(self, deadline: float) -> dict | str | None: ...
     def request(self, method: str, params: dict, *,
                 on_event: Callable, on_poll: Callable) -> dict: ...
@@ -122,7 +122,17 @@ class LoopWait(MainAttempt):
             # Even the last child's verdict cannot make the stream idle
             # halfway through the buffer. Only a turn still running at the
             # reply needs the normal continuation wait and steer target.
-            self.stream.drain_initial(deadline, on_event)
+            child_deadline = deadline == self.subs.next_due()
+
+            def before_next():
+                self.check_stop()
+                # Once the last child has answered, its deadline is obsolete.
+                # _pump_idle_main has no next_due() to resume this drain on.
+                if time.monotonic() >= deadline:
+                    if not child_deadline or self.subs.next_due() is not None:
+                        raise TimeoutError("codex app-server event deadline expired")
+
+            self.stream.drain_initial(before_next, on_event)
             if self.turns.active:
                 self.stream.follow_turn(self.turns.active)
                 self.main_started()

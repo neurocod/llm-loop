@@ -273,8 +273,8 @@ def test_initial_pre_reply_continuation_during_wait():
     assert events[-1] == {"type": "turn.completed"}
 
 
-@pytest.mark.parametrize("cut", range(1, 8))
-def test_initial_buffer_wait_drains_work_before_follow_up(cut):
+@pytest.mark.parametrize("cut,expire", [(i, False) for i in range(1, 8)] + [(3, True), (7, True)])
+def test_initial_buffer_wait_drains_work_before_follow_up(cut, expire, monkeypatch):
     server = Server("completed")
     buffered = [server.events.popleft() for _ in range(3)]
     tail = [
@@ -290,6 +290,20 @@ def test_initial_buffer_wait_drains_work_before_follow_up(cut):
     ]
     server.events = deque(tail[cut:])
     proc = providers._CodexAppProcess(server, buffered + tail[:cut], "root", "first")
+    if expire:
+        wait = proc.stdout._wait
+        observe = wait.on_event
+        now = [1.0]
+        monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
+        def expire_after_verdict(event):
+            due = wait.subs.next_due()
+            observe(event)
+            if event is tail[2]:
+                assert due is not None and wait.subs.next_due() is None
+                now[0] = due
+
+        monkeypatch.setattr(wait, "on_event", expire_after_verdict)
     original = server.request
     taken = server.take
 
@@ -305,6 +319,8 @@ def test_initial_buffer_wait_drains_work_before_follow_up(cut):
     server.take = take
     server.request = request
     events = list(proc.stdout)
+    if expire:
+        assert now[0] > 1.0
     kinds = [event.get("item", {}).get("type") for event in events]
     assert kinds.count("command_execution") == kinds.count("file_change") == 1
     assert events[-1]["type"] == "turn.completed"
