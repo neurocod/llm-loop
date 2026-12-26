@@ -739,10 +739,10 @@ def test_tagged_spawn_clock(reader_name, tags, draining, monkeypatch):
     from types import SimpleNamespace
     from llm_agents.codex import subagent_wait
 
-    monkeypatch.setattr(subagent_wait, "time",
-                        SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
-
     def run(linked):
+        now = 100
+        monkeypatch.setattr(subagent_wait, "time",
+                            SimpleNamespace(monotonic=lambda: now, strftime=time.strftime))
         server = Server("timeout")
         calls = []
         server.send_request = lambda method, params: calls.append((method, params))
@@ -760,6 +760,9 @@ def test_tagged_spawn_clock(reader_name, tags, draining, monkeypatch):
         if draining:
             subagent_wait.enforce_deadlines(server, reader, wait)
             assert not calls
+            assert subs.next_due() == 100 + subagents.SUB_AGENT_INTERRUPT_S
+            # Learning the interrupt address must not restart the grace period.
+            now += subagents.SUB_AGENT_INTERRUPT_S / 2
         if linked:
             receive(anonymous("turn/started", "b"))
             receive(link_record("b"))
