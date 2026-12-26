@@ -674,6 +674,17 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 		                                               {QStringLiteral("reason"),
 		                                                QStringLiteral("this counter has no badge")}});
 		socket->disconnectFromServer();
+	} else if (op == QLatin1String("shrink")) {
+		// One-way absolute ceiling on this connection's grant. A repeated
+		// or stale update cannot give cores back twice or reclaim them.
+		const quint64 id = m_clients[socket].leaseId;
+		const int keep = positiveInt(obj.value(QStringLiteral("cores"))).value_or(0);
+		const int returned = m_broker.shrink(id, keep);
+		if (returned > 0) {
+			logEvent(QStringLiteral("shrink id=%1 cores=%2 returned=%3").arg(id).arg(keep).arg(returned));
+			settleLeases();
+			emit changed();
+		}
 	} else if (op == QLatin1String("lease")) {
 		handleLease(socket, obj);
 	} else if (op == QLatin1String("budget")) {
@@ -904,6 +915,7 @@ void Registry::handleTryLease(QLocalSocket* socket, const CoreRequest& request,
 QJsonObject Registry::grantReply(const CoreGrant& grant, const LeaseUse& use) const {
 	QJsonObject answer{{QStringLiteral("op"), QStringLiteral("grant")},
 	                   {QStringLiteral("cores"), grant.cores},
+	                   {QStringLiteral("shrink"), true},
 	                   {QStringLiteral("total"), m_broker.total()},
 	                   {QStringLiteral("free"), grant.freeBefore},
 	                   {QStringLiteral("foreign"), std::round(m_broker.foreignCores() * 10) / 10},

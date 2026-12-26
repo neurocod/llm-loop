@@ -10,7 +10,7 @@
 //   * free cores = floor(total - leased - foreign), a lease reserved whole
 //     and foreign load measured apart from it — `freeCores`, `addSample`;
 //   * queued requests are served from the FIFO head only — `settle`;
-//   * a running lease is never shrunk — `settle`;
+//   * only the owner can shrink a running lease — `shrink`;
 //   * the head, when it cannot get its `min`, waits up to its own `wait` and
 //     then is granted `min` anyway, marked forced — `settle`;
 //   * an optional budget caps what all leases together may hold, without
@@ -30,7 +30,7 @@
 #include <algorithm>
 #include <optional>
 
-// One running lease. `cores` never changes after the grant.
+// One running lease. Only its owner can lower `cores` after the grant.
 struct CoreLease {
 	quint64 id = 0;
 	QString label;
@@ -149,6 +149,7 @@ public:
 	void request(const CoreRequest& request);
 	// The client left: its lease or its place in the queue goes.
 	void release(quint64 id);
+	int shrink(quint64 id, int keep);
 	// Grant what can be granted now, in order (see the .cpp for the rules).
 	QVector<CoreGrant> settle(const QDateTime& now);
 	// An immediate hold (--now) may overtake a FIFO waiter: the work starts

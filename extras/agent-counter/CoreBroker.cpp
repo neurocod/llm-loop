@@ -72,6 +72,17 @@ void CoreBroker::request(const CoreRequest& request) {
 	m_queue.append(request);
 }
 
+int CoreBroker::shrink(quint64 id, int keep) {
+	for (CoreLease& lease : m_leases) {
+		if (lease.id == id && keep > 0 && keep < lease.cores) {
+			const int returned = lease.cores - keep;
+			lease.cores = keep;
+			return returned;
+		}
+	}
+	return 0;
+}
+
 void CoreBroker::release(quint64 id) {
 	m_leases.erase(std::remove_if(m_leases.begin(), m_leases.end(),
 	                              [id](const CoreLease& lease) { return lease.id == id; }),

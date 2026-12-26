@@ -113,6 +113,20 @@ _WAIT_OBJECT_0 = 0
 _MAX_LISTED = 4096
 
 
+def empty(handle: int) -> bool:
+    """True only if no process in this job can still spawn or run work."""
+    import ctypes
+    from ctypes import wintypes
+
+    # Room for the two DWORD counts and one PID. A larger list fails
+    # conservatively: we only need proof of an empty list.
+    listed = (wintypes.DWORD * 4)()
+    query = kernel32().QueryInformationJobObject
+    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
+    return bool(query(handle, _BASIC_PROCESS_ID_LIST, ctypes.byref(listed),
+                      ctypes.sizeof(listed), None) and listed[0] == 0)
+
+
 def terminate_and_wait(handle: int, code: int, timeout_ms: int) -> bool:
     """Terminate every process of the job and wait, up to `timeout_ms`, until
     each has EXITED — its process object signalled, so its files are closed.

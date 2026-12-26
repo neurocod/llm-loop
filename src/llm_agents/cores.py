@@ -66,6 +66,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections import deque
@@ -79,6 +80,49 @@ from . import agent_counter, host_policy
 
 # The variable the child reads its lease from: a whole number >= 1.
 LEASE_ENV = "LLM_CORES"
+SHRINK_ENV = "LLM_CORES_SHRINK"
+
+
+class _Drain:
+    """One direct child's monotonically decreasing ceiling. Only the wrapper
+    owns the pipe. A missing or partial file update leaves the grant intact."""
+
+    def __init__(self):
+        self.path = None
+        self.transport = None
+        self.held = 0
+
+    def offer(self, env, say):
+        if self.transport is None:
+            return
+        try:
+            with tempfile.NamedTemporaryFile(delete=False) as channel:
+                self.path = Path(channel.name)
+            env[SHRINK_ENV] = str(self.path)
+        except OSError as exc:
+            say(f"cannot offer lease reduction: {exc}")
+
+    def update(self, say):
+        try:
+            raw = self.path.read_bytes()
+            if not raw.endswith(b"\n") or not raw[:-1].isdigit():
+                return
+            keep = int(raw)
+            if 0 < keep < self.held:
+                self.transport.send({"op": "shrink", "cores": keep})
+                say(f"returning {self.held - keep} cores, keeping {keep}")
+                self.held = keep
+        except (OSError, ValueError, Closed) as exc:
+            say(f"lease reduction failed: {exc}")
+            self.close()
+
+    def close(self):
+        if self.path is not None:
+            try:
+                self.path.unlink()
+            except OSError:
+                pass
+            self.path = None
 
 # How long a request below its `min` waits before the broker grants `min`
 # anyway, marked forced (CoreBroker::settle). The counter's own default for a
@@ -351,6 +395,7 @@ def labelled_run(run: str, *, env=None,
 
 
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
+              _drain: Optional[_Drain] = None,
               extend_wait: bool = True,
               job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
               slot: Optional[str] = None, run: Optional[str] = None,
@@ -452,6 +497,9 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
         if op != "grant" or not isinstance(cores, int) or isinstance(cores, bool) or cores < 1:
             return None, f"unexpected answer from the counter: {message!r}"
         total = message.get("total")
+        if _drain is not None and message.get("shrink") is True:
+            _drain.transport = transport
+            _drain.held = cores
         # A forced minimum exceeds the reported free cores. Before the first
         # meter sample the broker reports zero free.
         unmeasured = ("; its load is not measured (the counter could not open its job)"
@@ -479,6 +527,7 @@ def _inherited() -> Optional[int]:
 
 @contextmanager
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
+          _drain: Optional[_Drain] = None,
           extend_wait: bool = True,
           job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
           slot: Optional[str] = None, run: Optional[str] = None,
@@ -558,6 +607,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         else:
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
+                                    _drain=_drain,
                                     extend_wait=extend_wait,
                                     reserve=reserve, try_only=try_only, now=now, slot=slot, run=run,
                                     run_started=run_started, run_pid=run_pid, say=say)
@@ -605,7 +655,8 @@ def _create_job(say: Callable[[str], None]) -> Optional[Job]:
         return None
 
 
-def _wait(child, job: Optional[Job], say: Callable[[str], None]) -> tuple[int, bool]:
+def _wait(child, job: Optional[Job], say: Callable[[str], None],
+          drain: Optional[_Drain] = None) -> tuple[int, bool]:
     """(The child's exit code, whether THIS wrapper left it alone — no second
     Ctrl+C ended it; a crash or a foreign kill also reads True), through any
     number of Ctrl+C. The first is the child's to answer (the console
@@ -615,6 +666,12 @@ def _wait(child, job: Optional[Job], say: Callable[[str], None]) -> tuple[int, b
     interrupts = 0
     while True:
         try:
+            if drain is not None and drain.path is not None and not interrupts:
+                try:
+                    return child.wait(timeout=0.25), True
+                except subprocess.TimeoutExpired:
+                    drain.update(say)
+                    continue
             return child.wait(), interrupts < 2
         except KeyboardInterrupt:
             interrupts += 1
@@ -671,7 +728,7 @@ def command_label(command: Sequence[str]) -> str:
 def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
         wait_s: float = DEFAULT_WAIT_S, *, popen=subprocess.Popen,
         make_job: Optional[Callable[[Callable[[str], None]], Optional[Job]]] = None,
-        keep_descendants: bool = False, **lease_options) -> int:
+        keep_descendants: bool = False, allow_shrink: bool = False, **lease_options) -> int:
     """Run `command` under a lease; return its exit code unchanged,
     INTERRUPTED_EXIT for a Ctrl+C before it started, or the host's code of a
     refusal without a broker (`NoBroker`), the command never started.
@@ -689,12 +746,17 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
     label = label or command_label(command)
     say = lease_options.get("say", _say)
     run_env = _child_run_env(lease_options)
+    drain = _Drain()
     job = (make_job or _create_job)(say)
     try:
         try:
             with lease(want, minimum, label, wait_s, job=job.name if job else None,
+                       _drain=drain if allow_shrink else None,
                        **lease_options) as cores:
                 env = dict(os.environ)
+                env.pop(SHRINK_ENV, None)
+                if cores is not None and job is not None:
+                    drain.offer(env, say)
                 for name, value in run_env.items():
                     if value is None:
                         env.pop(name, None)
@@ -714,13 +776,15 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
                         child = job.start(argv, env, popen)
                     except OSError as exc:
                         say(f"cannot put {command[0]} in a job ({exc}); started plainly")
+                        env.pop(SHRINK_ENV, None)
+                        drain.close()
                 if child is None:
                     try:
                         child = popen(argv, env=env)
                     except OSError as exc:
                         say(f"cannot start {command[0]}: {exc}")
                         return 127
-                code, left_alone = _wait(child, job if cores is not None else None, say)
+                code, left_alone = _wait(child, job if cores is not None else None, say, drain)
                 if job is not None and keep_descendants and left_alone:
                     try:
                         job.disarm()
@@ -734,6 +798,7 @@ def run(command: Sequence[str], want: int, minimum: int = 1, label: str = "",
         except NoBroker as refused:
             return refused.code
     finally:
+        drain.close()
         if job is not None:
             job.close()
 
@@ -1102,6 +1167,9 @@ def _parser() -> argparse.ArgumentParser:
     go.add_argument("--wait", type=float, default=DEFAULT_WAIT_S, dest="wait_s",
                     help=f"seconds before forcing --min at the FIFO head (default {DEFAULT_WAIT_S:.0f}, "
                          "earlier requests may delay the grant)")
+    go.add_argument("--allow-shrink", action="store_true",
+                    help="let the direct child write a smaller positive core ceiling and newline "
+                         "to LLM_CORES_SHRINK when all remaining work fits it")
     go.add_argument("--keep-descendants", action="store_true",
                     help="a build: what the command leaves running once it has exited "
                          "(MSBuild nodes, mspdbsrv) is kept, not killed with the job")
@@ -1189,7 +1257,7 @@ def main(argv: Optional[Sequence[str]] = None, *, policy: Optional[host_policy.H
         if args.want < 1 or not 1 <= args.minimum <= args.want or args.wait_s < 0:
             parser.error("run: need --want >= 1, 1 <= --min <= --want, --wait >= 0")
         return run(command, args.want, args.minimum, args.label, args.wait_s,
-                   keep_descendants=args.keep_descendants, run=args.run)
+                   keep_descendants=args.keep_descendants, allow_shrink=args.allow_shrink, run=args.run)
 
 
 if __name__ == "__main__":

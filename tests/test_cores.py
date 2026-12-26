@@ -317,8 +317,8 @@ def test_what_a_root_leaves_running_is_kept_only_when_opted_in(wire, tmp_path, m
     opened = []
     real_wait = cores._wait
 
-    def wait(child, job, say):
-        answer = real_wait(child, job, say)
+    def wait(child, job, say, drain):
+        answer = real_wait(child, job, say, drain)
         opened.append(_grandchild(pid_file))  # held open: its pid cannot be reused
         return answer
     monkeypatch.setattr(cores, "_wait", wait)
@@ -340,7 +340,7 @@ def test_a_run_that_does_not_end_normally_ends_the_whole_tree(wire, tmp_path, mo
     pid_file = tmp_path / "grandchild.pid"
     opened = []
 
-    def failing_wait(child, job, say):
+    def failing_wait(child, job, say, drain):
         child.wait()
         opened.append(_grandchild(pid_file))  # held open: its pid cannot be reused
         raise RuntimeError("the wrapper failed while the tree ran")
@@ -501,6 +501,47 @@ class _Child:
 
     def kill(self):
         self.killed += 1
+
+
+@windows_only
+@pytest.mark.parametrize("mode", ["legacy", "nested", "direct", "disconnect"])
+def test_only_direct_supported_runs_can_return_cores_before_interrupt(wire, monkeypatch, mode):
+    from unittest.mock import Mock
+
+    counter = FakeCounter(_grant(7, shrink=mode != "legacy"))
+    monkeypatch.setenv(cores.SHRINK_ENV, "outer")
+    if mode == "nested":
+        monkeypatch.setenv(cores.LEASE_ENV, "7")
+    job = Mock(name="job")
+    job.name = "job"
+    job.start.return_value = child = Mock()
+    updates = iter([b"3", b"3\n", b"0\n", b"4\n", b"3\n", b"1\n"])
+    interrupts = iter([KeyboardInterrupt, KeyboardInterrupt, 5])
+
+    def wait(timeout=None):
+        assert not counter.closed
+        env = job.start.call_args.args[1]
+        if mode in ("legacy", "nested"):
+            assert cores.SHRINK_ENV not in env
+        elif timeout is not None and (raw := next(updates, None)) is not None:
+            Path(env[cores.SHRINK_ENV]).write_bytes(raw)
+            if mode == "disconnect":
+                counter.send = Mock(side_effect=BrokenPipeError)
+            raise cores.subprocess.TimeoutExpired("x", timeout)
+        step = next(interrupts)
+        if step is KeyboardInterrupt:
+            raise KeyboardInterrupt
+        return step
+
+    child.wait.side_effect = wait
+    assert cores.run(["x"], 7, allow_shrink=True, keep_descendants=True,
+                     make_job=lambda say: job, **wire["options"](counter)) == 5
+    job.terminate.assert_called_once()
+    job.disarm.assert_not_called()
+    job.close.assert_called_once()
+    assert counter.closed == (mode != "nested")
+    assert counter.sent[1:] == ([{"op": "shrink", "cores": n} for n in (3, 1)]
+                                if mode == "direct" else [])
 
 
 @windows_only

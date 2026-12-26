@@ -240,6 +240,24 @@ void brokerRules() {
 		      "so an idle-looking lease is not granted out from under it");
 	}
 	{
+		CoreBroker broker(8);
+		broker.addIdleSample(1.0);
+		broker.request(coreRequest(1, 8, 8, t0));
+		broker.settle(t0);
+		broker.request(coreRequest(2, 4, 4, t0));
+		broker.request(coreRequest(3, 1, 1, t0));
+		check(!broker.shrink(2, 1) && !broker.shrink(1, 0) && broker.shrink(1, 5) == 3
+		          && broker.settle(t0).isEmpty(), "a partial return respects the FIFO head");
+		check(!broker.shrink(1, 5) && !broker.shrink(1, 8) && broker.shrink(1, 4) == 1,
+		      "only a smaller positive ceiling returns cores");
+		const auto grants = broker.settle(t0);
+		check(grants.size() == 1 && grants.first().id == 2 && broker.leased() == 8,
+		      "the head takes the returned cores");
+		broker.release(1);
+		broker.release(1);
+		check(!broker.shrink(1, 1) && broker.leased() == 4, "disconnect returns only the remainder");
+	}
+	{
 		// Only the head is decided: a follower that asked for no patience at
 		// all, and would fit, still waits behind a head that waits.
 		CoreBroker broker(16);
