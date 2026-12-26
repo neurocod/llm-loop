@@ -436,6 +436,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             main = ""
             cut = {}
             continue
+        if message.get("method") and event_turn_id(message.get("params") or {}) is None:
+            continue
         main = codex_app_learn_main_thread(message, main)
         if trace is None:
             continue

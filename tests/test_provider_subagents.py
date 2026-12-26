@@ -61,6 +61,25 @@ def test_shared_main_and_child_events(parts, expected, replay):
         assert fate.answer == expected and fate.late and not fate.told
 
 
+def test_trace_skips_conflicting_turn_ids(tmp_path):
+    import json
+
+    from llm_agents.codex import events
+
+    path = tmp_path / "events.jsonl"
+    records = [{"_meta": events.TURN_META}]
+    for method in ("turn/started", "item/completed", "turn/completed"):
+        invalid = turn(method, "wrong", "one")
+        invalid["params"].update(turnId="two", item={"type": "commandExecution"})
+        records.append(invalid)
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    trace = events.last_turn_trace(path)
+    assert not trace.ended and not trace.status and trace.commands == 0
+    with path.open("a", encoding="utf-8") as log:
+        log.write(json.dumps(turn("turn/completed", "root", "one")) + "\n")
+    assert events.last_turn_trace(path).ended
+
+
 def anonymous(method, name, **fields):
     event = turn(method, "", name, rootTurnId="first", **fields)
     del event["params"]["threadId"]
