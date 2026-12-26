@@ -681,6 +681,13 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 		const int keep = positiveInt(obj.value(QStringLiteral("cores"))).value_or(0);
 		const int returned = m_broker.shrink(id, keep);
 		if (returned > 0) {
+			// Only an accepted change splits the reading. Charge the elapsed
+			// part under the old ceiling before settling the waiting queue.
+			LeaseUse& use = m_leaseUse[id];
+			const double elapsed = std::clamp((m_clock.elapsed() - use.accountedMs) / 1000.0,
+			                                  0.0, kMeterMs / 1000.0);
+			m_departedSeconds += accountLease(id, keep + returned, elapsed);
+			use.settledS += elapsed;
 			logEvent(QStringLiteral("shrink id=%1 cores=%2 returned=%3").arg(id).arg(keep).arg(returned));
 			settleLeases();
 			emit changed();
@@ -1571,8 +1578,11 @@ void Registry::meterStep(double idleFraction, double intervalS) {
 	// — the price of not keeping a second clock beside the meter's.
 	double ownSeconds = m_departedSeconds;
 	m_departedSeconds = 0.0;
-	for (const CoreLease& lease : m_broker.leases())
-		ownSeconds += accountLease(lease.id, lease.cores, intervalS);
+	for (const CoreLease& lease : m_broker.leases()) {
+		LeaseUse& use = m_leaseUse[lease.id];
+		ownSeconds += accountLease(lease.id, lease.cores, std::max(0.0, intervalS - use.settledS));
+		use.settledS = 0.0;
+	}
 	const double own = ownSeconds / intervalS;
 	m_broker.addSample(idleFraction, own);
 	settleLeases();

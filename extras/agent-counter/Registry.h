@@ -240,6 +240,7 @@ private:
 		bool granted = false;
 		double jobSeconds = 0.0;  // the job's CPU total at the last reading
 		qint64 accountedMs = 0;   // m_clock at the last reading
+		double settledS = 0.0;    // part of this meter interval already charged before a shrink
 		double lastCores = -1.0;  // measured use over the last interval; < 0 = none yet
 		bool reserve = false;     // own use 0, never measured (CoreLease::reserve)
 		double cpuSeconds = 0.0;  // measured use since the grant (status `cpu_s`)

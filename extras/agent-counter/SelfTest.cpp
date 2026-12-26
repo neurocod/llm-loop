@@ -251,7 +251,7 @@ void brokerRules() {
 		check(!broker.shrink(1, 5) && !broker.shrink(1, 8) && broker.shrink(1, 4) == 1,
 		      "only a smaller positive ceiling returns cores");
 		const auto grants = broker.settle(t0);
-		check(grants.size() == 1 && grants.first().id == 2 && broker.leased() == 8,
+		check(grants.size() == 1 && grants.first().id == 2 && !grants.first().forced && broker.leased() == 8,
 		      "the head takes the returned cores");
 		broker.release(1);
 		broker.release(1);
@@ -1244,6 +1244,19 @@ void selfTestRunLabels(const QString& base) {
 		check(!big.m_leaseUse[id].low && !busy.value(QStringLiteral("idle_held")).toBool(true)
 		          && busy.value(QStringLiteral("cpu_s")).toDouble() >= 8.0,
 		      "burning again clears the flag at once, and cpu_s adds up what it burned");
+		for (int i = 0; i < CoreBroker::kWindowSamples; ++i)
+			big.m_broker.addIdleSample(1.0);
+		// Six CPU seconds in the first 750 ms fit the original grant.
+		// The last quarter may account for at most 0.25 more.
+		auto& use = big.m_leaseUse[id];
+		use.accountedMs = big.m_clock.elapsed() - 750;
+		use.jobSeconds -= 6.0;
+		say(holder8.get(), R"({"op":"shrink","cores":1})");
+		check(waitFor([&] { return big.cores().leased == 1; }), "the measured lease shrinks");
+		use.jobSeconds -= 1.0;
+		big.meterStep(0.5, 1.0);
+		const double foreign = big.m_broker.foreignCores() * CoreBroker::kWindowSamples;
+		check(foreign >= 1.75 && foreign <= 2.0, "a shrink credits each stretch under its own ceiling");
 		holder8->abort();
 		check(waitFor([&] { return big.cores().leased == 0; }), "the 8-core lease returns");
 		CloseHandle(job);
