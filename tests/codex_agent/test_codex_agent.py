@@ -3665,6 +3665,52 @@ def _usage(total: dict, last: dict, window: int) -> dict:
         "total": total, "last": last, "modelContextWindow": window}})
 
 
+def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    Registry().put(AgentRecord(name="busy", thread_id="main"))
+    store = AgentStore("busy")
+
+    def status(*flags):
+        cli.cmd_status(cli.build_parser().parse_args(["status", "busy", *flags]))
+        return capsys.readouterr().out
+
+    def reading(thread, tokens, window):
+        event = _usage({"totalTokens": 1_100_000}, {"totalTokens": tokens}, window)
+        event["params"]["threadId"] = thread
+        return event
+
+    opened = {"_meta": events.TURN_META, "owned": True, "at": "first"}
+    start = _event("turn/started", {"threadId": "main"})
+    child = reading("child", 500, 1000)
+    with store.turn_lock() as owned:
+        assert owned
+        store.append_events([opened, start, child])
+        assert "ctx " not in status()
+        store.append_events([reading("main", 145_000, 258_400), child])
+        live = status("--running")
+        assert "0 turns" in live and "RUNNING since first" in live
+        assert "ctx 145.0k/258.4k (56%)" in live
+        store.append_events([reading("main", 150_000, 258_400),
+                             {"_meta": events.END_META, "status": "completed"}])
+    done = status()
+    assert "RUNNING" not in done and "ctx 150.0k/258.4k (58%)" in done
+
+    with store.turn_lock() as owned:
+        assert owned
+        # A send holds the lock before it appends its opening line.
+        assert "ctx " not in status()
+        store.append_events([{**opened, "resume": True, "at": "second"},
+                             {"_meta": events.OPENER_META, "phase": events.OPENER_THREAD_OPEN,
+                              "grace_s": turn.THREAD_OPEN_GRACE_S},
+                             reading("main", 150_000, 258_400),
+                             {"_meta": events.OPENER_META, "phase": events.OPENER_DONE},
+                             start, child])
+        assert "ctx " not in status()
+        store.append_events([reading("main", 3000, 0), child])
+        resumed = status()
+        assert "ctx 3.0k" in resumed and "ctx 3.0k/" not in resumed
+
+
 def test_thread_occupancy_is_read_from_last_not_from_the_running_total():
     """The two numbers differ by an order of magnitude on a real turn (total
     1.10M against last 88.8k in a 258.4k window): `total` counts the thread once

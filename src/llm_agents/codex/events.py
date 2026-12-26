@@ -14,11 +14,11 @@ import re
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Protocol
 
 from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread
 
-from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED
+from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TOKEN_USAGE, N_TURN_COMPLETED
 from .service import error_kind
 
 # The bookkeeping lines `turn.run_turn` writes into `events.jsonl` around the
@@ -208,6 +208,24 @@ def capacity_retry_note(message: dict) -> str:
     return ""
 
 
+class ContextUsage(Protocol):
+    """The same main-thread reading for TurnOutcome and the status trace."""
+    context_tokens: int
+    context_window: int
+
+
+def update_context(target: ContextUsage, usage: dict) -> None:
+    last = usage.get("last")
+    if isinstance(last, dict) and last:
+        try:
+            target.context_tokens = max(0, int(last.get("totalTokens") or 0))
+        except (TypeError, ValueError, OverflowError):
+            target.context_tokens = 0
+    window = usage.get("modelContextWindow")
+    if isinstance(window, int) and window > 0:
+        target.context_window = window
+
+
 @dataclass
 class TurnTrace:
     """What the log says about an agent's LAST turn — enough for `status` to
@@ -245,6 +263,8 @@ class TurnTrace:
     # The extra silence the pending thread opener may take (`OPENER_META`);
     # 0 outside it.
     opener_grace_s: float = 0.0
+    context_tokens: int = 0
+    context_window: int = 0
 
 
 def iter_log(path: Path, *, start: int = 0):
@@ -393,6 +413,16 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         if trace is None:
             continue
         method = message.get("method")
+        if method == N_TOKEN_USAGE:
+            # A reading during thread/resume predates the new prompt.
+            if trace.opener_grace_s:
+                continue
+            params = message.get("params")
+            if isinstance(params, dict) and not codex_app_from_sub_agent(message, main):
+                usage = params.get("tokenUsage")
+                if isinstance(usage, dict):
+                    update_context(trace, usage)
+            continue
         # Network accounting follows the error it observed and may cover a
         # different thread. Only main-thread progress ends a capacity retry.
         if meta in (END_META, RETRY_META, FOLLOWUP_META):

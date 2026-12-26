@@ -55,6 +55,9 @@ def test_a_sub_agent_finishing_first_neither_ends_the_turn_nor_answers_it(
     assert outcome.input_tokens == 433471 + 501566
     assert outcome.output_tokens == 1837 + 2163
     assert outcome.context_tokens == 79835
+    trace = AgentStore("w").last_turn()
+    assert trace.context_tokens == outcome.context_tokens
+    assert trace.context_window == outcome.context_window == 258400
     logged = list(AgentStore("w").events())
     completions = [i for i, message in enumerate(logged)
                    if message.get("method") == protocol.N_TURN_COMPLETED]

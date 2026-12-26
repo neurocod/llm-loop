@@ -24,6 +24,7 @@ from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
 
 from .command_shell import powershell_command_for_log
 from .events import (
+    ContextUsage,
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
@@ -76,7 +77,7 @@ CONTEXT_PRESSURE_SHARE = 0.6
 STATUS_RECENT_DAYS = 3
 
 
-def _context_share(outcome: TurnOutcome) -> str:
+def _context_share(outcome: ContextUsage) -> str:
     """The thread's occupancy of the model window, as the summary shows it."""
     if not outcome.context_window:
         return _thousands(outcome.context_tokens)
@@ -954,6 +955,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             role += f" · {len(record.gates)} gates"
         if record.allow_online_probes:
             role += " · " + host_policy.active().commands.reserved.online_label
+        # A held lock with an already closed trace can be the next send
+        # opening. Do not attribute the previous reading to it.
+        if trace and trace.context_tokens and not (trace.ended and progress):
+            progress += f" · ctx {_context_share(trace)}"
         if trace is not None and trace.cut_sub_agents:
             # Kept apart from `progress`, which `--running` filters on: an
             # ended turn is not running — but it is named on every line until

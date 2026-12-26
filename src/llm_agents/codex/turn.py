@@ -46,6 +46,7 @@ from .beacon import announce
 from .events import (
     END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
     OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
+    update_context,
 )
 from .paths import host_root
 from .protocol import (
@@ -570,14 +571,8 @@ class TurnRunner:
                                     int(total.get("cachedInputTokens") or 0),
                                     int(total.get("outputTokens") or 0))
             self._sum_totals()
-        if not occupancy:
-            return
-        last = usage.get("last") or {}
-        if isinstance(last, dict) and last:
-            self.outcome.context_tokens = int(last.get("totalTokens") or 0)
-        window = usage.get("modelContextWindow")
-        if isinstance(window, int) and window > 0:
-            self.outcome.context_window = window
+        if occupancy:
+            update_context(self.outcome, usage)
 
     def _sum_totals(self) -> None:
         readings = self._totals.values()
