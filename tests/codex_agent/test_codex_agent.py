@@ -1431,6 +1431,11 @@ def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
     assert runner.active_turn == "t-wrap"
 
 
+def _trace_from_records(path, records):
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    return events.last_turn_trace(path)
+
+
 @pytest.mark.parametrize("lost", [False, True])
 @pytest.mark.parametrize("name", ["t-1", ""])
 def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name):
@@ -1454,8 +1459,7 @@ def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name)
     assert marker["_meta"] == events.TURN_REPLY_META
     assert bool(marker.get("recovered")) == lost
     path = tmp_path / "events.jsonl"
-    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-    assert not events.last_turn_trace(path).ended
+    assert not _trace_from_records(path, records).ended
     with path.open("a", encoding="utf-8") as out:
         out.write(json.dumps({"_meta": events.TURN_REPLY_META}) + "\n")
     assert not events.last_turn_trace(path).ended
@@ -1478,8 +1482,7 @@ def test_unnamed_reply_continuations(tmp_path, first, other):
         runner.on_event(row)
 
     def check(expected):
-        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-        trace = events.last_turn_trace(path)
+        trace = _trace_from_records(path, records)
         assert trace.ended == (runner.done and not runner.active_turn) == bool(expected)
         assert trace.status == expected
         if expected:
@@ -1531,8 +1534,7 @@ def test_anonymous_continuation_keeps_its_own_verdict(tmp_path, named):
         row = _event(method, params)
         records.append(row)
         runner.on_event(row)
-        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-        trace = events.last_turn_trace(path)
+        trace = _trace_from_records(path, records)
         assert trace.ended == runner.done == bool(expected)
         assert trace.status == runner.outcome.status == expected
 
