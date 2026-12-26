@@ -2,6 +2,7 @@
 gitlink check and the overlap report."""
 
 import json
+import os
 import subprocess
 
 import pytest
@@ -73,6 +74,22 @@ def test_fixture_git_drops_inherited_command_line_filters(tmp_path, monkeypatch)
     isolate_git_home(tmp_path, monkeypatch)
     for key in ("filter.user.clean", "filter.user.required"):
         assert out(tmp_path, "config", "--default", "none", key) == "none"
+
+
+def test_fixture_git_disables_system_config_and_attributes(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    monkeypatch.setenv("GIT_ATTR_NOSYSTEM", "0")
+    isolate_git_home(tmp_path, monkeypatch)
+    assert os.environ.get("GIT_CONFIG_NOSYSTEM") == "1"
+    assert os.environ.get("GIT_ATTR_NOSYSTEM") == "1"
+
+    # Point Git at a disposable system file after setup to exercise NOSYSTEM.
+    system = tmp_path / "system.gitconfig"
+    system.write_text("[fixture]\n\tmachine = inherited\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(system))
+    assert out(tmp_path, "config", "--default", "none", "fixture.machine") == "none"
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "0")
+    assert out(tmp_path, "config", "fixture.machine") == "inherited"
 
 
 def test_fixture_git_ignores_an_inherited_template_hook(tmp_path, monkeypatch):

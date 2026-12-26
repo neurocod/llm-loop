@@ -6,9 +6,12 @@ import hashlib
 import os
 import re
 import subprocess
+from pathlib import Path
 
 import pytest
 
+from kit_support import isolate_git_environment
+from llm_agents.codex.testing import redirected_fixture
 from llm_agents.git import worktree
 from pool_support import (
     MAIN, SLOT, UPSTREAM, _spellings, build_pool, bump_in_main, bump_in_slot, commit_file,
@@ -71,6 +74,9 @@ def test_a_copied_pool_is_the_one_git_builds_in_place(tmp_path, monkeypatch, poo
 
 
 def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
+    check_unchanged = redirected_fixture(tmp_path, monkeypatch)
+    # The positive control runs after the pool restores this environment.
+    isolate_git_environment(monkeypatch)
     home, xdg = tmp_path / "user", tmp_path / "xdg"
     home.mkdir()
     (xdg / "git").mkdir(parents=True)
@@ -78,8 +84,6 @@ def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
         '[filter "user"]\n\tclean = false\n\trequired = true\n', encoding="utf-8")
     (xdg / "git" / "attributes").write_text("*.txt filter=user\n", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(home / ".gitconfig"))
-    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
-    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
 
@@ -92,11 +96,13 @@ def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
         for env in (None, worktree.Pinned.environment()):
             assert run(repo, "check-attr", "filter", "--", "a.txt", env=env) == "a.txt: filter: unspecified"
             assert run(repo, "config", "--default", "none", "filter.user.clean", env=env) == "none"
+    assert Path(run(repo, "rev-parse", "--show-toplevel")).samefile(repo)
     assert run(repo, "check-attr", "filter", "--", "a.txt") == "a.txt: filter: user"
     assert run(repo, "config", "filter.user.clean") == "false"
     with pytest.raises(subprocess.CalledProcessError) as failed:
         run(repo, "hash-object", "a.txt")
     assert "user" in failed.value.stderr
+    check_unchanged()
 
 
 def test_the_user_s_git_settings_stay_out_of_a_pool(tmp_path, monkeypatch):

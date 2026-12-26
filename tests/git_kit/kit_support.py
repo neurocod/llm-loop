@@ -21,9 +21,16 @@ def isolate_git_home(tmp_path: Path, monkeypatch) -> None:
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    isolate_git_environment(monkeypatch)
+
+
+def isolate_git_environment(monkeypatch) -> None:
+    """Reset ordinary Git without changing the scenario's HOME or XDG paths."""
     for name in list(os.environ):
         if name.upper().startswith("GIT_"):
             monkeypatch.delenv(name)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_ATTR_NOSYSTEM", "1")
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
