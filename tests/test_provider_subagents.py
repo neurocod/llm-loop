@@ -539,6 +539,92 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
     assert run(False) == run(True)
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("status", ["interrupted", "completed"])
+def test_link_before_interrupt(reader_name, status, monkeypatch):
+    from types import SimpleNamespace
+    from llm_agents.codex import subagent_wait
+
+    monkeypatch.setattr(subagent_wait, "time",
+                        SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
+
+    def run(delayed):
+        server = Server("timeout")
+        calls = []
+        server.send_request = lambda method, params: calls.append((method, params))
+        reader = _spawn_reader(reader_name, server)
+        subs = reader.subs
+        receive = reader.on_event
+        subs.main_answered()
+        receive(turn("turn/started", "kid", "a"))
+        subs.open_window(100)
+        receive(turn("turn/started", "kid", ""))
+        receive(turn("turn/started", "root", "continuation"))
+        receive(anonymous("turn/started", "b"))
+        if not delayed:
+            receive(link_record("b"))
+        receive(turn("turn/completed", "kid", "a", status="completed"))
+        if delayed:
+            receive(link_record("b"))
+        assert subs.open_threads() == {"kid": "b"}
+        assert subs.next_due() == 100
+        wait = subagent_wait.SubAgentWait(lambda event: None, None)
+        subagent_wait.enforce_deadlines(server, reader, wait)
+        assert calls == [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
+        assert subs.next_due() == 100 + subagents.SUB_AGENT_INTERRUPT_S
+        receive(message("kid", "b", "B"))
+        receive(turn("turn/completed", "kid", "b", status=status))
+        assert subs.next_due() is None
+        receive(turn("turn/completed", "root", "continuation", status="completed"))
+        subs.main_answered()
+        fate, = subs.fates()
+        assert fate.late and fate.answer == "B" and not fate.told
+        prompt = subs.turn_prompt("", "w")
+        if status == "interrupted":
+            assert fate.state == "cut" and not fate.maybe_read
+            assert prompt.kind == subagents.RESTART_TURN
+            receive(turn("turn/started", "root", "restart"))
+            receive(turn("turn/completed", "root", "restart", status="completed"))
+            subs.main_answered()
+            assert subs.fates()[0].told
+            assert subs.turn_prompt("", "w") is None
+        else:
+            assert fate.state == "finished" and fate.maybe_read
+            assert prompt is None
+        return fate, subs.fates()
+
+    assert run(False) == run(True)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_requested_restart_has_fresh_deadline(reader_name, delayed):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    receive = reader.on_event
+    subs.main_answered()
+    receive(turn("turn/started", "kid", "a"))
+    subs.open_window(100)
+    assert subs.interrupt_overdue(100, 110) == {"kid": "a"}
+    receive(turn("turn/started", "kid", ""))
+    subs.write_off(110)
+    assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+    receive(turn("turn/started", "root", "restart"))
+    receive(anonymous("turn/started", "b"))
+    if not delayed:
+        receive(link_record("b"))
+    receive(turn("turn/completed", "kid", "a", status="interrupted"))
+    if delayed:
+        receive(link_record("b"))
+    assert subs.open_threads() == {"kid": "b"}
+    assert subs.next_due() is None
+    receive(turn("turn/completed", "kid", "b", status="completed"))
+    receive(turn("turn/completed", "root", "restart", status="completed"))
+    subs.main_answered()
+    fate = subs.fates(["kid"])[-1]
+    assert fate.state == "finished" and fate.restarted and not fate.late
+
+
 def test_spawn_inherited_lateness_across_link_order():
     def run(link):
         subs = subagents.SubAgentTracker()
