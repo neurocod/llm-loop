@@ -10,7 +10,8 @@ from functools import partial
 from pathlib import Path
 
 from llm_agents.codex import testing
-from llm_agents.codex.testing import commit_judge, git_in, junction, worker_judge  # noqa: F401
+from llm_agents.codex.testing import (  # noqa: F401
+    commit_judge, foreign_repository, git_in, junction, worker_judge)
 
 # Every file the core host's entries and the npm judges look for, the
 # protected `vault/`, and `sub/` with a package.json of its own.
@@ -71,28 +72,6 @@ def slot_with_submodule(tmp_path):
     slot = pool_slot(tmp_path)
     checkout, source = testing.add_submodule(tmp_path, slot, SUBMODULE, "vendor")
     return slot, checkout, source
-
-
-def foreign_repository(tmp_path):
-    """A disposable repo with distinct HEAD, index and worktree contents
-    and the worker environment entries that would select it."""
-    foreign = tmp_path / "foreign"
-    foreign.mkdir()
-    git_in(foreign, "init", "-q")
-    work = foreign / "work.txt"
-    work.write_text("base", encoding="utf-8")
-    git_in(foreign, "add", "work.txt")
-    git_in(foreign, "commit", "-qm", "base")
-    work.write_text("staged", encoding="utf-8")
-    git_in(foreign, "add", "work.txt")
-    work.write_text("unstaged", encoding="utf-8")
-
-    routes = {
-        "GIT_DIR": str(foreign / ".git"), "GIT_COMMON_DIR": str(foreign / ".git"),
-        "GIT_WORK_TREE": str(foreign), "GIT_INDEX_FILE": str(foreign / ".git/index"),
-        "GIT_OBJECT_DIRECTORY": str(foreign / ".git/objects"), "GIT_NAMESPACE": "foreign",
-    }
-    return foreign, routes
 
 
 def scratch_message(tmp_path: Path, text: str = "Slot work\n") -> Path:

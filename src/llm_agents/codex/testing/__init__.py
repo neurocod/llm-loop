@@ -147,6 +147,28 @@ def git_in(where: Path, *args: str, control: bool = False) -> subprocess.Complet
     return done
 
 
+def foreign_repository(tmp_path):
+    """A disposable repo with distinct HEAD, index and worktree contents
+    and the worker environment entries that would select it."""
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    git_in(foreign, "init", "-q")
+    work = foreign / "work.txt"
+    work.write_text("base", encoding="utf-8")
+    git_in(foreign, "add", "work.txt")
+    git_in(foreign, "commit", "-qm", "base")
+    work.write_text("staged", encoding="utf-8")
+    git_in(foreign, "add", "work.txt")
+    work.write_text("unstaged", encoding="utf-8")
+
+    routes = {
+        "GIT_DIR": str(foreign / ".git"), "GIT_COMMON_DIR": str(foreign / ".git"),
+        "GIT_WORK_TREE": str(foreign), "GIT_INDEX_FILE": str(foreign / ".git/index"),
+        "GIT_OBJECT_DIRECTORY": str(foreign / ".git/objects"), "GIT_NAMESPACE": "foreign",
+    }
+    return foreign, routes
+
+
 def pool_slot(tmp_path: Path, files: Mapping[str, str], deleted: Iterable[str] = (),
               name: str = "main-wt1", gitdir: Optional[str] = None) -> Path:
     """A pool slot as git lays one out: `<main>-wtN` is a linked worktree,
