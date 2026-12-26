@@ -9,8 +9,7 @@ from contextlib import ExitStack
 
 
 def _guard_group(stream, leader):
-    # Only the probe owner has the write end. Even SIGKILL of pytest or
-    # an early exit of the probe leader leaves this group member alive.
+    # Only the probe owner has the write end. EOF also covers owner death.
     # Target our own group, never a saved PID or another detached service.
     if leader <= 1 or os.getsid(0) != leader or os.getpgrp() != leader:
         raise RuntimeError('probe guard outside its private session')
@@ -18,29 +17,28 @@ def _guard_group(stream, leader):
     os.killpg(0, signal.SIGKILL)
 
 
+def _supervise(argv, status):
+    # The owner reaps this supervisor via communicate(). Reap the command
+    # here and return its signed status before killing any remaining members
+    # of our private group, including ourselves. Neither pipe goes to argv.
+    try:
+        code = subprocess.call(argv)
+        os.write(status, str(code).encode())
+    finally:
+        os.killpg(0, signal.SIGKILL)
+
+
 if __name__ == '__main__':
     leader = os.getpid()
-    if len(sys.argv) < 3 or os.getsid(0) != leader:
+    if len(sys.argv) < 4 or os.getsid(0) != leader or os.getpgrp() != leader:
         raise SystemExit('expected an isolated probe session')
-    # Fork only in this single-threaded -I -S bootstrap. Install the guard
-    # before exec, preserving the probe PID and its exit status. The guard
-    # must never keep communicate() waiting for EOF on the output pipes.
-    fd = int(sys.argv[1])
-    if os.fork() == 0:
-        for std in (0, 1, 2):
-            if std != fd:
-                try:
-                    os.close(std)
-                except OSError:
-                    pass
-        _guard_group(os.fdopen(fd, 'rb'), leader)
-        os._exit(1)
-    os.close(fd)
-    os.execvp(sys.argv[2], sys.argv[2:])
+    control = os.fdopen(int(sys.argv[1]), 'rb')
+    threading.Thread(target=_guard_group, args=(control, leader), daemon=True).start()
+    _supervise(sys.argv[3:], int(sys.argv[2]))
 
 
 def run_probe(argv, timeout, *, before_wait=None, watchdog=None, deadline=None):
-    """Run argv as an owned process tree; the timeout ends every descendant."""
+    """Run argv in a private POSIX group or Windows job."""
     with ExitStack() as owner:
         return _run(owner, argv, timeout, before_wait, watchdog, deadline)
 
@@ -68,10 +66,13 @@ def _run(owner, argv, timeout, before_wait, watchdog, deadline):
             pass_fds = ()
             if not job:
                 reader, writer = os.pipe()
-                owner.callback(os.close, writer)
+                control = owner.enter_context(os.fdopen(writer, 'wb'))
                 startup.callback(os.close, reader)
-                pass_fds = (reader,)
-                launch = [sys.executable, '-I', '-S', __file__, str(reader), *argv]
+                status, sender = os.pipe()
+                owner.callback(os.close, status)
+                startup.callback(os.close, sender)
+                pass_fds = (reader, sender)
+                launch = [sys.executable, '-I', '-S', __file__, str(reader), str(sender), *argv]
             proc = subprocess.Popen(launch, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     stdin=subprocess.PIPE if job else None, pass_fds=pass_fds,
                                     text=True, start_new_session=os.name != 'nt')
@@ -83,7 +84,8 @@ def _run(owner, argv, timeout, before_wait, watchdog, deadline):
         if job:
             job.close(deadline)
         else:
-            os.killpg(proc.pid, signal.SIGKILL)
+            control.close()
+            return
         if proc.poll() is None:
             proc.kill()  # Also covers failure to assign the bootstrap.
 
@@ -125,10 +127,13 @@ def _run(owner, argv, timeout, before_wait, watchdog, deadline):
             proc.wait(timeout=remaining())
             raise
         else:
-            # A successful bootstrap may still have descendants in its job.
+            code = proc.returncode
             if job:
                 job.close(deadline)
-            return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+            else:
+                # A watchdog kill before command exit leaves the pipe empty.
+                code = int(os.read(status, 32) or code)
+            return subprocess.CompletedProcess(argv, code, stdout, stderr)
     finally:
         if proc.stdin:
             proc.stdin.close()

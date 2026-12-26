@@ -168,6 +168,28 @@ def test_slow_writers_get_bounded_retry_after_stop(monkeypatch):
     assert actions == [1, 1, "stop", 10, 10]
 
 
+@pytest.mark.parametrize("pidfd", [True, False])
+@pytest.mark.parametrize("reparented", [True, False])
+def test_stop_targets_only_verified_parent(monkeypatch, pidfd, reparented):
+    import _watch_pytest
+
+    calls = []
+    parents = iter([42, 1 if reparented else 42])
+    fake = SimpleNamespace(name="posix", getppid=parents.__next__,
+                           kill=lambda pid, sig: calls.append(("kill", pid, sig)),
+                           close=lambda fd: calls.append(("close", fd)))
+    if pidfd:
+        fake.pidfd_open = lambda pid: 100 + pid
+    monkeypatch.setattr(_watch_pytest, "os", fake)
+    monkeypatch.setattr(_watch_pytest, "signal", SimpleNamespace(
+        SIGKILL=9, pidfd_send_signal=lambda fd, sig: calls.append(("send", fd, sig))))
+    _watch_pytest._stop(42, None, None)
+    if pidfd:
+        assert calls == ([("close", 142)] if reparented else [("send", 142, 9), ("close", 142)])
+    else:
+        assert calls == ([] if reparented else [("kill", 42, 9)])
+
+
 def test_guard_only_signals_its_private_group_on_eof(monkeypatch):
     import _process_probe
 
@@ -194,7 +216,7 @@ def test_owned_session_stops_and_detached_service_survives(tmp_path):
     assert done.returncode == -9, done
     assert "owned probe took" in done.stderr
     assert (tmp_path / "survived").exists()
-    with (tmp_path / "owned").open() as stream:
+    with (tmp_path / "owned").open("r+") as stream:
         deadline = time.monotonic() + 15
         while True:
             try:
@@ -206,7 +228,9 @@ def test_owned_session_stops_and_detached_service_survives(tmp_path):
 
 
 @pytest.mark.parametrize("phase", ["collection", "call", "setup", "teardown",
-                                   "startup", "session", "blocked", "finish"])
+                                   "startup", "session", "blocked", "finish",
+                                   pytest.param("waiting", marks=pytest.mark.skipif(
+                                       os.name != "nt", reason="Windows broker"))])
 def test_timeout_survives_fd_capture_and_stops_children(tmp_path, phase):
     probe = Path(__file__).with_name("_watchdog_probe.py")
     (tmp_path / "test_delay.py").write_text(f"""
@@ -235,8 +259,11 @@ def test_delay(resource):
 if phase == "collection":
     delay()
 """, encoding="utf-8")
-    # 3.37 s including the blocked stderr case on Windows, 2026-12-26.
-    done = run_probe([sys.executable, str(probe), str(tmp_path), phase], timeout=15)
+    # Leave stderr undrained until enforcement, then let communicate()
+    # wait for the monitor's EOF even if the log completes after pytest.
+    # 3.52 s blocked and 5.01 s with a delayed grant on Windows, 2026-12-26.
+    done = run_probe([sys.executable, str(probe), str(tmp_path), phase], timeout=15,
+                     before_wait=(lambda proc: proc.wait(timeout=15)) if phase == "blocked" else None)
     assert done.returncode == (124 if os.name == "nt" else -9), done
     log = "custom.log" if phase == "finish" else ".pytest_cache/timeouts.log"
     message = (tmp_path / log).read_text(encoding="utf-8").strip()
@@ -244,13 +271,13 @@ if phase == "collection":
         assert (tmp_path / "connected").exists() == (phase != "setup")
         if phase != "collection":
             assert (tmp_path / "released").exists(), done
-            assert (tmp_path / "granted").exists(), done
+            assert (tmp_path / "granted").exists() == (phase != "waiting"), done
             job = (tmp_path / "acquired").read_text()
             assert (job == "None") == (phase in ("setup", "teardown"))
-    if phase != "blocked":
-        assert done.stderr.count("pytest timeout (pid") == 1
-        assert message in done.stderr
+    assert done.stderr.count("pytest timeout (pid") == 1
+    assert message in done.stderr
     expected = {"collection": "collection", "startup": "session startup and core lease",
+                "waiting": "session startup and core lease",
                 "finish": "session finish and cleanup",
                 "session": "session during session startup and core lease",
                 "blocked": "xxx"}.get(

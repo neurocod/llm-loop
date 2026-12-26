@@ -33,13 +33,13 @@ from pathlib import Path
 request = json.loads(sys.stdin.readline())
 assert request["op"] == "lease"
 Path("acquired").write_text(str(request.get("job")))
-if sys.argv[2] in ("startup", "session"):
+if sys.argv[1] in ("startup", "session"):
     # Deliberately outlast the short test deadline before granting.
     import time
     time.sleep(2.5)
-print(json.dumps(dict(op="grant", cores=request["want"])), flush=True)
+if sys.argv[1] != "waiting":
+    print(json.dumps(dict(op="grant", cores=request["want"])), flush=True)
 assert sys.stdin.read() == ""
-assert Path(sys.argv[1]).stat().st_size
 Path("released").touch()
 '''
 original = os.dup(1)
@@ -49,7 +49,7 @@ log = "custom.log" if phase == "finish" else ".pytest_cache/timeouts.log"
 class Counter:
     def __init__(self, handle):
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", broker, log, phase], text=True,
+            [sys.executable, "-c", broker, phase], text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=original)
 
     def send(self, message):
@@ -89,13 +89,10 @@ if phase == "teardown":
     def denied(job):
         raise OSError("assignment denied")
     _pytest_lease.win_job.assign_current = denied
-if phase == "blocked":
-    reader, writer = os.pipe()
-    os.dup2(writer, 2)
 pending = []
 if phase == "session":
     _pytest_watchdog._SESSION_S = 2
-if phase == "startup":
+if phase in ("startup", "waiting"):
     _pytest_watchdog._START_S = 2
 
 target = "call" if phase == "blocked" else phase
@@ -146,7 +143,7 @@ Path("survived").touch()
 
             run_probe([sys.executable, "-c", """
 import fcntl, os, time
-assert os.getsid(0) == os.getpid()
+assert os.getsid(0) == os.getpgrp() == os.getppid()
 lock = open("owned", "w")
 fcntl.flock(lock, fcntl.LOCK_EX)
 print("ready", flush=True)

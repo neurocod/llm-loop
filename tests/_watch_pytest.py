@@ -4,7 +4,6 @@ import json
 import os
 import queue
 import signal
-import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -25,31 +24,24 @@ def _stop(pid, process, job):
                 kernel.TerminateJobObject(job, 124)
         return
 
-    # A non-interactive shell may share our parent's group. Never signal it.
-    if os.getppid() != pid:
+    # A shell may share pytest's group. Never target a snapshot of its
+    # descendants. Owned probe supervisors see EOF when pytest dies.
+    if pid <= 1 or os.getppid() != pid:
         return
-    try:
-        group = os.getpgid(pid)
-        tree = subprocess.check_output(["ps", "-A", "-o", "pid=,ppid="], text=True,
-                                       timeout=5, stderr=subprocess.DEVNULL)
-        children = {}
-        for line in tree.splitlines():
-            child, parent = map(int, line.split())
-            if child != os.getpid():
-                children.setdefault(parent, []).append(child)
-        victims = [pid]
-        for parent in victims:
-            victims.extend(children.get(parent, ()))
-        for child in reversed(victims[1:]):
+    if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            pass  # Python may support pidfds on an older kernel.
+        else:
             try:
-                # Exclude detached services and abandon stale snapshots.
-                if os.getppid() == pid and os.getpgid(child) == group:
-                    os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-    finally:
-        if os.getppid() == pid:
-            os.kill(pid, signal.SIGKILL)
+                if os.getppid() == pid:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            finally:
+                os.close(fd)
+            return
+    if os.getppid() == pid:
+        os.kill(pid, signal.SIGKILL)
 
 
 def _write_log(log, message):

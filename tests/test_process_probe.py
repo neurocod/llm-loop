@@ -74,7 +74,45 @@ def test_concurrent_job_close_releases_handle_once():
             second.join(CHILD_TIMEOUT_S)
 
 
-@pytest.mark.skipif(os.name != 'nt', reason='Windows job watchdog')
+def test_supervisor_waits_and_reports_before_group_cleanup(monkeypatch):
+    from types import SimpleNamespace
+    import _process_probe
+
+    events = []
+    def call(argv):
+        events.append(argv)
+        return -15
+    monkeypatch.setattr(_process_probe, 'subprocess', SimpleNamespace(call=call))
+    monkeypatch.setattr(_process_probe, 'signal', SimpleNamespace(SIGKILL=9))
+    monkeypatch.setattr(_process_probe, 'os', SimpleNamespace(
+        write=lambda fd, data: events.append((fd, data)),
+        killpg=lambda group, sig: events.append((group, sig))))
+    _process_probe._supervise(['probe'], 7)
+    assert events == [['probe'], (7, b'-15'), (0, 9)]
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')
+def test_repeated_success_reaps_supervisor():
+    for _ in range(5):
+        done = run_probe([sys.executable, '-c', 'import os; print(os.getppid())'],
+                         timeout=CHILD_TIMEOUT_S)
+        assert done.returncode == 0, done
+        supervisor = int(done.stdout)
+        assert supervisor != os.getpid()
+        with pytest.raises(ChildProcessError):
+            os.waitpid(supervisor, os.WNOHANG)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')
+def test_early_exit_closes_descendant_pipes_and_preserves_status():
+    done = run_probe([sys.executable, '-c', """
+import subprocess, sys
+subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+sys.exit(17)
+"""], timeout=CHILD_TIMEOUT_S)
+    assert done.returncode == 17, done
+
+
 def test_watchdog_can_end_probe_without_main_timeout():
     done = run_probe([sys.executable, '-c',
                       'import time; time.sleep(30); print("finished")'],

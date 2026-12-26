@@ -232,7 +232,8 @@ python scripts/ci_local.py 3.9 3.13     # a subset; no argument runs them all
 
 Local serial runs use `tests/_pytest_watchdog.py`. Check stderr and
 `--log-file` (default `.pytest_cache/timeouts.log` for timeout reports).
-Use `-p no:_pytest_watchdog` to run without it.
+IDE breakpoints count toward the deadline. Use `-p no:_pytest_watchdog`
+to disable it when debugging.
 
 The suite in three parts, for a shell that ends a command after ten minutes.
 They share nothing and may run at the same time; a new test file falls into
