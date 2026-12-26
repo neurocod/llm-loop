@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[2] / "src"
+GIT_NOSYSTEM = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
 
 
 def isolate_git_home(tmp_path: Path, monkeypatch) -> None:
@@ -29,8 +30,8 @@ def isolate_git_environment(monkeypatch) -> None:
     for name in list(os.environ):
         if name.upper().startswith("GIT_"):
             monkeypatch.delenv(name)
-    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    monkeypatch.setenv("GIT_ATTR_NOSYSTEM", "1")
+    for name, value in GIT_NOSYSTEM.items():
+        monkeypatch.setenv(name, value)
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:

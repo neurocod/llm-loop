@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from kit_support import isolate_git_environment
+from kit_support import GIT_NOSYSTEM, isolate_git_environment
 from llm_agents.codex.testing import redirected_fixture
 from llm_agents.git import worktree
 from pool_support import (
@@ -73,6 +73,12 @@ def test_a_copied_pool_is_the_one_git_builds_in_place(tmp_path, monkeypatch, poo
             assert not any(old in data for old in _spellings(pool_template)), path
 
 
+def test_bound_pool_git_ignores_system_settings(repos):
+    env = worktree.Pinned.environment()
+    assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
+    assert env.get("GIT_ATTR_NOSYSTEM") == "1"
+
+
 def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
     check_unchanged = redirected_fixture(tmp_path, monkeypatch)
     # The positive control runs after the pool restores this environment.
@@ -93,7 +99,10 @@ def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
         run(tmp_path, "init", "-q", UPSTREAM)
         commit_file(repo, "a.txt", "one")
         assert run(repo, "show", "HEAD:a.txt") == "one"
-        for env in (None, worktree.Pinned.environment()):
+        pinned = {**worktree.Pinned.environment(), **GIT_NOSYSTEM}
+        assert pinned.get("GIT_CONFIG_NOSYSTEM") == "1"
+        assert pinned.get("GIT_ATTR_NOSYSTEM") == "1"
+        for env in (None, pinned):
             assert run(repo, "check-attr", "filter", "--", "a.txt", env=env) == "a.txt: filter: unspecified"
             assert run(repo, "config", "--default", "none", "filter.user.clean", env=env) == "none"
     assert Path(run(repo, "rev-parse", "--show-toplevel")).samefile(repo)
