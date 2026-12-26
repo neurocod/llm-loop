@@ -3673,8 +3673,7 @@ def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch,
     store = AgentStore("busy")
 
     def status(*flags):
-        cli.cmd_status(cli.build_parser().parse_args(["status", "busy", *flags]))
-        return capsys.readouterr().out
+        return _cli(capsys, "status", "busy", *flags)
 
     def reading(thread, tokens, window):
         event = _usage({"totalTokens": 1_100_000}, {"totalTokens": tokens}, window)
