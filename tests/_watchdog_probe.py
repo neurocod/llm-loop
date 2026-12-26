@@ -61,9 +61,7 @@ class Counter:
         if phase == "waiting":
             ack = self.proc.stdout.readline()
             assert ack.strip() == "acquired"
-            (watch, name), = pending
-            watch.started = time.monotonic()
-            report(watch, name)
+            arm_pending()
         grant = json.loads(self.proc.stdout.readline())
         Path("granted").touch()
         return grant
@@ -109,6 +107,14 @@ if phase == "finish":
 report = _pytest_watchdog._Stages.report
 
 
+def arm_pending(name=None, limit=None):
+    (watch, stage), = pending
+    if limit is not None:
+        watch.limit = limit
+    watch.started = time.monotonic()
+    report(watch, stage if name is None else name)
+
+
 def targeted(self, name):
     if phase in ("session", "startup", "owned", "waiting"):
         # Arm only after the probe reaches the intended blocking point.
@@ -144,10 +150,7 @@ Path("survived").touch()
 
             def ready(proc):
                 assert proc.stdout.readline().strip() == "ready"
-                (watch, _), = pending
-                watch.limit = 2
-                watch.started = time.monotonic()
-                report(watch, "owned probe")
+                arm_pending("owned probe", limit=2)
 
             run_probe([sys.executable, "-c", """
 import fcntl, os, time
@@ -160,9 +163,7 @@ time.sleep(60)
         if phase in ("startup", "session"):
             if os.name == "nt":
                 assert Path("granted").exists()
-            (watch, name), = pending
-            watch.started = time.monotonic()
-            report(watch, name)
+            arm_pending()
             time.sleep(60)
 
     def pytest_sessionfinish(self):
