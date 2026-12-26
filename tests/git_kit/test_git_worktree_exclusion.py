@@ -28,27 +28,30 @@ from pool_support import (
 
 def plant(slot, tmp_path):
     """What a sandboxed worker may do to its slot's submodule: point
-    `<slot>/sub/.git` at a repository of its own whose config names a program
-    (`marker`'s) as fsmonitor and as clean filter for every file. Returns the
-    marker file the program appends to."""
-    marker = tmp_path / "marker.txt"
-    script = tmp_path / "planted.sh"
-    script.write_bytes(f"#!/bin/sh\necho ran >> {shlex.quote(marker.as_posix())}\ncat\n".encode("utf-8"))
-    script.chmod(0o755)  # POSIX git runs a hook or filter only when executable
+    `<slot>/sub/.git` at a repository of its own. Record fsmonitor and
+    clean filter invocations independently."""
+    marker = tmp_path / "worker's monitor.txt"
+    filtered = tmp_path / "worker's filter.txt"
     planted = tmp_path / "planted.git"
     run(tmp_path, "init", "-q", "--bare", str(planted))
-    program = shlex.quote(script.as_posix())
-    for key, value in (("core.bare", "false"), ("core.fsmonitor", program),
-                       ("filter.evil.clean", program)):
-        run(tmp_path, "config", "--file", str(planted / "config"), key, value)
+    config = str(planted / "config")
+    run(tmp_path, "config", "--file", config, "core.bare", "false")
+    for key, record in (("core.fsmonitor", marker), ("filter.evil.clean", filtered)):
+        script = record.with_suffix(".sh")
+        script.write_bytes(f"#!/bin/sh\necho ran >> {shlex.quote(record.as_posix())}\ncat\n".encode("utf-8"))
+        script.chmod(0o755)
+        run(tmp_path, "config", "--file", config, key, shlex.quote(script.as_posix()))
     (slot / "sub" / ".git").unlink()  # git for Windows makes it hidden: no overwrite in place
     (slot / "sub" / ".git").write_text(f"gitdir: {planted}\n", encoding="utf-8")
     (slot / "sub" / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
-    # The control: git by discovery there runs the worker's program.
-    subprocess.run(["git", "status", "--porcelain"], cwd=slot / "sub", capture_output=True)
+    run(slot / "sub", "status", "--porcelain")
     assert marker.exists()
+    filtered.unlink(missing_ok=True)
+    run(slot / "sub", "add", "a.txt")
+    assert filtered.exists()
     marker.unlink()
-    return marker
+    filtered.unlink()
+    return marker, filtered
 
 
 def test_next_and_the_create_hook_refuse_a_repointed_submodule(repos, tmp_path, monkeypatch):
@@ -59,7 +62,7 @@ def test_next_and_the_create_hook_refuse_a_repointed_submodule(repos, tmp_path, 
     bump_in_main(main)
     commit_file(slot, "work.txt", "task")
     run(slot, "rebase", "-q", "main")
-    marker = plant(slot, tmp_path)
+    marker, filtered = plant(slot, tmp_path)
     with pytest.raises(worktree.Fail, match="sub: its .git names"):
         command("next", "wt2")
     assert not (main / ".git" / worktree.NEXT_FILE).exists()
@@ -75,13 +78,14 @@ def test_next_and_the_create_hook_refuse_a_repointed_submodule(repos, tmp_path, 
     assert printed.getvalue() == ""
     assert "locked" not in run(main, "worktree", "list", "--porcelain")
     assert not marker.exists()
+    assert not filtered.exists()
 
 
 def test_equalize_drop_and_the_pool_listing_refuse_a_repointed_submodule(repos, tmp_path, capsys,
                                                                           monkeypatch):
     main, slot, base = repos
     bump_in_main(main)
-    marker = plant(slot, tmp_path)
+    marker, filtered = plant(slot, tmp_path)
     monkeypatch.setattr(worktree, "list_slots", lambda: [worktree.Slot(2, slot, "wt2", "", False)])
     for operation in ("equalize", "drop"):
         with pytest.raises(worktree.Fail, match="a git in it is not the one the slot registers"):
@@ -89,6 +93,7 @@ def test_equalize_drop_and_the_pool_listing_refuse_a_repointed_submodule(repos, 
     assert command("status") == 0
     assert "git not the slot's (sub: its .git names" in capsys.readouterr().out
     assert not marker.exists()
+    assert not filtered.exists()
     assert slot.is_dir()
 
 
@@ -138,12 +143,12 @@ def plant_hooks(main, slot, tmp_path):
     two there, ignored by a `.gitignore` of their own so the slot stays clean.
     Returns the marker file they append to."""
     run(main, "config", "core.hooksPath", ".githooks")
-    marker = tmp_path / "hooks-ran.txt"
+    marker = tmp_path / "worker's hooks-ran.txt"
     hooks = slot / ".githooks"
     hooks.mkdir()
     (hooks / ".gitignore").write_text("*\n", encoding="utf-8")
     for name in ("post-index-change", "reference-transaction"):
-        (hooks / name).write_bytes(f"#!/bin/sh\necho {name} >> '{marker.as_posix()}'\n"
+        (hooks / name).write_bytes(f"#!/bin/sh\necho {name} >> {shlex.quote(marker.as_posix())}\n"
                                    .encode("utf-8"))
         (hooks / name).chmod(0o755)  # POSIX git runs a hook only when executable
     # The control: git by discovery there runs both.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import atexit
 import os
+import shlex
 import shutil
 import sys
 import tempfile
@@ -68,7 +69,7 @@ def _python_shim() -> Optional[Path]:
     atexit.register(shutil.rmtree, folder, True)
     for name in ("python", "python3"):
         script = folder / name
-        script.write_bytes(f"#!/bin/sh\nexec '{sys.executable}' \"$@\"\n".encode("utf-8"))
+        script.write_bytes(f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n".encode("utf-8"))
         script.chmod(0o755)
     return folder
 

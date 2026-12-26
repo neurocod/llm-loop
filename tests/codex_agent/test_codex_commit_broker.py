@@ -11,6 +11,7 @@ same fixture runs it without the broker."""
 from llm_agents.codex.testing.fixtures import (  # noqa: F401 — see their docstrings
     BROKER_PYTHON as PY, bridge_path, no_badge, set_bridge_path)
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -72,9 +73,9 @@ def _slot(tmp_path):
     git_in(main, "config", "user.email", "t@example.invalid")
     git_in(slot, "commit", "--quiet", "-m", "fixture deletion")
     git_in(main, "config", "core.hooksPath", ".githooks")
-    marker = tmp_path / "planted.txt"
+    marker = tmp_path / "worker's planted.txt"
     for name in PLANTED:
-        _hook(slot / ".githooks", name, f"echo {name} >> '{marker.as_posix()}'")
+        _hook(slot / ".githooks", name, f"echo {name} >> {shlex.quote(marker.as_posix())}")
     return slot, marker
 
 
@@ -590,13 +591,13 @@ def test_the_hooks_run_without_a_cwd_program_lookup(tmp_path, monkeypatch):
     `execFileSync("git")`) would otherwise try the slot root first."""
     monkeypatch.delenv("NoDefaultCurrentDirectoryInExePath", raising=False)
     slot, _ = _slot(tmp_path)
-    seen = tmp_path / "seen.txt"
+    seen = tmp_path / "worker's seen.txt"
     # Windows names are case-blind and Python's os.environ upper-cases them;
     # the hook's sh is case-sensitive, so it reads both spellings.
     with _host(tmp_path, commit_hooks="hooks"):
         _hook(tmp_path / "host" / "hooks", "pre-commit",
               'echo "[$NoDefaultCurrentDirectoryInExePath$NODEFAULTCURRENTDIRECTORYINEXEPATH]"'
-              f" > '{seen.as_posix()}'")
+              f" > {shlex.quote(seen.as_posix())}")
         ask = commit_judge(tmp_path, monkeypatch, slot)
     (slot / "src/a.ts").write_text("work\n", encoding="utf-8")
     message = _message(tmp_path)

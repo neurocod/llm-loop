@@ -11,6 +11,7 @@ run, other branches did not move, a resumed rebase ran no exec line."""
 from llm_agents.codex.testing.fixtures import BROKER_PYTHON as PY, bridge_path, no_badge  # noqa: F401 — see their docstrings
 import json
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -221,11 +222,11 @@ def _hook_fixture(tmp_path):
     git_in(slot, "commit", "--quiet", "-m", "slot work")
     _trunk_commit(tmp_path, lambda main: (main / "src/a.ts").write_text("t\n", encoding="utf-8"))
     git_in(tmp_path / "main", "config", "core.hooksPath", ".githooks")
-    marker = tmp_path / "marker.txt"
+    marker = tmp_path / "worker's marker.txt"
     for hook in ("pre-rebase", "post-checkout", "post-rewrite", "post-commit"):
         path = slot / ".githooks" / hook
         path.parent.mkdir(exist_ok=True)
-        path.write_bytes(f"#!/bin/sh\necho {hook} >> '{marker.as_posix()}'\n".encode("utf-8"))
+        path.write_bytes(f"#!/bin/sh\necho {hook} >> {shlex.quote(marker.as_posix())}\n".encode("utf-8"))
         path.chmod(0o755)
     return slot, marker
 
@@ -373,10 +374,10 @@ def test_continue_resumes_only_a_plain_rebase_the_broker_started(tmp_path, monke
     slot, ask = _conflict(tmp_path, monkeypatch, delete=False)
     state = Path(git_in(slot, "rev-parse", "--path-format=absolute",
                         "--git-path", "rebase-merge").stdout.strip())
-    marker = tmp_path / "exec.txt"
+    marker = tmp_path / "worker's exec.txt"
     todo = state / "git-rebase-todo"
     original = todo.read_text(encoding="utf-8")
-    todo.write_text(original + f"exec echo x > '{marker.as_posix()}'\n", encoding="utf-8")
+    todo.write_text(original + f"exec echo x > {shlex.quote(marker.as_posix())}\n", encoding="utf-8")
     _declined(ask, f"{RUN} continue", "only picks resume here")
     _declined(ask, f"{RUN} add app/src/b.ts", "only picks resume here")
     assert _broker(ask, slot, "continue").returncode == 1 and not marker.exists()

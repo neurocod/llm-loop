@@ -72,23 +72,22 @@ def _pin(tmp_path: Path, repository=None) -> None:
     commit_broker._pin(commit_broker.Grant(Path("git"), hooks, hooks), hooks, repository)
 
 
-def _hijacked(work: Path, tmp_path: Path, marker: Path) -> tuple[gitlib.Repository, Path]:
+def _hijacked(work: Path, tmp_path: Path, marker: Path) -> tuple[gitlib.Repository, Path, Path]:
     """`work`'s own repository, moved where the worker cannot write (the
     returned binding), and in its place a `.git` file pointing discovery at
-    a worker repository whose config names `marker`'s program as fsmonitor,
-    external diff and a separately recorded clean filter for every file."""
+    a worker repository with separate fsmonitor, external diff and filter markers."""
     trusted = tmp_path / "trusted.git"
     (work / ".git").rename(trusted)
     planted = tmp_path / "planted.git"
     gitlib.git(["init", "--quiet", "--bare", str(planted)], cwd=tmp_path)
-    program = _program(marker)
     filtered = marker.with_name("filter.txt")
-    for key, value in (("core.bare", "false"), ("core.fsmonitor", program),
-                       ("diff.external", program), ("filter.evil.clean", _program(filtered))):
+    external = marker.with_name("external.txt")
+    for key, value in (("core.bare", "false"), ("core.fsmonitor", _program(marker)),
+                       ("diff.external", _program(external)), ("filter.evil.clean", _program(filtered))):
         gitlib.git(["config", "--file", str(planted / "config"), key, value], cwd=tmp_path)
     (work / ".git").write_text(f"gitdir: {planted}\n", encoding="utf-8")
     (work / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
-    return gitlib.Repository(trusted, work), filtered
+    return gitlib.Repository(trusted, work), filtered, external
 
 
 def test_the_repository_s_fsmonitor_does_not_run(repo, tmp_path):
@@ -112,18 +111,27 @@ def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, quest
     """A `.git` under a writable root (a submodule's)
     is the worker's to repoint; bound, git reads the trusted repository."""
     work, marker = repo
-    trusted, filtered = _hijacked(work, tmp_path, marker)
-    control = gitlib.git(question, cwd=work, check=False)
+    trusted, filtered, external = _hijacked(work, tmp_path, marker)
+    if question[0] == "diff":
+        # The planted index starts empty. Give external diff a tracked change.
+        gitlib.git(["add", "a.txt"], cwd=work)
+        (work / "a.txt").write_text("changed\n", encoding="utf-8")
+        for record in (marker, filtered, external):
+            record.unlink(missing_ok=True)
+    control = gitlib.git(question, cwd=work)
     assert marker.exists()  # the control: discovery runs the planted programs
     if question[0] == "add":
         assert filtered.exists(), control.stderr
-    marker.unlink()
-    filtered.unlink(missing_ok=True)
+    if question[0] == "diff":
+        assert external.exists(), control.stderr
+    for record in (marker, filtered, external):
+        record.unlink(missing_ok=True)
     _pin(tmp_path, trusted)
     done = gitlib.git(question, cwd=work, check=False)
     assert done.returncode == 0, done.stderr
     assert not marker.exists()
     assert not filtered.exists()
+    assert not external.exists()
     where = gitlib.git(["rev-parse", "--absolute-git-dir"], cwd=work).stdout.strip()
     assert Path(where).resolve() == trusted.git_dir.resolve()
 
@@ -132,13 +140,14 @@ def test_a_per_call_pin_binds_that_call_alone(repo, tmp_path):
     """`gitlib.git(..., pinned=)`: the pool's commands run git both in their
     own trees and in a worker's submodule, one pin per call."""
     work, marker = repo
-    trusted, filtered = _hijacked(work, tmp_path, marker)
+    trusted, filtered, external = _hijacked(work, tmp_path, marker)
     hooks = tmp_path / "no-hooks"
     hooks.mkdir()
     pinned = gitlib.Pinned(gitlib.trusted_git(())[0], hooks, trusted)
     done = gitlib.git(["status", "--porcelain"], cwd=work, pinned=pinned)
     assert not marker.exists()
     assert not filtered.exists()
+    assert not external.exists()
     assert "a.txt" in done.stdout
     gitlib.git(["status", "--porcelain"], cwd=work, check=False)
     assert marker.exists()  # the next call unpinned: the control
