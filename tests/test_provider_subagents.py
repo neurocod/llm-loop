@@ -1073,18 +1073,23 @@ def test_preview_before_anonymous_start(reader_name, delivered, cut, link):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("link", ["before_start", "after_start", "after_child", "after_main"])
+@pytest.mark.parametrize("link", ["before_start", "after_start", "after_child", "after_main",
+                                  "after_idle_start"])
 @pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("cut", [False, True])
 def test_superseded_preview_in_continuation(reader_name, link, answered, cut):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
-    reader.on_event(turn("turn/started", "root", "continuation"))
+    if link != "after_idle_start":
+        reader.on_event(turn("turn/started", "root", "continuation"))
     reader.on_event(message("kid", "", "original"))
     _stage(reader, "off")
     reader.on_event(anonymous("turn/started", "a"))
     if cut:
         _stage(reader, "off")
+    if link == "after_idle_start":
+        # Only b can account for the earlier cuts.
+        reader.on_event(turn("turn/started", "root", "continuation"))
     if link == "before_start":
         reader.on_event(link_record())
     reader.on_event(turn("turn/started", "kid", "b"))
@@ -1099,8 +1104,14 @@ def test_superseded_preview_in_continuation(reader_name, link, answered, cut):
         subs.main_answered()
     if link == "after_main":
         reader.on_event(link_record())
+    if link == "after_idle_start":
+        reader.on_event(turn("turn/started", "kid", "c"))
+        reader.on_event(link_record())
+        reader.on_event(turn("turn/completed", "kid", "c", status="completed"))
     prompt = subs.turn_prompt("", "w")
-    if answered:
+    if answered and link == "after_idle_start":
+        assert prompt.kind == subagents.DONE_TURN and "original" not in prompt.text
+    elif answered:
         assert prompt is None
     else:
         assert prompt.kind == subagents.RESTART_TURN
@@ -1109,9 +1120,50 @@ def test_superseded_preview_in_continuation(reader_name, link, answered, cut):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+def test_completed_preview_across_two_starts(reader_name, late):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(message("kid", "", "original"))
+    _stage(reader, "off")
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if not late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "c"))
+    if late:
+        reader.on_event(link_record())
+    assert reader.subs.open_threads() == {"kid": "c"}
+    assert _results(reader) == [("finished", "completed", "original")]
+    assert reader.subs.turn_prompt("", "w").kind == subagents.DONE_TURN
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+def test_preview_reopened_before_answer(reader_name, late):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "continuation"))
+    reader.on_event(message("kid", "", "original"))
+    _stage(reader, "off")
+    reader.on_event(anonymous("turn/started", "a"))
+    if not late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "root", "continuation", status="completed"))
+    reader.subs.main_answered()
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if late:
+        reader.on_event(link_record())
+    assert reader.subs.turn_prompt("", "w") is None
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert reader.subs.turn_prompt("", "w").kind == subagents.DONE_TURN
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work"])
 @pytest.mark.parametrize("before_reply", [True, False])
 def test_child_between_main_turns(reader_name, first, before_reply):
+    from unittest.mock import patch
+
     from llm_agents.codex import steer
 
     server = Server("completed")
@@ -1143,6 +1195,8 @@ def test_child_between_main_turns(reader_name, first, before_reply):
         receive(turn("turn/completed", "root", "auto", status="completed"))
         receive({"method": "item/completed", "params": {
             **work["params"], "turnId": "unrelated"}})
+        receive({"method": "item/completed", "params": {
+            **work["params"], "turn": {"id": "auto"}}})
         receive(turn("turn/started", "gap", "g"))
         receive(message("gap", "g", "gap result"))
         receive(turn("turn/completed", "gap", "g", status="completed"))
@@ -1156,8 +1210,13 @@ def test_child_between_main_turns(reader_name, first, before_reply):
     transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
                  if reader_name == "worker" else reader)
     reader.main_started()
-    transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
-                      on_event=reader.on_event)
+    # Repeated evidence is idempotent in the tracker. Check the adapter
+    # also filters stale work before it reaches the tracker.
+    with patch.object(subs, "_request_event", wraps=subs._request_event) as evidence_seen:
+        transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
+                          on_event=reader.on_event)
+    assert not any(call.args == ("auto",) and not any(call.kwargs.values())
+                   for call in evidence_seen.call_args_list)
     if not before_reply:
         finish_inside(reader.on_event)
     reader.on_event(turn("turn/completed", "root", "requested", status="completed"))

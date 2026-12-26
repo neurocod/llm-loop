@@ -234,6 +234,11 @@ class _Child:
     # Last message seen before this start, even if the thread was unknown.
     opened_after: int = 0
     opened_in: Optional[tuple[int, int]] = None
+    # A reply can identify the answering main turn after several child
+    # starts. Only the latest start per verdict interval matters. An
+    # answered start settles cuts strictly before it, even across a late link.
+    reopened_in: dict[tuple[int, int], int] = field(default_factory=dict)
+    settled: int = 0
     # Arrival numbers survive a delayed link between two streams. The empty
     # key holds messages of the spawn that did not name a turn.
     early: dict[str, list[tuple[int, dict]]] = field(default_factory=dict)
@@ -384,10 +389,9 @@ class _Result:
     provisional: Optional["_Result"] = None
     # It ended inside a main turn that answered, which may have read it.
     maybe_read: bool = False
-    # The last main turn its child was reopened inside after this cut, and
-    # whether that turn answered: the main thread has dealt with the cut.
-    reopened_in: Optional[tuple[int, int]] = None
-    settled: bool = False
+    # A superseded start has no verdict to hold this preview. An earlier
+    # start identified later can still claim it.
+    preview_until: int = 0
 
     @property
     def written_off(self) -> bool:
@@ -461,7 +465,7 @@ class _Result:
         """No main turn that answered accounts for it, or for all of it. One
         that ended inside such a turn is quoted to the caller instead
         (`SubAgentTracker.fates`), not sent back."""
-        if self.maybe_read or (self.cut and self.settled):
+        if self.maybe_read or (self.cut and self.opened < self.child.settled):
             return False
         return not (self.end_told and self.text_told)
 
@@ -520,16 +524,13 @@ class SubAgentTracker:
                 child.opened or turn_id not in child.cut_candidates):
             self._end(child, child.owner)
 
-    def _restore_history(self, child: _Child, result: _Result,
-                         opened_in: Optional[tuple[int, int]]) -> None:
+    @staticmethod
+    def _restore_history(child: _Child, result: _Result, preview_until: int = 0) -> None:
         """An earlier result discovered after its successor opened."""
         result.child = child
+        result.preview_until = preview_until
         child.results.append(result)
-        if result.cut:
-            child.restarted = True
-            if opened_in is not None:
-                result.reopened_in = opened_in
-                result.settled |= self._covered(opened_in)
+        child.restarted |= result.cut
 
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False) -> None:
@@ -562,11 +563,6 @@ class SubAgentTracker:
                 child.restarted |= last.cut
                 if last.cut and source and source.results:
                     self._place_after(last, source.results[0])
-                if opened_in is not None:
-                    for result in child.results:
-                        if result.cut:
-                            result.reopened_in = opened_in
-                            result.settled |= self._covered(opened_in)
             child.late_since = None if self.main_running else self._main_turns
             child.deadline = None if self.main_running else self.window
             child.cut_by = None
@@ -574,7 +570,7 @@ class SubAgentTracker:
             if child.provisional:
                 # A live turn with no verdict cannot carry its predecessor's
                 # preview into the next turn. Restore the original history.
-                self._restore_history(child, child.provisional, opened_in)
+                self._restore_history(child, child.provisional, child.opened)
                 child.provisional = None
             child.ended.add(child.owner)
             child.early.pop(child.owner, None)
@@ -598,6 +594,8 @@ class SubAgentTracker:
                 self._starts += 1
                 child.opened = self._starts
                 child.opened_after = opened_after
+                if opened_in is not None:
+                    child.reopened_in[opened_in] = child.opened
             child.opened_in = opened_in
         child.may_replace_owner = bool(not turn_id and child.owner)
         child.turn_id = turn_id
@@ -744,6 +742,9 @@ class SubAgentTracker:
         """Only the thread address was missing. Keep the original result
         objects: an in-flight prompt may already refer to them."""
         known.files.extend(child.files)
+        known.settled = max(known.settled, child.settled)
+        for stamp, start in child.reopened_in.items():
+            known.reopened_in[stamp] = max(known.reopened_in.get(stamp, 0), start)
         older = bool(child.opened and known.opened > child.opened)
         if not older:
             for tag, items in child.early.items():
@@ -772,6 +773,14 @@ class SubAgentTracker:
             # Detach the entire history before this start. Later previews
             # stay with the successor, including any quotes of their own.
             for successor in [known, *known.results]:
+                if (isinstance(successor, _Result)
+                        and successor.opened < child.opened < successor.preview_until):
+                    if child.last:
+                        known.results.remove(successor)
+                        child.last.provisional = successor
+                    else:
+                        successor.preview_until = child.opened
+                    break
                 if successor.opened <= child.opened:
                     continue
                 parent = successor
@@ -783,13 +792,13 @@ class SubAgentTracker:
                     else:
                         # A superseded live turn has no verdict to carry
                         # the earlier cut. Keep it in its own history slot.
-                        self._restore_history(known, parent.provisional, known.opened_in)
+                        self._restore_history(known, parent.provisional, child.opened)
                     parent.provisional = None
                     break
         known.ended.update(child.ended)
         for result in child.results:
             if older:
-                self._restore_history(known, result, known.opened_in)
+                self._restore_history(known, result)
             else:
                 result.child = known
                 known.results.append(result)
@@ -1002,10 +1011,13 @@ class SubAgentTracker:
                 result.told = sent
             self._carried = {}
         for child in self._children.values():
+            for stamp, start in child.reopened_in.items():
+                if self._covered(stamp):
+                    child.settled = max(child.settled, start)
+            child.reopened_in = {stamp: start for stamp, start in child.reopened_in.items()
+                                 if stamp[0] > generation}
             for result in child.results:
-                if result.cut:
-                    result.settled |= self._covered(result.reopened_in)
-                elif result.owed:
+                if not result.cut and result.owed:
                     result.maybe_read = self._covered(result.main_turn)
 
     def open_window(self, end: float) -> None:
