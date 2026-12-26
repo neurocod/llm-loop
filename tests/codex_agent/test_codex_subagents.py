@@ -670,6 +670,15 @@ def _waiting_log(store, *more):
         *more])
 
 
+def test_cut_wins_over_finished_for_same_thread_in_one_end_record(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("wait")
+    child = {"thread": "th-a", "path": "/root/a"}
+    _waiting_log(store, {"_meta": events.SUB_AGENTS_META, "phase": events.SUB_AGENTS_END,
+                         "finished": [child], "cut": [child]})
+    assert store.last_turn().cut_sub_agents == ("/root/a",)
+
+
 def test_partial_legacy_records_in_status_and_logs(tmp_path, monkeypatch):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     store = AgentStore("wait")

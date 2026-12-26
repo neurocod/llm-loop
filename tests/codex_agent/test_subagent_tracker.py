@@ -500,9 +500,12 @@ def test_limit_advice_for_unread_child(capsys):
 
 @pytest.mark.parametrize("maybe_read", [False, True])
 @pytest.mark.parametrize("limited", [False, True])
-def test_only_undelivered_child_limit_prompts_advice_in_mixed_results(maybe_read, limited):
+@pytest.mark.parametrize("told_part", [False, True])
+def test_only_undelivered_child_limit_prompts_advice_in_mixed_results(
+        maybe_read, limited, told_part):
     delivered = subagent_report.SubAgentFate(
-        "sent", "a", told=True, restarted=True, status="failed", error="Usage limit reached")
+        "sent", "a", told=True, told_part=told_part, restarted=True,
+        status="failed", error="Usage limit reached")
     pending = subagent_report.SubAgentFate(
         "pending", "b", maybe_read=maybe_read, status="failed",
         error="Usage limit reached" if limited else "transport stopped")
@@ -514,19 +517,19 @@ def test_only_undelivered_child_limit_prompts_advice_in_mixed_results(maybe_read
     assert account.shows_limit is limited
 
 
-@pytest.mark.parametrize("state,told,status,visible", [
+@pytest.mark.parametrize("state,told,status,advised", [
     ("finished", False, "failed", True),
     ("finished", True, "failed", False),
     ("cut", False, "failed", False),
     ("finished", False, "completed", False),
 ])
-def test_limit_advice_tracks_printed_verdict(capsys, state, told, status, visible):
+def test_limit_advice_tracks_undelivered_verdict(capsys, state, told, status, advised):
     child = subagent_report.SubAgentFate(
         "child", "id", state=state, told=told, status=status,
         error="Usage limit reached", answer="Usage limit reached")
     account = subagent_report.SubAgentAccount(late=[child])
     assert account.under_answer("", "w") == ""
-    assert account.block.count("consider pausing") == int(visible)
+    assert account.block.count("consider pausing") == int(advised)
     failed = TurnOutcome(status="failed", sub_agents=account, error="Usage limit reached")
     assert cli.print_outcome("w", failed, quiet=True) == 1
     assert capsys.readouterr().out.count("consider pausing") == 1
