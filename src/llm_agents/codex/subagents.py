@@ -500,7 +500,9 @@ class _Result:
                               and child.opened_in[0] == self.main_turn[0] == child.late_since)
 
     def close_pending(self) -> None:
-        if self.written_off_at and self.turn_id == self.child.owner:
+        # The owner's verdict can beat the write-off while a replacement
+        # already observed on another stream still awaits its address.
+        if (self.cut or self.written_off_at) and self.turn_id == self.child.owner:
             self.pending_before_end = self.child.pending_start
         self.child.pending_start = None
 

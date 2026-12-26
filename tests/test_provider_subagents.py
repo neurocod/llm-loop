@@ -464,6 +464,65 @@ def _restart_fates(prompt, tagged, link, predecessor_at):
     return fates
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("proof", ["start", "verdict"])
+@pytest.mark.parametrize("inside", [False, True])
+def test_link_during_drain(reader_name, proof, inside, monkeypatch):
+    from types import SimpleNamespace
+    from llm_agents.codex import subagent_wait
+
+    monkeypatch.setattr(subagent_wait, "time",
+                        SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
+
+    def run(delayed):
+        server = Server("timeout")
+        calls = []
+        server.send_request = lambda method, params: calls.append(params)
+        reader = _spawn_reader(reader_name, server)
+        subs = reader.subs
+        receive = reader.on_event
+        subs.main_answered()
+        receive(turn("turn/started", "kid", "a"))
+        receive(message("kid", "a", "partial"))
+        subs.open_window(100)
+        wait = subagent_wait.SubAgentWait(lambda _: None, None)
+        subagent_wait.enforce_deadlines(server, reader, wait)
+        assert calls == [{"threadId": "kid", "turnId": "a"}]
+        assert subs.next_due() == 100 + subagents.SUB_AGENT_INTERRUPT_S
+        if not inside:
+            receive(turn("turn/started", "kid", ""))
+        receive(turn("turn/started", "root", "continuation"))
+        assert subs.main_running
+        if inside:
+            receive(turn("turn/started", "kid", ""))
+            receive(turn("turn/completed", "root", "continuation", status="completed"))
+            subs.main_answered()
+        if not delayed:
+            receive(link_record("b"))
+        done = anonymous("turn/completed", "b", status="completed",
+                         items=[message("kid", "b", "whole")["params"]["item"]])
+        receive(anonymous("turn/started", "b") if proof == "start" else done)
+        receive(turn("turn/completed", "kid", "a", status="interrupted"))
+        if delayed:
+            receive(link_record("b"))
+        if proof == "start":
+            assert subs.next_due() == 100
+            assert subs.interrupt_overdue(100, 120) == {"kid": "b"}
+            receive(done)
+        assert subs.next_due() is None
+        if not inside:
+            receive(turn("turn/completed", "root", "continuation", status="completed"))
+            subs.main_answered()
+        prompt = subs.turn_prompt("", "w")
+        assert prompt.kind == (subagents.DONE_TURN if inside else subagents.RESTART_TURN)
+        fates = subs.fates()
+        assert [f.answer for f in fates] == (["whole"] if inside else ["partial", "whole"])
+        assert fates[-1].late and fates[-1].restarted
+        return fates
+
+    assert run(False) == run(True)
+
+
 def test_spawn_inherited_lateness_across_link_order():
     def run(link):
         subs = subagents.SubAgentTracker()
