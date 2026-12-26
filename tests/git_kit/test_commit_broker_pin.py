@@ -41,6 +41,12 @@ def repo(tmp_path, monkeypatch):
     (work / "a.txt").write_text("modified\n", encoding="utf-8")
     records = tmp_path / "worker's records"
     records.mkdir()
+    # The pin strips the fixture's GIT_* overrides. Keep user config and
+    # attributes out of pinned calls while leaving local marker programs active.
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
     return work, records / "marker.txt"
 
 
@@ -113,16 +119,12 @@ def test_the_repository_s_fsmonitor_does_not_run(repo, tmp_path):
     ["diff"],
     ["add", "a.txt"],
 ])
-def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, question, monkeypatch):
+def test_a_bound_git_never_discovers_the_worker_s_git_file(repo, tmp_path, question):
     """A `.git` under a writable root (a submodule's)
     is the worker's to repoint; bound, git reads the trusted repository."""
     work, marker = repo
     trusted, filtered, external = _hijacked(work, tmp_path, marker)
     if question[0] == "diff":
-        # Keep the planted diff.external active without inheriting the user's
-        # driver when the pin strips GIT_CONFIG_GLOBAL.
-        monkeypatch.setenv("HOME", str(tmp_path))
-        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
         # The planted index starts empty. Give external diff a tracked change.
         gitlib.git(["add", "a.txt"], cwd=work)
         (work / "a.txt").write_text("changed\n", encoding="utf-8")
@@ -164,7 +166,6 @@ def test_bound_diff_reads_the_trusted_index(repo, tmp_path):
     trusted = _redirect_discovery(work, tmp_path)
     gitlib.git(["add", "a.txt"], cwd=work)
     (work / "a.txt").write_text("changed\n", encoding="utf-8")
-    # The pin strips GIT_CONFIG_GLOBAL, so user settings can affect patch output.
     question = ["diff", "--text", "--no-color", "--no-ext-diff", "--no-textconv"]
     control = gitlib.git(question, cwd=work)
     assert control.stdout.splitlines()[-2:] == ["-modified", "+changed"]
