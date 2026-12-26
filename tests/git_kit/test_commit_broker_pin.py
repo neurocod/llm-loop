@@ -160,10 +160,12 @@ def test_bound_diff_reads_the_trusted_index(repo, tmp_path):
     trusted = _redirect_discovery(work, tmp_path)
     gitlib.git(["add", "a.txt"], cwd=work)
     (work / "a.txt").write_text("changed\n", encoding="utf-8")
-    control = gitlib.git(["diff"], cwd=work)
+    # The pin strips GIT_CONFIG_GLOBAL, so user settings can affect patch output.
+    question = ["diff", "--no-color", "--no-ext-diff", "--no-textconv"]
+    control = gitlib.git(question, cwd=work)
     assert control.stdout.splitlines()[-2:] == ["-modified", "+changed"]
     _pin(tmp_path, trusted)
-    done = gitlib.git(["diff"], cwd=work)
+    done = gitlib.git(question, cwd=work)
     assert done.stdout.splitlines()[-2:] == ["-one", "+changed"]
 
 
