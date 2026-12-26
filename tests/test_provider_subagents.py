@@ -248,9 +248,84 @@ def test_initial_stream_automatic_error(buffered, announced, after):
     server.events = deque([] if buffered else notifications)
     proc = providers._CodexAppProcess(server, notifications if buffered else [], "root", "first")
     assert next(proc.stdout)["item"]["text"] == "ours"
-    assert proc.turn_id == proc.stdout._wait.turns.active == "first"
+    assert proc.turn_id == "first"
+    identified = announced or not buffered
+    assert proc.stdout._wait.turns.active == ("first" if identified else "")
     assert next(proc.stdout) == ({"type": "turn.failed", "error": "requested failed"}
-                                 if after else {"type": "turn.completed"})
+                                 if after and identified else {"type": "turn.completed"})
+
+
+@pytest.mark.parametrize("order", [
+    "".join(order) for letters in ("NAEan", "AEan") for order in permutations(letters)
+    if order.index("A") < order.index("a")
+    and ("N" not in order or order.index("N") < order.index("n"))
+] + ["Ean", "EaNn", "NEna"])
+def test_reply_boundary(tmp_path, order):
+    """Uppercase starts, lowercase completes. A missing A spans requests.
+    Insert the real reply marker at every cut, even after both verdicts."""
+    import json
+    from llm_agents.codex import steer, turn as runner
+
+    events = {
+        "A": turn("turn/started", "root", "auto"),
+        "N": turn("turn/started", "root", "next"),
+        "E": {"method": "error", "params": {"threadId": "root", "error": "lost"}},
+        "a": turn("turn/completed", "root", "auto", status="interrupted", error="automatic"),
+        "n": {"method": "turn/completed", "params": {"threadId": "root", "turnId": "next"}},
+    }
+    notifications = [events[key] for key in order]
+    for cut in range(len(order) + 1):
+        sequence = order[:cut] + "R" + order[cut:]
+        before = sequence.split("E")[0]
+        ours = max(before.rfind("N"), before.rfind("R"))
+        auto = before.rfind("A") if "a" not in before else -1
+        failed = ours > auto and "n" not in before
+        # A start after both the requested verdict and reply is a new
+        # continuation for the readers that follow the main thread.
+        continuation = sequence.find("A") > max(sequence.index("n"), sequence.index("R"))
+        expected = "interrupted" if continuation else "failed" if failed else "completed"
+        detail = "automatic" if continuation else "lost" if failed else None
+        records = [{"_meta": codex_events.TURN_META}]
+        server = Server("completed")
+        worker = runner.TurnRunner()
+        worker.outcome.thread_id = "root"
+        follow = providers._CodexAppProcess(server, [], "root", "first").stdout._wait
+        previous = [turn("turn/started", "root", "first")]
+        if "A" not in order:
+            previous.append(events["A"])
+        previous.append(turn("turn/completed", "root", "first"))
+        for event in previous:
+            worker.on_event(event)
+            follow.observe(event)
+            records.append(event)
+
+        def request(*args, on_event=None, on_other=None, **kwargs):
+            for event in notifications[:cut]:
+                if on_event:
+                    records.append(event)
+                (on_event or on_other)(event)
+            return {"turn": {"id": "next"}}
+
+        server.request = request
+        transport = steer.SteeringServer(server, None, worker, records.append, fresh=False)
+        follow.main_started()
+        for client, reader in ((transport, worker), (follow, follow)):
+            client.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
+            for event in notifications[cut:]:
+                reader.on_event(event)
+            assert reader.done and not reader.turns.active, sequence
+            failure = reader.main_verdict()
+            assert (failure.message if failure else None) == detail, sequence
+        records.extend(notifications[cut:])
+        log = tmp_path / "events.jsonl"
+        log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        trace = codex_events.last_turn_trace(log)
+        assert trace.ended and trace.status == worker.outcome.status == expected, sequence
+        if "A" in order:
+            server.events = deque(notifications[cut:])
+            proc = providers._CodexAppProcess(server, notifications[:cut], "root", "next")
+            assert next(proc.stdout) == ({"type": "turn.failed", "error": "lost"} if failed
+                                         else {"type": "turn.completed"}), sequence
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

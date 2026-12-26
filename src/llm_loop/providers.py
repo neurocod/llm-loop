@@ -136,7 +136,6 @@ class _CodexEventStream:
     def __init__(self, owner, buffered: list):
         from . import statusline
         self._owner = owner
-        self._buffered = iter(buffered)
         # Each thread's latest cumulative reading (`wire.codex_app_token_usage`)
         # — the main thread's and every sub-agent's: the turn's usage is their
         # sum, so a review that delegated half its work bills that half too.
@@ -144,8 +143,14 @@ class _CodexEventStream:
         self.progress = lambda event: None
         self.stop_requested = statusline.stream_stop_requested
         from llm_agents.codex.loop_wait import LoopWait
-        self._wait = LoopWait(self)
+        self._wait = LoopWait(self, buffered=bool(buffered))
+        self._buffered = self._before_reply(buffered, self.turn_id)
         self._ending = None
+
+    def _before_reply(self, buffered, turn_id):
+        yield from buffered
+        if buffered:
+            self._wait.turns.finish_request(turn_id)
 
     def __iter__(self):
         return self

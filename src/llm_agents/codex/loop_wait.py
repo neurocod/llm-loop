@@ -67,7 +67,7 @@ class LoopWait(MainAttempt):
     completion or mistake a failed follow-up for a failed initial answer.
     """
 
-    def __init__(self, stream: WaitStream):
+    def __init__(self, stream: WaitStream, *, buffered: bool = False):
         self.stream = stream
         self.subs = SubAgentTracker()
         self.main_started()
@@ -77,7 +77,7 @@ class LoopWait(MainAttempt):
         self.terminal_kind = ""
         self.text = ""
         self.turns = MainTurns()
-        self.turns.answered(stream.turn_id)
+        self.turns.answered(stream.turn_id, buffered=buffered)
         self.events = []
         self.settling = False
         self.stopped = False
@@ -205,7 +205,7 @@ class LoopWait(MainAttempt):
         # An untagged error belongs to the active main turn even though it
         # cannot itself pass the stream's ID filter or close that turn.
         if method == wire.APP_ERROR and not params.get("willRetry"):
-            self.turns.heard(method, params, name or self.turns.active or self.stream.turn_id)
+            self.turns.heard(method, params, name)
         linked = self.subs.identity_record(message)
         # Track every main start even when the stream stays on the requested
         # turn. Only the continuing reader can follow another turn's output.
@@ -235,7 +235,8 @@ class LoopWait(MainAttempt):
             if self.turns.reported and self.turns.reported.text:
                 self.text = self.turns.reported.text
         if not wire.codex_app_in_turn(message, self.stream.turn_id):
-            if continuing and item and item.get("type") == "agentMessage" and name:
+            if continuing and name and (method == wire.APP_TURN_COMPLETED or
+                                        (item and item.get("type") == "agentMessage")):
                 self.turns.heard(method, params, name)
             return None
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)

@@ -136,10 +136,13 @@ class MainTurns:
             self._pending._request_event(turn_id, started=started, ended=ended)
 
     def finish_request(self, turn_id: str) -> None:
-        """Close accounting after the last pre-reply event or a failed replay."""
+        """Apply the reply only after the last pre-reply event. A buffered
+        reader knows the output filter earlier than the owner of loose errors."""
         if self._pending is not None:
             self._pending._request_answered(turn_id)
             self._pending = None
+        if turn_id and not self.ended(turn_id):
+            self._activity.answered(turn_id)
 
     def answered(self, turn_id: str, *, buffered: bool = False) -> MainTurn:
         """The reply names the turn that took our input: a new one, or the
@@ -148,14 +151,12 @@ class MainTurns:
         announced, or the next."""
         named = bool(turn_id)
         turn_id = turn_id or self.last_announced()
-        if not buffered:
-            self.finish_request(turn_id)
         self._over.discard(turn_id)  # ids are the server's own: a new one may reuse them
         turn = self._turns.setdefault(turn_id, MainTurn())
         turn.named = named
         self._reported = turn_id
-        if not turn.ended:
-            self._activity.answered(turn_id)
+        if not buffered:
+            self.finish_request(turn_id)
         return turn
 
     def last_announced(self) -> str:
