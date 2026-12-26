@@ -86,6 +86,21 @@ def test_submodule_setup_uses_the_slot_format_and_restores_worker_settings(tmp_p
     assert gitlink == git_in(source, "rev-parse", "HEAD").stdout
 
 
+def test_slot_and_submodule_disable_inherited_commit_signing(tmp_path, monkeypatch):
+    slot, checkout, _ = core_judge_support.slot_with_submodule(tmp_path)
+    config = tmp_path / "worker.gitconfig"
+    config.write_text("[commit]\n    gpgSign = true\n", encoding="utf-8")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
+
+    # Fixture commands already force signing off. Read what plain Git sees.
+    for repo in (tmp_path / "main", slot, checkout):
+        for scope in (["--local"], []):
+            value = git_in(repo, "config", *scope, "--bool", "commit.gpgSign", control=True)
+            assert value.stdout.strip() == "false", (repo, scope)
+
+
 def test_judge_slot_added_to_existing_main_uses_its_current_head(tmp_path):
     first = pool_slot(tmp_path, "review tree")
     main = tmp_path / "main"

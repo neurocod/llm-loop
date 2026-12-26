@@ -215,6 +215,8 @@ def pool_slot(tmp_path: Path, files: Mapping[str, str], deleted: Iterable[str] =
     if not (main / ".git").is_dir():
         write_tree(main, files)
         git_in(main, "init", "--quiet")
+        # Brokers run outside _fixture_git_env and can inherit the user's signing policy.
+        git_in(main, "config", "--local", "commit.gpgSign", "false")
         git_in(main, "add", "--", *files)
         git_in(main, "commit", "--quiet", "--no-verify", "-m", "fixture")
     git_in(main, "worktree", "add", "--quiet", "--detach", str(slot))
@@ -234,6 +236,7 @@ def add_submodule(tmp_path: Path, slot: Path, path: str, name: str) -> tuple[Pat
     git_in(source, "commit", "--quiet", "-m", "Initial")
     git_in(slot, "-c", "protocol.file.allow=always", "submodule", "add",
            "--name", name, str(source), path)
+    git_in(slot / path, "config", "--local", "commit.gpgSign", "false")
     return slot / path, source
 
 
