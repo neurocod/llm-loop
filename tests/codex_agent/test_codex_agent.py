@@ -1589,8 +1589,8 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
          "from llm_agents.codex.store import AgentStore\n"
          "with AgentStore('w').turn_lock() as held:\n"
          "    print(held, os.getpid(), flush=True)\n"
-         "    time.sleep(600)\n"],
-        stdout=subprocess.PIPE, text=True,
+         "    sys.stdin.readline()\n"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         env={**os.environ, paths.STATE_DIR_ENV: str(tmp_path)})
     try:
         assert holder.stdout.readline().strip() == f"True {holder.pid}"
@@ -1601,6 +1601,7 @@ def test_a_killed_turn_releases_the_agent_at_once(tmp_path, monkeypatch, capsys)
             _cli(capsys, "send", "w", "more")
     finally:
         holder.kill()
+        holder.stdin.close()
         holder.wait(30)
     assert not AgentStore("w").turn_running()
     plain = _cli(capsys, "status")

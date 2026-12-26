@@ -74,13 +74,16 @@ def test_concurrent_job_close_releases_handle_once():
             second.join(CHILD_TIMEOUT_S)
 
 
-def test_supervisor_waits_and_reports_before_group_cleanup(monkeypatch):
+@pytest.mark.parametrize('missing', [False, True])
+def test_supervisor_waits_and_reports_before_group_cleanup(monkeypatch, capsys, missing):
     from types import SimpleNamespace
     import _process_probe
 
     events = []
     def call(argv):
         events.append(argv)
+        if missing:
+            raise FileNotFoundError('no executable')
         return -15
     monkeypatch.setattr(_process_probe, 'subprocess', SimpleNamespace(call=call))
     monkeypatch.setattr(_process_probe, 'signal', SimpleNamespace(SIGKILL=9))
@@ -88,19 +91,74 @@ def test_supervisor_waits_and_reports_before_group_cleanup(monkeypatch):
         write=lambda fd, data: events.append((fd, data)),
         killpg=lambda group, sig: events.append((group, sig))))
     _process_probe._supervise(['probe'], 7)
-    assert events == [['probe'], (7, b'-15'), (0, 9)]
+    assert events == [['probe'], (7, b'127' if missing else b'-15'), (0, 9)]
+    if missing:
+        assert 'Cannot launch probe: no executable' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('running,session,group,expected', [
+    (True, 42, 42, [(42, 9)]), (False, 42, 42, []),
+    (True, 11, 42, []), (True, 42, 11, []),
+])
+def test_emergency_stop_only_while_owning_session(monkeypatch, running, session, group, expected):
+    from types import SimpleNamespace
+    import _process_probe
+
+    calls = []
+    monkeypatch.setattr(_process_probe, 'signal', SimpleNamespace(
+        SIGKILL=9, SIGCHLD=17, SIG_DFL=0, getsignal=lambda sig: 0))
+    monkeypatch.setattr(_process_probe, 'os', SimpleNamespace(
+        getsid=lambda pid: session, getpgid=lambda pid: group,
+        killpg=lambda pid, sig: calls.append((pid, sig))))
+    _process_probe._stop_supervisor(SimpleNamespace(pid=42, poll=lambda: None if running else 0))
+    assert calls == expected
+    _process_probe.signal.getsignal = lambda sig: 1  # SIG_IGN permits automatic reaping.
+    _process_probe._stop_supervisor(SimpleNamespace(pid=42, poll=lambda: None))
+    assert calls == expected
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')
+def test_timeout_ends_stopped_group():
+    import signal
+
+    supervisors = []
+    # Allow ample startup time (0.28 s measured above).
+    try:
+        with pytest.raises(subprocess.TimeoutExpired) as expired:
+            run_probe([sys.executable, '-c', """
+import os, signal
+if os.getsid(0) == os.getpgrp() == os.getppid() > 1:
+    print('stopping', flush=True)
+    os.killpg(0, signal.SIGSTOP)
+"""], timeout=5, before_wait=supervisors.append)
+        assert b'stopping' in expired.value.stdout
+        assert supervisors[0].returncode == -signal.SIGKILL
+    finally:
+        # On regression let the supervisor handle the already closed pipe.
+        for proc in supervisors:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGCONT)
+                proc.wait(timeout=CHILD_TIMEOUT_S)
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')
+def test_missing_command_reports_launch_failure(tmp_path):
+    missing = str(tmp_path / 'missing-command')
+    done = run_probe([missing], timeout=CHILD_TIMEOUT_S)
+    assert done.returncode == 127
+    assert missing in done.stderr
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')
 def test_repeated_success_reaps_supervisor():
     for _ in range(5):
+        supervisors = []
         done = run_probe([sys.executable, '-c', 'import os; print(os.getppid())'],
-                         timeout=CHILD_TIMEOUT_S)
+                         timeout=CHILD_TIMEOUT_S, before_wait=supervisors.append)
         assert done.returncode == 0, done
-        supervisor = int(done.stdout)
-        assert supervisor != os.getpid()
-        with pytest.raises(ChildProcessError):
-            os.waitpid(supervisor, os.WNOHANG)
+        supervisor, = supervisors
+        assert int(done.stdout) == supervisor.pid
+        assert supervisor.returncode is not None
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='POSIX supervisor')

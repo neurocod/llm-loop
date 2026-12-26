@@ -42,7 +42,7 @@ def test_try_lock_platform_errors(tmp_path, monkeypatch, platform, code, contend
             assert error.value.errno == code
 
 
-def _holder(path: Path, body: str = "    time.sleep(600)\n", *, stdin=None) -> subprocess.Popen:
+def _holder(path: Path, body: str = "    sys.stdin.readline()\n") -> subprocess.Popen:
     """A process that takes the lock on `path`, prints whether it got it,
     then runs `body` inside the block."""
     return subprocess.Popen(
@@ -52,7 +52,21 @@ def _holder(path: Path, body: str = "    time.sleep(600)\n", *, stdin=None) -> s
          "from llm_agents.ownership_lock import owned\n"
          f"with owned({str(path)!r}) as held:\n"
          "    print(held, os.getpid(), flush=True)\n" + body],
-        stdin=stdin, stdout=subprocess.PIPE, text=True)
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+
+def test_owner_pipe_eof_releases_the_lock(tmp_path):
+    path = tmp_path / "x.lock"
+    with _holder(path) as holder:
+        try:
+            # Interpreter and imports took 0.28 s (test_process_probe).
+            out, _ = holder.communicate(timeout=30)
+            assert out.strip() == f"True {holder.pid}"
+            assert holder.returncode == 0
+            assert not ownership_lock.is_held(path)
+        finally:
+            if holder.poll() is None:
+                holder.kill()
 
 
 def test_another_process_is_refused_until_the_holder_dies(tmp_path):
@@ -65,6 +79,7 @@ def test_another_process_is_refused_until_the_holder_dies(tmp_path):
             assert not owned
     finally:
         holder.kill()
+        holder.stdin.close()
         holder.wait(30)
     assert not ownership_lock.is_held(path)
     with ownership_lock.owned(path) as owned:
@@ -268,8 +283,7 @@ def test_a_forked_child_does_not_keep_a_dead_parents_lock(tmp_path):
                      "        sys.stdin.buffer.read(1)\n"
                      "        os._exit(0)\n"
                      "    os.close(ack)\n"
-                     "    os._exit(0 if os.read(ready, 1) == b'1' else 1)\n",
-                     stdin=subprocess.PIPE)
+                     "    os._exit(0 if os.read(ready, 1) == b'1' else 1)\n")
     with holder:
         try:
             # Bound a missing acknowledgment. Success means the child has

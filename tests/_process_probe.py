@@ -22,10 +22,28 @@ def _supervise(argv, status):
     # here and return its signed status before killing any remaining members
     # of our private group, including ourselves. Neither pipe goes to argv.
     try:
-        code = subprocess.call(argv)
+        try:
+            code = subprocess.call(argv)
+        except OSError as exc:
+            print(f'Cannot launch {argv[0]}: {exc}', file=sys.stderr, flush=True)
+            code = 127
         os.write(status, str(code).encode())
     finally:
         os.killpg(0, signal.SIGKILL)
+
+
+def _stop_supervisor(proc):
+    # Only the owner thread waits for this direct child. Until it reaps
+    # the session leader the group ID cannot be recycled. A stopped group
+    # cannot process control EOF, even in the supervisor's guard thread.
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        return  # An external reaper could release the PID.
+    if proc.pid > 1 and proc.poll() is None:
+        try:
+            if os.getsid(proc.pid) == os.getpgid(proc.pid) == proc.pid:
+                os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
 
 
 if __name__ == '__main__':
@@ -124,6 +142,8 @@ def _run(owner, argv, timeout, before_wait, watchdog, deadline):
                 finish_watchdog()
         except BaseException:
             stop_tree()
+            if not job:
+                _stop_supervisor(proc)
             proc.wait(timeout=remaining())
             raise
         else:

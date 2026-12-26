@@ -32,12 +32,14 @@ import json, sys
 from pathlib import Path
 request = json.loads(sys.stdin.readline())
 assert request["op"] == "lease"
-Path("acquired").write_text(str(request.get("job")))
-if sys.argv[1] in ("startup", "session"):
+if sys.argv[1] in ("startup", "session", "waiting"):
     # Deliberately outlast the short test deadline before granting.
     import time
     time.sleep(2.5)
-if sys.argv[1] != "waiting":
+Path("acquired").write_text(str(request.get("job")))
+if sys.argv[1] == "waiting":
+    print("acquired", flush=True)
+else:
     print(json.dumps(dict(op="grant", cores=request["want"])), flush=True)
 assert sys.stdin.read() == ""
 Path("released").touch()
@@ -56,6 +58,12 @@ class Counter:
         print(json.dumps(message), file=self.proc.stdin, flush=True)
 
     def poll(self):
+        if phase == "waiting":
+            ack = self.proc.stdout.readline()
+            assert ack.strip() == "acquired"
+            (watch, name), = pending
+            watch.started = time.monotonic()
+            report(watch, name)
         grant = json.loads(self.proc.stdout.readline())
         Path("granted").touch()
         return grant
@@ -102,8 +110,8 @@ report = _pytest_watchdog._Stages.report
 
 
 def targeted(self, name):
-    if phase in ("session", "startup", "owned"):
-        # Hold the first event until the real sessionstart lease hook returns.
+    if phase in ("session", "startup", "owned", "waiting"):
+        # Arm only after the probe reaches the intended blocking point.
         # The outer run_probe bounds startup including broker discovery.
         pending.append((self, name))
         return

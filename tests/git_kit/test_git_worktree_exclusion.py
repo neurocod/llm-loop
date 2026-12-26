@@ -426,10 +426,20 @@ def test_the_create_hook_takes_the_next_slot_while_another_command_holds_one(rep
 # until `<pause>-go` appears. Its wait for the lock is long (120 s): only a
 # lock never let go may turn into a red.
 CONTENDER = """
-import sys, time
+import os, sys, threading, time
 from pathlib import Path
-from llm_agents.git import live_workers, worktree
 
+owner = int(sys.argv.pop(1))
+if os.name == "posix":
+    # stdin carries hook data. Exit ourselves if pytest dies while we
+    # wait at a barrier or inside the operation lock.
+    def watch_owner():
+        while os.getppid() == owner:
+            time.sleep(.1)
+        os._exit(1)
+    threading.Thread(target=watch_owner, daemon=True).start()
+
+from llm_agents.git import live_workers, worktree
 barrier, pause, argv = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
 
 def wait_for(name):
@@ -469,7 +479,8 @@ class Contender:
         stdin_file.write_text(stdin, encoding="utf-8")
         with stdin_file.open("rb") as feed:
             self.proc = subprocess.Popen(
-                [sys.executable, "-c", CONTENDER, str(self.barrier), pause, *argv], cwd=main,
+                [sys.executable, "-c", CONTENDER, str(os.getpid()), str(self.barrier),
+                 pause, *argv], cwd=main,
                 stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", env=kit_env())
 

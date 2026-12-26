@@ -238,7 +238,19 @@ import os, pytest, subprocess, sys, time
 phase = {phase!r}
 
 def delay():
-    if phase != "teardown":
+    if os.name == "posix" and phase != "teardown":
+        # A separate session escapes outer group cleanup. Like the lock
+        # holders, keep stdin open until pytest dies. Bound a broken EOF
+        # path independently (5.03 s longest probe on Windows, 2026-12-26).
+        child = subprocess.Popen([sys.executable, "-c", '''
+import signal, sys
+signal.alarm(30)
+eof = sys.stdin.readline()
+assert eof == ""
+print("owner pipe closed", flush=True)
+'''], stdin=subprocess.PIPE, start_new_session=True,
+            stdout=int(os.environ["ORIGINAL_OUT"]))
+    elif phase != "teardown":
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                          stdout=int(os.environ["ORIGINAL_OUT"]))
     time.sleep(60)
@@ -265,6 +277,8 @@ if phase == "collection":
     done = run_probe([sys.executable, str(probe), str(tmp_path), phase], timeout=15,
                      before_wait=(lambda proc: proc.wait(timeout=15)) if phase == "blocked" else None)
     assert done.returncode == (124 if os.name == "nt" else -9), done
+    if os.name == "posix" and phase in ("collection", "setup", "call", "blocked"):
+        assert "owner pipe closed" in done.stdout
     log = "custom.log" if phase == "finish" else ".pytest_cache/timeouts.log"
     message = (tmp_path / log).read_text(encoding="utf-8").strip()
     if os.name == "nt":
