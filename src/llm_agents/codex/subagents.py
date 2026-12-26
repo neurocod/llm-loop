@@ -156,7 +156,12 @@ class _Messages:
         self.finals = ()
         self.snapshot = [item for item in items
                          if isinstance(item, dict) and item.get("type") == "agentMessage"]
+        # Repeating an older unphased answer in a partial snapshot must
+        # not displace the latest live one. Keep new answers and finals.
+        streamed = {text_of(item).strip() for _, item in self.live if not item.get("phase")}
         for item in self.snapshot:
+            if not item.get("phase") and text_of(item).strip() in streamed:
+                continue
             self.observe(item)
         self.commentary = progress or self.commentary
         if live:
@@ -342,6 +347,9 @@ class _Result:
     error: str = ""
     error_kind: str = ""
     told: Optional[_Sent] = None
+    # Keep the original prompt reference separate until a late identity
+    # link can no longer move it to an earlier start.
+    provisional: Optional["_Result"] = None
     # It ended inside a main turn that answered, which may have read it.
     maybe_read: bool = False
     # The last main turn its child was reopened inside after this cut, and
@@ -359,16 +367,28 @@ class _Result:
         if self.written_off and not self.turn_id and self is self.child.last:
             candidate = self.child.early_messages(self.child.message_owner(), consume=False)
             return candidate.answer or candidate.commentary
-        return self.said.answer or (self.said.commentary if partial else "")
+        said = self.said
+        if self.provisional and self.provisional.said.live:
+            said = _Messages(live=self.provisional.said.live)
+            said.merge(self.said)
+        return said.answer or (said.commentary if partial else "")
+
+    @property
+    def delivery(self) -> Optional[_Sent]:
+        if self.cut and self.provisional:
+            return self.cut_delivery(self.told, self.provisional.told)
+        return self.told
 
     @property
     def end_told(self) -> bool:
-        return self.told is not None and self.told.cut == self.cut
+        sent = self.delivery
+        return sent is not None and sent.cut == self.cut
 
     @property
     def text_told(self) -> bool:
         text = self.text.strip()
-        return not text or (self.told is not None and self.told.text == text)
+        sent = self.delivery
+        return not text or (sent is not None and sent.text == text)
 
     def cut_delivery(self, *records: Optional[_Sent]) -> Optional[_Sent]:
         """A prompt may have announced the cut and quoted its message under
@@ -448,9 +468,17 @@ class SubAgentTracker:
         if not child.running:
             last = child.last
             if last is not None and last.written_off and not last.turn_id:
-                # Written off before its first turn was announced.
+                # A start inside the restart prompt may be the requested
+                # replacement. Only an earlier matching tag identifies it.
                 child.results.remove(last)
-                child.provisional = last
+                restarting = (opened_in is not None and last in self._carried
+                              and not (turn_id and turn_id in child.cut_candidates))
+                if turn_id or restarting:
+                    last.said = child.early_messages("", consume=True)
+                if restarting:
+                    child.restarted = True
+                else:
+                    child.provisional = last
                 child.observed = None
                 last = None
             if last is not None:
@@ -508,7 +536,7 @@ class SubAgentTracker:
             late=child.late_since is not None, main_turn=self._main_turn(),
             order=self._ends))
         child.observed = child.results[-1]
-        self._inherit_delivery(child.provisional, child.observed)
+        child.observed.provisional = child.provisional
         child.provisional = None
         return child.observed
 
@@ -564,6 +592,12 @@ class SubAgentTracker:
         if item:
             self.on_record(item)
             turn_id = str(params.get("turnId") or "")
+            if item.get("type") == "agentMessage":
+                turn = params.get("turn")
+                nested = str(turn.get("id") or "") if isinstance(turn, dict) else ""
+                if turn_id and nested and turn_id != nested:
+                    return
+                turn_id = turn_id or nested
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED):
             turn = params.get("turn") or {}
@@ -617,12 +651,24 @@ class SubAgentTracker:
                 known.running = False
                 known.observed = child.last
                 self._replay_early(known, turn_id, child.results[-1])
-                self._inherit_delivery(known.provisional, child.results[-1])
+                child.results[-1].provisional = known.provisional
                 known.provisional = None
         elif child.cut_by is not None and child.running:
             self._end(child)
         elif child.running:
             known.ended.add(child.turn_id)
+        if older:
+            # The link may arrive after the successor already timed out.
+            # Move only the spawn's quote, leaving any later prompt intact.
+            provisional = known.provisional
+            known.provisional = None
+            for successor in known.results:
+                if successor.opened > child.opened and successor.provisional:
+                    provisional = successor.provisional
+                    successor.provisional = None
+                    break
+            if provisional and child.last:
+                child.last.provisional = provisional
         known.ended.update(child.ended)
         for result in child.results:
             result.child = known
@@ -654,8 +700,11 @@ class SubAgentTracker:
                 if known.observed is provisional:
                     known.observed = result
                     known.may_replace_owner = False
-            self._inherit_delivery(provisional or known.provisional, result)
-            known.provisional = None
+                result.provisional = provisional.provisional
+                self._inherit_delivery(provisional, result)
+            else:
+                result.provisional = known.provisional
+                known.provisional = None
         if not provisional:
             self._append_verdict(known, result, resolved=resolved)
         known.ended.add(turn_id)
@@ -1006,7 +1055,7 @@ class SubAgentTracker:
                              state="cut" if result.cut else "finished",
                              files=list(child.files), told=result.end_told,
                              told_part=result.end_told and not (
-                                 result.told.whole and result.text_told),
+                                 result.delivery.whole and result.text_told),
                              late=result.late, maybe_read=result.maybe_read,
                              answer="" if result.end_told and result.text_told
                              else result.text,

@@ -786,9 +786,49 @@ def test_started_turn_late_link(reader_name, final, stage):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("in_flight", [False, True])
+@pytest.mark.parametrize("snapshot, expected", [
+    ("first", "second"), ("new", "new"), ("final_answer", "first")])
+def test_late_link_snapshot(reader_name, snapshot, expected):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous_message("a", "first"))
+    reader.on_event(message("kid", "", "second"))
+    item = message("", "a", "first" if snapshot == "final_answer" else snapshot)
+    if snapshot == "final_answer":
+        item["params"]["item"]["phase"] = snapshot
+    reader.on_event(anonymous("turn/completed", "a", status="completed",
+                              items=[item["params"]["item"]]))
+    reader.on_event(link_record())
+    fate, = reader.subs.fates()
+    assert fate.answer == expected and not fate.told
+    prompt = reader.subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.DONE_TURN and expected in prompt.text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_nested_child_message_id(reader_name, conflict):
+    reader = _spawn_reader(reader_name)
+    spawn = link_record("b")
+    spawn["params"]["item"].update(kind="started", agentThreadId="other", agentPath="/root/other")
+    reader.on_event(spawn)
+    event = anonymous_message("b", "for B")
+    del event["params"]["turnId"]
+    reader.on_event(event)
+    if conflict:
+        invalid = anonymous_message("b", "conflicting")
+        invalid["params"]["turnId"] = "a"
+        reader.on_event(invalid)
+    reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    reader.on_event(turn("turn/completed", "other", "b", status="completed"))
+    assert [(f.thread_id, f.answer) for f in reader.subs.fates()] == [
+        ("kid", ""), ("other", "for B")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("timing", ["late", "restart", "during"])
 @pytest.mark.parametrize("changed", [False, True])
-def test_repeated_cut_after_late_start(reader_name, in_flight, changed):
+def test_repeated_cut_after_late_start(reader_name, timing, changed):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
     reader.on_event(message("kid", "", "partial" + "x" * subagents.ANSWER_CHARS))
@@ -796,21 +836,29 @@ def test_repeated_cut_after_late_start(reader_name, in_flight, changed):
     prompt = subs.turn_prompt("", "w")
     assert prompt.kind == subagents.RESTART_TURN and "partial" in prompt.text
     subs.main_started()
-    if not in_flight:
+    if timing == "late":
         subs.main_completed()
         subs.main_answered()
     reader.on_event(turn("turn/started", "kid", "a"))
+    if timing == "restart":
+        subs.main_completed()
+        subs.main_answered()
     reader.on_event(turn("turn/completed", "kid", "", status="completed"))
     assert subs.open_threads() == {"kid": "a"}
     if changed:
         reader.on_event(message("kid", "a", "update"))
     subs.interrupt_open(1)
     subs.write_off(1)
-    if in_flight:
+    if timing == "during":
         assert not subs.fates()[0].told
         subs.main_completed()
         subs.main_answered()
     fate, = subs.fates()
+    if timing != "late":
+        assert fate.state == "cut" and fate.restarted and not fate.told
+        assert fate.answer == ("update" if changed else "")
+        assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+        return
     assert fate.state == "cut" and fate.told and fate.told_part
     prompt = subs.turn_prompt("", "w")
     if changed:
@@ -820,28 +868,43 @@ def test_repeated_cut_after_late_start(reader_name, in_flight, changed):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("replacement", [False, True])
-def test_announced_cut_with_late_link(reader_name, replacement):
+@pytest.mark.parametrize("link", ["alone", "before", "during", "after"])
+@pytest.mark.parametrize("delivery", ["answered", "pending", "restart"])
+def test_announced_cut_with_late_link(reader_name, link, delivery):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
     reader.on_event(message("kid", "", "partial"))
     _stage(reader, "off")
     assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
-    subs.main_started()
-    subs.main_completed()
-    subs.main_answered()
+    if delivery == "answered":
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
     reader.on_event(anonymous("turn/started", "a"))
-    if replacement:
+    if delivery == "restart":
+        subs.main_started()
+    if link == "before":
         reader.on_event(link_record())
+    if link != "alone":
         reader.on_event(turn("turn/started", "kid", "b"))
+    if link == "during":
+        reader.on_event(link_record())
     subs.interrupt_open(1)
     subs.write_off(1)
-    reader.on_event(link_record())
+    if link in ("alone", "after"):
+        reader.on_event(link_record())
+    if delivery != "answered":
+        if delivery == "pending":
+            subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
     fate, = subs.fates()
-    assert fate.told == (not replacement)
+    assert fate.told == (link == "alone")
+    assert fate.state == "cut" and not fate.answer
     prompt = subs.turn_prompt("", "w")
-    if replacement:
+    if link != "alone":
         assert prompt.kind == subagents.RESTART_TURN
+        assert "### Interrupted: /root/kid\n" in prompt.text and "partial" not in prompt.text
     else:
         assert prompt is None
 
