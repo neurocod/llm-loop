@@ -1,5 +1,6 @@
 """Offline CLI/worker integration; never invoke a real Claude executable."""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, redirect_stderr, redirect_stdout
 import io
 import json
@@ -17,6 +18,7 @@ from llm_agents.answer_contract import EXPECT_FOLLOWUP_PROMPT, coverage_expect
 
 from llm_agents.claude import cli, follow_up, protocol, state, worker
 from llm_agents.claude.state import Store
+from llm_agents.claude.worker import launch as launch_worker
 
 # A host of its own, so `main` has no empty-policy notice to print: the
 # stderr these tests read is the CLI's own.
@@ -125,7 +127,7 @@ class CliWorkerTests(unittest.TestCase):
     def test_configured_denials_keep_sensitive_arguments_in_structured_result_only(self):
         rows = [{"tool_name": "Bash", "tool_input": {"command": "echo PRIVATE"},
                  "message": "Denied echo PRIVATE", "decision_reason_type": "hook"}]
-        self.launch.side_effect = lambda store, name: worker.work(store, name)
+        self.launch.side_effect = lambda store, name, **kw: worker.work(store, name)
         self.run_turn.side_effect = lambda *a, **kw: dict(self.successful(*a, **kw),
                                                          permission_denials=rows)
         for profile in ("configured", "review"):
@@ -355,7 +357,7 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_send_aliases_return_their_turn_even_if_another_sender_races(self):
         self.spawn()
-        self.launch.side_effect = lambda store, name: store.enqueue(name, "concurrent sender")
+        self.launch.side_effect = lambda store, name, **kw: store.enqueue(name, "concurrent sender")
         for alias, expected_turn in (("send_message", 2), ("followup_task", 4)):
             code, output, _ = self.invoke(alias, "review", "--message", "followup", "--json")
             self.assertEqual(code, 0)
@@ -471,24 +473,54 @@ class CliWorkerTests(unittest.TestCase):
             self.assertIn("disk I/O error", stderr)
 
     def test_zero_wait_keeps_only_a_known_turn_under_exclusive_lock(self):
-        with closing(sqlite3.connect(self.store.path)) as writer:
-            def contested_launch(store, name):
-                writer.execute("BEGIN EXCLUSIVE")
-                store.get(name)
+        self.launch.side_effect = launch_worker
+        self.run_turn.side_effect = self.successful
+        with ThreadPoolExecutor(1) as pool, closing(sqlite3.connect(self.store.path)) as writer:
+            workers = []
 
-            self.launch.side_effect = contested_launch
-            for action, number in (("spawn", 1), ("send", 2), ("wait", 2)):
-                args = ("--timeout", "0") if action == "wait" else ("--message", "task", "--wait", "0")
-                code, output, _ = self.invoke(action, "review", *args, "--json")
-                self.assertEqual(code, 0, output)
-                result = json.loads(output)
-                self.assertEqual((result["status"], result["turn"]), ("queued", number))
-                # No initial lookup is possible while the same writer remains.
-                code, output, _ = self.invoke("wait", "review", "--timeout", "0", "--json")
-                self.assertEqual(code, 1)
-                self.assertIn("database is locked", output)
-                writer.rollback()
-        self.assertEqual(self.store.get("review")["turn"], 2)
+            def start(argv, **kwargs):
+                # Run only the worker that actually reached Popen. It must
+                # finish after release without a second CLI command to start it.
+                workers.append(pool.submit(worker.work, self.store, argv[-1]))
+
+            for action, method, number, budget in (
+                    ("spawn", "create", 1, "0"), ("send", "enqueue", 2, "0"),
+                    ("send", "enqueue", 3, "0.15"), ("wait", "result", 4, "0.15")):
+                original = getattr(Store, method)
+
+                def contested(*args, **kwargs):
+                    result = original(*args, **kwargs)
+                    writer.execute("BEGIN EXCLUSIVE")
+                    return result
+
+                if action == "wait":
+                    self.store.enqueue("Review", "abandoned")
+                    args = ("--timeout", budget)
+                else:
+                    args = ("--message", "task", "--wait", budget)
+                name = "Review" if action == "spawn" else "review"
+                if action == "spawn":
+                    args += ("--cwd", str(self.cwd))
+                with patch.object(Store, method, contested), patch.object(
+                        worker, "subprocess", wraps=worker.subprocess) as processes:
+                    popen = processes.Popen
+                    popen.side_effect = start
+                    code, output, _ = self.invoke(action, name, *args, "--json")
+                    self.assertEqual(code, 0, output)
+                    result = json.loads(output)
+                    self.assertNotIn("_worker", result)
+                    self.assertEqual((result["status"], result["turn"]), ("queued", number))
+                    popen.assert_called_once()
+                    self.assertEqual(popen.call_args.args[0][-2:], ["_worker", "Review"])
+                    self.assertEqual(Path(popen.call_args.kwargs["cwd"]), self.cwd)
+                    writer.rollback()
+                workers[-1].result()
+                self.assertEqual(self.store.result(name, number)["answer"], self.answer(number))
+                self.assertEqual(self.run_turn.call_count, number)
+            writer.execute("BEGIN EXCLUSIVE")
+            code, output, _ = self.invoke("wait", "review", "--timeout", "0", "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("database is locked", output)
 
     def test_busy_profile_read_keeps_answer_and_hides_tool_arguments(self):
         self.spawn()
@@ -497,7 +529,7 @@ class CliWorkerTests(unittest.TestCase):
         self.store.finish("review", "owner", 1, {"answer": "saved answer",
             "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": "private"}}]})
         with closing(sqlite3.connect(self.store.path)) as writer:
-            self.launch.side_effect = lambda *_: writer.execute("BEGIN EXCLUSIVE")
+            self.launch.side_effect = lambda *a, **kw: writer.execute("BEGIN EXCLUSIVE")
             code, output, _ = self.invoke("wait", "review", "--timeout", "0")
         self.assertEqual(code, 0)
         self.assertIn("saved answer", output)
@@ -553,7 +585,7 @@ class CliWorkerTests(unittest.TestCase):
         clock = [0.0]
         launches = []
 
-        def launch_or_recover(store, name):
+        def launch_or_recover(store, name, **kw):
             launches.append(clock[0])
             if len(launches) == 1:
                 store.claim(name, "crashing-owner")
@@ -589,7 +621,7 @@ class CliWorkerTests(unittest.TestCase):
         clock = [0.0]
         launches = []
 
-        def recover(store, name):
+        def recover(store, name, **kw):
             launches.append(clock[0])
             worker.work(store, name)
             self.assertEqual(store.get(name)["owner"], "live-owner")
@@ -846,7 +878,7 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_submit_and_wait_returns_the_submitted_turn(self):
         self.run_turn.side_effect = self.successful
-        self.launch.side_effect = lambda store, name: worker.work(store, name)
+        self.launch.side_effect = lambda store, name, **kw: worker.work(store, name)
         code, output, _ = self.invoke("spawn", "review", "--cwd", str(self.cwd),
                                       "--message", "one", "--wait", "0", "--json")
         self.assertEqual(code, 0)

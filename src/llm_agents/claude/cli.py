@@ -210,8 +210,11 @@ def show_status(store: Store, args) -> None:
                   "Use status --all to see them.)")
 
 
-def turn_result(store: Store, name: str, turn: int | None = None) -> dict:
+def turn_result(store: Store, name: str, turn: int | None = None, *, launch_worker=False) -> dict:
     result = store.result(name, turn, include_session=True)
+    canonical, cwd = result.pop("_worker")
+    if launch_worker:
+        launch(store, canonical, cwd=cwd)
     result.pop("prompt", None)
     return _with_defaults(store, result)
 
@@ -231,27 +234,23 @@ def wait_result(store: Store, name: str, turn: int | None, timeout: float | None
         return _wait_result(store, name, turn, started, deadline, queued=queued)
 
 
-def _launch_for_wait(store, name):
-    try:
-        launch(store, name)
-    except sqlite3.OperationalError as exc:
-        if not is_busy(exc):
-            raise
-        print(f"[claude:{name}] Registry busy during launch: {exc}", file=sys.stderr)
+def _launch_for_wait(store, agent, turn, args):
+    # A committed submission must reach Popen even when --wait 0 leaves
+    # no budget for another registry read. Only the subsequent polls can expire.
+    launch(store, agent["name"], cwd=agent["cwd"])
+    result = wait_result(store, agent["name"], turn, args.wait, queued=True)
+    return emit_result(store, result, args.json, waiting=True,
+                       profile=agent["options"].get("profile", "configured"))
 
 
 def _wait_result(store, name, turn, started, deadline, *, queued=False):
-    if queued:
-        _launch_for_wait(store, name)
     try:
-        result = turn_result(store, name, turn)
+        result = turn_result(store, name, turn, launch_worker=not queued)
     except sqlite3.OperationalError as exc:
         # Only a successful create/enqueue proves this exact turn exists.
         if not queued or not is_busy(exc):
             raise
         result = _with_defaults(store, {"name": name, "turn": turn, "status": "queued"})
-    if not queued:
-        _launch_for_wait(store, name)
     next_reminder = started + WAIT_REMINDER_SECONDS
     next_recovery = started + WAIT_RECOVERY_SECONDS
     while result["status"] in {"queued", "running"} and (deadline is None or time.monotonic() < deadline):
@@ -432,9 +431,8 @@ def _run(args, review_hint=None) -> int:
             _check_profile(args.profile, state, cwd, review_hint)
             agent = store.create(args.name, str(cwd), options, message, expected)
             if args.wait is not None:
-                result = wait_result(store, agent["name"], agent["turn"], args.wait, queued=True)
-                return emit_result(store, result, args.json, waiting=True, profile=args.profile)
-            launch(store, agent["name"])
+                return _launch_for_wait(store, agent, agent["turn"], args)
+            launch(store, agent["name"], cwd=agent["cwd"])
             emit(brief(agent, store), args.json, wait_hint=store.root)
         elif args.action == "send":
             agent = store.get(args.name)
@@ -445,10 +443,8 @@ def _run(args, review_hint=None) -> int:
             _check_profile(profile, store.root, None, review_hint)
             turn = store.enqueue(args.name, message, expected)
             if args.wait is not None:
-                result = wait_result(store, agent["name"], turn, args.wait, queued=True)
-                return emit_result(store, result, args.json, waiting=True,
-                                   profile=agent["options"].get("profile", "configured"))
-            launch(store, args.name)
+                return _launch_for_wait(store, agent, turn, args)
+            launch(store, agent["name"], cwd=agent["cwd"])
             value = brief(store.get(args.name), store)
             value.update(turn=turn, status="queued")
             emit(value, args.json, wait_hint=store.root)

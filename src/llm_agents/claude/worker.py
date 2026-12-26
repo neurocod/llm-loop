@@ -45,15 +45,18 @@ def worker_lock_path(store: Store, name: str) -> Path:
     return store.root / name / "worker.lock"
 
 
-def launch(store: Store, name: str) -> None:
-    agent = store.get(name)
-    directory = store.root / agent["name"]
+def launch(store: Store, name: str, *, cwd=None) -> None:
+    """Use the canonical name and cwd from the caller's snapshot when available."""
+    if cwd is None:
+        agent = store.get(name)
+        name, cwd = agent["name"], agent["cwd"]
+    directory = store.root / name
     directory.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, str(entry_point()),
-            "--state-dir", str(store.root.resolve()), "_worker", agent["name"]]
+            "--state-dir", str(store.root.resolve()), "_worker", name]
     with (directory / "worker.log").open("ab") as log:
         subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                         cwd=agent["cwd"], env=child_environment(), close_fds=True,
+                         cwd=cwd, env=child_environment(), close_fds=True,
                          **({"creationflags": subprocess.CREATE_NO_WINDOW |
                              subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == "nt"
                             else {"start_new_session": True}))

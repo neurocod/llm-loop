@@ -341,4 +341,6 @@ class Store:
                     result["context"] = agent["context"]
             if row["outcome"]:
                 result.update(json.loads(row["outcome"]))
+            if include_session:
+                result["_worker"] = (agent["name"], agent["cwd"])
             return result
