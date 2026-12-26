@@ -113,6 +113,10 @@ class MainTurns:
         return None
 
     @property
+    def reported_id(self) -> Optional[str]:
+        return self._reported
+
+    @property
     def reported(self) -> Optional[MainTurn]:
         return None if self._reported is None else self._turns.get(self._reported)
 
@@ -174,6 +178,10 @@ class MainTurns:
     def last_announced(self) -> str:
         return next((turn_id for turn_id, turn in reversed(self._turns.items())
                      if turn.announced), "")
+
+    def announced(self, turn_id: str) -> bool:
+        turn = self._turns.get(turn_id)
+        return bool(turn and turn.announced)
 
     def ended(self, turn_id: str) -> bool:
         """A replay of this named turn can no longer start or finish work."""

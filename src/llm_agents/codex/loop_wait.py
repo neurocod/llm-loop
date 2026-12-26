@@ -14,7 +14,8 @@ from .steer import start_reply_id
 from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
-from .subagent_wait import MainAttempt, SubAgentWait, await_main_and_sub_agents, settle_sub_agents
+from .subagent_wait import (MainAttempt, SubAgentWait, await_main_and_sub_agents,
+                            enforce_deadlines, settle_sub_agents)
 from . import subagents
 
 
@@ -80,6 +81,7 @@ class LoopWait(MainAttempt):
         self.turns = MainTurns(unattributed_error=self._unattributed_error)
         self.turns.answered(stream.turn_id, buffered=buffered)
         self.events = []
+        self.early_messages = {}
         self.settling = False
         self.stopped = False
         self.stop_deadline = None
@@ -88,6 +90,7 @@ class LoopWait(MainAttempt):
         self.extra_turn_id = ""
         self.extra_done = False
         self.progress_failed = False
+        self.wait = SubAgentWait(self.progress, None)
 
     @staticmethod
     def _unattributed_error():
@@ -122,20 +125,16 @@ class LoopWait(MainAttempt):
             # Even the last child's verdict cannot make the stream idle
             # halfway through the buffer. Only a turn still running at the
             # reply needs the normal continuation wait and steer target.
-            child_deadline = deadline == self.subs.next_due()
-
             def before_next():
                 self.check_stop()
-                # Once the last child has answered, its deadline is obsolete.
-                # _pump_idle_main has no next_due() to resume this drain on.
-                if time.monotonic() >= deadline:
-                    if not child_deadline or self.subs.next_due() is not None:
-                        raise TimeoutError("codex app-server event deadline expired")
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("codex app-server event deadline expired")
+                due = self.subs.next_due()
+                if due is not None and time.monotonic() >= due:
+                    enforce_deadlines(self, self, self.wait)
+                    self.check_stop()
 
             self.stream.drain_initial(before_next, on_event)
-            if self.turns.active:
-                self.stream.follow_turn(self.turns.active)
-                self.main_started()
             return
         while True:
             self.check_stop()
@@ -157,6 +156,7 @@ class LoopWait(MainAttempt):
         # An automatic continuation may have completed before this request.
         self.extra_turn_id = ""
         self.extra_done = False
+        self.early_messages.clear()
         self.turns.asked(self.subs)
         # Resolve identity before folding the interleaved notifications.
         # Even the verdict may precede both the reply and turn/started.
@@ -237,17 +237,29 @@ class LoopWait(MainAttempt):
         starting = method == wire.APP_TURN_STARTED and name
         if starting and not self.turns.started(name):
             return None
-        pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
-        target = self.extra_turn_id if pinned else self.stream.turn_id
-        # The child wait can start before the initial buffer reaches its
-        # reply. Keep that output filter through the last buffered event.
-        if (pinned or self.turns.awaiting_reply or not continuing) and not wire.codex_app_in_turn(
-                message, target):
+        # Steering follows the running turn. Only the selected turn can
+        # supply the answer, even while we wait out an older sibling.
+        target = self.turns.reported_id or ""
+        if not wire.codex_app_in_turn(message, target):
             if self.turns.ended(name):
                 return None
+            if starting:
+                self.early_messages.pop(name, None)
             if method == wire.APP_TURN_COMPLETED and name:
                 self.turns.heard(method, params, name)
-            if not continuing:
+                self.early_messages.pop(name, None)
+                if continuing and not self.turns.awaiting_reply:
+                    if self.turns.active:
+                        self.stream.follow_turn(self.turns.active)
+                    elif not self.done and self.turns.reported and self.turns.reported.ended:
+                        self.main_completed()
+            if name and item and item.get("type") == "agentMessage":
+                if not self.turns.announced(name):
+                    self.early_messages.setdefault(name, []).append(message)
+                return None
+            pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
+            if not self.turns.announced(name) and not (
+                    continuing and (pinned or self.turns.awaiting_reply)):
                 return None
             # An automatic continuation cannot acknowledge the prompt. Keep
             # its usage, work and spawn records without publishing its answer.
@@ -260,13 +272,8 @@ class LoopWait(MainAttempt):
         if continuing and starting:
             self.stream.follow_turn(name)
             self.main_started()
-            if self.turns.reported and self.turns.reported.text:
-                self.text = self.turns.reported.text
-        if not wire.codex_app_in_turn(message, self.stream.turn_id):
-            if continuing and name and (method == wire.APP_TURN_COMPLETED or
-                                        (item and item.get("type") == "agentMessage")):
-                self.turns.heard(method, params, name)
-            return None
+            for early in self.early_messages.pop(name, []):
+                self.on_event(early)
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         self.stream.observe_usage(message)
         if item and not linked:
@@ -287,6 +294,11 @@ class LoopWait(MainAttempt):
                 event = {"type": wire.TURN_FAILED, wire.ERROR: heard.error}
             self.terminal = event
             self.terminal_kind = heard.error_kind
+            if continuing and not heard.named and self.turns.active:
+                # Keep the selected continuation's verdict, including a
+                # failure, until its older siblings have stopped working.
+                self.stream.follow_turn(self.turns.active)
+                return event
             self.main_completed()
         return event
 
@@ -336,11 +348,18 @@ class LoopWait(MainAttempt):
         except (TimeoutError, RuntimeError, OSError, ValueError):
             pass  # Child settling and answer restoration still have to run.
 
+    def resume_main(self):
+        if not self.turns.active:
+            return False
+        self.stream.follow_turn(self.turns.active)
+        self.main_started()
+        return True
+
     def finish(self):
         # Reuse the named worker's existing turn budget for the one follow-up.
         from .turn import DEFAULT_TURN_TIMEOUT_S
 
-        wait = SubAgentWait(self.progress, None)
+        wait = self.wait
         initial = self.answer()
         if self.main_verdict() is None:
             # Before a stop can skip the wait: what ended inside the answered
@@ -348,9 +367,15 @@ class LoopWait(MainAttempt):
             self.subs.main_answered()
         try:
             self.check_stop()
+            # The finite reply buffer belongs to the stream even when no
+            # child remains to keep the shared idle pump running.
+            if self.subs.open_threads(late_only=True) and self.main_verdict() is None:
+                wait.begin(self.subs)
+            if self.turns.awaiting_reply:
+                self.pump(None, self.on_event)
             await_main_and_sub_agents(
                 self, self, {"threadId": self.stream.thread_id},
-                DEFAULT_TURN_TIMEOUT_S, None, wait)
+                DEFAULT_TURN_TIMEOUT_S, None, wait, resume_main=self.resume_main)
         except WaitStopped as exc:
             self.sub_agents.failure = TurnFailure(str(exc))
         finally:

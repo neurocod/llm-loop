@@ -204,7 +204,8 @@ def _pump_main(server: Server, attempt: Attempt, deadline: float,
 def await_main_and_sub_agents(server: Server, attempt: Attempt,
                               turn_params: dict, timeout: float,
                               report: Optional[Path],
-                              wait: SubAgentWait) -> None:
+                              wait: SubAgentWait, *,
+                              resume_main: Optional[Callable[[], bool]] = None) -> None:
     """Pump until the main thread's turn completes — and, when sub-agents
     are still running then, until they are done or their deadline
     (`subagents.SUB_AGENT_GRACE_S`) passes.
@@ -237,6 +238,12 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                 return
             subs.main_answered()
             kept = attempt.answer()
+            # The provider may have seen an overlapping turn before the
+            # requested verdict. Save that verdict before waiting for idle.
+            if resume_main and resume_main():
+                if not _continuation(server, attempt, timeout, wait, kept):
+                    return
+                continue
             if subs.open_threads(late_only=True):
                 if account.turn == subagents.RESTART_TURN:
                     return  # no second wait: the settling cuts them

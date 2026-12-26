@@ -329,6 +329,175 @@ def test_initial_buffer_wait_drains_work_before_follow_up(cut, expire, monkeypat
     assert any(e.get("item", {}).get("text") == "combined answer" for e in events) == (cut >= 3)
 
 
+@pytest.mark.parametrize("child", [False, True])
+def test_initial_tail_without_deadline(monkeypatch, child):
+    server = Server("timeout")
+    buffered = list(server.events)[0 if child else 1:]
+    start = turn("turn/started", "root", "auto")
+    buffered.extend([
+        start,
+        message("root", "auto", "private"),
+        {"method": "item/completed", "params": {"threadId": "root", "turnId": "auto",
+            "item": {"type": "commandExecution", "command": "test", "exitCode": 0}}},
+        {"method": "thread/tokenUsage/updated", "params": {"threadId": "root", "turnId": "auto",
+            "tokenUsage": {"total": {"inputTokens": 17}}}},
+        turn("turn/completed", "root", "auto", status="failed"),
+    ])
+    server.events.clear()
+    proc = providers._CodexAppProcess(server, buffered, "root", "first")
+    wait = proc.stdout._wait
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    observe = wait.on_event
+    request = server.request
+
+    def advance(event):
+        observe(event)
+        if child and event is start:
+            now[0] = wait.subs.next_due()
+        if child and event is buffered[-4]:
+            assert [call["method"] for call in server.calls] == ["turn/interrupt"]
+            now[0] = wait.subs.next_due()
+        if event is buffered[-3]:
+            assert not wait.subs.open_threads()
+
+    def dispatch(*args, **kwargs):
+        assert wait.turns.ended("auto") and not wait.turns.active
+        return request(*args, **kwargs)
+
+    def interrupt(body):
+        server.calls.append(body)
+        return len(server.calls)
+
+    wait.on_event = advance
+    server.send_request = interrupt
+    server.request = dispatch
+    events = list(proc.stdout)
+    assert [call["method"] for call in server.calls] == (
+        ["turn/interrupt", "turn/start"] if child else [])
+    assert "private" not in str(events)
+    assert sum(e.get("item", {}).get("type") == "command_execution" for e in events) == 1
+    assert events[-1]["type"] == "turn.completed"
+    assert events[-1]["usage"]["input_tokens"] == 17
+
+
+@pytest.mark.parametrize("phase", ["buffer", "overlap", "live", "failed", "follow"])
+@pytest.mark.parametrize("newest_first", [True, False])
+def test_stream_waits_for_both_automatic_turns(phase, newest_first):
+    server = Server("completed")
+    child, answer, verdict, late, end = server.events
+    starts = [turn("turn/started", "root", name) for name in ("older", "newer")]
+    before = message("root", "newer", "early", phase="final_answer")
+    prefix = [child, answer, verdict]
+    buffered = []
+    pending = []
+    if phase == "follow":
+        server.follow_up.extend([before, *starts])
+        pending = [*prefix, late, end]
+    elif phase in ("live", "failed"):
+        buffered = [*prefix, before]
+        pending = [*starts, late, end]
+    elif phase == "overlap":
+        buffered = [child, before, starts[0]]
+        pending = [starts[1], answer, verdict, late, end]
+    else:
+        buffered = [*prefix, before, *starts, late, end]
+    order = ("newer", "older") if newest_first else ("older", "newer")
+    tail = []
+    for index, name in enumerate(order):
+        tail.extend([
+            message("root", name, name, phase="final_answer"),
+            {"method": "item/completed", "params": {"threadId": "root", "turnId": name,
+                "item": {"type": "commandExecution", "command": name, "exitCode": 0}}},
+            {"method": "thread/tokenUsage/updated", "params": {"threadId": "root", "turnId": name,
+                "tokenUsage": {"total": {"inputTokens": 20 + index}}}},
+            turn("turn/completed", "root", name,
+                 status="failed" if name == ("newer" if phase == "failed" else "older")
+                 else "completed"),
+        ])
+    server.events = deque([*pending, *tail])
+    proc = providers._CodexAppProcess(server, buffered, "root", "first")
+    request = server.request
+    take = server.take
+
+    def dispatch(*args, **kwargs):
+        assert not proc.stdout._wait.turns.active
+        assert list(server.events) == (tail if phase == "follow" else [])
+        return request(*args, **kwargs)
+
+    def read(*args):
+        assert server.events, "read past the last active turn"
+        if len(server.events) <= 4:
+            assert proc.turn_id == order[-1]
+        return take(*args)
+
+    server.take = read
+    server.request = dispatch
+    events = list(proc.stdout)
+    assert not server.events
+    assert [call["method"] for call in server.calls] == (
+        ["turn/start"] if phase in ("buffer", "follow") else [])
+    assert [e["item"]["command"] for e in events
+            if e.get("item", {}).get("type") == "command_execution"] == list(order)
+    texts = [e["item"]["text"] for e in events
+             if e.get("item", {}).get("type") == "agent_message"]
+    if phase == "live":
+        assert texts[:-1] == ["initial answer", "early", "newer"]
+        assert texts[-1].startswith("early\n\nnewer\n\n### Sub-agents")
+        assert proc.stdout._wait.message() == "early\n\nnewer"
+    else:
+        assert not {"early", "older", "newer"}.intersection(texts)
+        assert proc.stdout._wait.message() == (
+            "initial answer" if phase in ("overlap", "failed") else "combined answer")
+    assert bool(proc.stdout._wait.sub_agents.failure) == (phase == "failed")
+    assert [e["type"] for e in events if e["type"].startswith("turn.")] == ["turn.completed"]
+    assert events[-1]["usage"]["input_tokens"] == 21
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_overlap_has_a_bound_and_keeps_requested_answer(monkeypatch, stop):
+    from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
+
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    server = Server("completed")
+    prefix = [server.events.popleft() for _ in range(3)]
+    prefix.extend([turn("turn/started", "root", "older"),
+                   turn("turn/started", "root", "newer"), *server.events])
+    server.events.clear()
+    proc = providers._CodexAppProcess(server, prefix, "root", "first")
+    proc.stdout.stop_requested = lambda: stop and now[0] > 1.0
+
+    def take(deadline, what):
+        assert now[0] == 1.0 and proc.turn_id == "newer"
+        now[0] += 1 if stop else DEFAULT_TURN_TIMEOUT_S
+        return turn("turn/completed", "root", "newer", status="failed")
+
+    server.take = take
+    events = list(proc.stdout)
+    assert now[0] > 1.0 and not server.calls
+    assert events[-1] == {"type": "turn.completed"}
+    assert proc.stdout._wait.message() == "initial answer"
+    assert proc.stdout._wait.stopped == stop
+    assert proc.stdout._wait.sub_agents.failure
+
+
+def test_early_message_belongs_only_to_its_request():
+    server = Server("completed")
+    buffered = [server.events.popleft() for _ in range(3)]
+    buffered.extend([
+        message("root", "follow-up", "previous request"),
+        message("root", "closed", "never accepted"),
+        turn("turn/completed", "root", "closed"),
+        message("child", "follow-up", "other thread"),
+    ])
+    proc = providers._CodexAppProcess(server, buffered, "root", "first")
+    events = list(proc.stdout)
+    assert proc.stdout._wait.message() == "combined answer"
+    for text in ("previous request", "never accepted", "other thread"):
+        assert text not in str(events)
+
+
 @pytest.mark.parametrize("stop", [False, True])
 def test_initial_drain_preserves_next_child_verdict(monkeypatch, stop):
     from llm_agents.codex.loop_wait import WaitStopped
