@@ -227,6 +227,14 @@ class _Opening:
     stamp: Optional[tuple[int, int]]
 
 
+@dataclass(frozen=True)
+class _SpawnDrain:
+    opening: int
+    cut_after: int
+    late: bool
+    generation: int
+
+
 @dataclass
 class _Child:
     thread: str
@@ -252,6 +260,9 @@ class _Child:
     # Keep the untagged prefix separate until a late verdict can no longer
     # take it back from the first observed start.
     spawn_prefix: Optional[tuple[int, _Messages]] = None
+    # A tagged message can claim the untagged stream before turn/started.
+    spawn_bound_through: int = 0
+    spawn_drain: Optional[_SpawnDrain] = None
     running: bool = False
     # Completed or superseded without a pending cut: a repeated completion says
     # nothing, and a `turn/started` replayed for one opens nothing.
@@ -579,9 +590,19 @@ class SubAgentTracker:
         opened = source.opened if source else self._starts
         opened_in = source.opened_in if source else self._main_turn()
         opened_after = source.opened_after if source else self._messages
-        if child.running and not child.opened and not child.owner and "" in child.early:
-            prefix = child.early_messages("", consume=True, through=opened_after)
-            child.spawn_prefix = opened, prefix
+        if child.running and not child.opened:
+            if child.cut_by is not None:
+                # This start might identify the interrupted spawn itself. Only
+                # an earlier verdict proves the drain belonged to a predecessor.
+                child.spawn_drain = _SpawnDrain(opened, child.cut_after,
+                                                child.late_since is not None, self._main_turns)
+            if child.spawn_bound_through and not superseded:
+                stream = child.early.get(child.owner, [])
+                child.early[""] = [e for e in stream if e[0] <= child.spawn_bound_through]
+                stream[:] = [e for e in stream if e[0] > child.spawn_bound_through]
+            if "" in child.early:
+                prefix = child.early_messages("", consume=True, through=opened_after)
+                child.spawn_prefix = opened, prefix
         if not child.running:
             last = child.last
             if last is not None and last.written_off and last.turn_id:
@@ -813,6 +834,16 @@ class SubAgentTracker:
         elif child.running:
             known.ended.add(child.turn_id)
         if older:
+            if known.spawn_prefix and child.opened < known.spawn_prefix[0]:
+                _, prefix = known.spawn_prefix
+                earlier = _Messages()
+                later = _Messages()
+                for order, item in prefix.live:
+                    target = earlier if order <= child.opened_after else later
+                    target.receive(order, item)
+                if child.last:
+                    child.last.said.merge(earlier)
+                known.spawn_prefix = (known.spawn_prefix[0], later) if later.live else None
             # The link may arrive after the successor already timed out.
             # Detach the entire history before this start. Later previews
             # stay with the successor, including any quotes of their own.
@@ -855,8 +886,42 @@ class SubAgentTracker:
                 known.results.append(result)
         self._order_history(known)
 
+    def _reclaim_drain(self, known: _Child, result: _Result, drain: _SpawnDrain) -> None:
+        known.spawn_drain = None
+        result.late |= drain.late
+        result.cut = drain.cut_after < result.order and result.status != "completed"
+        if result.cut:
+            result.maybe_read = False
+        if known.opened != drain.opening:
+            return
+        known.cut_by = None
+        known.cut_after = 0
+        known.cut_candidates = frozenset()
+        known.interrupt_sent = False
+        inside = known.opened_in and self._main_turns == drain.generation and self.main_running
+        known.late_since = None if inside else drain.generation
+        known.deadline = None if inside else self.window
+        last = known.last
+        if last and last.opened == drain.opening:
+            if last.written_off:
+                # Undo a write-off on the inherited deadline, including
+                # any messages consumed when the successor had an owner.
+                self._carried.pop(last, None)
+                known.results.remove(last)
+                known.observed = None
+                if last.said.live:
+                    known.early.setdefault(last.turn_id, []).extend(last.said.live)
+                known.running = True
+            else:
+                last.cut = False
+                last.late = not (known.opened_in and last.main_turn
+                                 and last.main_turn[0] == known.opened_in[0])
+                last.maybe_read = self._covered(last.main_turn)
+
     def _reclaim_spawn(self, known: _Child, result: _Result) -> None:
         """Recover only the spawn's stream, leaving the successor live or finished."""
+        if known.spawn_drain and result.starts_seen < known.spawn_drain.opening:
+            self._reclaim_drain(known, result, known.spawn_drain)
         if known.spawn_prefix and result.starts_seen < known.spawn_prefix[0]:
             _, prefix = known.spawn_prefix
             known.spawn_prefix = None
@@ -1068,6 +1133,8 @@ class SubAgentTracker:
             elif turn_id not in child.ended and (turn_id or child.running or written_off):
                 if child.running:
                     if not child.owner:
+                        if turn_id and not child.opened and "" in child.early:
+                            child.spawn_bound_through = self._messages - 1
                         child.bind_owner(turn_id)
                     turn_id = turn_id or child.owner
                 child.early.setdefault(turn_id, []).append((self._messages, item))
@@ -1274,7 +1341,7 @@ class SubAgentTracker:
                     result.cut, message if fits else None,
                     whole=quote in (message, "(no message)"),
                     owner=result.turn_id or child.message_owner(),
-                    finals=result._messages()._final_events() if fits and result.cut else frozenset())
+                    finals=result._messages()._final_events() if fits else frozenset())
             label = ("Its last message:" if result.status == "completed"
                      else "Its last message (PARTIAL — its turn did not "
                           "complete):")

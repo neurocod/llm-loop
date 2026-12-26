@@ -1274,6 +1274,99 @@ def test_failed_quote_before_idle_start(reader_name, linked):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["before", "after", "written_off"])
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("drain", ["spawn", "successor"])
+def test_spawn_drain_before_link(reader_name, link, named, drain):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "original", phase="final_answer"))
+    if drain == "spawn":
+        subs.interrupt_open(1)
+    reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
+    if link == "before":
+        reader.on_event(link_record())
+    address = "b" if named else ""
+    reader.on_event(turn("turn/started", "kid", address))
+    reader.on_event(message("kid", "", "successor", phase="final_answer"))
+    if drain == "successor":
+        subs.interrupt_open(2)
+    if link == "written_off":
+        subs.write_off(1)
+    if link != "before":
+        reader.on_event(link_record())
+    assert subs.being_cut() == (drain == "successor")
+    assert subs.pending_interrupts() == ({"kid": "b"} if named and drain == "successor" else {})
+    subs.write_off(1)
+    assert subs.open_threads() == {"kid": address}
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader) == [("cut" if drain == "spawn" else "finished", "interrupted", "original"),
+                                ("finished", "completed", "successor")]
+    assert subs.fates()[-1].restarted == (drain == "spawn")
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == (subagents.RESTART_TURN if drain == "spawn" else subagents.DONE_TURN)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["before", "after", "finished"])
+def test_spawn_drain_inside_main(reader_name, link):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    subs.open_window(1)
+    subs.interrupt_overdue(1, 2)
+    reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
+    if link == "before":
+        reader.on_event(link_record())
+    subs.main_started()
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if link == "after":
+        reader.on_event(link_record())
+    if link != "finished":
+        assert subs.next_due() is None
+        assert not subs.open_threads(late_only=True)
+    reader.on_event(turn("turn/completed", "kid", "b", status="failed"))
+    if link == "finished":
+        reader.on_event(link_record())
+    first, second = subs.fates()
+    assert first.late and first.state == "cut"
+    assert not second.late and second.state == "finished"
+    assert second.status == "failed" and second.restarted
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("order", ["started", "tagged", "delivered"])
+@pytest.mark.parametrize("late", [False, True])
+def test_spawn_prefix_link_order(reader_name, order, late):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "original", phase="final_answer"))
+    if order == "started":
+        reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if not late:
+        reader.on_event(link_record())
+    answer = message("kid", "b", "successor", phase="final_answer")
+    if order == "tagged":
+        reader.on_event(answer)
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if order != "tagged":
+        reader.on_event(answer)
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if order == "delivered":
+        assert "successor" in subs.turn_prompt("", "w").text
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+    if late:
+        reader.on_event(link_record())
+    first, second = subs._children["kid"].results
+    assert (first.text, second.text) == ("original", "successor")
+    if order == "delivered":
+        prompt = subs.turn_prompt("", "w")
+        assert not prompt or "successor" not in prompt.text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 def test_failed_quote_before_unidentified_start(reader_name):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
