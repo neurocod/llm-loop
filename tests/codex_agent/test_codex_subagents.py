@@ -742,6 +742,33 @@ def test_a_sub_agent_wait_stays_running_across_main_turns(
     assert "(1 idle agent(s) not listed" in _cli(capsys, "status", "--running")
 
 
+def test_log_diagnostics_preserve_raw_notifications(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("bad")
+    conflict = {"threadId": "wrong", "turnId": "two", "turn": {"id": "one"}}
+    main = {"threadId": "root", "turnId": "good"}
+    records = [
+        {"_meta": events.TURN_META},
+        {"method": "custom/event", "params": [1]},
+        _event(protocol.N_TURN_STARTED, conflict),
+        _event(protocol.N_ITEM_COMPLETED, {**conflict, "item": {
+            "type": "commandExecution", "command": "untrusted"}}),
+        _event(protocol.N_TURN_STARTED, main),
+        _event(protocol.N_ITEM_COMPLETED, {**main, "item": {
+            "type": "commandExecution", "command": "valid"}}),
+        _event(protocol.N_TURN_COMPLETED, main),
+    ]
+    store.append_events(records)
+    trace = store.last_turn()
+    assert trace.ended and trace.commands == 1
+    cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad"]))
+    lines = capsys.readouterr().out.splitlines()
+    assert "$ valid" in lines and not any("untrusted" in line for line in lines)
+    assert "--- ignored custom/event: non-object params" in lines
+    assert "--- ignored item/completed: conflicting turn IDs" in lines
+    assert list(store.events()) == records
+
+
 def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(
         tmp_path, monkeypatch, capsys):
     """The log readers make the same call as the live turn. `status` on a log

@@ -125,6 +125,13 @@ def event_turn_id(params: dict) -> Optional[str]:
     return direct or nested
 
 
+def logged_turn_id(message: dict) -> Optional[str]:
+    """Reject unusable notifications only in derived views. Keep iter_log
+    lossless so the original record remains available for diagnosis."""
+    params = message.get("params", {})
+    return event_turn_id(params) if isinstance(params, dict) else None
+
+
 def completed_item(message: dict) -> Optional[dict]:
     """Return an `item/completed` payload, or None for another event."""
     if message.get("method") != N_ITEM_COMPLETED:
@@ -436,7 +443,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             main = ""
             cut = {}
             continue
-        if message.get("method") and event_turn_id(message.get("params") or {}) is None:
+        if message.get("method") and logged_turn_id(message) is None:
             continue
         main = codex_app_learn_main_thread(message, main)
         if trace is None:

@@ -29,7 +29,7 @@ from .events import (
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
     TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
-    event_turn_id, item_work, text_of,
+    item_work, logged_turn_id, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
@@ -604,6 +604,11 @@ def cmd_logs(args: argparse.Namespace) -> int:
                              + ("reachable" if message.get("reachable") else
                                 "unreachable — not resent"))
             continue
+        if message.get("method") and logged_turn_id(message) is None:
+            reason = ("conflicting turn IDs" if isinstance(message.get("params"), dict)
+                      else "non-object params")
+            lines.append(f"--- ignored {message['method']}: {reason}")
+            continue
         main = codex_app_learn_main_thread(message, main)
         note = capacity_retry_note(message)
         if note and not codex_app_from_sub_agent(message, main):
@@ -681,7 +686,7 @@ def _child_messages(store: AgentStore, path: str) -> int:
     out: list[str] = []
     for message in store.events():
         params = message.get("params") or {}
-        tag = event_turn_id(params)
+        tag = logged_turn_id(message)
         if tag is None:
             continue
         item = completed_item(message)

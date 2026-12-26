@@ -364,7 +364,8 @@ def test_anonymous_log_uses_only_explicit_links(capsys, started):
               turn("turn/started", "kid", "a")]
     invalid = message("kid", "a", "conflicting answer")
     invalid["params"]["turn"] = {"id": "b"}
-    events.extend([invalid, message("kid", "", "untagged answer")])
+    events.extend([invalid, {"method": "custom/event", "params": [1]},
+                   message("kid", "", "untagged answer")])
     for name in ("a", "b", "other"):
         item = message("", name, "finding-" + name)["params"]["item"]
         events.append(anonymous("turn/completed", name, items=[item]))
