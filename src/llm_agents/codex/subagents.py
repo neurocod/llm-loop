@@ -215,6 +215,11 @@ class _Child:
     files: list[str] = field(default_factory=list)
     # How its turns ended, oldest first.
     results: list["_Result"] = field(default_factory=list)
+    # The result of the latest observed spawn or turn. A verdict without
+    # a start belongs in history but cannot displace this result.
+    observed: Optional["_Result"] = None
+    # A nameless start after an owner was identified can introduce a successor.
+    may_replace_owner: bool = False
     # The rest is of the current turn, set when the child (re)opens.
     # `late_since`: it runs on a deadline since the main turn of this number
     # ended — it was open then, or opened while the main thread was idle after
@@ -271,15 +276,7 @@ class _Child:
         """How its last turn ended; None while it runs (or before its first)."""
         if self.running or not self.results:
             return None
-        latest = self.results[-1]
-        # The drain survives a late success that clears result.cut. A tag
-        # identifies a spawn's owner, but a nameless restart can replace it.
-        owner = self.turn_id or (self.owner if not self.opened else "")
-        if self.cut_by is not None and owner and not latest.opened:
-            for result in reversed(self.results):
-                if result.turn_id == owner:
-                    return result
-        return latest
+        return self.observed or self.results[-1]
 
 
 @dataclass(frozen=True)
@@ -442,7 +439,8 @@ class SubAgentTracker:
             last = child.last
             if last is not None and last.written_off and not last.turn_id:
                 # Written off before its first turn was announced.
-                child.results.pop()
+                child.results.remove(last)
+                child.observed = None
                 last = None
             if last is not None:
                 child.owner = ""
@@ -479,6 +477,7 @@ class SubAgentTracker:
                 self._starts += 1
                 child.opened = self._starts
             child.opened_in = opened_in
+        child.may_replace_owner = bool(not turn_id and child.owner)
         child.turn_id = turn_id
         child.bind_owner(turn_id or child.owner)
         child.running = True
@@ -496,7 +495,8 @@ class SubAgentTracker:
             child, child.opened, turn_id, said, cut=child.cut_by is not None,
             late=child.late_since is not None, main_turn=self._main_turn(),
             order=self._ends))
-        return child.results[-1]
+        child.observed = child.results[-1]
+        return child.observed
 
     def _main_turn(self) -> Optional[tuple[int, int]]:
         return (self._main_turns, self._verdicts) if self.main_running else None
@@ -588,6 +588,7 @@ class SubAgentTracker:
             self._open(known, turn_id, source=child)
             if child.results:
                 known.running = False
+                known.observed = child.last
                 self._replay_early(known, turn_id, child.results[-1])
         elif child.cut_by is not None and child.running:
             self._end(child)
@@ -605,7 +606,8 @@ class SubAgentTracker:
 
     def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:
         provisional = self._written_off(known, turn_id)
-        if provisional or self._resolve_running(known, turn_id):
+        resolved = provisional is not None or self._resolve_running(known, turn_id)
+        if resolved:
             result.opened = provisional.opened if provisional else known.opened
             known.running = False
             known.turn_id = turn_id
@@ -618,7 +620,10 @@ class SubAgentTracker:
             if provisional:
                 provisional.said.merge(result.said)
                 result.said = provisional.said
-                known.results.remove(provisional)
+                result.child = known
+                known.results[known.results.index(provisional)] = result
+                if known.observed is provisional:
+                    known.observed = result
                 sent = self._carried.pop(provisional, None)
                 if result.cut:
                     result.told = result.cut_delivery(result.told, provisional.told)
@@ -628,7 +633,8 @@ class SubAgentTracker:
                         delivery = result.cut_delivery(carried, sent, result.told)
                         assert delivery is not None
                         self._carried[result] = delivery
-        self._append_verdict(known, result)
+        if not provisional:
+            self._append_verdict(known, result, resolved=resolved)
         known.ended.add(turn_id)
         self._order_history(known)
 
@@ -639,16 +645,20 @@ class SubAgentTracker:
         replacement.history_order = max(predecessor.history_order or predecessor.order,
                                         replacement.order)
 
-    def _append_verdict(self, child: _Child, result: _Result) -> None:
+    def _append_verdict(self, child: _Child, result: _Result, *, resolved: bool = False) -> None:
         """A replacement can finish before its named start is observed."""
         last = child.last
         # Only a nameless start can be resolved by a different turn's
         # verdict alone. A named drain keeps its place across a late link.
-        if last and last.cut and (result.opened or (
-                child.opened and not child.turn_id and result.order > child.cut_after)):
+        if last and last.cut and (resolved or (
+                child.may_replace_owner and result.order > child.cut_after)):
             child.restarted = True
+            resolved = True
             result.late |= child.late_since is not None
             self._place_after(last, result)
+        if resolved:
+            child.observed = result
+            child.may_replace_owner = False
         result.child = child
         child.results.append(result)
 
@@ -707,7 +717,7 @@ class SubAgentTracker:
         if turn_id and child.owner and turn_id != child.owner:
             # Only a nameless start can introduce a replacement. Preserve
             # the previous owner's partial if its drain is still underway.
-            if not child.opened:
+            if not child.may_replace_owner:
                 return False
             self._retire_drain(child, turn_id)
         return child.running
