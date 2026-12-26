@@ -1228,7 +1228,7 @@ def test_linked_restart_keeps_first_opening(reader_name, first, timing):
     if not idle:
         reader.on_event(continuation)
     reader.on_event(source if first == "source" else pending)
-    boundary = subs._messages
+    boundary = subs._event_order
     reader.on_event(message("kid", "a", "between starts"))
     if idle:
         reader.on_event(continuation)
@@ -1252,7 +1252,7 @@ def test_linked_restart_keeps_first_opening(reader_name, first, timing):
     else:
         assert _results(reader) == [("cut", "", "partial x")]
         assert prompt.kind == subagents.RESTART_TURN and "partial x" in prompt.text
-    assert subs._children["kid"].opened_after == boundary
+    assert subs._children["kid"].opened_at == boundary
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
@@ -1397,6 +1397,88 @@ def test_spawn_drain_inside_main(reader_name, link):
     assert first.late and first.state == "cut"
     assert not second.late and second.state == "finished"
     assert second.status == "failed" and second.restarted
+
+
+def _link_schedules():
+    # Lowercase is the verdict, uppercase its identity link. Keep all
+    # interleavings with the same turn order and a link after each verdict.
+    for events in permutations("abcABC"):
+        if (events.index("a") < events.index("b") < events.index("c")
+                and all(events.index(n) < events.index(n.upper()) for n in "abc")):
+            yield "".join(events)
+    yield "abc"  # All verdicts addressed.
+    yield "abcA"  # Only the first verdict delayed.
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("state", ["idle", "spawn", "off", "named", "quoted"])
+@pytest.mark.parametrize("starts", range(8))
+def test_three_turn_message_owners(reader_name, state, starts):
+    for schedule in _link_schedules():
+        reader = _spawn_reader(reader_name)
+        subs = reader.subs
+        expected = {}
+        if state in ("idle", "named", "quoted"):
+            if state != "quoted":
+                reader.on_event(turn("turn/started", "kid", "previous"))
+            reader.on_event(message("kid", "", "prior", phase="final_answer"))
+            if state == "idle":
+                reader.on_event(turn("turn/completed", "kid", "previous", status="completed"))
+            expected["" if state == "quoted" else "previous"] = "prior"
+        if state in ("off", "named", "quoted"):
+            _stage(reader, "off")
+        if state == "quoted":
+            assert "prior" in subs.turn_prompt("", "w").text
+            subs.main_started()
+            if not starts & 1:
+                # A verdict alone can identify the quoted spawn itself.
+                expected.clear()
+        for name in schedule:
+            if name.isupper():
+                reader.on_event(link_record(name.lower()))
+                continue
+            if name != "a":
+                reader.on_event(message("kid", "", "before " + name, phase="final_answer"))
+            if starts & (1 << "abc".index(name)):
+                reader.on_event(anonymous("turn/started", name))
+            reader.on_event(message("kid", "", name, phase="final_answer"))
+            if name == "a":
+                expected[name] = "prior\n\na" if state == "quoted" and not starts & 1 else "a"
+            else:
+                expected[name] = f"before {name}\n\n{name}"
+            if name.upper() in schedule:
+                reader.on_event(anonymous("turn/completed", name, status="completed"))
+            else:
+                reader.on_event(turn("turn/completed", "kid", name, status="completed"))
+        results = subs._children["kid"].results
+        assert sorted((r.turn_id, r.text) for r in results) == sorted(expected.items()), schedule
+        if "" in expected:
+            previous, = (r for r in results if not r.turn_id)
+            assert previous in subs._carried
+        assert not subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("idle", [False, True])
+@pytest.mark.parametrize("tagged", [False, True])
+def test_displaced_owner_prefix(reader_name, idle, tagged):
+    reader = _spawn_reader(reader_name)
+    if idle:
+        reader.on_event(turn("turn/started", "kid", "previous"))
+        reader.on_event(turn("turn/completed", "kid", "previous", status="completed"))
+    reader.on_event(message("kid", "", "prefix"))
+    if tagged and not idle:
+        reader.on_event(message("kid", "x", "tag", phase="commentary"))
+    else:
+        reader.on_event(turn("turn/started", "kid", "x"))
+        if tagged:
+            reader.on_event(message("kid", "x", "tag", phase="commentary"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader)[-1] == ("finished", "completed", "")
+    reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    assert _results(reader)[-2:] == [("finished", "completed", ""),
+                                    ("finished", "completed", "prefix")]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
