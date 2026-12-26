@@ -395,8 +395,14 @@ def link_record(name="a"):
 
 @pytest.mark.parametrize("prompt", ["restart", "resend", "fresh"])
 @pytest.mark.parametrize("tagged", [False, True])
-@pytest.mark.parametrize("link", ["before", "started", "completed", "answered"])
-def test_restart_evidence_across_link_order(prompt, tagged, link):
+@pytest.mark.parametrize("predecessor_at", ["before_start", "started", "completed", "last"])
+@pytest.mark.parametrize("link", ["started", "completed", "answered"])
+def test_restart_evidence_across_link_order(prompt, tagged, predecessor_at, link):
+    direct = _restart_fates(prompt, tagged, "before", predecessor_at)
+    assert _restart_fates(prompt, tagged, link, predecessor_at) == direct
+
+
+def _restart_fates(prompt, tagged, link, predecessor_at):
     from types import SimpleNamespace
     from llm_agents.codex.subagent_wait import SubAgentWait
     from llm_agents.codex.turn import TurnRunner, _next_attempt
@@ -425,28 +431,68 @@ def test_restart_evidence_across_link_order(prompt, tagged, link):
         runner = attempts[-1]
         assert subs.window is None
     runner.main_started()
+    predecessor = turn("turn/completed", "kid", "a", status="interrupted",
+                       items=[message("kid", "a", "late partial")["params"]["item"]])
+    if predecessor_at == "before_start":
+        subs.on_child_message(predecessor)
     if link == "before":
         subs.on_record(link_record("b")["params"]["item"])
     subs.on_child_message(anonymous("turn/started", "b"))
+    if predecessor_at == "started":
+        subs.on_child_message(predecessor)
     if link == "started":
         subs.on_record(link_record("b")["params"]["item"])
-    earlier = tagged and prompt != "fresh"
+    earlier = tagged and prompt != "fresh" and predecessor_at != "before_start"
     if link in ("before", "started"):
         assert subs.next_due() == (100 if earlier else None)
     subs.on_child_message(anonymous_message("b", "whole", phase="final_answer"))
     subs.on_child_message(anonymous("turn/completed", "b", status="completed"))
+    if predecessor_at == "completed":
+        subs.on_child_message(predecessor)
     if link == "completed":
         subs.on_record(link_record("b")["params"]["item"])
     runner.main_completed()
     subs.main_answered()
     if link == "answered":
         subs.on_record(link_record("b")["params"]["item"])
-    subs.on_child_message(turn("turn/completed", "kid", "a", status="interrupted",
-                               items=[message("kid", "a", "late partial")["params"]["item"]]))
+    if predecessor_at == "last":
+        subs.on_child_message(predecessor)
     fates = subs.fates()
     assert [f.answer for f in fates] == (["late partial"] if earlier else []) + [
         "early\n\nwhole" if tagged else "whole"]
     assert fates[-1].late == earlier
+    return fates
+
+
+def test_spawn_inherited_lateness_across_link_order():
+    def run(link):
+        subs = subagents.SubAgentTracker()
+        subs.main_started()
+        record = link_record("b")["params"]["item"]
+        subs.on_record(dict(record, kind="started"))
+        subs.main_completed()
+        subs.open_window(100)
+        subs.retry_prompt("resume", "w", 10)
+        subs.begin_resend(held=True)
+        subs.main_started()
+        subs.on_child_message(turn("turn/started", "kid", ""))
+        assert subs.next_due() == 100
+        if link == "direct":
+            subs.on_child_message(turn("turn/completed", "kid", "b", status="completed"))
+        else:
+            subs.on_child_message(anonymous("turn/completed", "b", status="completed"))
+            if link == "completed":
+                subs.on_record(record)
+        subs.main_completed()
+        subs.main_answered()
+        if link == "answered":
+            subs.on_record(record)
+        return subs.fates()
+
+    direct = run("direct")
+    assert len(direct) == 1 and direct[0].late
+    assert run("completed") == direct
+    assert run("answered") == direct
 
 
 @pytest.mark.parametrize("spawn", [False, True])

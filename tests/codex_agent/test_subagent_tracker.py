@@ -432,7 +432,7 @@ def test_each_child_keeps_the_deadline_of_the_window_it_became_late_in():
     tracker.main_completed()
     tracker.open_window(100.0)
     tracker.on_turn_started("grandchild", "t-grand")  # spawned in the pause
-    tracker.window = None  # the resend
+    tracker.begin_resend(held=True)
     tracker.main_started()
     tracker.on_turn_started("new", "t-new")
     assert tracker.next_due() == 100.0

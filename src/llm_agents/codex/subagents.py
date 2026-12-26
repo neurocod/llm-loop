@@ -464,6 +464,8 @@ class _Result:
     ended_at: int = 0
     # Keep the original boundary when a late verdict updates ended_at.
     written_off_at: int = 0
+    # A late link can still identify a start observed before this verdict.
+    pending_before_end: Optional[_Opening] = None
     # Preserve the original drain boundary across later restarts.
     cut_after: int = 0
     # The turn's own verdict; "" when it was written off without one.
@@ -491,9 +493,16 @@ class _Result:
     def bind_opening(self, child: _Child) -> None:
         """Compare the opening and verdict, regardless of when the address arrived."""
         self.opened = child.opened
-        inside = (child.opened_in and self.main_turn
-                  and child.opened_in[0] == self.main_turn[0])
-        self.late |= child.late_since is not None and not inside
+        # A held spawn can already be late when its first start arrives.
+        # Only lateness acquired at the end of the verdict's turn is spurious.
+        if child.late_since is not None:
+            self.late |= not (child.opened_in and self.main_turn
+                              and child.opened_in[0] == self.main_turn[0] == child.late_since)
+
+    def close_pending(self) -> None:
+        if self.written_off_at and self.turn_id == self.child.owner:
+            self.pending_before_end = self.child.pending_start
+        self.child.pending_start = None
 
     @property
     def written_off(self) -> bool:
@@ -900,6 +909,10 @@ class SubAgentTracker:
         # An earlier event gets first claim, just as if linked immediately.
         first = child.opened_at or (child.last.ended_at if child.last else 0)
         if first:
+            last = known.last
+            if (last and last.pending_before_end
+                    and last.pending_before_end.after < first < last.ended_at):
+                known.pending_start = last.pending_before_end
             for later in known.results:
                 preview = later.provisional
                 if (preview and not later.opened and first < later.ended_at
@@ -1089,10 +1102,10 @@ class SubAgentTracker:
             if provisional:
                 result.child = known
                 known.results[known.results.index(provisional)] = result
+                self._resolve_preview(provisional, result)
                 if known.observed is provisional:
                     known.observed = result
-                    known.pending_start = None
-                self._resolve_preview(provisional, result)
+                    result.close_pending()
             else:
                 result.provisional = known.provisional
                 known.provisional = None
@@ -1229,9 +1242,8 @@ class SubAgentTracker:
         result.said.replay(turn.get("items") or [])
         result.status = str(turn.get("status") or "completed")
         result.starts_seen = self._starts
-        # A write-off leaves the nameless start ambiguous until its owner answers.
         if result is child.last:
-            child.pending_start = None
+            result.close_pending()
         result.cut = result.cut and result.status != "completed"
         result.error = str((error.get("message") if isinstance(error, dict)
                             else error) or "")
