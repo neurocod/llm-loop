@@ -17,7 +17,8 @@ def test_slot_names_round_trip_and_fold_case():
     assert slots.SLOT_NAME_RE.match(slots.slot_name(12))
 
 
-def test_pool_slot_is_a_linked_worktree_named_after_its_main(tmp_path):
+def test_pool_slot_is_a_linked_worktree_named_after_its_main(tmp_path, monkeypatch):
+    isolate_git_home(tmp_path, monkeypatch)
     main = make_repo(tmp_path, "main")
     git(main, "commit", "-q", "--allow-empty", "-m", "Initial")
     git(main, "worktree", "add", "-q", "--detach", str(tmp_path / "main-wt1"))
@@ -51,7 +52,8 @@ def test_the_union_cli_writes_lf_on_every_platform(tmp_path):
     assert path.read_bytes() == b"a\nx\ny\nb\n"
 
 
-def test_an_undeclared_gitlink_is_named(tmp_path):
+def test_an_undeclared_gitlink_is_named(tmp_path, monkeypatch):
+    isolate_git_home(tmp_path, monkeypatch)
     repo = make_repo(tmp_path)
     nested = make_repo(repo, "vendor")
     git(nested, "commit", "-q", "--allow-empty", "-m", "Nested")

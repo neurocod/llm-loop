@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from kit_support import git, run_kit
+from kit_support import git, isolate_git_home, run_kit
 from llm_agents.git import worktree
 
 SHARED = worktree.SharedDir("assets/gen/models", what="models", items="local models")
@@ -61,7 +61,8 @@ def test_a_host_s_help_texts_replace_the_defaults(monkeypatch):
     assert "--no-install skip npm" in new_help()
 
 
-def test_the_bare_script_says_it_runs_without_host_rules(tmp_path):
+def test_the_bare_script_says_it_runs_without_host_rules(tmp_path, monkeypatch):
+    isolate_git_home(tmp_path, monkeypatch)
     git(tmp_path, "init", "-q")
     git(tmp_path, "commit", "-q", "--allow-empty", "-m", "Initial")
     done = run_kit("worktree", "status", cwd=tmp_path)
@@ -486,6 +487,7 @@ def test_equalize_links_missing_shared_dirs_without_an_install(shared_tree, monk
 
 
 def test_removing_a_worktree_keeps_shared_files(tmp_path, monkeypatch, hosted):
+    isolate_git_home(tmp_path, monkeypatch)
     main = tmp_path / "main"
     slot = tmp_path / "main-wt2"
     main.mkdir()
@@ -529,6 +531,7 @@ def slot_with_an_unlisted_link(tmp_path, monkeypatch):
     """A real slot holding a link the host never listed (the EMPTY host lists
     none), ignored by git so the slot counts as clean, to a directory OUTSIDE
     the slot."""
+    isolate_git_home(tmp_path, monkeypatch)
     main, slot, outside = tmp_path / "main", tmp_path / "main-wt2", tmp_path / "outside"
     main.mkdir()
     (outside / "keep").mkdir(parents=True)
