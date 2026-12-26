@@ -220,6 +220,13 @@ def activity_turn(item: dict) -> str:
     return ""
 
 
+@dataclass(frozen=True)
+class _Opening:
+    order: int
+    after: int
+    stamp: Optional[tuple[int, int]]
+
+
 @dataclass
 class _Child:
     thread: str
@@ -255,7 +262,7 @@ class _Child:
     # Keep the prompt's original reference until the late start ends again.
     provisional: Optional["_Result"] = None
     # A nameless start after an owner was identified can introduce a successor.
-    may_replace_owner: bool = False
+    pending_start: Optional[_Opening] = None
     # The rest is of the current turn, set when the child (re)opens.
     # `late_since`: it runs on a deadline since the main turn of this number
     # ended — it was open then, or opened while the main thread was idle after
@@ -535,6 +542,16 @@ class SubAgentTracker:
         result.preview_until = preview_until
         child.results.append(result)
 
+    def _confirm_start(self, child: _Child, start: _Opening) -> None:
+        child.opened = start.order
+        child.opened_after = start.after
+        child.opened_in = start.stamp
+        # Proof can arrive on either side of the main answer.
+        if self._covered(start.stamp):
+            child.settled = max(child.settled, start.order)
+        elif start.stamp is not None:
+            child.reopened_in[start.stamp] = start.order
+
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
@@ -543,7 +560,9 @@ class SubAgentTracker:
         # A spawn has no start yet. Once live, only a different owner
         # proves succession. Naming a turn cannot change when it began.
         new_start = not child.running or not child.opened or superseded
-        if new_start and not source and not spawn:
+        pending = child.pending_start if child.running else None
+        tentative = not turn_id and bool(child.owner)
+        if (new_start or tentative) and not (source or spawn or pending):
             self._starts += 1
         opened = source.opened if source else self._starts
         opened_in = source.opened_in if source else self._main_turn()
@@ -600,13 +619,11 @@ class SubAgentTracker:
             if source.cut_by is not None and (
                     child.cut_by is None or source.cut_by < child.cut_by):
                 child.begin_drain(source.cut_by, source.cut_after)
+        # Keep the original opening until a different owner proves succession.
+        start = pending or _Opening(opened, opened_after, opened_in)
         if new_start and not spawn:
-            child.opened = opened
-            child.opened_after = opened_after
-            child.opened_in = opened_in
-            if not source and opened_in is not None:
-                child.reopened_in[opened_in] = opened
-        child.may_replace_owner = bool(not turn_id and child.owner)
+            self._confirm_start(child, start)
+        child.pending_start = start if not turn_id and child.owner else None
         child.turn_id = turn_id
         child.bind_owner(turn_id or child.owner)
         child.running = True
@@ -837,7 +854,7 @@ class SubAgentTracker:
                 known.results[known.results.index(provisional)] = result
                 if known.observed is provisional:
                     known.observed = result
-                    known.may_replace_owner = False
+                    known.pending_start = None
                 result.provisional = provisional.provisional
                 self._inherit_delivery(provisional, result)
             else:
@@ -861,7 +878,7 @@ class SubAgentTracker:
         # Only a nameless start can be resolved by a different turn's
         # verdict alone. A named drain keeps its place across a late link.
         if last and last.cut and (resolved or (
-                child.may_replace_owner and result.order > child.cut_after)):
+                child.pending_start and result.order > child.cut_after)):
             if last.written_off and last.turn_id:
                 last.said.merge(child.early_messages("", consume=True))
             resolved = True
@@ -869,7 +886,7 @@ class SubAgentTracker:
             self._place_after(last, result)
         if resolved:
             child.observed = result
-            child.may_replace_owner = False
+            child.pending_start = None
         result.child = child
         child.results.append(result)
 
@@ -928,9 +945,11 @@ class SubAgentTracker:
         if turn_id and child.owner and turn_id != child.owner:
             # Only a nameless start can introduce a replacement. Preserve
             # the previous owner's partial if its drain is still underway.
-            if not child.may_replace_owner:
+            if not child.pending_start:
                 return False
             self._retire_drain(child, turn_id)
+            if child.running:
+                self._confirm_start(child, child.pending_start)
         return child.running
 
     def on_turn_completed(self, thread: ChildKey, turn: dict) -> None:
@@ -963,7 +982,7 @@ class SubAgentTracker:
         result.status = str(turn.get("status") or "completed")
         # A write-off leaves the nameless start ambiguous until its owner answers.
         if result is child.last:
-            child.may_replace_owner = False
+            child.pending_start = None
         result.cut = result.cut and result.status != "completed"
         result.error = str((error.get("message") if isinstance(error, dict)
                             else error) or "")

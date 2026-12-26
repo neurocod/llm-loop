@@ -1164,6 +1164,52 @@ def test_live_start_keeps_idle_generation(reader_name, identity):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("proof,after_answer", [
+    ("verdict", False), ("verdict", True), ("link", False), ("link", True),
+    ("delayed_link", True), ("start", False), ("start", True)])
+@pytest.mark.parametrize("owner", ["a", "b"])
+def test_nameless_restart_confirmation(reader_name, proof, after_answer, owner):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(message("kid", "x", "partial x"))
+    _stage(reader, "off")
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(turn("turn/started", "root", "continuation"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    if proof == "delayed_link":
+        reader.on_event(anonymous("turn/completed", owner, status="completed"))
+
+    def confirm():
+        if proof in ("link", "delayed_link"):
+            if proof == "link":
+                reader.on_event(anonymous("turn/completed", owner, status="completed"))
+            reader.on_event(link_record(owner))
+        else:
+            if proof == "start":
+                reader.on_event(turn("turn/started", "kid", owner))
+            reader.on_event(turn("turn/completed", "kid", owner, status="completed"))
+
+    if not after_answer:
+        confirm()
+    reader.on_event(turn("turn/completed", "root", "continuation", status="completed"))
+    subs.main_answered()
+    if after_answer:
+        assert [f.answer for f in subs.fates() if f.state == "cut"] == ["partial x"]
+        confirm()
+    assert not subs.open_threads()
+    cuts = [f.answer for f in subs.fates() if f.state == "cut"]
+    assert cuts == (["partial x"] if owner == "a" else [])
+    prompt = subs.turn_prompt("", "w")
+    if owner == "a":
+        assert prompt.kind == subagents.RESTART_TURN and "partial x" in prompt.text
+    elif after_answer and proof != "delayed_link":
+        assert prompt.kind == subagents.DONE_TURN and "partial x" not in prompt.text
+    else:
+        assert prompt is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("late", [False, True])
 @pytest.mark.parametrize("scenario", ["before", "inside", "other_owner"])
 def test_quoted_preview_before_restart(reader_name, late, scenario):
