@@ -231,7 +231,7 @@ class LoopWait(MainAttempt):
             if self.turns.reported and self.turns.reported.text:
                 self.text = self.turns.reported.text
         if not wire.codex_app_in_turn(message, self.stream.turn_id):
-            if continuing and item and item.get("type") == "agentMessage" and params.get("turnId"):
+            if continuing and item and item.get("type") == "agentMessage" and name:
                 self.turns.heard(method, params, name)
             return None
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)

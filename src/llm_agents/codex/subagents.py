@@ -948,7 +948,7 @@ class SubAgentTracker:
         item = completed_item(message)
         if item:
             self.on_record(item)
-            if item.get("type") == "agentMessage":
+            if item.get("type") in ("agentMessage", "fileChange"):
                 turn_id = event_turn_id(params)
                 if turn_id is None:
                     return

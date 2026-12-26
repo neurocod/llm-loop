@@ -343,6 +343,9 @@ def test_anonymous_log_uses_only_explicit_links(capsys, started):
              "agentThreadId": "kid", "agentPath": "/root/kid"}
     events = [{"method": "item/completed", "params": {"item": spawn}},
               turn("turn/started", "kid", "a")]
+    invalid = message("kid", "a", "conflicting answer")
+    invalid["params"]["turn"] = {"id": "b"}
+    events.extend([invalid, message("kid", "", "untagged answer")])
     for name in ("a", "b", "other"):
         item = message("", name, "finding-" + name)["params"]["item"]
         events.append(anonymous("turn/completed", name, items=[item]))
@@ -352,6 +355,7 @@ def test_anonymous_log_uses_only_explicit_links(capsys, started):
         events.pop(0)
     cli._child_messages(SimpleNamespace(events=lambda: iter(events), name="w"), "/root/kid")
     printed = capsys.readouterr().out
+    assert "conflicting answer" not in printed and "untagged answer" in printed
     assert "finding-a" in printed and "finding-b" in printed and "finding-other" not in printed
 
 
@@ -1305,10 +1309,10 @@ def test_tracker_rejects_conflicting_child_ids():
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("direct, expected", [
-    ("a", ""), ("b", "for B"), (None, "for B"),
-], ids=["conflict", "matching", "nested-only"])
-def test_nested_child_message_id(reader_name, direct, expected):
+@pytest.mark.parametrize("direct, expected, late_conflict", [
+    ("a", "", False), ("b", "for B", False), (None, "for B", False), (None, "for B", True),
+], ids=["conflict", "matching", "nested-only", "late-conflict"])
+def test_nested_child_message_id(reader_name, direct, expected, late_conflict):
     reader = _spawn_reader(reader_name)
     spawn = link_record("b")
     spawn["params"]["item"].update(kind="started", agentThreadId="other", agentPath="/root/other")
@@ -1319,10 +1323,46 @@ def test_nested_child_message_id(reader_name, direct, expected):
     else:
         event["params"]["turnId"] = direct
     reader.on_event(event)
+    if late_conflict:
+        invalid = anonymous_message("b", "conflicting")
+        invalid["params"]["turnId"] = "a"
+        reader.on_event(invalid)
     reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
     reader.on_event(turn("turn/completed", "other", "b", status="completed"))
     assert [(f.thread_id, f.answer) for f in reader.subs.fates()] == [
         ("kid", ""), ("other", expected)]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("direct", ["other", "next", None], ids=["conflict", "matching", "nested-only"])
+def test_early_main_message_id(reader_name, direct):
+    reader = _spawn_reader(reader_name)
+    event = turn("item/completed", "root", "next")
+    event["params"]["item"] = {"type": "agentMessage", "text": "early answer"}
+    if direct:
+        event["params"]["turnId"] = direct
+    reader.on_event(event)
+    assert not reader.message()
+    reader.on_event(turn("turn/started", "root", "next"))
+    reader.on_event(turn("turn/completed", "root", "next", status="completed"))
+    assert reader.message() == ("" if direct == "other" else "early answer")
+    if direct == "other":
+        reader.on_event(turn("turn/started", "root", "other"))
+        reader.on_event(turn("turn/completed", "root", "other", status="completed"))
+        assert not reader.message()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_nested_child_edit(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "other", "b"))
+    event = anonymous("item/completed", "b")
+    event["params"]["item"] = {"type": "fileChange", "changes": [{"path": "edited.py"}]}
+    reader.on_event(event)
+    reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    reader.on_event(turn("turn/completed", "other", "b", status="completed"))
+    assert [(f.thread_id, f.files) for f in reader.subs.fates()] == [
+        ("kid", []), ("other", ["edited.py"])]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
