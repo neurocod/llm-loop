@@ -216,6 +216,9 @@ def test_quiet_turn_sends_periodic_hellos(monkeypatch):
 @pytest.fixture
 def recorded(monkeypatch):
     messages = []
+    # These tests check delivery. Give a descheduled writer time to finish.
+    flush = agent_counter.CLOSE_FLUSH_S
+    monkeypatch.setattr(agent_counter, "CLOSE_FLUSH_S", max(flush + 10, flush * 2))
     monkeypatch.setenv(agent_counter.DISABLE_ENV, "1")
     monkeypatch.setenv("CLAUDE_AGENTS_COUNTER", "1")
     monkeypatch.setattr(agent_counter, "_open_or_start", lambda: _Recorder(messages))

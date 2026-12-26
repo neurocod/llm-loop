@@ -3986,15 +3986,23 @@ windows_counter = pytest.mark.skipif(os.name != "nt",
                                      reason="announce is a no-op off Windows")
 
 
+@pytest.fixture
+def turn_counter(monkeypatch):
+    monkeypatch.delenv(beacon.DISABLE_ENV, raising=False)
+    monkeypatch.setattr(beacon, "_week_complained", set())
+    # These tests check delivery. Give a descheduled writer time to finish.
+    flush = beacon.CLOSE_FLUSH_S
+    monkeypatch.setattr(beacon, "CLOSE_FLUSH_S", max(flush + 10, flush * 2))
+
+
 @windows_counter
-def test_a_turn_tells_the_counter_that_it_started(tmp_path, monkeypatch):
+def test_a_turn_tells_the_counter_that_it_started(tmp_path, monkeypatch, turn_counter):
     """The one thing no other test here pins: the PLACE of the announcement.
 
     Every other beacon test calls `announce` itself, and the autouse fixture
     switches it off for the turn tests — so deleting the context manager from
     `run_turn` left this whole suite green while no production turn registered
     ever again."""
-    monkeypatch.delenv(beacon.DISABLE_ENV, raising=False)
     sent = []
     closed = []
 
@@ -4027,11 +4035,9 @@ class _RecordingHandle:
 
 
 @windows_counter
-def test_a_turn_tells_the_counter_its_weekly_remainder(tmp_path, monkeypatch, capsys):
+def test_a_turn_tells_the_counter_its_weekly_remainder(tmp_path, monkeypatch, capsys, turn_counter):
     """Forward every rate-limit report, including repeats and the missing
     weekly window. The heartbeat can coalesce pending hellos, even the first."""
-    monkeypatch.delenv(beacon.DISABLE_ENV, raising=False)
-    monkeypatch.setattr(beacon, "_week_complained", set())
     monkeypatch.setattr(beacon, "HELLO_PERIOD_S", 3600)
     reported = []
     report = beacon.Beacon.report_week_used
@@ -4054,9 +4060,8 @@ def test_a_turn_tells_the_counter_its_weekly_remainder(tmp_path, monkeypatch, ca
 
 
 @windows_counter
-def test_a_turn_without_a_weekly_figure_tells_the_counter_log_once(tmp_path, monkeypatch, capsys):
-    monkeypatch.delenv(beacon.DISABLE_ENV, raising=False)
-    monkeypatch.setattr(beacon, "_week_complained", set())
+def test_a_turn_without_a_weekly_figure_tells_the_counter_log_once(
+        tmp_path, monkeypatch, capsys, turn_counter):
     sent = []
     monkeypatch.setattr(beacon, "_open_or_start", lambda: _RecordingHandle(sent))
     wire.run_fake_turn(tmp_path, monkeypatch, "plain", name="w")
