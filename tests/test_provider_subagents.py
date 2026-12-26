@@ -888,12 +888,15 @@ def test_completed_turn_linked_across_drain(reader_name, link_after_write_off,
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("linked", [False, True])
-def test_unstarted_verdict_during_restart_prompt(reader_name, linked):
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("completed", [False, True])
+def test_unstarted_verdict_during_restart_prompt(reader_name, linked, started, completed):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
-    reader.on_event(turn("turn/started", "kid", "a"))
+    if started:
+        reader.on_event(turn("turn/started", "kid", "a"))
     reader.on_event(message("kid", "a", "partial A"))
-    subs.interrupt_open(0)
+    assert subs.interrupt_open(0) == {"kid": "a" if started else ""}
     subs.write_off(0)
     assert "partial A" in subs.turn_prompt("", "w").text
     subs.main_started()
@@ -902,10 +905,17 @@ def test_unstarted_verdict_during_restart_prompt(reader_name, linked):
         reader.on_event(link_record("b"))
     else:
         reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if completed:
+        item = message("kid", "a", "final A", phase="final_answer")["params"]["item"]
+        reader.on_event(turn("turn/completed", "kid", "a", status="completed", items=[item]))
     subs.main_completed()
     subs.main_answered()
     fate, = subs.fates()
-    assert fate.state == "cut" and fate.told and not fate.restarted
+    assert fate.late and not fate.restarted
+    if completed:
+        assert fate.state == "finished" and fate.maybe_read and fate.answer == "final A"
+    else:
+        assert fate.state == "cut" and fate.told
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

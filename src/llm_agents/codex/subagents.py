@@ -272,11 +272,12 @@ class _Child:
         if self.running or not self.results:
             return None
         latest = self.results[-1]
-        # An unstarted verdict can arrive during the restart prompt. The
-        # named cut still owns the thread until another start takes over.
-        if self.turn_id and not latest.opened:
+        # The drain survives a late success that clears result.cut. A tag
+        # identifies a spawn's owner, but a nameless restart can replace it.
+        owner = self.turn_id or (self.owner if not self.opened else "")
+        if self.cut_by is not None and owner and not latest.opened:
             for result in reversed(self.results):
-                if result.turn_id == self.turn_id and result.cut:
+                if result.turn_id == owner:
                     return result
         return latest
 
