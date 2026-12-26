@@ -40,6 +40,8 @@ def kernel32():
 
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)
     k32.CreateJobObjectW.restype = wintypes.HANDLE
+    k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                              wintypes.DWORD, ctypes.c_void_p]
     k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     k32.OpenJobObjectW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
     k32.OpenJobObjectW.restype = wintypes.HANDLE
@@ -122,7 +124,6 @@ def empty(handle: int) -> bool:
     # conservatively: we only need proof of an empty list.
     listed = (wintypes.DWORD * 4)()
     query = kernel32().QueryInformationJobObject
-    query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p]
     return bool(query(handle, _BASIC_PROCESS_ID_LIST, ctypes.byref(listed),
                       ctypes.sizeof(listed), None) and listed[0] == 0)
 
@@ -146,8 +147,6 @@ def terminate_and_wait(handle: int, code: int, timeout_ms: int) -> bool:
                     ("ProcessIdList", ctypes.c_size_t * _MAX_LISTED)]
 
     k32 = kernel32()
-    k32.QueryInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
-                                              wintypes.DWORD, ctypes.c_void_p]
     k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     k32.OpenProcess.restype = wintypes.HANDLE
     k32.GetTickCount64.restype = ctypes.c_uint64
