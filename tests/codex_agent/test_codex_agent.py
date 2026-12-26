@@ -1513,6 +1513,42 @@ def test_unnamed_reply_continuations(tmp_path, first, other):
     check("completed")
 
 
+@pytest.mark.parametrize("named", [True, False])
+def test_anonymous_continuation_keeps_its_own_verdict(tmp_path, named):
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+    path = tmp_path / "events.jsonl"
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            return {"turn": {"id": "first"} if named else {}}
+
+    steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
+
+    def step(method, name, expected, status=""):
+        params = {"turn": {"id": name, "status": status}} if method != protocol.N_ERROR else {
+            "error": "unattributed"}
+        row = _event(method, params)
+        records.append(row)
+        runner.on_event(row)
+        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        trace = events.last_turn_trace(path)
+        assert trace.ended == runner.done == bool(expected)
+        assert trace.status == runner.outcome.status == expected
+
+    step(protocol.N_TURN_STARTED, "first", "")
+    step(protocol.N_TURN_COMPLETED, "first", "completed", "completed")
+    step(protocol.N_ERROR, "", "completed")  # Before the first anonymous start.
+    step(protocol.N_TURN_STARTED, "", "")
+    step(protocol.N_TURN_COMPLETED, "first", "", "completed")
+    step(protocol.N_TURN_COMPLETED, "", "failed")
+    step(protocol.N_TURN_COMPLETED, "first", "failed", "completed")
+    step(protocol.N_ERROR, "", "failed")  # After the anonymous slot closed.
+    step(protocol.N_TURN_STARTED, "", "")
+    step(protocol.N_TURN_COMPLETED, "", "completed")
+    step(protocol.N_TURN_COMPLETED, "unrelated", "completed", "failed")
+
+
 def test_a_later_start_left_unanswered_is_not_answered_by_another_turn():
     """The turn about the children, on a server that has run a main turn: one
     the main thread ran by itself meanwhile was taken for it."""

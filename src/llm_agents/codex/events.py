@@ -440,6 +440,9 @@ class MainTurnActivity:
     def pending(self) -> bool:
         return self._selected is None
 
+    def ended(self, name: str) -> bool:
+        return name in self._ended
+
     def started(self, name: str) -> bool:
         name = name or self.current
         if name and name in self._ended:
@@ -469,7 +472,7 @@ class MainTurnActivity:
 
     def completed(self, name: str, status: str = "") -> None:
         if not name:
-            if self.pending or self._unnamed_reply:
+            if self.pending or self._unnamed_reply or self._requested:
                 self._ended.setdefault("", status)
             return
         current = self.current
@@ -481,7 +484,10 @@ class MainTurnActivity:
     def verdict(self, fallback: str = "") -> str:
         if self.current or self._selected is None:
             return ""
-        return self._ended.get(self._selected, "" if self._unnamed_reply else fallback)
+        # Only legacy logs without a request boundary use the last closer.
+        if not self._requested and not self._unnamed_reply:
+            return fallback
+        return self._ended.get(self._selected, "")
 
 
 def last_turn_trace(path: Path) -> Optional[TurnTrace]:
@@ -550,7 +556,9 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                 if method == N_ERROR:
                     trace.capacity_retry = capacity_retry_note(message)
                     if not (message.get("params") or {}).get("willRetry"):
-                        errors.add(logged_turn_id(message) or active.current)
+                        name = logged_turn_id(message) or active.current
+                        if not active.ended(name):
+                            errors.add(name)
                 elif str(method).startswith(("item/", "turn/")):
                     trace.capacity_retry = ""
         if meta == NETWORK_WAIT_META:
