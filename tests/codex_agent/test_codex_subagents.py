@@ -760,6 +760,8 @@ def test_log_diagnostics_preserve_raw_notifications(tmp_path, monkeypatch, capsy
     records = [
         {"_meta": events.TURN_META},
         {"method": "custom/event", "params": [1]},
+        {"method": "item/completed", "params": {"item": [1]}},
+        {"method": "turn/completed", "params": {"turn": False}},
         _event(protocol.N_TURN_STARTED, conflict),
         _event(protocol.N_ITEM_COMPLETED, {**conflict, "item": {
             "type": "commandExecution", "command": "untrusted"}}),
@@ -775,10 +777,17 @@ def test_log_diagnostics_preserve_raw_notifications(tmp_path, monkeypatch, capsy
     lines = capsys.readouterr().out.splitlines()
     assert "$ valid" in lines and not any("untrusted" in line for line in lines)
     assert "--- ignored custom/event: non-object params" in lines
+    assert "--- ignored item/completed: non-object item" in lines
+    assert "--- ignored turn/completed: non-object turn" in lines
     assert "--- ignored item/completed: conflicting turn IDs" in lines
     assert list(store.events()) == records
-    with pytest.raises(SystemExit, match="3 ignored notifications"):
+    store.append_events([records[-2]] * 41)
+    with pytest.raises(SystemExit, match="5 ignored notifications.*logs bad --tail 0"):
         cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad", "--child", "/root/kid"]))
+    cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad"]))
+    assert "ignored" not in capsys.readouterr().out
+    cli.cmd_logs(cli.build_parser().parse_args(["logs", "bad", "--tail", "0"]))
+    assert capsys.readouterr().out.count("--- ignored") == 5
 
 
 def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(

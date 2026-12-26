@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from llm_loop.wire import codex_app_from_sub_agent, codex_app_learn_main_thread
+from llm_loop.wire import codex_app_event_turn, codex_app_from_sub_agent, codex_app_learn_main_thread
 
 from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED
 from .service import error_kind
@@ -117,16 +117,7 @@ def event_turn_id(params: object) -> Optional[str]:
 
     Only an absent ID may fall back to the active turn.
     """
-    if params is None:
-        return ""
-    if not isinstance(params, dict):
-        return None
-    turn = params.get("turn")
-    nested = str(turn.get("id") or "") if isinstance(turn, dict) else ""
-    direct = str(params.get("turnId") or "")
-    if direct and nested and direct != nested:
-        return None
-    return direct or nested
+    return codex_app_event_turn(params)
 
 
 def logged_turn_id(message: dict) -> Optional[str]:

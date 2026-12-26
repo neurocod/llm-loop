@@ -39,6 +39,12 @@ def _note(method, **params):
            turn={"id": "t-child", "rootTurnId": "t-main"}), "", True),
     (_note("turn/completed", turn={"id": "t-child", "rootTurnId": "t-main"}),
      MAIN, True),
+    (_note("turn/completed", turnId="t-child", turn={"rootTurnId": "t-main"}),
+     MAIN, True),
+    (_note("turn/completed", turnId="t-main", turn={"rootTurnId": "t-main"}),
+     MAIN, False),
+    (_note("turn/completed", turnId="other", turn={"id": "t-child", "rootTurnId": "t-main"}),
+     MAIN, False),
     (_note("turn/completed", threadId=MAIN,
            turn={"id": "t-main", "rootTurnId": "t-main"}), "", False),
     # The main thread named outright is the main thread, whatever its turn's
@@ -77,6 +83,8 @@ def test_which_notifications_are_a_sub_agents(message, main, sub):
     (_note("account/rateLimits/updated"), False),
     # A turn named without a thread is still that turn.
     (_note("item/completed", turnId="t-main", item={}), True),
+    (_note("item/completed", turnId="t-main", item=[]), False),
+    (_note("turn/completed", turnId="t-main", turn=[1]), False),
     # `thread/started` has no turn.
     (_note("thread/started", thread={"id": MAIN, "parentThreadId": None}),
      True),

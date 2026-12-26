@@ -626,6 +626,32 @@ def codex_app_turn_id(result: dict) -> str:
 # the two apart with these functions, so a new Codex format is fixed once.
 
 
+def codex_app_params_error(params: object) -> str:
+    """Missing or null params are legacy untagged notifications. A malformed
+    payload must not become an untagged verdict by falling back to {}."""
+    if params is None:
+        return ""
+    if not isinstance(params, dict):
+        return "non-object params"
+    for field in ("turn", "item"):
+        if field in params and not isinstance(params[field], dict):
+            return f"non-object {field}"
+    return ""
+
+
+def codex_app_event_turn(params: object) -> Optional[str]:
+    """Return the turn ID, "" if absent, or None for unusable notifications."""
+    if codex_app_params_error(params):
+        return None
+    if not isinstance(params, dict):
+        return ""
+    nested = str((params.get("turn") or {}).get("id") or "")
+    direct = str(params.get("turnId") or "")
+    if direct and nested and direct != nested:
+        return None
+    return direct or nested
+
+
 def codex_app_event_thread(message: dict) -> str:
     """The thread a notification declares (``params.threadId``, else the
     ``params.thread.id`` of a ``thread/started``), or "" when it names none."""
@@ -670,7 +696,7 @@ def codex_app_from_sub_agent(message: dict, main_thread: str) -> bool:
         return False
     turn = params.get("turn")
     if isinstance(turn, dict):
-        root, own = turn.get("rootTurnId"), turn.get("id")
+        root, own = str(turn.get("rootTurnId") or ""), codex_app_event_turn(params)
         if root and own and root != own:
             return True
     started = params.get("thread")
@@ -708,14 +734,8 @@ def codex_app_in_turn(message: dict, turn_id: str) -> bool:
     """
     if message.get("method") == APP_THREAD_STARTED:
         return True
-    params = message.get("params") or {}
-    if not isinstance(params, dict):
-        return False
-    turn = params.get("turn")
-    declared = [params.get("turnId"),
-                turn.get("id") if isinstance(turn, dict) else None]
-    declared = [str(value) for value in declared if value]
-    return bool(declared) and all(value == turn_id for value in declared)
+    declared = codex_app_event_turn(message.get("params"))
+    return bool(declared) and declared == turn_id
 
 
 def codex_app_token_usage(message: dict) -> Optional[dict]:

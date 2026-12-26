@@ -18,6 +18,7 @@ from typing import Iterable, Optional
 from llm_loop.appserver import WRITE_TIMEOUT_S
 from llm_loop.wire import (
     codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
+    codex_app_params_error,
 )
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
@@ -605,8 +606,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
                                 "unreachable — not resent"))
             continue
         if message.get("method") and logged_turn_id(message) is None:
-            reason = ("conflicting turn IDs" if isinstance(message.get("params"), dict)
-                      else "non-object params")
+            reason = codex_app_params_error(message.get("params")) or "conflicting turn IDs"
             lines.append(f"--- ignored {message['method']}: {reason}")
             continue
         main = codex_app_learn_main_thread(message, main)
@@ -724,7 +724,7 @@ def _child_messages(store: AgentStore, path: str) -> int:
                 printed.add((thread, text))
                 out.append(f"--- message of {path}:\n{text.rstrip()}\n")
     if not out:
-        hint = (f" ({ignored} ignored notifications in the log, see logs {store.name})"
+        hint = (f" ({ignored} ignored notifications in the log, see logs {store.name} --tail 0)"
                 if ignored else "")
         raise SystemExit(f"no messages of {path!r} in the log of {store.name!r}{hint}")
     sys.stdout.write("\n".join(out))

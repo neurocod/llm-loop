@@ -18,7 +18,7 @@ import shutil
 from pathlib import Path
 from typing import Callable, Optional
 
-from llm_loop import appserver
+from llm_loop import appserver, wire
 from llm_loop.appserver import STARTUP_TIMEOUT_S, THREAD_OPEN_TIMEOUT_S
 from llm_loop.procend import REAP_GRACE_S, Launch
 
@@ -289,10 +289,11 @@ class AppServer:
         if "method" not in message:
             return  # a stale response to a request we no longer wait on
         params = message.get("params")
-        if params is not None and not isinstance(params, dict):
+        issue = wire.codex_app_params_error(params)
+        if issue:
             if message.get("id") is not None:
                 self._send({"jsonrpc": "2.0", "id": message["id"], "error": {
-                    "code": -32602, "message": "Expected object params"}})
+                    "code": -32602, "message": issue}})
             return
         self._track_file_change(message)
         if message.get("id") is not None:

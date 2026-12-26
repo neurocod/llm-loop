@@ -88,6 +88,38 @@ def test_untagged_completion(reader_name, params):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("child", [False, True])
+@pytest.mark.parametrize("field", ["item", "turn"])
+def test_invalid_nested_notification(reader_name, child, field):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "next"))
+    reader.on_event(turn("turn/started", "kid", "a"))
+    thread, name = ("kid", "a") if child else ("root", "next")
+    for bad in ([1], [], False, "bad"):
+        reader.on_event({"method": field + "/completed", "params": {
+            "threadId": thread, "turnId": name, field: bad}})
+        assert not reader.done and reader.subs.open_threads() == {"kid": "a"}
+    reader.on_event(turn("turn/completed", "kid", "a"))
+    reader.on_event(turn("turn/completed", "root", "next", status="completed"))
+    assert reader.done and not reader.subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("missing", ["turn/started", "turn/completed"])
+def test_threadless_direct_child(reader_name, missing):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "next"))
+    for method in ("turn/started", "turn/completed"):
+        params = {"turnId": "a", "turn": {"rootTurnId": "next"}}
+        if method != missing:
+            params["threadId"] = "kid"
+        reader.on_event({"method": method, "params": params})
+        if method == "turn/started":
+            assert "a" in reader.subs.open_threads().values()
+    assert not reader.done and not reader.subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 def test_direct_child_lifecycle(reader_name):
     reader = _spawn_reader(reader_name)
     reader.on_event(message("kid", "a", "early"))
@@ -109,11 +141,16 @@ def test_invalid_items_before_dispatch():
     server = protocol.AppServer.__new__(protocol.AppServer)
     server._log = raw.append
     steering = steer.SteeringServer(server, None, None, raw.append, fresh=False)
-    for method in ("item/started", "item/completed"):
-        invalid = {"method": method, "params": [1]}
-        server._dispatch(invalid, None)
-        assert raw[-1] == invalid
-        steering._consumed(invalid)
+    seen = []
+    for method in ("item/started", "item/completed", "turn/completed"):
+        for params in ([1], [], False, {"item": [1]}, {"item": []}, {"turn": False}):
+            invalid = {"method": method, "params": params}
+            server._dispatch(invalid, seen.append)
+            assert raw[-1] == invalid and not seen
+            steering._consumed(invalid)
+    valid = turn("turn/completed", "root", "next")
+    server._dispatch(valid, seen.append)
+    assert seen == [valid]
     replies = []
     server._send = replies.append
     server._dispatch({"method": protocol.M_COMMAND_APPROVAL, "id": 12, "params": [1]}, None)
