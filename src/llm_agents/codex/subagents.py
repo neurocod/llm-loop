@@ -325,7 +325,8 @@ class _Result:
     @property
     def text(self) -> str:
         partial = self.cut or self.status in ("failed", "interrupted")
-        if self.written_off and not self.turn_id and self is self.child.last:
+        # A nameless start can leave an earlier named message in said.
+        if self.written_off and not self.turn_id and self is self.child.last and self.child.early:
             candidate = self.child.early_messages("", consume=False)
             return candidate.answer or candidate.commentary
         return self.said.answer or (self.said.commentary if partial else "")

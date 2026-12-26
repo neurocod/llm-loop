@@ -614,7 +614,7 @@ def _spawn_reader(reader_name):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("final", [False, True])
-@pytest.mark.parametrize("missing", ["start", "start_with_candidate", "verdict"])
+@pytest.mark.parametrize("missing", ["start", "start_after_named", "start_with_candidate", "verdict"])
 def test_write_off_missing_turn_identity(reader_name, final, missing):
     reader = _spawn_reader(reader_name)
     fields = {"phase": "final_answer"} if final else {}
@@ -627,8 +627,7 @@ def test_write_off_missing_turn_identity(reader_name, final, missing):
         del start["params"]["turn"]["id"]
         if missing == "start":
             del first["params"]["turnId"]
-        else:
-            # A named message would already identify the running spawn.
+        elif missing == "start_with_candidate":
             del first["params"]["threadId"]
             first["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
         reader.on_event(first)
@@ -651,7 +650,10 @@ def test_write_off_missing_turn_identity(reader_name, final, missing):
     reader.on_event(end)
     reader.on_event(turn("turn/started", "kid", "b"))
     reader.on_event(turn("turn/completed", "kid", "b", status="completed", items=[]))
-    assert [f.answer for f in reader.subs.fates()] == ["answer A", "answer B"]
+    assert [(f.state, f.status, f.answer) for f in reader.subs.fates()] == [
+        ("finished", "completed", "answer A"),
+        ("finished", "completed", "answer B"),
+    ]
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
