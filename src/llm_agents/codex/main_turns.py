@@ -14,8 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Optional
 
-from .subagents import select_answer
-from .protocol import N_ERROR, N_TURN_COMPLETED
+from .subagents import SubAgentTracker, select_answer
+from .protocol import N_ERROR, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 
 
@@ -83,6 +83,7 @@ class MainTurns:
         # The id of the turn the attempt reports, None while a `turn/start`
         # awaits its reply: until then no turn is known to be ours.
         self._reported: Optional[str] = ""
+        self._pending: Optional[SubAgentTracker] = None
 
     def _ended(self) -> set[str]:
         return self._over | {turn_id for turn_id, turn in self._turns.items()
@@ -102,20 +103,43 @@ class MainTurns:
     def reported(self) -> Optional[MainTurn]:
         return None if self._reported is None else self._turns.get(self._reported)
 
-    def asked(self) -> None:
+    def asked(self, subs: SubAgentTracker) -> None:
         """A `turn/start` is on its way."""
+        self._pending = subs
+        subs._request_sent()
         self._over = self._ended()
         self._turns = {turn_id: turn for turn_id, turn in self._turns.items()
                        if turn_id and not turn.ended}
         self._reported = None
 
-    def answered(self, turn_id: str) -> MainTurn:
+    def request_event(self, turn_id: str, method: str, params: dict,
+                      item: Optional[dict]) -> None:
+        """Observe main notifications in arrival order, before applying their
+        effects. Even a tool result can be the first sign of our turn after
+        an automatic one. An untagged event cannot identify the request."""
+        if self._pending is None or not turn_id or self.ended(turn_id):
+            return
+        started = method == N_TURN_STARTED
+        ended = method == N_TURN_COMPLETED
+        error = method == N_ERROR and not params.get("willRetry")
+        if started or ended or error or (item and item.get("type")):
+            self._pending._request_event(turn_id, started=started, ended=ended)
+
+    def finish_request(self, turn_id: str) -> None:
+        """Close accounting after the last pre-reply event, even on RPC failure."""
+        if self._pending is not None:
+            self._pending._request_answered(turn_id)
+            self._pending = None
+
+    def answered(self, turn_id: str, *, buffered: bool = False) -> MainTurn:
         """The reply names the turn that took our input: a new one, or the
         active one when Codex joined it to that. The turn may have ended
         already. A reply that names none ("", an old server) means the last one
         announced, or the next."""
         named = bool(turn_id)
         turn_id = turn_id or self.last_announced()
+        if not buffered:
+            self.finish_request(turn_id)
         self._over.discard(turn_id)  # ids are the server's own: a new one may reuse them
         turn = self._turns.setdefault(turn_id, MainTurn())
         turn.named = named

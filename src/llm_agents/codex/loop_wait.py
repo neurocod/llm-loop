@@ -8,7 +8,7 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .events import event_turn_id
+from .events import completed_item, event_turn_id
 from .main_turns import MainTurns
 from .steer import start_reply_id
 from .service import NetworkWait, error_kind
@@ -131,8 +131,7 @@ class LoopWait(MainAttempt):
         # An automatic continuation may have completed before this request.
         self.extra_turn_id = ""
         self.extra_done = False
-        self.turns.asked()
-        self.subs._request_sent()
+        self.turns.asked(self.subs)
         # Resolve identity before folding the interleaved notifications.
         # Even the verdict may precede both the reply and turn/started.
         pending = []
@@ -163,11 +162,11 @@ class LoopWait(MainAttempt):
                     on_event(message)
             finally:
                 self.replaying = False
-                self.subs._request_answered(self.extra_turn_id)
+                self.turns.finish_request(self.extra_turn_id)
         return result
 
     def _follow_request(self, turn_id):
-        self.extra_done = self.turns.answered(turn_id).ended
+        self.extra_done = self.turns.answered(turn_id, buffered=True).ended
         self.extra_turn_id = turn_id
         self.stream.follow_turn(turn_id)
 
@@ -197,23 +196,18 @@ class LoopWait(MainAttempt):
         method = message.get("method")
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
         turn = params.get("turn") or {}
-        item = params.get("item") if method == "item/completed" else None
+        item = completed_item(message)
         if child:
             self.subs.on_child_message(message)
             self.stream.observe_usage(message)
             return None
-        if self.replaying:
-            if not self.turns.ended(name) and (
-                    method in (wire.APP_TURN_STARTED, wire.APP_TURN_COMPLETED)
-                    or (item and item.get("type"))):
-                self.subs._request_event(name, started=method == wire.APP_TURN_STARTED,
-                                         ended=method == wire.APP_TURN_COMPLETED)
+        self.turns.request_event(name, method, params, item)
         linked = self.subs.identity_record(message)
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
             if self.turns.ended(name):
                 return None
-            if method == wire.APP_TURN_COMPLETED and turn.get("id"):
+            if method == wire.APP_TURN_COMPLETED and name:
                 self.turns.heard(method, params, name)
             # An automatic continuation cannot acknowledge the prompt. Keep
             # its usage, work and spawn records without publishing its answer.
@@ -223,10 +217,10 @@ class LoopWait(MainAttempt):
                     self.subs.on_record(item)
                 return wire.codex_app_event(message, self.stream.aggregate_usage())
             return None
-        if continuing and method == wire.APP_TURN_STARTED and turn.get("id"):
-            if not self.turns.started(str(turn["id"])):
+        if continuing and method == wire.APP_TURN_STARTED and name:
+            if not self.turns.started(name):
                 return None
-            self.stream.follow_turn(str(turn["id"]))
+            self.stream.follow_turn(name)
             self.main_started()
             if self.turns.reported and self.turns.reported.text:
                 self.text = self.turns.reported.text
@@ -248,7 +242,7 @@ class LoopWait(MainAttempt):
                 self.text = heard.text
         event = wire.codex_app_event(message, self.stream.aggregate_usage())
         if method == wire.APP_TURN_COMPLETED:
-            if self.extra_turn_id and str(turn.get("id") or "") == self.extra_turn_id:
+            if self.extra_turn_id and name == self.extra_turn_id:
                 self.extra_done = True
             self.terminal = event
             self.terminal_kind = error_kind(turn.get("error"))

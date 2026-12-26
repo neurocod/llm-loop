@@ -392,7 +392,9 @@ class TurnRunner(MainAttempt):
         item = completed_item(message)
         if codex_app_from_sub_agent(message, self.outcome.thread_id):
             self._on_sub_agent(message, item)
-        elif method == N_THREAD_STARTED:
+            return
+        self.turns.request_event(name, method, params, item)
+        if method == N_THREAD_STARTED:
             # The first one is ours: a sub-agent's thread can only start
             # inside our turn, after `thread/start` has named the main one.
             self.outcome.thread_id = (self.outcome.thread_id
@@ -401,14 +403,10 @@ class TurnRunner(MainAttempt):
             # Ours, or the main thread continuing on its own after its answer
             # (`subagent_wait.await_main_and_sub_agents`): either way the
             # turn is not over.
-            if self.turns.started(turn_id_of(params)):
-                self.subs._request_event(self.turns.active, started=True)
+            if self.turns.started(name):
                 self.main_started()
                 self._report()
         elif item is not None:
-            if (item.get("type") and item["type"] != "agentMessage"
-                    and name and not self.turns.ended(name)):
-                self.subs._request_event(name)
             self._on_item(item)
             if item.get("type") == "agentMessage":
                 self._on_answer(method, params, name)
@@ -424,7 +422,6 @@ class TurnRunner(MainAttempt):
         turn = self.turns.heard(method, params, turn_id)
         if turn is None:
             return
-        self.subs._request_event(turn_id, ended=turn.ended)
         if turn.ended:
             # While turn/start is pending even an announced completion may
             # be automatic. Keep the request open until the reply selects
@@ -474,12 +471,10 @@ class TurnRunner(MainAttempt):
         return self.outcome.thread_id, self.active_turn
 
     def turn_start_sent(self) -> None:
-        self.turns.asked()
+        self.turns.asked(self.subs)
         self.main_started()
-        self.subs._request_sent()
 
     def turn_start_answered(self, turn_id: str) -> None:
-        self.subs._request_answered(turn_id or self.turns.last_announced())
         turn = self.turns.answered(turn_id)
         if not turn.ended:
             self.main_started()

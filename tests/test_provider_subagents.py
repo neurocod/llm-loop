@@ -2535,7 +2535,7 @@ def test_preview_reopened_before_answer(reader_name, late):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work"])
+@pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work", "tool", "error"])
 @pytest.mark.parametrize("before_reply", [True, False])
 def test_child_between_main_turns(reader_name, first, before_reply):
     from unittest.mock import patch
@@ -2558,6 +2558,11 @@ def test_child_between_main_turns(reader_name, first, before_reply):
         "message": message("root", "requested", "answer"),
         "spawn": spawn,
         "work": work,
+        "tool": {"method": "item/completed", "params": {
+            "threadId": "root", "turn": {"id": "requested"},
+            "item": {"type": "mcpToolCall", "status": "completed", "result": {}}}},
+        "error": {"method": "error", "params": {
+            "threadId": "root", "turnId": "requested", "error": {"message": "failed"}}},
     }
 
     def finish_inside(receive):
@@ -2569,6 +2574,8 @@ def test_child_between_main_turns(reader_name, first, before_reply):
         receive = on_event or on_other
         receive(turn("turn/started", "root", "auto"))
         receive(turn("turn/completed", "root", "auto", status="completed"))
+        receive({"method": "error", "params": {
+            "threadId": "root", "turnId": "requested", "willRetry": True}})
         receive({"method": "item/completed", "params": {
             **work["params"], "turnId": "unrelated"}})
         receive({"method": "item/completed", "params": {
