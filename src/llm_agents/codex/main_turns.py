@@ -42,13 +42,13 @@ class MainTurn:
             self.error = self.error or str(detail)
             self.error_kind = self.error_kind or error_kind(error)
         elif method == N_TURN_COMPLETED:
-            self._on_verdict(codex_app_verdict(params))
+            self._on_verdict(codex_app_verdict(params, prior_error=bool(self.error)))
         else:
             self._on_message(params["item"])
 
     def _on_verdict(self, turn: dict) -> None:
         self.ended = True
-        self.status = str(turn.get("status") or "completed")
+        self.status = str(turn["status"])
         if self.status == "completed":
             return
         error = turn.get("error") or {}

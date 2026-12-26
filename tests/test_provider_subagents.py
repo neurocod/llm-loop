@@ -124,22 +124,40 @@ def test_null_nested_fields(reader_name, fields):
     ({}, None, None),
     ({"turn": None}, True, None),
     ({"turn": None}, False, "lost connection"),
+    ({}, "untagged", "lost connection"),
+    ({}, "auto", None),
+    ({"turn": {}}, None, None),
+    ({"turn": {"id": "next"}}, None, None),
+    ({"turn": {"status": "completed"}}, True, None),
+    ({"turn": {"status": "completed"}}, False, "lost connection"),
+    ({"turn": {"status": "failed"}}, False, "lost connection"),
+    ({"turn": {"status": "failed", "error": "denied"}}, False, "denied"),
     ({"status": "interrupted"}, None, "interrupted"),
     ({"turn": None, "error": {"message": "denied"}}, None, "denied"),
     ({"status": "completed", "error": "denied"}, None, "denied"),
     ({"turn": {"error": {"message": "bad request"}}}, None, "bad request"),
     ({"turn": {"status": "failed"}}, None, "failed"),
 ])
-def test_direct_verdict(reader_name, early, fields, loose, expected):
-    from llm_agents.codex import steer
+def test_direct_verdict(reader_name, early, fields, loose, expected, tmp_path):
+    import json
+    from llm_agents.codex import steer, turn as runner
 
     server = Server("completed")
     reader = _spawn_reader(reader_name, server)
     params = {"threadId": "root", "turnId": "next"}
     notifications = [turn("turn/started", "root", "next")]
-    if loose is not None:
+    if loose == "auto":
+        notifications.extend([
+            turn("turn/started", "root", "auto"),
+            {"method": "error", "params": {"threadId": "root", "error": "auto failed"}},
+            turn("turn/completed", "root", "auto", status="failed"),
+            {"method": "error", "params": {"threadId": "kid", "turnId": "next", "error": "kid"}},
+        ])
+    elif loose is not None:
         notifications.append({"method": "error", "params": {
-            **params, "error": {"message": "lost connection"}, "willRetry": loose}})
+            **({"threadId": "root"} if loose == "untagged" else params),
+            "error": {"message": "lost connection", "codexErrorInfo": "serverOverloaded"},
+            "willRetry": loose is True}})
     notifications.append({"method": "turn/completed", "params": {**params, **fields}})
 
     def request(*args, on_other=None, on_event=None, **kwargs):
@@ -159,6 +177,27 @@ def test_direct_verdict(reader_name, early, fields, loose, expected):
     assert reader.done
     failure = reader.main_verdict()
     assert (failure.message if failure else None) == expected
+    status = "interrupted" if expected == "interrupted" else "failed" if expected else "completed"
+    if reader_name == "worker":
+        assert reader.outcome.status == status
+        if expected == "lost connection":
+            assert runner._service_drop(reader.outcome) == "serverOverloaded"
+    log = tmp_path / "events.jsonl"
+    records = [{"_meta": codex_events.TURN_META}, *notifications]
+    log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    trace = codex_events.last_turn_trace(log)
+    assert trace.ended and trace.status == status
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_direct_child_failure(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event({"method": "turn/completed", "params": {
+        "threadId": "kid", "turnId": "a", "status": "failed", "error": {"message": "denied"}}})
+    fate, = reader.subs.fates()
+    assert (fate.status, fate.error) == ("failed", "denied")
+    assert reader.main_verdict() is None
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])

@@ -19,7 +19,7 @@ from typing import Optional, Protocol
 from llm_loop.wire import (codex_app_event_turn, codex_app_from_sub_agent,
                            codex_app_learn_main_thread, codex_app_verdict)
 
-from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED
+from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 from .subagent_report import logged_fates
 
@@ -426,6 +426,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         return None
     trace: Optional[TurnTrace] = None
     main = ""  # this turn's main thread (`codex_app_learn_main_thread`)
+    active = ""
+    errors: set[str] = set()
     cut: dict[str, str] = {}  # thread -> path, by the last line that names it
     # From the last opening line, not from the top: everything before it
     # belongs to turns this function would only overwrite (`_TAIL_CHUNK_BYTES`).
@@ -436,6 +438,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                               timeout_s=float(message.get("timeout") or 0),
                               owned=bool(message.get("owned")))
             main = ""
+            active = ""
+            errors.clear()
             cut = {}
             continue
         if message.get("method") and logged_turn_id(message) is None:
@@ -452,10 +456,17 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         # different thread. Only main-thread progress ends a capacity retry.
         if meta in (END_META, RETRY_META, FOLLOWUP_META):
             trace.capacity_retry = ""
+            active = ""
+            errors.clear()
+        elif method == N_TURN_STARTED and not codex_app_from_sub_agent(message, main):
+            active = logged_turn_id(message) or active
+            trace.capacity_retry = ""
         elif method == N_ERROR or trace.capacity_retry:
             if not codex_app_from_sub_agent(message, main):
                 if method == N_ERROR:
                     trace.capacity_retry = capacity_retry_note(message)
+                    if not (message.get("params") or {}).get("willRetry"):
+                        errors.add(logged_turn_id(message) or active)
                 elif str(method).startswith(("item/", "turn/")):
                     trace.capacity_retry = ""
         if meta == NETWORK_WAIT_META:
@@ -537,9 +548,12 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             # turn sent about the children) ends nothing: the wrapper may
             # still wait, interrupt or send.
             trace.ended = not trace.sub_agent_phase
-            turn = codex_app_verdict(message.get("params") or {})
-            trace.status = (str(turn.get("status") or "completed")
-                            if trace.ended else "")
+            name = logged_turn_id(message) or active
+            turn = codex_app_verdict(message.get("params") or {}, prior_error=name in errors)
+            trace.status = str(turn["status"]) if trace.ended else ""
+            errors.discard(name)
+            if active == name:
+                active = ""
             continue
         item = completed_item(message)
         if item is None:

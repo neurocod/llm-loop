@@ -826,15 +826,20 @@ def _codex_app_item(item: Any) -> dict:
     return normalised
 
 
-def codex_app_verdict(params: dict) -> dict:
+def codex_app_verdict(params: dict, *, prior_error: bool = False, child: bool = False) -> dict:
     """A legacy completion may carry just a direct ID. Preserve any explicit
     failure before defaulting that shorthand to success."""
     turn = params.get("turn")
-    if turn is None and params.get("turnId"):
-        turn = {"status": params.get("status") or "completed", ERROR: params.get(ERROR)}
-    if turn and turn.get(ERROR) and (not turn.get("status") or turn["status"] == "completed"):
-        return {**turn, "status": "failed"}
-    return turn or {}
+    if turn is None:
+        turn = params if params.get("turnId") else {}
+    # Child reports retain diagnostics alongside an explicit successful
+    # status. Reclassifying them as failed can turn a finished child into a cut.
+    if child and turn.get("status"):
+        return turn
+    status = turn.get("status") or "completed"
+    if status == "completed" and (prior_error or turn.get(ERROR)):
+        status = "failed"
+    return {**turn, "status": status}
 
 
 def codex_app_event(message: dict, usage: Optional[dict] = None) -> Optional[dict]:

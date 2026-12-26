@@ -201,12 +201,18 @@ class LoopWait(MainAttempt):
             self.stream.observe_usage(message)
             return None
         self.turns.request_event(name, method, params, item)
+        # An untagged error belongs to the active main turn even though it
+        # cannot itself pass the stream's ID filter or close that turn.
+        if method == wire.APP_ERROR and not params.get("willRetry"):
+            self.turns.heard(method, params, name or self.turns.active or self.stream.turn_id)
         linked = self.subs.identity_record(message)
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
             if self.turns.ended(name):
                 return None
-            if method == wire.APP_TURN_COMPLETED and name:
+            if method == wire.APP_TURN_STARTED and name:
+                self.turns.started(name)
+            elif method == wire.APP_TURN_COMPLETED and name:
                 self.turns.heard(method, params, name)
             # An automatic continuation cannot acknowledge the prompt. Keep
             # its usage, work and spawn records without publishing its answer.
@@ -231,8 +237,6 @@ class LoopWait(MainAttempt):
         self.stream.observe_usage(message)
         if item and not linked:
             self.subs.on_record(item)
-        if method == wire.APP_ERROR and not params.get("willRetry"):
-            self.turns.heard(method, params, name)
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
             # answer through silent turns and ignore replays after completion.
@@ -245,8 +249,7 @@ class LoopWait(MainAttempt):
         if method == wire.APP_TURN_COMPLETED:
             if self.extra_turn_id and name == self.extra_turn_id:
                 self.extra_done = True
-            # A bare completion must not clear a preceding non-retryable error.
-            if params.get("turn") is None and heard.error:
+            if heard.error:
                 event = {"type": wire.TURN_FAILED, wire.ERROR: heard.error}
             self.terminal = event
             self.terminal_kind = heard.error_kind

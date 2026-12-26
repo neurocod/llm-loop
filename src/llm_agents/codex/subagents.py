@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Collection, Iterator, Optional, Union
 
-from llm_loop.wire import codex_app_event_thread
+from llm_loop.wire import codex_app_event_thread, codex_app_verdict
 
 from .protocol import N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
@@ -957,13 +957,13 @@ class SubAgentTracker:
                 self._linked_threads.setdefault(turn_id, thread)
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED):
-            turn = params.get("turn") or {}
             if not thread and not turn_id:
                 return
             key = self._turn_key(thread, turn_id)
             if message["method"] == N_TURN_STARTED:
                 self.on_turn_started(key, turn_id)
             else:
+                turn = codex_app_verdict(params, child=True)
                 self.on_turn_completed(key, {**turn, "id": turn_id})
 
     def _turn_key(self, thread: str, turn_id: str) -> ChildKey:
