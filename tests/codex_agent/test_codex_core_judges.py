@@ -15,7 +15,7 @@ from llm_agents.codex import command_commit, roles, sandbox
 from llm_agents.codex.registry import AgentRecord
 from llm_agents.codex.store import AgentStore
 from core_judge_support import (
-    SUBMODULE, commit_judge, git_in, junction, pool_slot, scratch_message,
+    SUBMODULE, _slot_git, commit_judge, git_in, junction, pool_slot, scratch_message,
     slot_with_submodule, worker_judge, worker_tree)
 
 windows = pytest.mark.skipif(os.name != "nt", reason="Windows junction")
@@ -269,12 +269,14 @@ def test_commit_in_the_slot_s_own_declared_submodule_only(tmp_path, monkeypatch)
     _declined(ask, f"{RUN} -C {sub} -F {msg} src", "holds src/vault/x.txt")
     plain = slot / "unlisted"
     plain.mkdir()
-    git_in(plain, "init", "--quiet")
+    with _slot_git():
+        git_in(plain, "init", "--quiet")
     _declined(ask, f"{RUN} -C {plain} -F {msg} work.txt",
               "not a declared submodule")
     other = pool_slot(tmp_path, "main-wt2")
-    git_in(other, "-c", "protocol.file.allow=always", "submodule", "add",
-           "--name", "vendor", str(source), SUBMODULE)
+    with _slot_git():
+        git_in(other, "-c", "protocol.file.allow=always", "submodule", "add",
+               "--name", "vendor", str(source), SUBMODULE)
     _declined(ask, f"{RUN} -C {other / SUBMODULE} -F {msg} work.txt",
               "another slot's submodule")
 
