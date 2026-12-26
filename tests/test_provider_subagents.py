@@ -488,6 +488,40 @@ def test_reject_conflicting_start_reply(bad):
 
 
 
+@pytest.mark.parametrize("auto_done", [False, True])
+def test_overlap_settles_only_the_answering_generation(auto_done):
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    subs = worker.subs
+    subs.on_turn_started("cut", "old")
+    subs.interrupt_open(0)
+    subs.write_off(0)
+    worker.turn_start_sent()
+    worker.turn_start_answered("ours")
+    subs.on_turn_started("early", "a")
+    subs.on_turn_completed("early", {"id": "a"})
+    worker.on_event(turn("turn/started", "root", "auto"))
+    worker.on_event(turn("turn/completed", "root", "ours", status="completed"))
+    assert worker.done and subs.main_running
+    subs.on_turn_started("late", "b")
+    subs.on_turn_completed("late", {"id": "b"})
+    if auto_done:
+        worker.on_event(turn("turn/completed", "root", "auto", status="failed"))
+    subs.main_answered()
+    if not auto_done:
+        subs.on_turn_started("cut", "restart")
+        worker.on_event(turn("turn/completed", "root", "auto", status="failed"))
+    # The successful turn might have seen a, but its prompt carried neither.
+    by_id = {f.thread_id: f for f in subs.fates({"early", "late"})}
+    assert by_id["early"].maybe_read and not by_id["early"].told
+    assert not by_id["late"].maybe_read and not by_id["late"].told
+    assert "cut" in by_id and by_id["cut"].state == "cut"
+    assert len(subs.turn_prompt("", "w").finished) == 1
+
+
+
 class Server:
     def __init__(self, outcome):
         self.proc = self

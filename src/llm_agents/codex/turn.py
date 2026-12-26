@@ -34,7 +34,7 @@ from .subagent_wait import (
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
     settle_sub_agents,
 )
-from .main_turns import MainTurns, conflicting_turn_ids
+from .main_turns import MainTurn, MainTurns, conflicting_turn_ids
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
 from .steer import (
@@ -423,10 +423,14 @@ class TurnRunner(MainAttempt):
         # round; an unannounced one is a replay until a reply names it.
         if turn.ended and (turn is self.turns.reported
                            or (turn.announced and not self.turns.active)):
-            self.main_completed()
-            if self.turns.active:
-                self.main_started()
+            self._complete_turn(turn)
         self._report()
+
+    def _complete_turn(self, turn: MainTurn) -> None:
+        self.main_completed()
+        turn.generation = self.subs.answer_generation
+        if self.turns.active:
+            self.main_started()
 
     def _report(self) -> None:
         """Make the outcome that of the turn the attempt reports, and of no
@@ -437,6 +441,8 @@ class TurnRunner(MainAttempt):
             # A completion while awaiting the start reply need not be ours.
             self.done = False
             return
+        if turn.generation is not None:
+            self.subs.answer_generation = turn.generation
         self.outcome.status = turn.status
         self.outcome.error = turn.error
         self.outcome.error_kind = turn.error_kind
@@ -462,10 +468,10 @@ class TurnRunner(MainAttempt):
         turn = self.turns.answered(turn_id)
         if not turn.ended:
             self.main_started()
-        elif not turn.announced:
-            # It came and went unannounced: only the reply says it was ours.
+        elif turn.generation is None:
+            # Only the reply identified its verdict as ours.
             self.main_started()
-            self.main_completed()
+            self._complete_turn(turn)
         self._report()
 
     def turn_start_unanswered(self) -> Optional[str]:

@@ -353,6 +353,8 @@ class SubAgentTracker:
         self._carried: dict[_Result, _Sent] = {}
         self.main_running = False
         self._main_turns = 0
+        # The reported answer can predate the current automatic continuation.
+        self.answer_generation = 0
         self._ends = 0
         self._starts = 0
         self._answered: set[int] = set()
@@ -619,6 +621,7 @@ class SubAgentTracker:
         """The main turn in progress ended, whatever its verdict. Again for the
         same turn, it changes nothing."""
         self.main_running = False
+        self.answer_generation = self._main_turns
         for child in self._children.values():
             if child.running and child.late_since is None:
                 child.late_since = self._main_turns
@@ -631,16 +634,17 @@ class SubAgentTracker:
         inside it are dealt with. Not called for a turn that failed, nor for
         one the main thread ran by itself between a drop and its resend: what
         ended inside those stays owed."""
-        self._answered.add(self._main_turns)
+        generation = self.answer_generation
+        self._answered.add(generation)
         for result, sent in self._carried.items():
             result.told = sent
         self._carried = {}
         for child in self._children.values():
             for result in child.results:
                 if result.cut:
-                    result.settled |= result.reopened_in == self._main_turns
+                    result.settled |= result.reopened_in == generation
                 elif result.owed:
-                    result.maybe_read = result.main_turn == self._main_turns
+                    result.maybe_read = result.main_turn == generation
 
     def open_window(self, end: float) -> None:
         """The attempt starts waiting: `end` is the deadline of every late child

@@ -31,6 +31,7 @@ def conflicting_turn_ids(params: dict) -> bool:
 @dataclass
 class MainTurn:
     """What one main turn has said so far."""
+    generation: Optional[int] = None  # child accounting at this verdict
     announced: bool = False  # its `turn/started` was read
     named: bool = False      # the reply to our `turn/start` named it
     ended: bool = False
