@@ -1592,11 +1592,13 @@ def test_superseded_preview_in_continuation(reader_name, link, answered, cut):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("late", [False, True])
-def test_completed_preview_across_two_starts(reader_name, late):
+@pytest.mark.parametrize("started", [False, True])
+def test_completed_preview_across_two_starts(reader_name, late, started):
     reader = _spawn_reader(reader_name)
     reader.on_event(message("kid", "", "original"))
     _stage(reader, "off")
-    reader.on_event(anonymous("turn/started", "a"))
+    if started:
+        reader.on_event(anonymous("turn/started", "a"))
     reader.on_event(anonymous("turn/completed", "a", status="completed"))
     reader.on_event(turn("turn/started", "kid", "b"))
     if not late:
@@ -2276,10 +2278,13 @@ def test_spawn_interruption_keeps_quote_delivery(reader_name, late, answered):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("late", [False, True])
-def test_spawn_answer_before_nested_write_off(reader_name, late):
+@pytest.mark.parametrize("started", [False, True])
+def test_spawn_answer_before_nested_write_off(reader_name, late, started):
     reader = _spawn_reader(reader_name)
     reader.on_event(message("kid", "", "original", phase="final_answer"))
     _stage(reader, "off")
+    if started:
+        reader.on_event(anonymous("turn/started", "a"))
     reader.on_event(anonymous("turn/completed", "a", status="completed"))
     if not late:
         reader.on_event(link_record())

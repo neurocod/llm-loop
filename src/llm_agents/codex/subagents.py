@@ -541,6 +541,34 @@ class _Result:
             previous = previous.provisional
 
 
+@dataclass(frozen=True)
+class _Preview:
+    result: _Result
+    # None means the preview occupies its own slot in the child's history.
+    attached_to: Optional[Union[_Child, _Result]]
+
+
+def _find_preview(known: _Child, boundary: int, *, verdict_only: bool) -> Optional[_Preview]:
+    """Find the preview preceding a late link without moving it or its quotes."""
+    for successor in [known, *known.results]:
+        if successor.opened > boundary:
+            # Later previews and their quotes stay with the successor.
+            parent = successor
+            while parent.provisional and parent.provisional.opened > boundary:
+                parent = parent.provisional
+            if parent.provisional:
+                return _Preview(parent.provisional, attached_to=parent)
+        elif isinstance(successor, _Result) and boundary < successor.preview_until:
+            # A verdict can identify the last opening already seen. A new
+            # start can only claim history strictly before its own opening.
+            if verdict_only:
+                if successor.written_off and not successor.turn_id:
+                    return _Preview(successor, attached_to=None)
+            elif successor.opened < boundary:
+                return _Preview(successor, attached_to=None)
+    return None
+
+
 @dataclass
 class _Report:
     """One query's view of a result. A late link can change even old intervals."""
@@ -1016,34 +1044,25 @@ class SubAgentTracker:
                     and child.last.starts_seen < known.spawn_drain.opening):
                 self._reclaim_drain(known, child.last, known.spawn_drain)
             known.openings.update(child.openings)
-            # The link may arrive after the successor already timed out.
-            # Detach the entire history before this start. Later previews
-            # stay with the successor, including any quotes of their own.
-            for successor in [known, *known.results]:
-                if (isinstance(successor, _Result)
-                        and successor.opened < child.opened < successor.preview_until):
+            candidate = _find_preview(known, child.opened, verdict_only=False)
+            if candidate:
+                preview = candidate.result
+                if candidate.attached_to is None:
                     # A start inside the restart prompt is a replacement.
-                    inside = child.opened_in and child.opened_in[0] in successor.quoted_in
+                    inside = child.opened_in and child.opened_in[0] in preview.quoted_in
                     if child.last and not inside:
-                        known.results.remove(successor)
-                        child.last.provisional = successor
+                        known.results.remove(preview)
+                        child.last.provisional = preview
                     else:
-                        successor.preview_until = child.opened
-                    break
-                if successor.opened <= child.opened:
-                    continue
-                parent = successor
-                while parent.provisional and parent.provisional.opened > child.opened:
-                    parent = parent.provisional
-                if parent.provisional:
+                        preview.preview_until = child.opened
+                else:
                     if child.last:
-                        child.last.provisional = parent.provisional
+                        child.last.provisional = preview
                     else:
                         # A superseded live turn has no verdict to carry
                         # the earlier cut. Keep it in its own history slot.
-                        self._restore_history(known, parent.provisional, child.opened)
-                    parent.provisional = None
-                    break
+                        self._restore_history(known, preview, child.opened)
+                    candidate.attached_to.provisional = None
         # A name added to an existing live start supplied no new opening.
         if older or known.opened == child.opened:
             known.settled = max(known.settled, child.settled)
@@ -1098,28 +1117,20 @@ class SubAgentTracker:
         """Recover only the spawn's stream, leaving the successor live or finished."""
         if known.spawn_drain and result.starts_seen < known.spawn_drain.opening:
             self._reclaim_drain(known, result, known.spawn_drain)
-        # A write-off can still be attached to the successor, or kept
-        # separately while the prompt that quoted it is in flight.
-        for successor in [known, *known.results]:
-            parent = successor
-            while parent.provisional and parent.provisional.opened > result.starts_seen:
-                parent = parent.provisional
-            preview = parent.provisional
-            if preview and result.starts_seen < parent.opened:
-                parent.provisional = None
-            elif (isinstance(parent, _Result) and parent.written_off and not parent.turn_id
-                  and parent.opened <= result.starts_seen < parent.preview_until):
-                preview = parent
-                known.results.remove(parent)
-            else:
-                continue
-            result.opened = preview.opened
-            result.late |= preview.late
-            result.cut = result.interrupted_after(preview.cut_after)
-            if result.cut:
-                result.maybe_read = False
-            self._resolve_preview(preview, result)
-            break
+        candidate = _find_preview(known, result.starts_seen, verdict_only=True)
+        if candidate is None:
+            return
+        preview = candidate.result
+        if candidate.attached_to is None:
+            known.results.remove(preview)
+        else:
+            candidate.attached_to.provisional = None
+        result.opened = preview.opened
+        result.late |= preview.late
+        result.cut = result.interrupted_after(preview.cut_after)
+        if result.cut:
+            result.maybe_read = False
+        self._resolve_preview(preview, result)
 
     def _resolve_preview(self, preview: _Result, result: _Result) -> None:
         if not preview.opened and not preview.turn_id:
