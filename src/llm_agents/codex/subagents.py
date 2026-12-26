@@ -220,6 +220,8 @@ class _Child:
     owner: str = ""
     # Chronology includes nameless starts. Only turn_id supplies an RPC address.
     opened: int = 0
+    # Last message seen before this start, even if the thread was unknown.
+    opened_after: int = 0
     opened_in: Optional[tuple[int, int]] = None
     # Arrival numbers survive a delayed link between two streams. The empty
     # key holds messages of the spawn that did not name a turn.
@@ -276,11 +278,21 @@ class _Child:
         candidates = self.early.keys() - {""}
         return self.owner or (next(iter(candidates)) if len(candidates) == 1 else "")
 
-    def early_messages(self, turn_id: str, *, consume: bool, current: bool = True) -> _Messages:
+    def early_messages(self, turn_id: str, *, consume: bool, current: bool = True,
+                       through: Optional[int] = None) -> _Messages:
         """Preview and resolution use the same ordered stream."""
         items = []
         for key in ({"", turn_id} if current else {turn_id}):
-            items.extend(self.early.pop(key, []) if consume else self.early.get(key, []))
+            stream = self.early.pop(key, []) if consume else self.early.get(key, [])
+            if not key and through is not None:
+                # Only untagged messages need the start to establish ownership.
+                for entry in stream:
+                    if entry[0] <= through:
+                        items.append(entry)
+                    elif consume:
+                        self.early.setdefault("", []).append(entry)
+            else:
+                items.extend(stream)
         said = _Messages()
         for order, item in sorted(items):
             said.receive(order, item)
@@ -372,9 +384,9 @@ class _Result:
     def text(self) -> str:
         partial = self.cut or self.status in ("failed", "interrupted")
         if self.written_off and not self.turn_id and self is self.child.last:
-            candidate = self.child.early_messages(self.child.message_owner(), consume=False)
-            return candidate.answer or candidate.commentary
-        said = self.said
+            said = self.child.early_messages(self.child.message_owner(), consume=False)
+        else:
+            said = self.said
         if self.provisional:
             merged = _Messages()
             for previous in self._previews():
@@ -482,6 +494,7 @@ class SubAgentTracker:
         if superseded:
             self._retire_drain(child, turn_id)
         opened_in = source.opened_in if source else self._main_turn()
+        opened_after = source.opened_after if source else self._messages
         if not child.running:
             last = child.last
             if last is not None and last.written_off and not last.turn_id:
@@ -491,11 +504,10 @@ class SubAgentTracker:
                 identified = turn_id and (turn_id == quoted or turn_id in child.cut_candidates)
                 if quoted is not None and not identified:
                     # Keep the predecessor owed until the restart answers.
-                    last.said = child.early_messages(quoted, consume=True)
+                    last.said = child.early_messages(quoted, consume=True, through=opened_after)
                     last.turn_id = quoted
                 else:
-                    if turn_id:
-                        last.said = child.early_messages("", consume=True)
+                    last.said = child.early_messages("", consume=True, through=opened_after)
                     child.results.remove(last)
                     child.provisional = last
                     child.observed = None
@@ -530,11 +542,13 @@ class SubAgentTracker:
                     child.cut_by is None or source.cut_by < child.cut_by):
                 child.begin_drain(source.cut_by, source.cut_after)
             child.opened = source.opened
+            child.opened_after = opened_after
             child.opened_in = opened_in
         elif not turn_id or not child.running or child.turn_id != turn_id:
             if not spawn:
                 self._starts += 1
                 child.opened = self._starts
+                child.opened_after = opened_after
             child.opened_in = opened_in
         child.may_replace_owner = bool(not turn_id and child.owner)
         child.turn_id = turn_id
@@ -680,11 +694,15 @@ class SubAgentTracker:
             # The link may arrive after the successor already timed out.
             # Move only the spawn's quote, leaving any later prompt intact.
             for successor in [known, *known.results]:
-                provisional = successor.provisional
-                if successor.opened > child.opened and provisional and not provisional.opened:
-                    successor.provisional = None
+                if successor.opened <= child.opened:
+                    continue
+                parent = successor
+                while parent.provisional and parent.provisional.opened:
+                    parent = parent.provisional
+                if parent.provisional:
                     if child.last:
-                        child.last.provisional = provisional
+                        child.last.provisional = parent.provisional
+                    parent.provisional = None
                     break
         known.ended.update(child.ended)
         for result in child.results:

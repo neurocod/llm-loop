@@ -419,10 +419,13 @@ class TurnRunner(MainAttempt):
         turn = self.turns.heard(method, params)
         if turn is None:
             return
-        # Another main turn may still run when ours ends, and the other way
-        # round; an unannounced one is a replay until a reply names it.
         if turn.ended:
-            if turn is self.turns.reported or (turn.announced and not self.turns.active):
+            # While turn/start is pending even an announced completion may
+            # be automatic. Keep the request open until the reply selects
+            # its verdict, preserving the boundary for each candidate.
+            reported = self.turns.reported
+            if turn is reported or (
+                    reported is not None and turn.announced and not self.turns.active):
                 self._complete_turn(turn)
             else:
                 turn.generation = self.subs.verdict_boundary()

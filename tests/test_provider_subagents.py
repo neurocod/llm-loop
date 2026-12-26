@@ -598,14 +598,15 @@ def test_write_off_stream_order(phase, expected, link):
         assert (partial.state, finished.state) == ("cut", "finished")
 
 
-def _spawn_reader(reader_name):
+def _spawn_reader(reader_name, server=None):
     from llm_agents.codex.turn import TurnRunner
 
     if reader_name == "worker":
         reader = TurnRunner()
         reader.outcome.thread_id = "root"
     else:
-        reader = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+        proc = providers._CodexAppProcess(server or Server("completed"), [], "root", "first")
+        reader = proc.stdout._wait
     reader.on_event(turn("turn/started", "root", "first"))
     spawn = link_record()
     spawn["params"]["item"]["kind"] = "started"
@@ -937,7 +938,8 @@ def test_announced_cut_with_late_link(reader_name, link, delivery):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("link", ["direct", "before_end", "after_end"])
+@pytest.mark.parametrize("link", ["direct", "before_end", "after_end", "after_message",
+                                  "after_result"])
 @pytest.mark.parametrize("answered", [False, True])
 @pytest.mark.parametrize("outcome", ["cut", "completed"])
 @pytest.mark.parametrize("replacement", ["", "answer B"])
@@ -959,11 +961,17 @@ def test_restart_history(reader_name, link, answered, outcome, replacement):
         reader.on_event(link_record("b"))
     if replacement:
         reader.on_event(message("kid", "", replacement))
+    if link == "after_message":
+        reader.on_event(link_record("b"))
     if outcome == "cut":
         subs.interrupt_open(1)
         subs.write_off(1)
     else:
-        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+        reader.on_event(anonymous("turn/completed", "b", status="completed")
+                        if link == "after_result" else
+                        turn("turn/completed", "kid", "b", status="completed"))
+    if link == "after_result":
+        reader.on_event(link_record("b"))
     expected = [] if answered else [("cut", "", "partial A")]
     expected.append(("cut", "", replacement) if outcome == "cut"
                     else ("finished", "completed", replacement))
@@ -972,6 +980,117 @@ def test_restart_history(reader_name, link, answered, outcome, replacement):
     retry = subs.retry_prompt("retry", "w", 2)
     assert ("partial A" in retry.text) == (not answered)
     assert (replacement or "(no message)") in retry.text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["before_start", "after_start", "after_cut"])
+@pytest.mark.parametrize("later, delivered", [("", False), ("later", False), ("later", True)])
+def test_nested_spawn_quote(reader_name, link, later, delivered):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "original", phase=None if delivered else "final_answer"))
+    _stage(reader, "off")
+    assert "original" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    if later:
+        reader.on_event(message("kid", "", later, phase="final_answer"))
+    _stage(reader, "off")
+    if delivered:
+        assert "later" in subs.turn_prompt("", "w").text
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+    if link == "before_start":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if link == "after_start":
+        reader.on_event(link_record())
+    subs.interrupt_open(1)
+    subs.write_off(1)
+    if link == "after_cut":
+        reader.on_event(link_record())
+    fate, = subs.fates()
+    if delivered:
+        assert fate.told and not fate.told_part and not fate.answer
+        assert subs.turn_prompt("", "w") is None
+        return
+    assert _results(reader) == [("cut", "", later)]
+    assert not fate.told
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == subagents.RESTART_TURN and "original" not in prompt.text
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("order", list(permutations(("start", "message", "reply"))) + [
+    ("message", "end", "reply"), ("start", "message", "end", "reply"),
+    ("message", "reply"), ("reply", "message"),
+    ("start", "auto", "message", "reply"), ("message", "auto", "reply", "start"),
+    ("reply", "auto", "message", "start"), ("message", "end", "auto", "reply")])
+@pytest.mark.parametrize("scenario", ["answered", "failed", "restart_failed", "restart_answered"])
+def test_carried_request_after_auto(reader_name, order, scenario):
+    from llm_agents.codex import steer
+
+    server = Server("completed")
+    reader = _spawn_reader(reader_name, server)
+    subs = reader.subs
+    reader.on_event(message("kid", "", "partial A"))
+    _stage(reader, "off")
+    prompt = subs.retry_prompt("retry", "w", 1)
+    assert "partial A" in prompt.text
+    answered = scenario.endswith("answered")
+    restart = scenario.startswith("restart")
+    events = {
+        "start": turn("turn/started", "root", "requested"),
+        "message": message("root", "requested", "requested answer"),
+        "end": turn("turn/completed", "root", "requested",
+                    status="completed" if answered else "failed"),
+    }
+    sequence = []
+    if "auto" not in order:
+        order = ("auto", *order)
+    for key in order:
+        if key == "auto":
+            sequence.extend([turn("turn/started", "root", "auto"),
+                             turn("turn/completed", "root", "auto", status="completed")])
+            continue
+        sequence.append(None if key == "reply" else events[key])
+        if key == "message" and restart:
+            sequence.extend([anonymous("turn/started", "b"), message("kid", "", "answer B")])
+    if "end" not in order:
+        sequence.append(events["end"])
+    split = sequence.index(None)
+
+    def request(*args, on_other=None, on_event=None, **kwargs):
+        for event in sequence[:split]:
+            (on_event or on_other)(event)
+        return {"turn": {"id": "requested"}}
+
+    server.request = request
+    transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
+                 if reader_name == "worker" else reader)
+    reader.main_started()
+    transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
+                      on_event=reader.on_event)
+    for event in sequence[split + 1:]:
+        reader.on_event(event)
+    assert reader.done and reader.message() == "requested answer"
+    assert (reader.main_verdict() is None) == answered
+    if answered:
+        subs.main_answered()
+    if restart:
+        reader.on_event(link_record("b"))
+        subs.interrupt_open(1)
+        subs.write_off(1)
+        expected = [] if answered else [("cut", "", "partial A")]
+        assert _results(reader) == expected + [("cut", "", "answer B")]
+    else:
+        fate, = subs.fates()
+        assert fate.told == answered
+        assert (subs.turn_prompt("", "w") is None) == answered
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
