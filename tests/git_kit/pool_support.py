@@ -62,7 +62,6 @@ def commit_file(repo, name, text):
 def set_git_config(monkeypatch, root):
     """`_ENVIRONMENT` for every git of the test, over the user's settings."""
     isolate_git_home(root, monkeypatch)
-    monkeypatch.delenv("GIT_TEMPLATE_DIR", raising=False)  # outranks the config
     for name, value in _ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
 

@@ -2,10 +2,12 @@
 gitlink check and the overlap report."""
 
 import json
+import subprocess
 
 import pytest
 
 from kit_support import git, isolate_git_home, out, repo as make_repo, run_kit
+from llm_agents.codex.testing import isolate_fixture_git, planted_hook_control, redirected_fixture
 from llm_agents.git import check_gitlinks, slots, union_conflicts
 
 
@@ -71,6 +73,39 @@ def test_fixture_git_drops_inherited_command_line_filters(tmp_path, monkeypatch)
     isolate_git_home(tmp_path, monkeypatch)
     for key in ("filter.user.clean", "filter.user.required"):
         assert out(tmp_path, "config", "--default", "none", key) == "none"
+
+
+def test_fixture_git_ignores_an_inherited_template_hook(tmp_path, monkeypatch):
+    template = tmp_path / "template"
+    hook = template / "hooks" / "pre-commit"
+    hook.parent.mkdir(parents=True)
+    hook.write_bytes(b"#!/bin/sh\necho template-refusal >&2\nexit 1\n")
+    hook.chmod(0o755)
+    isolate_fixture_git(tmp_path, monkeypatch)
+    monkeypatch.setenv("GIT_TEMPLATE_DIR", str(template))
+    with planted_hook_control(monkeypatch):
+        control = make_repo(tmp_path, "control")
+        with pytest.raises(subprocess.CalledProcessError) as refused:
+            git(control, "commit", "--allow-empty", "-m", "Control")
+        assert "template-refusal" in refused.value.stderr
+
+    isolate_git_home(tmp_path, monkeypatch)
+    repo = make_repo(tmp_path)
+    git(repo, "commit", "--allow-empty", "-m", "Fixture")
+    assert not (repo / ".git/hooks/pre-commit").exists()
+
+
+def test_fixture_git_stages_only_in_its_own_index(tmp_path, monkeypatch):
+    check_unchanged = redirected_fixture(tmp_path, monkeypatch)
+    try:
+        isolate_git_home(tmp_path, monkeypatch)
+        repo = make_repo(tmp_path)
+        (repo / "work.txt").write_text("fixture", encoding="utf-8")
+        git(repo, "add", "work.txt")
+        assert out(repo, "show", ":work.txt") == "fixture"
+        assert (repo / ".git/index").is_file()
+    finally:
+        check_unchanged()
 
 
 def test_the_overlap_report_names_files_both_sides_touched(tmp_path, monkeypatch):

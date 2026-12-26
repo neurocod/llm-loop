@@ -11,17 +11,19 @@ SRC = Path(__file__).resolve().parents[2] / "src"
 
 
 def isolate_git_home(tmp_path: Path, monkeypatch) -> None:
-    """Keep user filters and XDG attributes out of ordinary and pinned git.
+    """Keep inherited templates, repository paths and filters out of fixtures.
 
-    Pinned git strips GIT_* overrides. Tests can still install a .gitconfig
-    of their own by changing HOME after setup.
+    A hook can redirect even git add in another cwd to its own index.
+    Pinned git already strips GIT_* but still reads HOME and XDG attributes.
+    Install scenario-specific settings after this setup.
     """
     home = tmp_path / "git-home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
-    for name in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"):
-        monkeypatch.delenv(name, raising=False)
+    for name in list(os.environ):
+        if name.upper().startswith("GIT_"):
+            monkeypatch.delenv(name)
 
 
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kit_support import git as _git, kit_env, repo as _repo, run_kit
+from kit_support import git as _git, isolate_git_home, kit_env, repo as _repo, run_kit
 from llm_agents.git import commit
 from llm_agents.git.commit_identity import ENV
 
@@ -17,9 +17,7 @@ from llm_agents.git.commit_identity import ENV
 def temporary_repository_environment(monkeypatch, tmp_path):
     """These isolated repositories do not belong to the invoking worker."""
     monkeypatch.delenv(ENV, raising=False)
-    # Inherited command-line config outranks the test repository's hooksPath.
-    monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
-    monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+    isolate_git_home(tmp_path, monkeypatch)
     # Real helper invocations must not request the developer's signing key.
     config = tmp_path / "test.gitconfig"
     config.write_text("[commit]\n\tgpgSign = false\n", encoding="utf-8")
