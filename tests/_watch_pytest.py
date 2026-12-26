@@ -71,6 +71,11 @@ def _diagnose(log, message):
     deadline = monotonic() + 1
     for writer in writers:
         writer.start()
+    _join(writers, deadline)
+    return writers
+
+
+def _join(writers, deadline):
     for writer in writers:
         writer.join(max(0, deadline - monotonic()))
 
@@ -93,11 +98,17 @@ def _watch(events, pid, process, job, log, session_limit):
             message = (f"pytest timeout (pid {pid}): {name} took {monotonic() - start:.2f} s "
                        f"(limit {limit:g} s). Check OS resources (CPU, memory and disk) "
                        f"for possible slowdowns. Log: {log}")
+            writers = ()
             try:
-                _diagnose(log, message)
+                try:
+                    writers = _diagnose(log, message)
+                finally:
+                    _stop(pid, process, job)
             finally:
                 try:
-                    _stop(pid, process, job)
+                    # After enforcement allow another 10 s for both writers.
+                    # Windows blocked output took 1 s of grace (2026-12-26).
+                    _join(writers, monotonic() + 10)
                 finally:
                     # Finalization could wait forever on a writer's stream lock.
                     os._exit(124)

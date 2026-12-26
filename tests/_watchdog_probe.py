@@ -33,6 +33,10 @@ from pathlib import Path
 request = json.loads(sys.stdin.readline())
 assert request["op"] == "lease"
 Path("acquired").write_text(str(request.get("job")))
+if sys.argv[2] in ("startup", "session"):
+    # Deliberately outlast the short test deadline before granting.
+    import time
+    time.sleep(2.5)
 print(json.dumps(dict(op="grant", cores=request["want"])), flush=True)
 assert sys.stdin.read() == ""
 assert Path(sys.argv[1]).stat().st_size
@@ -45,14 +49,16 @@ log = "custom.log" if phase == "finish" else ".pytest_cache/timeouts.log"
 class Counter:
     def __init__(self, handle):
         self.proc = subprocess.Popen(
-            [sys.executable, "-c", broker, log], text=True,
+            [sys.executable, "-c", broker, log, phase], text=True,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=original)
 
     def send(self, message):
         print(json.dumps(message), file=self.proc.stdin, flush=True)
 
     def poll(self):
-        return json.loads(self.proc.stdout.readline())
+        grant = json.loads(self.proc.stdout.readline())
+        Path("granted").touch()
+        return grant
 
     def close(self):
         self.proc.stdin.close()
@@ -86,6 +92,7 @@ if phase == "teardown":
 if phase == "blocked":
     reader, writer = os.pipe()
     os.dup2(writer, 2)
+pending = []
 if phase == "session":
     _pytest_watchdog._SESSION_S = 2
 if phase == "startup":
@@ -98,6 +105,11 @@ report = _pytest_watchdog._Stages.report
 
 
 def targeted(self, name):
+    if phase in ("session", "startup", "owned"):
+        # Hold the first event until the real sessionstart lease hook returns.
+        # The outer run_probe bounds startup including broker discovery.
+        pending.append((self, name))
+        return
     if name == target or name.endswith("(" + target + ")"):
         self.limit = 2
         self.started = time.monotonic()
@@ -112,7 +124,40 @@ _pytest_watchdog._Stages.report = targeted
 
 class Stall:
     def pytest_sessionstart(self):
+        if phase == "owned":
+            from _process_probe import run_probe
+
+            # A detached sibling keeps original output open until it has
+            # observed pytest exit. The probe holds a lock across its sleep.
+            subprocess.Popen([sys.executable, "-c", """
+import os, sys, time
+from pathlib import Path
+while os.getppid() == int(sys.argv[1]):
+    time.sleep(.01)
+Path("survived").touch()
+""", str(os.getpid())], start_new_session=True, stdout=original)
+
+            def ready(proc):
+                assert proc.stdout.readline().strip() == "ready"
+                (watch, _), = pending
+                watch.limit = 2
+                watch.started = time.monotonic()
+                report(watch, "owned probe")
+
+            run_probe([sys.executable, "-c", """
+import fcntl, os, time
+assert os.getsid(0) == os.getpid()
+lock = open("owned", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+print("ready", flush=True)
+time.sleep(60)
+"""], timeout=60, before_wait=ready)
         if phase in ("startup", "session"):
+            if os.name == "nt":
+                assert Path("granted").exists()
+            (watch, name), = pending
+            watch.started = time.monotonic()
+            report(watch, name)
             time.sleep(60)
 
     def pytest_sessionfinish(self):

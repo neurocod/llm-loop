@@ -47,10 +47,12 @@ def pytest_configure(config):
     patch = stack.enter_context(pytest.MonkeyPatch.context())
     patch.setattr(sys.modules[__name__], "_running", True)
     # An in-process pytester run must respect even an outer opt-out.
+    # Trace functions also collect coverage. IDEs can opt out explicitly
+    # with -p no:_pytest_watchdog, pytest's PDB hooks pause both clocks.
     if (os.environ.get("CI") or hasattr(config, "workerinput")
             or config.getoption("dist", "no") != "no" or config.getoption("numprocesses", 0)
             or config.getoption("usepdb", False) or config.getoption("trace", False)
-            or sys.gettrace() is not None or _other_deadline(config)):
+            or _other_deadline(config)):
         return
     job = None
     if os.name == "nt":
@@ -123,6 +125,9 @@ class _Stages:
 
     def begin(self, name, limit=None):
         self.started = monotonic()
+        if self.paused is not None:
+            self.pause_total += self.started - self.paused
+            self.paused = self.started
         self.limit = limit or _STAGE_S
         self.report(name)
 
@@ -175,4 +180,8 @@ class _Stages:
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self):
+        # PDB quit can skip pytest_leave_pdb.
+        if self.paused is not None:
+            self.pause_total += monotonic() - self.paused
+            self.paused = None
         self.begin("session finish and cleanup")

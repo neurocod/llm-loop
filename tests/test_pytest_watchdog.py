@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import threading
+import time
+from types import SimpleNamespace
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
@@ -15,7 +17,7 @@ from _process_probe import run_probe
 
 
 @pytest.mark.parametrize("owner", ["CI", "outer", "pytest-timeout", "faulthandler",
-                                   "usepdb", "trace", "worker", "dist", "numprocesses", "ide"])
+                                   "usepdb", "trace", "worker", "dist", "numprocesses"])
 def test_no_second_monitor(monkeypatch, owner):
     import _pytest_watchdog
 
@@ -31,7 +33,6 @@ def test_no_second_monitor(monkeypatch, owner):
             return owner == "faulthandler"
 
     monkeypatch.setenv("CI", "true" if owner == "CI" else "")
-    monkeypatch.setattr(sys, "gettrace", lambda: True if owner == "ide" else None)
     monkeypatch.setattr(_pytest_watchdog, "_running", owner == "outer")
     with ExitStack() as cleanup:
         config = Config()
@@ -41,6 +42,34 @@ def test_no_second_monitor(monkeypatch, owner):
         # No options, worker state or timeout owner on the nested config.
         _pytest_watchdog.pytest_configure(object())
     assert _pytest_watchdog._running == (owner == "outer")
+
+
+def test_coverage_trace_keeps_deadlines(monkeypatch):
+    import _pytest_watchdog
+
+    class Config:
+        def getoption(self, name, default):
+            return default
+
+        def getini(self, name):
+            return False
+
+    class MonitorEnabled(Exception):
+        pass
+
+    def enabled(*args):
+        raise MonitorEnabled
+
+    monkeypatch.delenv("CI", raising=False)
+    monkeypatch.setattr(sys, "gettrace", lambda: lambda frame, event, arg: None)
+    monkeypatch.setattr(_pytest_watchdog, "_running", False)
+    monkeypatch.setattr(_pytest_watchdog.win_job, "create", enabled)
+    with ExitStack() as cleanup:
+        config = Config()
+        config.add_cleanup = cleanup.callback
+        config.pluginmanager = type("Manager", (), {"hasplugin": enabled})()
+        with pytest.raises(MonitorEnabled):
+            _pytest_watchdog.pytest_configure(config)
 
 
 def test_debugger_excludes_only_interactive_time(monkeypatch):
@@ -54,6 +83,25 @@ def test_debugger_excludes_only_interactive_time(monkeypatch):
     watch.pytest_leave_pdb()
     assert list(map(json.loads, pipe.getvalue().splitlines())) == [
         [10, 12, "call", 0], [], [1010, 12, "call", 1000]]
+
+
+@pytest.mark.parametrize("quit_pdb", [False, True])
+def test_debugger_stage_change_and_quit(monkeypatch, quit_pdb):
+    import _pytest_watchdog
+
+    pipe = BytesIO()
+    watch = _pytest_watchdog._Stages(pipe, None)
+    monkeypatch.setattr(_pytest_watchdog, "monotonic", iter([10, 14, 30, 40, 41]).__next__)
+    watch.begin("call", 12)
+    watch.pytest_enter_pdb()
+    watch.begin("dispatch", 12)
+    if quit_pdb:
+        watch.pytest_sessionfinish()
+        expected = [41, _pytest_watchdog._STAGE_S, "session finish and cleanup", 26]
+    else:
+        watch.pytest_leave_pdb()
+        expected = [40, 12, "dispatch", 26]
+    assert json.loads(pipe.getvalue().splitlines()[-1]) == expected
 
 
 def test_session_clock_resumes_after_debugger(monkeypatch):
@@ -90,6 +138,71 @@ def test_stalled_log_does_not_hide_console_or_block_enforcement(monkeypatch, cap
         assert "timeout message" in capsys.readouterr().err
     finally:
         release.set()
+
+
+def test_slow_writers_get_bounded_retry_after_stop(monkeypatch):
+    import _watch_pytest
+    import queue
+
+    events = queue.Queue()
+    events.put([0, 1, "call", 0])
+    actions = []
+
+    class Writer:
+        def __init__(self, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+        def join(self, timeout):
+            actions.append(timeout)
+
+    monkeypatch.setattr(_watch_pytest, "threading", SimpleNamespace(Thread=Writer))
+    monkeypatch.setattr(_watch_pytest, "monotonic", lambda: 5)
+    monkeypatch.setattr(_watch_pytest, "_stop", lambda *args: actions.append("stop"))
+    monkeypatch.setattr(_watch_pytest, "os", SimpleNamespace(_exit=sys.exit))
+    with pytest.raises(SystemExit) as exc:
+        _watch_pytest._watch(events, 123, None, None, None, 20)
+    assert exc.value.code == 124
+    assert actions == [1, 1, "stop", 10, 10]
+
+
+def test_guard_only_signals_its_private_group_on_eof(monkeypatch):
+    import _process_probe
+
+    calls = []
+    stream = SimpleNamespace(read=lambda: calls.append("EOF"))
+    fake = SimpleNamespace(getsid=lambda pid: 12, getpgrp=lambda: 12,
+                           killpg=lambda group, sig: calls.append((group, sig)))
+    monkeypatch.setattr(_process_probe, "os", fake)
+    monkeypatch.setattr(_process_probe, "signal", SimpleNamespace(SIGKILL=9))
+    with pytest.raises(RuntimeError):
+        _process_probe._guard_group(stream, 11)
+    assert not calls
+    _process_probe._guard_group(stream, 12)
+    assert calls == ["EOF", (0, 9)]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX session ownership")
+def test_owned_session_stops_and_detached_service_survives(tmp_path):
+    import fcntl
+
+    probe = Path(__file__).with_name("_watchdog_probe.py")
+    # Windows startup probe took 3.37 s including the 2 s deadline, 2026-12-26.
+    done = run_probe([sys.executable, str(probe), str(tmp_path), "owned"], timeout=15)
+    assert done.returncode == -9, done
+    assert "owned probe took" in done.stderr
+    assert (tmp_path / "survived").exists()
+    with (tmp_path / "owned").open() as stream:
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                assert time.monotonic() < deadline, "owned probe survived pytest"
+                time.sleep(.01)
 
 
 @pytest.mark.parametrize("phase", ["collection", "call", "setup", "teardown",
@@ -131,6 +244,7 @@ if phase == "collection":
         assert (tmp_path / "connected").exists() == (phase != "setup")
         if phase != "collection":
             assert (tmp_path / "released").exists(), done
+            assert (tmp_path / "granted").exists(), done
             job = (tmp_path / "acquired").read_text()
             assert (job == "None") == (phase in ("setup", "teardown"))
     if phase != "blocked":
