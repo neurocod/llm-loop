@@ -520,6 +520,17 @@ class SubAgentTracker:
                 child.opened or turn_id not in child.cut_candidates):
             self._end(child, child.owner)
 
+    def _restore_history(self, child: _Child, result: _Result,
+                         opened_in: Optional[tuple[int, int]]) -> None:
+        """An earlier result discovered after its successor opened."""
+        result.child = child
+        child.results.append(result)
+        if result.cut:
+            child.restarted = True
+            if opened_in is not None:
+                result.reopened_in = opened_in
+                result.settled |= self._covered(opened_in)
+
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
@@ -560,7 +571,11 @@ class SubAgentTracker:
             child.deadline = None if self.main_running else self.window
             child.cut_by = None
         elif superseded:
-            child.provisional = None
+            if child.provisional:
+                # A live turn with no verdict cannot carry its predecessor's
+                # preview into the next turn. Restore the original history.
+                self._restore_history(child, child.provisional, opened_in)
+                child.provisional = None
             child.ended.add(child.owner)
             child.early.pop(child.owner, None)
         if not child.running or superseded:
@@ -768,17 +783,16 @@ class SubAgentTracker:
                     else:
                         # A superseded live turn has no verdict to carry
                         # the earlier cut. Keep it in its own history slot.
-                        known.results.append(parent.provisional)
+                        self._restore_history(known, parent.provisional, known.opened_in)
                     parent.provisional = None
                     break
         known.ended.update(child.ended)
         for result in child.results:
-            result.child = known
-            known.results.append(result)
-            known.restarted |= older and result.cut
-            if older and result.cut and known.opened_in is not None:
-                result.reopened_in = known.opened_in
-                result.settled |= self._covered(known.opened_in)
+            if older:
+                self._restore_history(known, result, known.opened_in)
+            else:
+                result.child = known
+                known.results.append(result)
         self._order_history(known)
 
     def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:

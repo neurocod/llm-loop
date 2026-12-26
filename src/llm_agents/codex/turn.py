@@ -405,6 +405,10 @@ class TurnRunner(MainAttempt):
                 self.main_started()
                 self._report()
         elif item is not None:
+            name = turn_id_of(params) or str(params.get("turnId") or "")
+            if (item.get("type") and item["type"] != "agentMessage"
+                    and name and not self.turns.ended(name)):
+                self.subs._request_event(name)
             self._on_item(item)
             if item.get("type") == "agentMessage":
                 self._on_answer(method, params)

@@ -1039,7 +1039,8 @@ def test_nested_spawn_quote(reader_name, link, later, delivered, phase):
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("delivered", [False, True])
 @pytest.mark.parametrize("cut", [False, True])
-def test_preview_before_anonymous_start(reader_name, delivered, cut):
+@pytest.mark.parametrize("link", ["before_start", "after_start", "after_cut"])
+def test_preview_before_anonymous_start(reader_name, delivered, cut, link):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
     reader.on_event(message("kid", "", "original"))
@@ -1054,10 +1055,15 @@ def test_preview_before_anonymous_start(reader_name, delivered, cut):
     reader.on_event(anonymous("turn/started", "a"))
     if cut:
         _stage(reader, "off")
+    if link == "before_start":
+        reader.on_event(link_record())
     reader.on_event(turn("turn/started", "kid", "b"))
-    reader.on_event(link_record())
+    if link == "after_start":
+        reader.on_event(link_record())
     subs.interrupt_open(1)
     subs.write_off(1)
+    if link == "after_cut":
+        reader.on_event(link_record())
     expected = [] if delivered else [("cut", "", "original")]
     assert _results(reader) == expected + [("cut", "", "")]
     assert not subs.fates()[-1].told
@@ -1067,8 +1073,45 @@ def test_preview_before_anonymous_start(reader_name, delivered, cut):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("first", ["start", "message", "reply"])
-def test_child_between_main_turns(reader_name, first):
+@pytest.mark.parametrize("link", ["before_start", "after_start", "after_child", "after_main"])
+@pytest.mark.parametrize("answered", [False, True])
+@pytest.mark.parametrize("cut", [False, True])
+def test_superseded_preview_in_continuation(reader_name, link, answered, cut):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "root", "continuation"))
+    reader.on_event(message("kid", "", "original"))
+    _stage(reader, "off")
+    reader.on_event(anonymous("turn/started", "a"))
+    if cut:
+        _stage(reader, "off")
+    if link == "before_start":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if link == "after_start":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if link == "after_child":
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "root", "continuation",
+                         status="completed" if answered else "failed"))
+    if answered:
+        subs.main_answered()
+    if link == "after_main":
+        reader.on_event(link_record())
+    prompt = subs.turn_prompt("", "w")
+    if answered:
+        assert prompt is None
+    else:
+        assert prompt.kind == subagents.RESTART_TURN
+        assert prompt.text.count("original") == 1
+    assert subs.fates()[-1].restarted
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work"])
+@pytest.mark.parametrize("before_reply", [True, False])
+def test_child_between_main_turns(reader_name, first, before_reply):
     from llm_agents.codex import steer
 
     server = Server("completed")
@@ -1076,18 +1119,37 @@ def test_child_between_main_turns(reader_name, first):
     subs = reader.subs
     _stage(reader, "off")
     prompt = subs.turn_prompt("", "w")
-    start = turn("turn/started", "root", "requested")
-    answer = message("root", "requested", "answer")
+    spawn = link_record()
+    spawn["params"]["turnId"] = "requested"
+    spawn["params"]["item"].update(kind="started", agentThreadId="inside", agentPath="/root/inside")
+    work = {"method": "item/completed", "params": {
+        "threadId": "root", "turn": {"id": "requested"},
+        "item": {"type": "commandExecution", "command": "echo hello"}}}
+    evidence = {
+        "start": turn("turn/started", "root", "requested"),
+        "message": message("root", "requested", "answer"),
+        "spawn": spawn,
+        "work": work,
+    }
+
+    def finish_inside(receive):
+        if first != "spawn":
+            receive(turn("turn/started", "inside", "i"))
+        receive(turn("turn/completed", "inside", "i", status="completed"))
 
     def request(*args, on_other=None, on_event=None, **kwargs):
         receive = on_event or on_other
         receive(turn("turn/started", "root", "auto"))
         receive(turn("turn/completed", "root", "auto", status="completed"))
+        receive({"method": "item/completed", "params": {
+            **work["params"], "turnId": "unrelated"}})
         receive(turn("turn/started", "gap", "g"))
         receive(message("gap", "g", "gap result"))
         receive(turn("turn/completed", "gap", "g", status="completed"))
         if first != "reply":
-            receive(start if first == "start" else answer)
+            receive(evidence[first])
+        if before_reply:
+            finish_inside(receive)
         return {"turn": {"id": "requested"}}
 
     server.request = request
@@ -1096,12 +1158,15 @@ def test_child_between_main_turns(reader_name, first):
     reader.main_started()
     transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
                       on_event=reader.on_event)
-    reader.on_event(turn("turn/started", "inside", "i"))
-    reader.on_event(turn("turn/completed", "inside", "i", status="completed"))
+    if not before_reply:
+        finish_inside(reader.on_event)
     reader.on_event(turn("turn/completed", "root", "requested", status="completed"))
     subs.main_answered()
     fates = {f.thread_id: f for f in subs.fates({"inside", "gap"})}
-    assert fates["kid"].told and fates["inside"].maybe_read
+    assert fates["kid"].told
+    if first == "spawn":
+        assert fates["inside"].path == "/root/inside"
+    assert fates["inside"].maybe_read == (first != "reply" or not before_reply)
     assert not fates["gap"].maybe_read
     assert "gap result" in subs.turn_prompt("", "w").text
 

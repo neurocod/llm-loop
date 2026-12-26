@@ -200,14 +200,14 @@ class LoopWait(MainAttempt):
             self.subs.on_child_message(message)
             self.stream.observe_usage(message)
             return None
-        linked = self.subs.identity_record(message)
         if self.replaying:
             name = str(turn.get("id") or params.get("turnId") or "")
             if not self.turns.ended(name) and (
                     method in (wire.APP_TURN_STARTED, wire.APP_TURN_COMPLETED)
-                    or (item and item.get("type") == "agentMessage")):
+                    or (item and item.get("type"))):
                 self.subs._request_event(name, started=method == wire.APP_TURN_STARTED,
                                          ended=method == wire.APP_TURN_COMPLETED)
+        linked = self.subs.identity_record(message)
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
             if self.turns.ended(str(turn.get("id") or params.get("turnId") or "")):
