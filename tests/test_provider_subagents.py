@@ -1254,6 +1254,91 @@ def test_linked_restart_keeps_first_opening(reader_name, first, timing):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_failed_quote_before_idle_start(reader_name, linked):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    _stage(reader, "off")
+    reader.on_event(message("kid", "x", "partial X"))
+    assert "partial X" in subs.turn_prompt("", "w").text
+    reader.on_event(turn("turn/started", "root", "restart"))
+    reader.on_event(turn("turn/completed", "root", "restart", status="failed"))
+    if linked:
+        reader.on_event(anonymous("turn/started", "b"))
+        reader.on_event(link_record("b"))
+    else:
+        reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader) == [("cut", "", "partial X"), ("finished", "completed", "")]
+    assert subs.turn_prompt("", "w").text.count("partial X") == 1
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+@pytest.mark.parametrize("previous", ["spawn", "named"])
+def test_verdict_before_nameless_start(reader_name, late, previous):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    kid = subs._children["kid"]
+    if previous == "named":
+        reader.on_event(turn("turn/started", "kid", "x"))
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if not late:
+        reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", ""))
+    opening = subs._starts
+    reader.on_event(message("kid", "b" if previous == "named" else "", "answer B"))
+    if late:
+        reader.on_event(link_record())
+    assert kid.results[0].opened == 0
+    assert subs.open_threads() == {"kid": ""}
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert kid.results[-1].opened == opening
+    assert _results(reader) == [("finished", "completed", ""), ("finished", "completed", "answer B")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+def test_linked_verdict_keeps_original_opening(reader_name, late):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", ""))
+    kid = reader.subs._children["kid"]
+    original = kid.opened
+    reader.on_event(anonymous("turn/started", "a"))
+    if not late:
+        reader.on_event(link_record())
+    reader.on_event(anonymous("turn/completed", "a", status="completed"))
+    if late:
+        reader.on_event(link_record())
+    assert not reader.subs.open_threads()
+    result, = kid.results
+    assert result.opened == kid.opened == original
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("successor", [False, True])
+def test_threadless_start_before_ambiguous_start(reader_name, successor):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    subs.open_window(1)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(link_record())
+    reader.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    # Nothing identifies the second start as a replay. B can still answer.
+    assert subs.open_threads() == {"kid": ""}
+    if successor:
+        reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+        assert _results(reader) == [("finished", "completed", "")]
+    else:
+        assert subs.next_due() == 1
+        assert subs.interrupt_overdue(1, 2) == {"kid": ""}
+        subs.write_off(2)
+        assert _results(reader) == [("cut", "", "")]
+    assert not subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("late", [False, True])
 @pytest.mark.parametrize("scenario", ["before", "inside", "other_owner"])
 def test_quoted_preview_before_restart(reader_name, late, scenario):
@@ -1776,6 +1861,35 @@ def test_spawn_identified_by_verdict(reader_name, linked, stage):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("late", [False, True])
+def test_verdict_before_write_off_and_nameless_restart(reader_name, late):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "partial A"))
+    subs.interrupt_open(0)
+    item = message("kid", "b", "answer B")["params"]["item"]
+    reader.on_event(anonymous("turn/completed", "b", items=[item]))
+    subs.write_off(0)
+    if not late:
+        reader.on_event(link_record("b"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(turn("turn/started", "other", "c"))
+    reader.on_event(message("other", "c", "answer C"))
+    reader.on_event(turn("turn/completed", "other", "c"))
+    if late:
+        reader.on_event(link_record("b"))
+    assert subs.open_threads() == {"kid": ""}
+    assert _results(reader) == [("finished", "completed", "answer B"), ("cut", "", "partial A"),
+                                ("finished", "completed", "answer C")]
+    prompt = subs.turn_prompt("", "w").text
+    assert prompt.index("answer B") < prompt.index("answer C")
+    reader.on_event(turn("turn/completed", "kid", "d"))
+    assert not subs.open_threads()
+    assert [r.opened for r in subs._children["kid"].results] == [0, 1, 2]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("nameless", [False, True])
 def test_restart_succession_keeps_quote_order(reader_name, nameless):
     reader = _spawn_reader(reader_name)
@@ -1784,13 +1898,13 @@ def test_restart_succession_keeps_quote_order(reader_name, nameless):
         reader.on_event(turn("turn/started", "kid", "a"))
     reader.on_event(message("kid", "a", "partial A"))
     subs.interrupt_open(0)
-    if not nameless:
+    if nameless:
+        reader.on_event(turn("turn/started", "kid", ""))
+    else:
         reader.on_event(anonymous("turn/started", "b"))
     item = message("kid", "b", "answer B")["params"]["item"]
     reader.on_event(anonymous("turn/completed", "b", items=[item]))
     subs.write_off(0)
-    if nameless:
-        reader.on_event(turn("turn/started", "kid", ""))
     reader.on_event(turn("turn/started", "other", "c"))
     reader.on_event(message("other", "c", "answer C"))
     reader.on_event(turn("turn/completed", "other", "c"))

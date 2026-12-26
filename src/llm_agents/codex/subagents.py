@@ -387,6 +387,8 @@ class _Result:
     order: int
     # A late link can establish succession without changing quote order.
     history_order: int = 0
+    # A verdict without a start can only identify openings already seen.
+    starts_seen: int = 0
     # The turn's own verdict; "" when it was written off without one.
     status: str = ""
     error: str = ""
@@ -575,9 +577,9 @@ class SubAgentTracker:
                 # A start inside the restart prompt may be the requested
                 # replacement. Only an earlier matching tag identifies it.
                 quoted = last.quoted_in.get(opened_in[0]) if opened_in else None
-                # A delayed link can predate the prompt, but cannot take
-                # a quote attributed to a different owner.
-                if quoted is None and source:
+                # Even after a failed prompt, a different turn cannot take
+                # its tagged quote, however the new start was identified.
+                if quoted is None:
                     quoted = next((owner for owner in last.quoted_in.values() if owner), None)
                 identified = turn_id and (turn_id == quoted or turn_id in child.cut_candidates)
                 if quoted is not None and not identified:
@@ -786,9 +788,11 @@ class SubAgentTracker:
             self._open(known, turn_id, source=child)
             if child.results:
                 known.running = False
-                known.observed = child.last
-                self._replay_early(known, turn_id, child.results[-1])
-                child.results[-1].provisional = known.provisional
+                result = child.results[-1]
+                known.observed = result
+                result.opened = known.opened
+                self._replay_early(known, turn_id, result)
+                result.provisional = known.provisional
                 known.provisional = None
         elif child.cut_by is not None and child.running:
             self._end(child)
@@ -839,6 +843,16 @@ class SubAgentTracker:
 
     def _join_unstarted(self, known: _Child, result: _Result, turn_id: str) -> None:
         provisional = self._written_off(known, turn_id)
+        # Linking later cannot make an earlier verdict evidence for a
+        # nameless successor. A matching owner can still finish its own turn.
+        opening = provisional.opened if provisional else known.opened
+        if known.pending_start and turn_id != known.owner:
+            opening = known.pending_start.order
+        if opening > result.starts_seen:
+            self._restore_history(known, result)
+            known.ended.add(turn_id)
+            self._order_history(known)
+            return
         resolved = provisional is not None or self._resolve_running(known, turn_id)
         if resolved:
             result.opened = provisional.opened if provisional else known.opened
@@ -973,7 +987,8 @@ class SubAgentTracker:
                 self._ends += 1
                 result = _Result(child, 0, turn_id, _Messages(),
                                  cut=False, late=not self.main_running,
-                                 main_turn=self._main_turn(), order=self._ends)
+                                 main_turn=self._main_turn(), order=self._ends,
+                                 starts_seen=self._starts)
                 self._append_verdict(child, result)
             result.main_turn = self._main_turn()
             result.turn_id = turn_id or result.turn_id or child.message_owner()
