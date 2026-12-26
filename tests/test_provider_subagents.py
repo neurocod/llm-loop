@@ -756,7 +756,7 @@ def _results(reader):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("final", [False, True])
-@pytest.mark.parametrize("stage", ["live", "off", "completed"])
+@pytest.mark.parametrize("stage", ["live", "off", "completed", "successor"])
 def test_started_turn_late_link(reader_name, final, stage):
     reader = _spawn_reader(reader_name)
     fields = {"phase": "final_answer"} if final else {}
@@ -769,9 +769,11 @@ def test_started_turn_late_link(reader_name, final, stage):
     if final:
         third = anonymous_message("a", "third", **fields)
         reader.on_event(third)
-    if stage == "completed":
+    if stage in ("completed", "successor"):
         items = [first["params"]["item"], third["params"]["item"]] if final else []
         reader.on_event(anonymous("turn/completed", "a", status="completed", items=items))
+    if stage == "successor":
+        reader.on_event(turn("turn/started", "kid", "b"))
     if stage == "off":
         _stage(reader, "off")
     reader.on_event(link_record())
@@ -1277,12 +1279,17 @@ def test_failed_quote_before_idle_start(reader_name, linked):
 @pytest.mark.parametrize("link", ["before", "after", "written_off"])
 @pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize("drain", ["spawn", "successor"])
-def test_spawn_drain_before_link(reader_name, link, named, drain):
+@pytest.mark.parametrize("started", ["absent", "before", "during"])
+def test_spawn_drain_before_link(reader_name, link, named, drain, started):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
+    if started == "before":
+        reader.on_event(anonymous("turn/started", "a"))
     reader.on_event(message("kid", "", "original", phase="final_answer"))
     if drain == "spawn":
         subs.interrupt_open(1)
+    if started == "during":
+        reader.on_event(anonymous("turn/started", "a"))
     reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
     if link == "before":
         reader.on_event(link_record())
@@ -1305,6 +1312,64 @@ def test_spawn_drain_before_link(reader_name, link, named, drain):
     assert subs.fates()[-1].restarted == (drain == "spawn")
     prompt = subs.turn_prompt("", "w")
     assert prompt.kind == (subagents.RESTART_TURN if drain == "spawn" else subagents.DONE_TURN)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("first", ["a", "b"])
+@pytest.mark.parametrize("write_off", [0, 1, 2])
+@pytest.mark.parametrize("sent", [False, True])
+def test_independent_successor_drain(reader_name, first, write_off, sent):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    subs.interrupt_open(1)
+    reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
+    reader.on_event(anonymous("turn/started", "b"))
+    subs.interrupt_open(2)
+    reader.on_event(link_record(first))
+    if sent and first == "b":
+        assert subs.pending_interrupts() == {"kid": "b"}
+        subs.mark_interrupted("kid")
+    subs.write_off(write_off)
+    reader.on_event(link_record("b" if first == "a" else "a"))
+    if write_off < 2:
+        if sent and first == "a":
+            assert subs.pending_interrupts() == {"kid": "b"}
+            subs.mark_interrupted("kid")
+        assert subs.next_due() == 2
+        assert subs.pending_interrupts() == ({} if sent else {"kid": "b"})
+        subs.write_off(2)
+    assert not subs.open_threads()
+    assert _results(reader) == [("cut", "interrupted", ""), ("cut", "", "")]
+
+
+@pytest.mark.parametrize("stage", ["live", "ended", "restarted"])
+@pytest.mark.parametrize("sent", [False, True])
+def test_interrupt_before_spawn_link(stage, sent):
+    from llm_agents.codex import subagent_wait
+
+    reader = _spawn_reader("worker")
+    subs = reader.subs
+    subs.interrupt_open(float("inf"))
+    reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
+    subs.main_started()
+    reader.on_event(turn("turn/started", "kid", "b"))
+    if sent:
+        server = Server("timeout")
+        calls = []
+        server.send_request = lambda method, params: calls.append((method, params))
+        wait = subagent_wait.SubAgentWait(lambda _: None, None)
+        subagent_wait.enforce_deadlines(server, reader, wait)
+        assert calls == [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
+    if stage == "live":
+        reader.on_event(link_record())
+        assert subs.being_cut() == sent
+        assert not subs.pending_interrupts()
+    reader.on_event(turn("turn/completed", "kid", "b", status="interrupted"))
+    if stage == "restarted":
+        reader.on_event(turn("turn/started", "kid", "c"))
+    if stage != "live":
+        reader.on_event(link_record())
+    assert _results(reader)[1] == ("cut" if sent else "finished", "interrupted", "")
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
@@ -1334,7 +1399,24 @@ def test_spawn_drain_inside_main(reader_name, link):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("order", ["started", "tagged", "delivered"])
+@pytest.mark.parametrize("prefix", [False, True])
+def test_spawn_drain_between_tag_and_start(reader_name, prefix):
+    reader = _spawn_reader(reader_name)
+    if prefix:
+        reader.on_event(message("kid", "", "original", phase="final_answer"))
+    reader.subs.interrupt_open(1)
+    reader.on_event(anonymous("turn/completed", "a", status="interrupted"))
+    reader.on_event(message("kid", "b", "successor", phase="final_answer"))
+    reader.on_event(link_record())
+    reader.on_event(turn("turn/started", "kid", "b"))
+    assert not reader.subs.being_cut()
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    assert _results(reader) == [("cut", "interrupted", "original" if prefix else ""),
+                                ("finished", "completed", "successor")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("order", ["started", "tagged", "between", "delivered"])
 @pytest.mark.parametrize("late", [False, True])
 def test_spawn_prefix_link_order(reader_name, order, late):
     reader = _spawn_reader(reader_name)
@@ -1346,10 +1428,12 @@ def test_spawn_prefix_link_order(reader_name, order, late):
     if not late:
         reader.on_event(link_record())
     answer = message("kid", "b", "successor", phase="final_answer")
-    if order == "tagged":
+    if order in ("tagged", "between"):
         reader.on_event(answer)
+    if order == "between" and late:
+        reader.on_event(link_record())
     reader.on_event(turn("turn/started", "kid", "b"))
-    if order != "tagged":
+    if order not in ("tagged", "between"):
         reader.on_event(answer)
     reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
     if order == "delivered":
@@ -1357,7 +1441,7 @@ def test_spawn_prefix_link_order(reader_name, order, late):
         subs.main_started()
         subs.main_completed()
         subs.main_answered()
-    if late:
+    if late and order != "between":
         reader.on_event(link_record())
     first, second = subs._children["kid"].results
     assert (first.text, second.text) == ("original", "successor")
