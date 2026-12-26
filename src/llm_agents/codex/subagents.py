@@ -9,7 +9,7 @@ bounds below at call time — tests shorten them by patching this module.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Collection, Iterator, Optional, Union
 
 from llm_loop.wire import codex_app_event_thread
@@ -227,6 +227,7 @@ class _Opening:
     stamp: Optional[tuple[int, int]]
     # Also identifies the drain group for starts between main turns.
     generation: int
+    deadline: Optional[float]
 
 
 @dataclass
@@ -473,6 +474,8 @@ class _Result:
     # The preview's identity at prompt construction, indexed by the main
     # turn that received it. A failed turn still explains a later start.
     quoted_in: dict[int, str] = field(default_factory=dict)
+    # Main turn -> last event before the explicit restart request.
+    restart_after: dict[int, int] = field(default_factory=dict)
     # Keep the original prompt reference separate until a late identity
     # link can no longer move it to an earlier start.
     provisional: Optional["_Result"] = None
@@ -586,6 +589,7 @@ class SubAgentTracker:
         # What the prompt sent last says, until its turn has answered.
         self._carried: dict[_Result, _Sent] = {}
         self._carried_in: Optional[int] = None
+        self._restart_prompt = False
         self.main_running = False
         self._main_turns = 0
         # The reported answer can predate the current automatic continuation.
@@ -635,11 +639,19 @@ class SubAgentTracker:
             child.reopened_in[start.stamp] = start.order
 
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
-              spawn: bool = False) -> None:
+              spawn: bool = False, verdict: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
         # Retiring the old owner (here or by timeout) leaves the nameless
         # start available for a different owner to confirm.
         pending = child.pending_start if child.running or superseded else None
+        opened_in = source.opened_in if source else self._main_turn()
+        if pending and child.last and opened_in and not verdict:
+            # A named start in the requested restart can be fresh. A verdict
+            # alone only identifies a start, as does a tag seen before the request.
+            boundary = child.last.restart_after.get(opened_in[0])
+            if (boundary is not None and pending.after <= boundary
+                    and not any(order <= boundary for order, _ in child.early.get(turn_id, ()))):
+                pending = None
         if superseded:
             self._retire_drain(child, turn_id)
         # A spawn has no start yet. Once live, only a different owner
@@ -650,8 +662,9 @@ class SubAgentTracker:
             self._starts += 1
             self._event_order += 1
         opened = source.opened if source else self._starts
-        opened_in = source.opened_in if source else self._main_turn()
         opened_at = source.opened_at if source else self._event_order
+        if pending and pending.order > opened:
+            pending = None
         if child.running and not child.opened:
             if child.cut_by is not None:
                 # This start might identify the interrupted spawn itself. Only
@@ -696,7 +709,7 @@ class SubAgentTracker:
             generation = pending.generation if pending else self._main_turns
             inside = self.main_running and generation == self._main_turns
             child.late_since = None if inside else generation
-            child.deadline = None if inside else self.window
+            child.deadline = pending.deadline if pending else (None if inside else self.window)
             child.cut_by = None
         elif superseded:
             if child.provisional:
@@ -711,7 +724,7 @@ class SubAgentTracker:
         if source:
             # Keep the anonymous turn's clock, including any drain already
             # underway. A spawn can have an earlier deadline of its own.
-            if not child.running or (source.deadline is not None and (
+            if (not child.running and not pending) or (source.deadline is not None and (
                     child.deadline is None or source.deadline < child.deadline)):
                 child.late_since = source.late_since
                 child.deadline = source.deadline
@@ -720,9 +733,8 @@ class SubAgentTracker:
                 child.begin_drain(source.cut_by, source.cut_after)
         # Either stream can announce the replacement first. Keep its
         # message boundary and main-turn stamp together through the link.
-        start = _Opening(opened, opened_at, opened_in, self._main_turns)
-        if pending and pending.order <= opened:
-            start = pending
+        start = pending or _Opening(opened, opened_at, opened_in, self._main_turns,
+                                    None if self.main_running else self.window)
         if new_start and not spawn:
             self._confirm_start(child, start)
         child.pending_start = start if not turn_id and child.owner else None
@@ -1051,13 +1063,18 @@ class SubAgentTracker:
             known.ended.add(turn_id)
             self._order_history(known)
             return
+        pending = known.pending_start
         resolved = provisional is not None or self._resolve_running(known, turn_id)
         if resolved:
             result.opened = provisional.opened if provisional else known.opened
             known.running = False
             known.turn_id = turn_id
             self._replay_early(known, turn_id, result)
-            result.late |= known.late_since is not None
+            # A delayed link can reopen a drain after the replacement
+            # already finished within its original main turn.
+            if not (pending and pending.order == result.opened and pending.stamp
+                    and result.main_turn and pending.generation == result.main_turn[0]):
+                result.late |= known.late_since is not None
             result.cut = known.cut_by is not None and result.interrupted_after(known.cut_after)
             if result.cut:
                 result.maybe_read = False
@@ -1090,8 +1107,9 @@ class SubAgentTracker:
         # verdict alone. A named drain keeps its place across a late link.
         if last and last.cut and (resolved or (
                 child.pending_start and result.order > child.cut_after)):
+            if not resolved:
+                result.late |= child.late_since is not None
             resolved = True
-            result.late |= child.late_since is not None
             self._place_after(last, result)
         if resolved:
             child.observed = result
@@ -1153,7 +1171,7 @@ class SubAgentTracker:
                 and turn_id and turn_id != child.owner):
             # A verdict can name the replacement even after the old drain
             # timed out. Give it the same opening as an explicit start.
-            self._open(child, turn_id)
+            self._open(child, turn_id, verdict=True)
             return True
         if not child.running or child.turn_id not in ("", turn_id):
             return False
@@ -1247,6 +1265,8 @@ class SubAgentTracker:
                 self._carried_in = self._main_turns
                 for result, sent in self._carried.items():
                     result.quoted_in[self._main_turns] = sent.owner
+                    if self._restart_prompt and sent.cut:
+                        result.restart_after[self._main_turns] = self._event_order
         self.main_running = True
 
     def main_completed(self) -> None:
@@ -1291,6 +1311,10 @@ class SubAgentTracker:
 
     def _stamp(self) -> None:
         for child in self._children.values():
+            pending = child.pending_start
+            if (pending and pending.deadline is None and self.window is not None
+                    and (not self.main_running or pending.generation < self._main_turns)):
+                child.pending_start = replace(pending, deadline=self.window)
             if (child.running and child.late_since is not None
                     and child.deadline is None):
                 child.deadline = self.window
@@ -1412,6 +1436,7 @@ class SubAgentTracker:
         return self._prompt(RETRY_TURN, prompt)
 
     def _prompt(self, kind: str, text: str) -> Prompt:
+        self._restart_prompt = kind == RESTART_TURN
         return Prompt(kind, text, *(
             [result.child.path for result in self._carried if result.cut is cut]
             for cut in (False, True)))

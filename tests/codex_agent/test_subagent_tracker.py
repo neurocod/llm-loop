@@ -266,6 +266,71 @@ def test_nameless_restart_counts_when_it_started_not_when_identified(proof, time
     assert [f.answer for f in tracker.fates()] == ["half", "whole"]
 
 
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("case", ["requested", "tagged", "draining", "retry", "verdict"])
+def test_restart_window_across_main_turns(case, linked):
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "a")
+    tracker.main_completed()
+    tracker.main_answered()
+    tracker.open_window(100)
+    assert tracker.interrupt_overdue(100, 110) == {"kid": "a"}
+    tracker.on_turn_started("kid", "")
+    if case == "tagged":
+        tracker.on_item("kid", "b", _says("early")["items"][0])
+    if case != "draining":
+        tracker.write_off(110)
+        if case == "retry":
+            tracker.window = None
+            tracker.retry_prompt("", "w", 110)
+        else:
+            assert tracker.turn_prompt("", "w").kind == subagents.RESTART_TURN
+    tracker.main_started()
+    key = ("b",) if linked else "kid"
+    if case == "verdict":
+        tracker.on_turn_completed(key, {"id": "b", **_says("whole")})
+    else:
+        tracker.on_turn_started(key, "b")
+    if linked:
+        tracker.on_record({"type": "subAgentActivity", "kind": "completed",
+                           "agentThreadId": "kid", "id": "subagent-completed-b"})
+    if case == "verdict":
+        tracker.main_completed()
+        tracker.main_answered()
+        fate, = tracker.fates()
+        assert fate.late and fate.maybe_read
+    elif case == "requested":
+        assert tracker.next_due() is None
+        assert tracker.interrupt_overdue(110, 120) == {}
+        _ended(tracker, "b", "whole")
+        tracker.main_completed()
+        tracker.main_answered()
+        _ended(tracker, "a", "late partial", "interrupted")
+        assert tracker.turn_prompt("", "w") is None
+        assert [f.state for f in tracker.fates()] == ["finished"]
+    else:
+        assert tracker.next_due() == 100
+        assert tracker.interrupt_overdue(110, 120) == {"kid": "b"}
+        assert tracker.next_due() == 110
+
+
+def test_late_link_after_answer_keeps_timely_verdict():
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "a")
+    tracker.interrupt_open(10)
+    tracker.on_turn_started("kid", "")
+    tracker.write_off(10)
+    tracker.on_turn_completed(("b",), {"id": "b", **_says("whole")})
+    tracker.main_completed()
+    tracker.main_answered()
+    tracker.on_record({"type": "subAgentActivity", "kind": "completed",
+                       "agentThreadId": "kid", "id": "subagent-completed-b"})
+    fate, = tracker.fates()
+    assert fate.maybe_read and not fate.late
+
+
 def test_a_restarted_child_cut_again_is_owed_and_so_is_a_late_completion():
     """Only the cut BEFORE the restart is settled by it, and only as a cut."""
     tracker = _cut_kid()
