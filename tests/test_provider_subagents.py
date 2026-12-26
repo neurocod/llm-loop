@@ -464,6 +464,18 @@ def _restart_fates(prompt, tagged, link, predecessor_at):
     return fates
 
 
+def _deadline_reader(reader_name, monkeypatch, *, monotonic=lambda: 100):
+    from types import SimpleNamespace
+    from llm_agents.codex import subagent_wait
+
+    monkeypatch.setattr(subagent_wait, "time",
+                        SimpleNamespace(monotonic=monotonic, strftime=time.strftime))
+    server = Server("timeout")
+    calls = []
+    server.send_request = lambda method, params: calls.append((method, params))
+    return _spawn_reader(reader_name, server), server, calls
+
+
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("proof", ["start", "verdict"])
 @pytest.mark.parametrize("inside,status,kind,answers", [
@@ -473,17 +485,10 @@ def _restart_fates(prompt, tagged, link, predecessor_at):
     (True, "completed", subagents.DONE_TURN, ["partial", "whole"]),
 ])
 def test_link_during_drain(reader_name, proof, inside, status, kind, answers, monkeypatch):
-    from types import SimpleNamespace
     from llm_agents.codex import events, subagent_wait
 
-    monkeypatch.setattr(subagent_wait, "time",
-                        SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
-
     def run(delayed):
-        server = Server("timeout")
-        calls = []
-        server.send_request = lambda method, params: calls.append((method, params))
-        reader = _spawn_reader(reader_name, server)
+        reader, server, calls = _deadline_reader(reader_name, monkeypatch)
         subs = reader.subs
         receive = reader.on_event
         subs.main_answered()
@@ -540,15 +545,7 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
 
 
 def _continuation_before_interrupt(reader_name, monkeypatch, inside, window, first):
-    from types import SimpleNamespace
-    from llm_agents.codex import subagent_wait
-
-    monkeypatch.setattr(subagent_wait, "time",
-                        SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
-    server = Server("timeout")
-    calls = []
-    server.send_request = lambda method, params: calls.append((method, params))
-    reader = _spawn_reader(reader_name, server)
+    reader, server, calls = _deadline_reader(reader_name, monkeypatch)
     subs = reader.subs
     receive = reader.on_event
     subs.main_answered()
@@ -736,17 +733,11 @@ def test_verdict_without_opening(reader_name, later_start, follow_up, monkeypatc
 @pytest.mark.parametrize("tags", [("a",), ("a", "b"), ("b", "a")])
 @pytest.mark.parametrize("draining", [False, True])
 def test_tagged_spawn_clock(reader_name, tags, draining, monkeypatch):
-    from types import SimpleNamespace
     from llm_agents.codex import subagent_wait
 
     def run(linked):
         now = 100
-        monkeypatch.setattr(subagent_wait, "time",
-                            SimpleNamespace(monotonic=lambda: now, strftime=time.strftime))
-        server = Server("timeout")
-        calls = []
-        server.send_request = lambda method, params: calls.append((method, params))
-        reader = _spawn_reader(reader_name, server)
+        reader, server, calls = _deadline_reader(reader_name, monkeypatch, monotonic=lambda: now)
         subs = reader.subs
         receive = reader.on_event
         for tag in tags:

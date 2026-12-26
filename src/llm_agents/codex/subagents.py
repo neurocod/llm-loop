@@ -958,8 +958,8 @@ class SubAgentTracker:
                 and known.owner != turn_id and known.claims.get(known.owner, 0) > child.last.ended_at):
             known.owner = ""
         if not child.opened:
-            # A message or verdict alone never opens a turn. Only an
-            # unidentified spawn can be closed by this verdict.
+            # A verdict alone cannot open a turn. It can identify a spawn
+            # or confirm a successor's earlier nameless start.
             if child.results:
                 result, = child.results
                 self._join_unstarted(known, result, turn_id)
