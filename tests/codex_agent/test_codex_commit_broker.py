@@ -524,6 +524,7 @@ def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeyp
     git_in(slot, "config", "commit.gpgSign", "true")
     git_in(slot, "config", "gpg.format", "openpgp")
     git_in(slot, "config", "gpg.program", (tmp_path / "missing-gpg").as_posix())
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
     if channel == "parameters":
         monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
         monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.hooksPath'='empty-hooks'")
