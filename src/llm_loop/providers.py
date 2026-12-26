@@ -369,7 +369,8 @@ def _start_codex_app_server(argv: list, prompt: str, project_dir: str):
                 if not thread_id:
                     raise RuntimeError("codex app-server returned no thread id")
                 turn = opener(wire.codex_app_turn_start(None, thread_id, prompt))
-                turn_id = wire.codex_app_turn_id(turn)
+                from llm_agents.codex.steer import start_reply_id
+                turn_id = start_reply_id(turn, thread_id)
                 if not turn_id:
                     raise RuntimeError("codex app-server returned no turn id")
             except (OSError, RuntimeError):

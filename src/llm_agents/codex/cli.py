@@ -536,7 +536,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
     # A sub-agent's lines are prefixed with its `agentPath`: unmarked, its
     # `final_answer` read as the main thread's in the middle of the turn.
     main = ""
-    sub_paths: dict[str, str] = {}  # thread -> agentPath, from spawn records
+    sub_paths: dict[str, str] = {}  # thread -> agentPath
     for message in store.events():
         meta = message.get("_meta")
         if meta == TURN_META:
@@ -655,6 +655,8 @@ def cmd_logs(args: argparse.Namespace) -> int:
             path = str(item.get("agentPath") or "?")
             if item.get("kind") == "started":
                 sub_paths[str(item.get("agentThreadId") or "")] = path
+            elif activity_turn(item) and item.get("agentThreadId") and path != "?":
+                sub_paths.setdefault(str(item["agentThreadId"]), path)
             lines.append(f"--- sub-agent {path} {item.get('kind')}")
         elif kind == "agentMessage":
             # The agent's own progress notes are the one line kind whose

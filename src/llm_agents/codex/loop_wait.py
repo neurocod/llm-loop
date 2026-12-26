@@ -198,8 +198,7 @@ class LoopWait(MainAttempt):
             self.subs.on_child_message(message)
             self.stream.observe_usage(message)
             return None
-        if self.subs.identity_record(message):
-            return None
+        linked = self.subs.identity_record(message)
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
             if self.turns.ended(str(turn.get("id") or params.get("turnId") or "")):
@@ -210,7 +209,8 @@ class LoopWait(MainAttempt):
             # its usage, work and spawn records without publishing its answer.
             self.stream.observe_usage(message)
             if item and item.get("type") != "agentMessage":
-                self.subs.on_record(item)
+                if not linked:
+                    self.subs.on_record(item)
                 return wire.codex_app_event(message, self.stream.aggregate_usage())
             return None
         if continuing and method == wire.APP_TURN_STARTED and turn.get("id"):
@@ -226,7 +226,7 @@ class LoopWait(MainAttempt):
             return None
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         self.stream.observe_usage(message)
-        if item:
+        if item and not linked:
             self.subs.on_record(item)
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous

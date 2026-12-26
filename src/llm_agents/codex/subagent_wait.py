@@ -503,8 +503,11 @@ def enforce_deadlines(server: Server, attempt: Attempt,
     now = time.monotonic()
     overdue = attempt.subs.interrupt_overdue(
         now, now + subagents.SUB_AGENT_INTERRUPT_S)
-    attempt.subs.write_off(now)
-    _interrupt(server, attempt, wait, overdue)
+    try:
+        # A newly addressable child may already be at the shared drain end.
+        _interrupt(server, attempt, wait, overdue)
+    finally:
+        attempt.subs.write_off(now)
 
 
 def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
@@ -518,9 +521,7 @@ def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
     turn's `turn/completed` (app-server bespoke_event_handling.rs), so the
     reply is not waited for: the completion is
     (`SubAgentTracker.on_turn_completed`)."""
-    targets = {thread: turn_id for thread, turn_id in threads.items()
-               if isinstance(thread, str) and thread}
-    targets.update(attempt.subs.pending_interrupts())
+    targets = attempt.subs.pending_interrupts()
     if not server.finished:
         try:
             for thread, turn_id in targets.items():

@@ -1,6 +1,7 @@
 """No real CLI: the server keeps working only while its input stays open."""
 
 from collections import deque
+from itertools import permutations
 import time
 
 import pytest
@@ -412,7 +413,8 @@ def test_late_identity_keeps_live_final():
 
 @pytest.mark.parametrize("phase", ["auto", "pinned", "drain"])
 @pytest.mark.parametrize("spawn", [True, False])
-def test_late_identity_without_start(phase, spawn):
+@pytest.mark.parametrize("streamed", [True, False])
+def test_late_identity_without_start(phase, spawn, streamed):
     from llm_agents.codex.turn import TurnRunner
 
     worker = TurnRunner()
@@ -426,16 +428,91 @@ def test_late_identity_without_start(phase, spawn):
         if phase == "pinned":
             loop.extra_turn_id = "auto"
         receive = reader.on_sub_agent_event if phase == "drain" else reader.on_event
+        live = message("", "a", "answer", phase="final_answer")
+        if streamed:
+            live["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+            receive(live)
         receive(anonymous("turn/completed", "a", status="failed",
-                          items=[message("", "a", "answer")["params"]["item"]]))
+                          items=[] if streamed else [live["params"]["item"]]))
         receive(link_record())
         assert not reader.subs.open_threads()
         fate, = reader.subs.fates()
         assert (fate.path, fate.status, fate.answer) == ("/root/kid", "failed", "answer")
 
 
+@pytest.mark.parametrize("order", list(permutations(("message", "link", "verdict"))))
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("previous", ["none", "done", "running", "spawn"])
+def test_missing_child_start(order, named, previous):
+    tracker = subagents.SubAgentTracker()
+    if previous == "spawn":
+        tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    elif previous != "none":
+        tracker.on_turn_started("kid", "b")
+        if previous == "done":
+            tracker.on_turn_completed("kid", {"id": "b"})
+    live = message("", "a", "live", phase="final_answer")
+    live["params"]["turn"] = {"id": "a", "rootTurnId": "first"}
+    verdict = (turn("turn/completed", "kid", "a", status="failed") if named
+               else anonymous("turn/completed", "a", status="failed"))
+    for event in order:
+        if event == "link":
+            tracker.identity_record(link_record())
+        elif event == "verdict":
+            tracker.on_child_message(verdict)
+        else:
+            tracker.on_child_message(live)
+    tracker.on_child_message(anonymous("turn/started", "a"))
+    assert tracker.open_threads() == ({"kid": "b"} if previous == "running" else {})
+    if previous == "running":
+        tracker.on_child_message(message("kid", "b", "new"))
+        tracker.on_turn_completed("kid", {"id": "b"})
+    expected = ["live" if order.index("message") < order.index("verdict") else ""]
+    assert [f.answer for f in tracker.fates()] == (
+        [""] * (previous == "done") + expected + ["new"] * (previous == "running"))
+    assert all(f.thread_id == "kid" for f in tracker.fates())
+
+
+@pytest.mark.parametrize("link_after_end", [False, True])
+def test_missing_child_start_history_order(link_after_end):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_turn_started("kid", "b")
+    tracker.on_child_message(anonymous("turn/completed", "a", status="failed"))
+    if not link_after_end:
+        tracker.identity_record(link_record())
+    tracker.on_turn_completed("kid", {"id": "b"})
+    tracker.identity_record(link_record())
+    assert [f.status for f in tracker.fates()] == ["failed", "completed"]
+
+
+@pytest.mark.parametrize("order", list(permutations(("a", "b"))))
+def test_missing_child_start_prompt_identity(order):
+    tracker = subagents.SubAgentTracker()
+    for name in ("a", "b"):
+        item = message("", name, name)["params"]["item"]
+        tracker.on_child_message(anonymous("turn/completed", name, items=[item]))
+    tracker.turn_prompt("", "w")
+    tracker.main_started()
+    for name in order:
+        tracker.identity_record(link_record(name))
+    assert [f.answer for f in tracker.fates()] == ["a", "b"]
+    tracker.main_completed()
+    tracker.main_answered()
+    assert tracker.turn_prompt("", "w") is None
+
+
+def test_missing_child_start_live_order():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    for thread, text in (("", "first"), ("kid", "second")):
+        tracker.on_child_message(message(thread, "a", text, phase="final_answer"))
+    tracker.on_child_message(anonymous("turn/completed", "a"))
+    assert [f.answer for f in tracker.fates()] == ["first\n\nsecond"]
+
+
+@pytest.mark.parametrize("spawn", ["none", "start", "link", "ambiguous"])
 @pytest.mark.parametrize("final", [False, True])
-def test_late_identity_interrupt_once(final):
+def test_late_identity_interrupt_once(final, spawn):
     from llm_agents.codex import subagent_wait, turn as worker
 
     runner = worker.TurnRunner()
@@ -443,7 +520,13 @@ def test_late_identity_interrupt_once(final):
     server = Server("timeout")
     server.send_request = lambda method, params: calls.append(params)
     subs = runner.subs
-    subs.on_child_message(anonymous("turn/started", "a"))
+    if spawn != "none":
+        subs.on_record(dict(link_record()["params"]["item"], kind="started"))
+    if spawn == "ambiguous":
+        for tag in ("stale", "a"):
+            subs.on_child_message(message("kid", tag, tag))
+    elif spawn != "start":
+        subs.on_child_message(anonymous("turn/started", "a"))
     subs.open_window(5)
     for now in (5, 6, 7):
         targets = (subs.interrupt_open(now + 10) if final
@@ -452,9 +535,17 @@ def test_late_identity_interrupt_once(final):
                                  targets)
         if now == 5:
             assert not calls
-            subs.on_child_message(message("kid", "a", "partial"))
+            if spawn == "link":
+                subs.identity_record(link_record())
+            elif spawn in ("start", "ambiguous"):
+                subs.on_turn_started("kid", "a")
+            else:
+                subs.on_child_message(message("kid", "a", "partial"))
         assert subs.next_due() == 15
     assert calls == [{"threadId": "kid", "turnId": "a"}]
+    if spawn == "ambiguous":
+        subs.write_off(15)
+        assert [f.answer for f in subs.fates()] == ["a"]
 
 
 
@@ -488,8 +579,10 @@ def test_reject_conflicting_start_reply(bad):
 
 
 
+@pytest.mark.parametrize("reply", ["early", "late", "unannounced"])
+@pytest.mark.parametrize("restart_before_answer", [True, False])
 @pytest.mark.parametrize("auto_done", [False, True])
-def test_overlap_settles_only_the_answering_generation(auto_done):
+def test_overlap_settles_only_the_answering_generation(auto_done, reply, restart_before_answer):
     from llm_agents.codex.turn import TurnRunner
 
     worker = TurnRunner()
@@ -499,19 +592,28 @@ def test_overlap_settles_only_the_answering_generation(auto_done):
     subs.interrupt_open(0)
     subs.write_off(0)
     worker.turn_start_sent()
-    worker.turn_start_answered("ours")
+    if reply == "early":
+        worker.turn_start_answered("ours")
+    if reply != "unannounced":
+        worker.on_event(turn("turn/started", "root", "ours"))
     subs.on_turn_started("early", "a")
     subs.on_turn_completed("early", {"id": "a"})
     worker.on_event(turn("turn/started", "root", "auto"))
     worker.on_event(turn("turn/completed", "root", "ours", status="completed"))
-    assert worker.done and subs.main_running
+    assert worker.done == (reply == "early") and subs.main_running
     subs.on_turn_started("late", "b")
     subs.on_turn_completed("late", {"id": "b"})
+    if restart_before_answer:
+        subs.on_turn_started("cut", "restart")
     if auto_done:
         worker.on_event(turn("turn/completed", "root", "auto", status="failed"))
+    if reply != "early":
+        worker.turn_start_answered("ours")
+    assert worker.done and subs.main_running != auto_done
     subs.main_answered()
     if not auto_done:
-        subs.on_turn_started("cut", "restart")
+        if not restart_before_answer:
+            subs.on_turn_started("cut", "restart")
         worker.on_event(turn("turn/completed", "root", "auto", status="failed"))
     # The successful turn might have seen a, but its prompt carried neither.
     by_id = {f.thread_id: f for f in subs.fates({"early", "late"})}
@@ -520,6 +622,53 @@ def test_overlap_settles_only_the_answering_generation(auto_done):
     assert "cut" in by_id and by_id["cut"].state == "cut"
     assert len(subs.turn_prompt("", "w").finished) == 1
 
+
+
+@pytest.mark.parametrize("order", list(permutations(("reply", "child", "verdict"))))
+def test_unannounced_verdict_boundary(order):
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    worker.turn_start_sent()
+    worker.subs.on_turn_started("kid", "a")
+    for event in order:
+        if event == "reply":
+            worker.turn_start_answered("ours")
+        elif event == "child":
+            worker.subs.on_turn_completed("kid", {"id": "a"})
+        else:
+            worker.on_event(turn("turn/completed", "root", "ours", status="completed"))
+    assert worker.done and not worker.subs.main_running
+    worker.subs.main_answered()
+    fate, = worker.subs.fates({"kid"})
+    assert fate.maybe_read == (order.index("child") < order.index("verdict"))
+
+
+def test_current_link_visible(monkeypatch):
+    loop = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+    observed = []
+    monkeypatch.setattr(loop.network, "observe", lambda event, *args: observed.append(event))
+    assert loop.observe(link_record())["type"] == "item.completed"
+    assert observed == [link_record()]
+
+
+@pytest.mark.parametrize("bad", [{"turnId": "other"}, {"threadId": "other"},
+                                 {"thread": {"id": "other"}}])
+def test_initial_conflicting_reply(monkeypatch, bad):
+    from contextlib import nullcontext
+
+    server = Server("completed")
+    replies = iter([{}, {"thread": {"id": "root"}}, {"turn": {"id": "ours"}, **bad}])
+    server.request = lambda *args, **kwargs: next(replies)
+    server.send = lambda body: None
+    server.close = lambda: None
+    monkeypatch.setattr(appserver, "connect", lambda *args, **kwargs: server)
+    monkeypatch.setattr(providers, "ended_on_press", lambda proc: nullcontext(server))
+    server.pressed = False
+    monkeypatch.setattr(providers, "share_tree", lambda *args: None)
+    with pytest.raises(RuntimeError, match="conflicting"):
+        providers._start_codex_app_server(["codex"], "task", ".")
 
 
 class Server:

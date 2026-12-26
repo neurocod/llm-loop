@@ -421,14 +421,18 @@ class TurnRunner(MainAttempt):
             return
         # Another main turn may still run when ours ends, and the other way
         # round; an unannounced one is a replay until a reply names it.
-        if turn.ended and (turn is self.turns.reported
-                           or (turn.announced and not self.turns.active)):
-            self._complete_turn(turn)
+        if turn.ended:
+            if turn is self.turns.reported or (turn.announced and not self.turns.active):
+                self._complete_turn(turn)
+            else:
+                turn.generation = self.subs.verdict_boundary()
         self._report()
 
     def _complete_turn(self, turn: MainTurn) -> None:
         self.main_completed()
-        turn.generation = self.subs.answer_generation
+        turn.closed = True
+        if turn.generation is None:
+            turn.generation = self.subs.answer_generation
         if self.turns.active:
             self.main_started()
 
@@ -468,9 +472,8 @@ class TurnRunner(MainAttempt):
         turn = self.turns.answered(turn_id)
         if not turn.ended:
             self.main_started()
-        elif turn.generation is None:
+        elif not turn.closed and self.subs.main_running:
             # Only the reply identified its verdict as ours.
-            self.main_started()
             self._complete_turn(turn)
         self._report()
 

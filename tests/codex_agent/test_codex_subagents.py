@@ -793,8 +793,9 @@ def test_status_and_logs_tell_a_sub_agent_from_the_main_thread(
     assert "\n= server half reviewed" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("kind", ["started", "completed"])
 def test_logs_label_a_grandchild_and_show_an_interrupted_child(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, kind):
     """A child that spawns its own child records the spawn on ITS thread,
     so labels learnt from the main thread's records alone printed the
     grandchild's lines as a bare "[sub-agent]". And the main thread
@@ -815,7 +816,7 @@ def test_logs_label_a_grandchild_and_show_an_interrupted_child(
             "type": "subAgentActivity", "kind": "started",
             "agentThreadId": "th-child", "agentPath": "/root/server"}}),
         _event(protocol.N_ITEM_COMPLETED, {**child, "item": {
-            "type": "subAgentActivity", "kind": "started",
+            "type": "subAgentActivity", "kind": kind, "id": "subagent-completed-t-grand",
             "agentThreadId": "th-grand", "agentPath": "/root/server/net"}}),
         _event(protocol.N_ITEM_COMPLETED, {**grand, "item": {
             "type": "commandExecution", "command": "git show c"}}),
@@ -830,7 +831,7 @@ def test_logs_label_a_grandchild_and_show_an_interrupted_child(
     cli.cmd_logs(cli.build_parser().parse_args(["logs", "nest"]))
     printed = capsys.readouterr().out.splitlines()
     assert "[/root/server/net] $ git show c" in printed
-    assert "--- sub-agent /root/server/net started" in printed
+    assert f"--- sub-agent /root/server/net {kind}" in printed
     assert "--- sub-agent /root/server interrupted" in printed
     assert not any("/root interacted" in line for line in printed)
 
