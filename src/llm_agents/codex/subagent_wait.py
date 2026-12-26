@@ -509,7 +509,7 @@ def enforce_deadlines(server: Server, attempt: Attempt,
 
 
 def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
-               threads: dict[str, str]) -> None:
+               threads: dict[subagents.ChildKey, str]) -> None:
     """`turn/interrupt` each of `threads` (thread -> open turn id) on its own
     thread — interrupting the main one leaves them running. The tracker has
     them marked already, and the log line comes last: when it cannot be
@@ -524,6 +524,8 @@ def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
     if not server.finished:
         try:
             for thread, turn_id in threads.items():
+                if not isinstance(thread, str) or not thread:
+                    continue  # No interrupt address. The write-off still applies.
                 server.send_request(M_TURN_INTERRUPT,
                                     {"threadId": thread, "turnId": turn_id})
         except (RuntimeError, OSError, ValueError):

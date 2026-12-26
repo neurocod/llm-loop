@@ -59,6 +59,122 @@ def test_shared_main_and_child_events(parts, expected, replay):
         assert fate.answer == expected and fate.late and not fate.told
 
 
+def anonymous(method, name, **fields):
+    event = turn(method, "", name, rootTurnId="first", **fields)
+    del event["params"]["threadId"]
+    return event
+
+
+@pytest.mark.parametrize("threadless", [False, True])
+def test_provider_replay_and_late_child(threadless):
+    server = Server("completed")
+    if threadless:
+        server.events[0] = anonymous("turn/started", "child-turn")
+        server.events.pop()
+        item = server.events.pop()["params"]["item"]
+        server.events.append(anonymous("turn/completed", "child-turn",
+                                       status="completed", items=[item]))
+    server.events.insert(3, turn("turn/started", "root", "first"))
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
+    assert len(server.calls) == 1
+    assert "late finding" in server.calls[0]["params"]["input"][0]["text"]
+    assert [e["type"] for e in events if e["type"].startswith("turn.")] == ["turn.completed"]
+    fate, = proc.stdout._wait.sub_agents.late
+    assert fate.told and not fate.answer
+
+
+def test_anonymous_child_interrupt_requires_real_thread():
+    from llm_agents.codex import subagent_wait, turn as worker
+
+    runner = worker.TurnRunner()
+    runner.outcome.thread_id = "root"
+    for name in ("one", "two"):
+        runner.on_event(anonymous("turn/started", name))
+    runner.on_event(turn("turn/started", "one", "real"))
+    assert len(runner.subs.open_threads()) == 3
+    calls = []
+    server = Server("timeout")
+    server.send_request = lambda method, params: calls.append(params)
+    subagent_wait._interrupt(server, runner, subagent_wait.SubAgentWait(lambda _: None, None),
+                             runner.subs.interrupt_open(0))
+    assert calls == [{"threadId": "one", "turnId": "real"}]
+    runner.subs.write_off(0)
+    assert not runner.subs.open_threads()
+
+
+@pytest.mark.parametrize("timing", ["before_start", "no_start", "after_reply", "interleaved"])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+def test_requested_verdict_after_automatic_turn(timing, status):
+    server = Server("completed")
+
+    def request(body, on_other, **kwargs):
+        server.calls.append(body)
+        on_other(message("root", "first", "stale", phase="final_answer"))
+        on_other(turn("turn/completed", "root", "first", status="completed"))
+        on_other(turn("turn/started", "root", "auto"))
+        on_other(message("root", "auto", "unrelated"))
+        on_other(turn("turn/completed", "root", "auto", status="completed"))
+        answer = message("root", "requested", "combined answer")
+        end = turn("turn/completed", "root", "requested", status=status)
+        if timing == "after_reply":
+            server.events.extend([answer, end])
+        elif timing == "interleaved":
+            server.events.extend([turn("turn/started", "root", "other"),
+                                  turn("turn/completed", "root", "other", status="completed"),
+                                  answer, end])
+        else:
+            on_other(answer)
+            if timing == "before_start":
+                on_other(turn("turn/started", "root", "requested"))
+            on_other(end)
+        return {"turn": {"id": "requested"}}
+
+    server.request = request
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
+    wait = proc.stdout._wait
+    assert not server.events
+    assert "stale" not in str(events) and "unrelated" not in str(events)
+    fate, = wait.sub_agents.late
+    assert fate.told == (status == "completed")
+    assert wait.message() == ("combined answer" if fate.told else "initial answer")
+    assert bool(wait.sub_agents.failure) == (status == "failed")
+
+
+@pytest.mark.parametrize("missing", ["start", "end"])
+def test_anonymous_child_boundary_with_named_message(missing):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record({"type": "subAgentActivity", "kind": "started",
+                       "agentThreadId": "child", "agentPath": "/root/child"})
+    tracker.on_child_message(anonymous("turn/started", "c") if missing == "start"
+                             else turn("turn/started", "child", "c"))
+    tracker.on_child_message(message("child", "c", "finding"))
+    assert tracker.open_threads() == {"child": "c"}
+    tracker.on_child_message(anonymous("turn/completed", "c") if missing == "end"
+                             else turn("turn/completed", "child", "c"))
+    assert not tracker.open_threads()
+    fate, = tracker.fates()
+    assert (fate.thread_id, fate.answer) == ("child", "finding")
+
+
+@pytest.mark.parametrize("reply", [{}, {"turn": {"id": "first"}}])
+def test_provider_replay_without_identifiable_reply_keeps_result_unread(reply):
+    server = Server("completed")
+
+    def request(body, on_other, **kwargs):
+        on_other(turn("turn/started", "root", "auto"))
+        on_other(turn("turn/completed", "root", "auto", status="completed"))
+        return reply
+
+    server.request = request
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    list(proc.stdout)
+    fate, = proc.stdout._wait.sub_agents.late
+    assert not fate.told and fate.answer == "late finding"
+    assert proc.stdout._wait.sub_agents.failure
+
+
 class Server:
     def __init__(self, outcome):
         self.proc = self

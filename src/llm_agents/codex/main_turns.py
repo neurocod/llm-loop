@@ -127,12 +127,17 @@ class MainTurns:
         return next((turn_id for turn_id, turn in reversed(self._turns.items())
                      if turn.announced), "")
 
+    def ended(self, turn_id: str) -> bool:
+        """A replay of this named turn can no longer start or finish work."""
+        turn = self._turns.get(turn_id)
+        return turn_id in self._over or bool(turn_id and turn and turn.ended)
+
     def started(self, turn_id: str) -> bool:
         """A `turn/started` was read; False for a turn that is already over.
         It is the reported one unless we wait for the turn we asked for."""
         turn_id = turn_id or self.active
         turn = self._turns.get(turn_id)
-        if turn_id in self._over or (turn_id and turn is not None and turn.ended):
+        if self.ended(turn_id):
             return False
         if turn is None or turn.ended:
             turn = self._turns[turn_id] = MainTurn()

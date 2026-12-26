@@ -10,7 +10,7 @@ bounds below at call time — tests shorten them by patching this module.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Collection, Optional
+from typing import Collection, Optional, Union
 
 from llm_loop.wire import codex_app_event_thread
 
@@ -169,6 +169,11 @@ class _Messages:
             self.answer = "\n\n".join(merged)
 
 
+# A rootTurnId can identify a child without giving an interrupt address.
+# Keep these keys disjoint even if a real thread id equals a turn id.
+ChildKey = Union[str, tuple[str]]
+
+
 @dataclass
 class _Child:
     thread: str
@@ -313,7 +318,7 @@ class SubAgentTracker:
     (`main_answered`), saw it end, or restarted the cut child."""
 
     def __init__(self) -> None:
-        self._children: dict[str, _Child] = {}
+        self._children: dict[ChildKey, _Child] = {}
         # What the prompt sent last says, until its turn has answered.
         self._carried: dict[_Result, _Sent] = {}
         self.main_running = False
@@ -326,8 +331,9 @@ class SubAgentTracker:
         # that end are written off (`interrupt_overdue`).
         self._drains: dict[tuple[float, Optional[int]], float] = {}
 
-    def _child(self, thread: str) -> _Child:
-        return self._children.setdefault(thread, _Child(thread))
+    def _child(self, thread: ChildKey) -> _Child:
+        address = thread if isinstance(thread, str) else ""
+        return self._children.setdefault(thread, _Child(address))
 
     def _open(self, child: _Child, turn_id: str) -> None:
         # A new turn may supersede one that never completed. Learning the
@@ -388,11 +394,35 @@ class SubAgentTracker:
         item = completed_item(message)
         if item:
             self.on_record(item)
-            self.on_item(thread, str(params.get("turnId") or ""), item)
-        elif thread and message.get("method") == N_TURN_STARTED:
-            self.on_turn_started(thread, str((params.get("turn") or {}).get("id") or ""))
-        elif thread and message.get("method") == N_TURN_COMPLETED:
-            self.on_turn_completed(thread, params.get("turn") or {})
+            turn_id = str(params.get("turnId") or "")
+            self.on_item(self._turn_key(thread, turn_id), turn_id, item)
+        elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED):
+            turn = params.get("turn") or {}
+            turn_id = str(turn.get("id") or "")
+            if not thread and not turn_id:
+                return
+            key = self._turn_key(thread, turn_id)
+            if message["method"] == N_TURN_STARTED:
+                self.on_turn_started(key, turn_id)
+            else:
+                self.on_turn_completed(key, turn)
+
+    def _turn_key(self, thread: str, turn_id: str) -> ChildKey:
+        # Only one of the two boundary notifications may name the thread.
+        anonymous = (turn_id,)
+        if not thread:
+            return next((key for key, child in self._children.items()
+                         if child.turn_id == turn_id), anonymous)
+        if anonymous in self._children:
+            known = self._children.get(thread)
+            if known is None:
+                child = self._children[thread] = self._children.pop(anonymous)
+                child.thread = thread
+            elif known.running and not known.turn_id:
+                # The parent's spawn record opened the same child first.
+                self._children.pop(anonymous)
+                self.on_turn_started(thread, turn_id)
+        return thread
 
     def on_record(self, item: dict) -> None:
         """A parent's `subAgentActivity` record (on the parent's thread).
@@ -413,7 +443,7 @@ class SubAgentTracker:
             self._open(child, "")
             child.early = []
 
-    def on_turn_started(self, thread: str, turn_id: str) -> None:
+    def on_turn_started(self, thread: ChildKey, turn_id: str) -> None:
         child = self._child(thread)
         if turn_id and (turn_id in child.ended or any(
                 result.turn_id == turn_id for result in child.results)):
@@ -424,7 +454,7 @@ class SubAgentTracker:
                 child.said.observe(item)
         child.early = None
 
-    def on_turn_completed(self, thread: str, turn: dict) -> None:
+    def on_turn_completed(self, thread: ChildKey, turn: dict) -> None:
         """The verdict of the child's CURRENT turn, or of one written off
         before it came (`_Result`). An older turn's completion (or a repeat)
         closes nothing and its payload is ignored."""
@@ -451,7 +481,7 @@ class SubAgentTracker:
                             else error) or "")
         result.error_kind = error_kind(error)
 
-    def on_item(self, thread: str, turn_id: str, item: dict) -> None:
+    def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event
         declares it, "" when it does not): a message is its current turn's
         answer or that of one written off (`_Result`); every edit counts."""
@@ -518,7 +548,7 @@ class SubAgentTracker:
 
     # --- deadlines
 
-    def interrupt_overdue(self, now: float, cut_by: float) -> dict[str, str]:
+    def interrupt_overdue(self, now: float, cut_by: float) -> dict[ChildKey, str]:
         """Mark the open children past their deadline as interrupted; return
         them (thread -> open turn id) for `turn/interrupt`. Each is cut when
         its turn ends other than `completed` (`on_turn_completed`; one that
@@ -539,7 +569,7 @@ class SubAgentTracker:
                 overdue[thread] = child.turn_id
         return overdue
 
-    def interrupt_open(self, cut_by: float) -> dict[str, str]:
+    def interrupt_open(self, cut_by: float) -> dict[ChildKey, str]:
         """`interrupt_overdue` for every open child, deadline or not."""
         threads = {thread: child.turn_id for thread, child in self._children.items()
                    if child.running and child.cut_by is None}
@@ -566,19 +596,19 @@ class SubAgentTracker:
                     and (child.cut_by is not None or child.deadline is not None)),
                    default=None)
 
-    def time_left(self, thread: str, now: float) -> float:
+    def time_left(self, thread: ChildKey, now: float) -> float:
         deadline = self._child(thread).deadline
         return max(0.0, deadline - now) if deadline is not None else 0.0
 
     # --- questions
 
-    def open_threads(self, *, late_only: bool = False) -> dict[str, str]:
+    def open_threads(self, *, late_only: bool = False) -> dict[ChildKey, str]:
         """thread -> open turn id ("" before its `turn/started`)."""
         return {thread: child.turn_id for thread, child in self._children.items()
                 if child.running and (child.late_since is not None
                                       or not late_only)}
 
-    def path(self, thread: str) -> str:
+    def path(self, thread: ChildKey) -> str:
         child = self._children.get(thread)
         return child.path if child is not None else "?"
 

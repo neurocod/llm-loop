@@ -78,6 +78,7 @@ class LoopWait(MainAttempt):
         self.events = []
         self.settling = False
         self.stopped = False
+        self.replaying = False
         self.extra_dispatched = False
         self.extra_turn_id = ""
         self.extra_done = False
@@ -127,14 +128,31 @@ class LoopWait(MainAttempt):
         # An automatic continuation may have completed before this request.
         self.extra_turn_id = ""
         self.extra_done = False
-        result = self.stream.request(
-            method, params, on_event=on_event,
-            on_poll=self.check_stop)
-        turn_id = wire.codex_app_turn_id(result)
-        if turn_id:
-            self.extra_turn_id = turn_id
-            self.stream.follow_turn(turn_id)
+        self.turns.asked()
+        # Resolve identity before folding the interleaved notifications.
+        # Even the verdict may precede both the reply and turn/started.
+        pending = []
+        try:
+            result = self.stream.request(
+                method, params, on_event=pending.append, on_poll=self.check_stop)
+            turn_id = wire.codex_app_turn_id(result)
+            if not turn_id or self.turns.ended(turn_id):
+                raise RuntimeError("follow-up reply did not identify a new turn")
+            self._follow_request(turn_id)
+        finally:
+            # On cancellation or RPC error still count work and children.
+            self.replaying = True
+            try:
+                for message in pending:
+                    on_event(message)
+            finally:
+                self.replaying = False
         return result
+
+    def _follow_request(self, turn_id):
+        self.extra_done = self.turns.answered(turn_id).ended
+        self.extra_turn_id = turn_id
+        self.stream.follow_turn(turn_id)
 
     def send_request(self, method, params=None):
         return self.stream.send_request(method, params)
@@ -162,13 +180,29 @@ class LoopWait(MainAttempt):
             self.subs.on_child_message(message)
             self.stream.observe_usage(message)
             return None
+        pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
+        if pinned and not wire.codex_app_in_turn(message, self.extra_turn_id):
+            if self.turns.ended(str(turn.get("id") or params.get("turnId") or "")):
+                return None
+            if method == wire.APP_TURN_COMPLETED and turn.get("id"):
+                self.turns.heard(method, params)
+            # An automatic continuation cannot acknowledge the prompt. Keep
+            # its usage, work and spawn records without publishing its answer.
+            self.stream.observe_usage(message)
+            if item and item.get("type") != "agentMessage":
+                self.subs.on_record(item)
+                return wire.codex_app_event(message, self.stream.aggregate_usage())
+            return None
         if continuing and method == wire.APP_TURN_STARTED and turn.get("id"):
             if not self.turns.started(str(turn["id"])):
                 return None
-            self.extra_turn_id = str(turn["id"])
-            self.stream.follow_turn(self.extra_turn_id)
+            self.stream.follow_turn(str(turn["id"]))
             self.main_started()
+            if self.turns.reported and self.turns.reported.text:
+                self.text = self.turns.reported.text
         if not wire.codex_app_in_turn(message, self.stream.turn_id):
+            if continuing and item and item.get("type") == "agentMessage" and params.get("turnId"):
+                self.turns.heard(method, params)
             return None
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         self.stream.observe_usage(message)
@@ -184,7 +218,7 @@ class LoopWait(MainAttempt):
                 self.text = heard.text
         event = wire.codex_app_event(message, self.stream.aggregate_usage())
         if method == wire.APP_TURN_COMPLETED:
-            if str(turn.get("id") or "") == self.extra_turn_id:
+            if self.extra_turn_id and str(turn.get("id") or "") == self.extra_turn_id:
                 self.extra_done = True
             self.terminal = event
             self.terminal_kind = error_kind(turn.get("error"))
@@ -213,8 +247,8 @@ class LoopWait(MainAttempt):
     def interrupt_follow_up(self):
         """Cancel even a start whose reply arrived after request cancellation.
 
-        A turn/started notification or the abandoned request's late reply
-        supplies the ID. Discovery and the interrupt drain share the existing
+        Only the request reply identifies the target: a start notification
+        may announce an automatic turn. Discovery and the drain share the existing
         interrupt budget; an unresponsive start gets no extra turn timeout.
         Drain through on_event so edits/commands and newly spawned children
         are counted, then finish restores the answer without discarding them.
@@ -235,9 +269,8 @@ class LoopWait(MainAttempt):
 
                 def drain(message):
                     turn_id = wire.codex_app_turn_id(message.get("result") or {})
-                    if turn_id:
-                        self.extra_turn_id = turn_id
-                        self.stream.follow_turn(turn_id)
+                    if turn_id and not self.extra_turn_id:
+                        self._follow_request(turn_id)
                     self.on_event(message)
 
                 self.pump(deadline, drain)
