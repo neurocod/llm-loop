@@ -11,6 +11,7 @@ has ended, the one the main thread goes on with.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Optional
 
@@ -141,7 +142,9 @@ class MainTurns:
         if self._pending is not None:
             self._pending._request_answered(turn_id)
             self._pending = None
-        if turn_id and not self.ended(turn_id):
+        # A buffered reader can reach the reply after the verdict, or even
+        # after a later request has retired the turn.
+        if turn_id not in self._over:
             self._activity.answered(turn_id)
 
     def answered(self, turn_id: str, *, buffered: bool = False) -> MainTurn:
@@ -155,7 +158,11 @@ class MainTurns:
         turn = self._turns.setdefault(turn_id, MainTurn())
         turn.named = named
         self._reported = turn_id
-        if not buffered:
+        if buffered:
+            # Initial streams have no explicit asked() before replay.
+            if not self._activity.pending:
+                self._activity.asked()
+        else:
             self.finish_request(turn_id)
         return turn
 
@@ -180,7 +187,7 @@ class MainTurns:
         turn.announced = True
         self._activity.started(turn_id)
         ours = self.reported
-        if self._reported is not None and not (
+        if not self._activity.pending and self._reported is not None and not (
                 ours is not None and ours.named and not ours.ended):
             self._reported = turn_id
         return True
@@ -189,6 +196,10 @@ class MainTurns:
         """Keep an answer, an error or a verdict under its turn, and return
         that turn; None when it is over."""
         turn_id = turn_id or self.active
+        if (method == N_ERROR and not turn_id and self._activity.pending
+                and self.context_turn is None):
+            logging.getLogger(__name__).warning(
+                "Cannot attribute untagged error before turn/start reply: no active main turn")
         if turn_id in self._over:
             return None
         turn = self._turns.setdefault(turn_id, MainTurn())

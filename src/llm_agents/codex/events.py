@@ -421,6 +421,9 @@ class MainTurnActivity:
         self._open: dict[str, None] = {}
         self._ended: dict[str, str] = {}
         self._requested = ""
+        # None while awaiting a reply, "" for logs without request markers.
+        # Only the named request has priority when restoring the active turn.
+        self._selected: Optional[str] = ""
 
     @property
     def current(self) -> str:
@@ -428,19 +431,25 @@ class MainTurnActivity:
 
     def asked(self) -> None:
         self._requested = ""
+        self._selected = None
         self._ended.clear()
+
+    @property
+    def pending(self) -> bool:
+        return self._selected is None
 
     def started(self, name: str) -> None:
         if name and name not in self._ended:
             if self._requested in self._ended:
-                # A new continuation after our answer can replace it. An
-                # already open turn merely finishing later cannot.
-                self._requested = ""
+                # MainTurns.reported follows each subsequent start, even if
+                # several continuations overlap and close in reverse order.
+                self._selected = name
             self._open.pop(name, None)
             self._open[name] = None
 
     def answered(self, name: str) -> None:
         self._requested = name
+        self._selected = name
         self.started(name)
 
     def completed(self, name: str, status: str = "") -> None:
@@ -453,9 +462,9 @@ class MainTurnActivity:
             self.started(self._requested)
 
     def verdict(self, fallback: str = "") -> str:
-        if self.current:
+        if self.current or self._selected is None:
             return ""
-        return self._ended.get(self._requested, fallback)
+        return self._ended.get(self._selected, fallback)
 
 
 def last_turn_trace(path: Path) -> Optional[TurnTrace]:

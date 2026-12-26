@@ -230,7 +230,7 @@ def test_reply_only_trace_after_auto(tmp_path, early):
 @pytest.mark.parametrize("buffered", [False, True])
 @pytest.mark.parametrize("announced", [False, True])
 @pytest.mark.parametrize("after", [False, True])
-def test_initial_stream_automatic_error(buffered, announced, after):
+def test_initial_stream_automatic_error(buffered, announced, after, caplog):
     server = Server("completed")
     notifications = [turn("turn/started", "root", "first")] if announced else []
     notifications.extend([
@@ -253,6 +253,52 @@ def test_initial_stream_automatic_error(buffered, announced, after):
     assert proc.stdout._wait.turns.active == ("first" if identified else "")
     assert next(proc.stdout) == ({"type": "turn.failed", "error": "requested failed"}
                                  if after and identified else {"type": "turn.completed"})
+    warnings = caplog.text.count("untagged error before turn/start reply")
+    assert warnings == int(after and not identified)
+
+
+@pytest.mark.parametrize("old_before", [True, False])
+def test_selected_continuation(tmp_path, old_before):
+    """The last closer is neither the requested turn nor its continuation."""
+    import json
+    from llm_agents.codex import steer
+
+    records = [{"_meta": codex_events.TURN_META}]
+    server = Server("completed")
+    worker = _spawn_reader("worker", server)
+    follow = _spawn_reader("loop", server)
+    transport = steer.SteeringServer(server, None, worker, records.append, fresh=False)
+    old = turn("turn/started", "root", "old")
+
+    def request(*args, **kwargs):
+        return {"turn": {"id": "next"}}
+
+    server.request = request
+    log = tmp_path / "events.jsonl"
+
+    def notify(event):
+        records.append(event)
+        worker.on_event(event)
+        follow.on_event(event)
+        log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        return codex_events.last_turn_trace(log)
+
+    for client, reader in ((transport, worker), (follow, follow)):
+        reader.main_started()
+        client.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
+    if old_before:
+        notify(old)
+    notify(turn("turn/completed", "root", "next", status="completed"))
+    if not old_before:
+        notify(old)
+    notify(turn("turn/started", "root", "new"))
+    trace = notify(turn("turn/completed", "root", "new", status="failed", error="lost"))
+    assert not trace.ended and not trace.status
+    trace = notify(turn("turn/completed", "root", "old", status="completed"))
+    for reader in (worker, follow):
+        assert reader.turns.reported.status == "failed"
+        assert reader.main_verdict().message == "lost"
+    assert trace.ended and trace.status == worker.outcome.status == "failed"
 
 
 @pytest.mark.parametrize("order", [
@@ -314,12 +360,23 @@ def test_reply_boundary(tmp_path, order):
             for event in notifications[cut:]:
                 reader.on_event(event)
             assert reader.done and not reader.turns.active, sequence
+            assert reader.turns.reported.status == expected, sequence
             failure = reader.main_verdict()
             assert (failure.message if failure else None) == detail, sequence
         records.extend(notifications[cut:])
         log = tmp_path / "events.jsonl"
-        log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-        trace = codex_events.last_turn_trace(log)
+        with log.open("w", encoding="utf-8") as out:
+            pending = False
+            for row in records:
+                out.write(json.dumps(row) + "\n")
+                out.flush()
+                if row.get("_meta") == codex_events.TURN_REQUEST_META:
+                    pending = True
+                elif row.get("_meta") == codex_events.TURN_REPLY_META:
+                    pending = False
+                trace = codex_events.last_turn_trace(log)
+                if pending:
+                    assert not trace.ended and not trace.status, (sequence, row)
         assert trace.ended and trace.status == worker.outcome.status == expected, sequence
         if "A" in order:
             server.events = deque(notifications[cut:])
