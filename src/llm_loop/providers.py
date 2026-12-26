@@ -152,10 +152,17 @@ class _CodexEventStream:
         if buffered:
             self._wait.turns.finish_request(turn_id)
 
-    def drain_initial(self, on_event):
+    def drain_initial(self, deadline, on_event):
         """Consume only the finite startup buffer, including its reply boundary."""
-        for item in self._buffered:
+        while True:
+            # Settling still needs the next notification if either check fails.
             self._wait.check_stop()
+            if time.monotonic() >= deadline:
+                raise TimeoutError("codex app-server event deadline expired")
+            try:
+                item = next(self._buffered)
+            except StopIteration:
+                return
             if not self._owner.connection.resolve(item):
                 on_event(item)
 

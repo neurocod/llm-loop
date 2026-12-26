@@ -309,6 +309,36 @@ def test_initial_buffer_wait_drains_work_before_follow_up(cut):
     assert kinds.count("command_execution") == kinds.count("file_change") == 1
     assert events[-1]["type"] == "turn.completed"
     assert events[-1]["usage"]["input_tokens"] == 9
+    assert len(server.calls) == int(cut >= 3)
+    assert any(e.get("item", {}).get("text") == "combined answer" for e in events) == (cut >= 3)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_initial_drain_preserves_next_child_verdict(monkeypatch, stop):
+    from llm_agents.codex.loop_wait import WaitStopped
+
+    server = Server("completed")
+    start, _, _, answer, verdict = server.events
+    stream = providers._CodexAppProcess(server, [start, answer, verdict], "root", "first").stdout
+    wait = stream._wait
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    stream.stop_requested = lambda: stop and now[0] == 2.0
+    seen = []
+
+    def observe(event):
+        seen.append(event)
+        wait.on_event(event)
+        if event is answer:
+            now[0] = 2.0
+
+    with pytest.raises(WaitStopped if stop else TimeoutError):
+        wait.pump(2.0, observe)
+    assert seen == [start, answer]
+    wait.settling = True
+    wait.pump(3.0, observe)
+    assert seen == [start, answer, verdict]
+    assert not wait.subs.open_threads()
 
 
 def test_worker_pre_reply_error_diagnostic():
