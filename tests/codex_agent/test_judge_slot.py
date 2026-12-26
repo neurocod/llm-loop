@@ -91,6 +91,7 @@ def test_slot_and_submodule_disable_inherited_commit_signing(tmp_path, monkeypat
     config = tmp_path / "worker.gitconfig"
     config.write_text("[commit]\n    gpgSign = true\n", encoding="utf-8")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    monkeypatch.delenv("GIT_CONFIG", raising=False)
     monkeypatch.delenv("GIT_CONFIG_PARAMETERS", raising=False)
     monkeypatch.delenv("GIT_CONFIG_COUNT", raising=False)
 
