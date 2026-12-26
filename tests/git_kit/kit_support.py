@@ -10,6 +10,19 @@ from pathlib import Path
 SRC = Path(__file__).resolve().parents[2] / "src"
 
 
+def isolate_git_home(tmp_path: Path, monkeypatch) -> None:
+    """Keep user filters and XDG attributes out of ordinary and pinned git.
+
+    Pinned git strips GIT_* overrides. Tests can still install a .gitconfig
+    of their own by changing HOME after setup.
+    """
+    home = tmp_path / "git-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+
+
 def git(repo: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run(
         ["git", "-c", "user.name=Kit Test", "-c", "user.email=kit@example.invalid",

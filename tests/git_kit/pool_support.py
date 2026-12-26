@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from llm_agents.git import worktree
+from kit_support import isolate_git_home
 
 # What `copy_pool` and the tests take for granted about git, and what a user's
 # own settings or a later git's defaults may have otherwise.
@@ -58,8 +59,9 @@ def commit_file(repo, name, text):
     return run(repo, "rev-parse", "HEAD")
 
 
-def set_git_config(monkeypatch):
+def set_git_config(monkeypatch, root):
     """`_ENVIRONMENT` for every git of the test, over the user's settings."""
+    isolate_git_home(root, monkeypatch)
     monkeypatch.delenv("GIT_TEMPLATE_DIR", raising=False)  # outranks the config
     for name, value in _ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
@@ -171,7 +173,7 @@ def pool_template(tmp_path_factory):
     """The pool every test's own is copied from; read only."""
     root = tmp_path_factory.mktemp("pool-template")
     with pytest.MonkeyPatch.context() as monkeypatch:
-        set_git_config(monkeypatch)
+        set_git_config(monkeypatch, root)
         build_pool(root)
     return root
 
@@ -180,7 +182,7 @@ def pool_template(tmp_path_factory):
 def repos(tmp_path, monkeypatch, pool_template):
     """(main checkout, slot, the submodule commit both record), with the
     pool's commands pointed at them."""
-    set_git_config(monkeypatch)
+    set_git_config(monkeypatch, tmp_path)
     copy_pool(pool_template, tmp_path)
     main, slot = tmp_path / MAIN, tmp_path / SLOT
     base = run(tmp_path / UPSTREAM, "rev-parse", "HEAD")

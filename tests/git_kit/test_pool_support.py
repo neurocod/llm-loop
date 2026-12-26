@@ -52,7 +52,7 @@ def _described(root):
 
 
 def test_a_copied_pool_is_the_one_git_builds_in_place(tmp_path, monkeypatch, pool_template):
-    set_git_config(monkeypatch)
+    set_git_config(monkeypatch, tmp_path)
     built, copied = tmp_path / "built", tmp_path / "copied"
     build_pool(built)
     copied.mkdir()
@@ -69,6 +69,29 @@ def test_a_copied_pool_is_the_one_git_builds_in_place(tmp_path, monkeypatch, poo
             assert not any(old in data for old in _spellings(pool_template)), path
 
 
+def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
+    home, xdg = tmp_path / "user", tmp_path / "xdg"
+    home.mkdir()
+    (xdg / "git").mkdir(parents=True)
+    (home / ".gitconfig").write_text(
+        '[filter "user"]\n\tclean = false\n\trequired = true\n', encoding="utf-8")
+    (xdg / "git" / "attributes").write_text("*.txt filter=user\n", encoding="utf-8")
+    monkeypatch.delenv("GIT_CONFIG_GLOBAL", raising=False)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(xdg))
+
+    repo = tmp_path / UPSTREAM
+    with monkeypatch.context() as pool:
+        set_git_config(pool, tmp_path)
+        run(tmp_path, "init", "-q", UPSTREAM)
+        commit_file(repo, "a.txt", "one")
+        assert run(repo, "show", "HEAD:a.txt") == "one"
+        assert run(repo, "check-attr", "filter", "--", "a.txt") == "a.txt: filter: unspecified"
+        assert run(repo, "config", "--default", "none", "filter.user.clean") == "none"
+    assert run(repo, "check-attr", "filter", "--", "a.txt") == "a.txt: filter: user"
+    assert run(repo, "config", "filter.user.clean") == "false"
+
+
 def test_the_user_s_git_settings_stay_out_of_a_pool(tmp_path, monkeypatch):
     """A split index, refs in one table and a template folder of the user's own
     each give a repository other files than the copy knows how to move."""
@@ -78,11 +101,13 @@ def test_the_user_s_git_settings_stay_out_of_a_pool(tmp_path, monkeypatch):
     settings = tmp_path / "user.gitconfig"
     settings.write_text(f"[core]\n\tsplitIndex = true\n[init]\n\tdefaultRefFormat = reftable\n"
                         f"\ttemplateDir = {template_dir.as_posix()}\n", encoding="utf-8")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
     monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.splitIndex=true'")
     monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
     monkeypatch.setenv("GIT_TEMPLATE_DIR", str(template_dir))
-    set_git_config(monkeypatch)
+    set_git_config(monkeypatch, tmp_path)
+    # Keep the conflicting file visible beneath the pool's command-line settings.
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(settings))
+    assert run(tmp_path, "config", "--global", "core.splitIndex") == "true"
     template, copied = tmp_path / "template", tmp_path / "copied"
     build_pool(template)
     copied.mkdir()
@@ -124,7 +149,7 @@ def test_work_in_a_copy_leaves_the_template_alone(tmp_path, monkeypatch, pool_te
     def digest():
         return {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in _files(pool_template)}
 
-    set_git_config(monkeypatch)
+    set_git_config(monkeypatch, tmp_path)
     before = digest()
     copy_pool(pool_template, tmp_path)
     main, slot = tmp_path / MAIN, tmp_path / SLOT
