@@ -1464,6 +1464,48 @@ def test_late_completion_during_newer_write_off(reader_name, started, before, fi
     assert subs.turn_prompt("", "w").text.count("second") == 1
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["successor", "live", "finished", "idle"])
+@pytest.mark.parametrize("verdict", ["missing", "linked", "last"])
+@pytest.mark.parametrize("named", [False, True])
+def test_write_off_linked_after_successor_start(reader_name, link, verdict, named):
+    reader = _spawn_reader(reader_name)
+    if link == "successor":
+        reader.on_event(turn("turn/started", "kid", "x"))
+        reader.on_event(message("kid", "x", "original", phase="final_answer"))
+        reader.subs.interrupt_open(1)
+        reader.on_event(anonymous("turn/started", "b"))
+        if not named:
+            reader.on_event(turn("turn/started", "kid", ""))
+        reader.on_event(link_record("b"))
+    else:
+        reader.on_event(anonymous("turn/started", "x"))
+        reader.on_event(anonymous_message("x", "original", phase="final_answer"))
+        reader.on_event(turn("turn/started", "kid", "b" if named else ""))
+        reader.subs.interrupt_open(1)
+        if link == "live":
+            reader.on_event(link_record("x"))
+    reader.on_event(message("kid", "", "second", phase="final_answer"))
+    if verdict == "linked" and link in ("live", "successor"):
+        reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    if link in ("live", "successor"):
+        assert [f.answer for f in reader.subs.fates()] == ["original"]
+    reader.on_event(turn("turn/completed", "kid", "b", status="completed"))
+    if link == "finished":
+        reader.on_event(link_record("x"))
+    reader.on_event(message("kid", "", "third", phase="final_answer"))
+    if link == "idle":
+        reader.on_event(link_record("x"))
+    if verdict == "linked" and link in ("finished", "idle"):
+        reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    assert [f.answer for f in reader.subs.fates()] == ["original", "second"]
+    reader.on_event(turn("turn/started", "kid", "c"))
+    if verdict == "last":
+        reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
+    reader.on_event(turn("turn/completed", "kid", "c", status="completed"))
+    assert [f.answer for f in reader.subs.fates()] == ["original", "second", "third"]
+
+
 def _link_schedules():
     # Lowercase is the verdict, uppercase its identity link. Keep all
     # interleavings with the same turn order and a link after each verdict.
