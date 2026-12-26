@@ -100,24 +100,32 @@ def test_a_slot_operation_waits_for_a_short_holder(tmp_path):
 
 
 HOLDER = textwrap.dedent("""
-    import sys, time
+    import sys
     from llm_agents.git import live_workers
-    live_workers.slot_operation(sys.argv[1], "worktree hook-create")
-    print("held", flush=True)
-    time.sleep(120)
+    with live_workers.slot_operation(sys.argv[1], "worktree hook-create"):
+        print("held", flush=True)
+        sys.stdin.read()
 """)
 
 
-def test_a_killed_holder_leaves_no_slot_operation_behind(tmp_path):
+@pytest.mark.parametrize("ending", ["kill", "owner_eof"])
+def test_a_killed_holder_leaves_no_slot_operation_behind(tmp_path, ending):
     holder = subprocess.Popen([DIRECT_PYTHON, "-c", HOLDER, str(tmp_path)],
-                              stdout=subprocess.PIPE, text=True, env=kit_env())
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=kit_env())
     try:
         assert holder.stdout.readline().strip() == "held"
         with pytest.raises(live_workers.Busy, match=rf"pid {holder.pid} \(worktree hook-create\)"):
             live_workers.slot_operation(tmp_path, "worktree land", wait_s=0)
+        if ending == "owner_eof":
+            holder.stdin.close()
+            # Same bound as lock release below. Entire case measured 0.07 s.
+            assert holder.wait(timeout=30) == 0
     finally:
-        holder.kill()
+        if holder.poll() is None:
+            holder.kill()
         holder.wait()
+        holder.stdin.close()
+        holder.stdout.close()
     # 30 s: the OS releases a dead process's lock asynchronously; the bound
     # only turns a lock that outlives its process into a red.
     live_workers.slot_operation(tmp_path, "worktree land", wait_s=30).release()
