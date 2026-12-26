@@ -24,7 +24,8 @@ from llm_agents.codex import sandbox
 from llm_agents.codex.command_rebase import BROKER
 from llm_agents.codex.registry import AgentRecord
 from llm_agents.git import rebase as broker
-from llm_agents.codex.testing import PS, control_git_env, planted_hook_control, redirected_control
+from llm_agents.codex.testing import (
+    PS, control_git_env, isolate_fixture_git, planted_hook_control, redirected_control)
 from core_judge_support import (commit_judge, git_in, junction, nested_filter, pool_slot,
                                 slot_with_submodule)
 from core_policy import CORE_POLICY
@@ -283,7 +284,7 @@ def test_status_and_diff_run_no_filter_a_submodule_s_git_file_names(tmp_path, mo
         done = _broker(ask, slot, *request)
         assert done.returncode == 0, (request, done.stdout + done.stderr)
         assert not marker.exists(), request
-    _plain_git(slot, "diff", "--name-only")
+    git_in(slot, "diff", "--name-only")
     assert marker.exists()  # the control: a plain diff runs it
 
 
@@ -326,7 +327,9 @@ def test_a_resumed_rebase_runs_no_filter_a_submodule_s_git_file_names(tmp_path, 
         assert done.returncode == 0, (request, done.stdout + done.stderr)
         assert not marker.exists(), request
     assert git_in(slot, "show", "HEAD:app/src/b.ts").stdout == "resolved\n"
-    # The control: plain git's same resume runs the filter.
+    # A hook can inherit commit.status=false, suppressing the editor template
+    # even with ignore=none. Isolate only the plain Git replay from here on.
+    isolate_fixture_git(tmp_path, monkeypatch)
     git_in(slot, "reset", "--quiet", "--hard", "ORIG_HEAD")
     # Git saves the signing option at rebase start and reuses it on --continue.
     assert _plain_git(slot, "-c", "commit.gpgSign=false", "rebase", "trunk").returncode != 0

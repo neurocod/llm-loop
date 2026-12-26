@@ -710,7 +710,8 @@ def test_the_judge_never_asks_git_through_a_submodule_s_git_file(tmp_path, monke
     monkeypatch.setattr(command_commit, "_commit_path_refusal", flipped_first)
     verdict = ask(f"{RUN} -C {sub} -F {_message(tmp_path)} src")
     assert not marker.exists(), verdict.reason
-    git_in(sub, "ls-files", "-co", "--exclude-standard", control=True)
+    # A hook can inherit core.fsmonitor=false. Only the planted config should apply.
+    git_in(sub, "ls-files", "-co", "--exclude-standard")
     assert marker.exists()  # the control: discovery through the flip runs it
 
 
@@ -836,7 +837,7 @@ def test_a_commit_runs_no_filter_a_submodule_s_git_file_names(tmp_path, monkeypa
     assert done.returncode == 0, done.stdout + done.stderr
     assert git_in(slot, "show", "HEAD:src/a.ts").stdout == "work\n"
     assert not marker.exists(), done.stdout + done.stderr
-    git_in(slot, "status", "--short", control=True)
+    git_in(slot, "status", "--short")
     assert marker.exists()  # the control: a plain status runs it
 
 
