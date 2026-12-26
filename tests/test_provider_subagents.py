@@ -844,6 +844,49 @@ def test_spawn_drain_replacement_start(reader_name, linked, overdue):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link_after_write_off", [False, True])
+@pytest.mark.parametrize("completed_before_drain", [False, True])
+@pytest.mark.parametrize("replacement", [False, True])
+def test_completed_turn_linked_across_drain(reader_name, link_after_write_off,
+                                           completed_before_drain, replacement):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    if not replacement:
+        reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(message("kid", "a", "partial A"))
+    if not completed_before_drain:
+        subs.interrupt_open(0)
+    if replacement:
+        reader.on_event(anonymous("turn/started", "b"))
+    item = message("kid", "b", "answer B")["params"]["item"]
+    reader.on_event(anonymous("turn/completed", "b", status="completed", items=[item]))
+    if completed_before_drain:
+        subs.interrupt_open(0)
+    if link_after_write_off:
+        subs.write_off(0)
+    reader.on_event(link_record("b"))
+    if not link_after_write_off:
+        assert subs.pending_interrupts() == ({} if replacement else {"kid": "a"})
+        subs.write_off(0)
+
+    cut = ("cut", "", "partial A")
+    finished = ("finished", "completed", "answer B")
+    assert not subs.open_threads()
+    assert _results(reader) == ([cut, finished] if replacement else [finished, cut])
+    assert [f.restarted for f in subs.fates()] == [False, replacement]
+    prompt = subs.turn_prompt("", "w")
+    assert "partial A" in prompt.text and "answer B" in prompt.text
+    header, = (line for line in prompt.text.splitlines() if line.startswith("### Finished"))
+    assert ("given another turn since" in header) == (not replacement)
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    fate, = subs.fates()
+    assert (fate.state, fate.status) == (finished if replacement else cut)[:2]
+    assert fate.restarted == replacement and fate.told and not fate.answer
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("stage", ["draining", "off"])
 @pytest.mark.parametrize("link", ["direct", "before", "after"])
 @pytest.mark.parametrize("during_main", [False, True])

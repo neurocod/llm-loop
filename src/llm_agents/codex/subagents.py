@@ -435,6 +435,8 @@ class SubAgentTracker:
             if last is not None:
                 child.owner = ""
                 child.restarted |= last.cut
+                if last.cut and source and source.results:
+                    self._place_after(last, source.results[0])
                 if opened_in is not None:
                     for result in child.results:
                         if result.cut:
@@ -617,17 +619,22 @@ class SubAgentTracker:
         known.ended.add(turn_id)
         self._order_history(known)
 
+    def _place_after(self, predecessor: _Result, replacement: _Result) -> None:
+        """A delayed link can retire the predecessor after its replacement finished."""
+        if predecessor.order > replacement.order:
+            self._ends += 1
+            replacement.order = self._ends
+
     def _append_verdict(self, child: _Child, result: _Result) -> None:
         """A replacement can finish before its named start is observed."""
         last = child.last
-        if last and last.cut and result.order > child.cut_after:
+        # Only a nameless start can be resolved by a different turn's
+        # verdict alone. A named drain keeps its place across a late link.
+        if (last and last.cut and child.opened and not child.turn_id
+                and result.order > child.cut_after):
             child.restarted = True
             result.late |= child.late_since is not None
-            # A late link may have just retired the previous drain after
-            # the replacement's verdict had already received its number.
-            if last.order > result.order:
-                self._ends += 1
-                result.order = self._ends
+            self._place_after(last, result)
         result.child = child
         child.results.append(result)
 
