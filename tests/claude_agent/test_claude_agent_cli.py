@@ -485,7 +485,8 @@ class CliWorkerTests(unittest.TestCase):
 
             for action, method, number, budget in (
                     ("spawn", "create", 1, "0"), ("send", "enqueue", 2, "0"),
-                    ("send", "enqueue", 3, "0.15"), ("wait", "result", 4, "0.15")):
+                    ("send", "enqueue", 3, "0.15"), ("wait", "result", 4, "0"),
+                    ("wait", "result", 5, "0.15")):
                 original = getattr(Store, method)
 
                 def contested(*args, **kwargs):
