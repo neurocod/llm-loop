@@ -94,6 +94,10 @@ class MainTurns:
     def active(self) -> str:
         return self._activity.current
 
+    @property
+    def awaiting_reply(self) -> bool:
+        return self._activity.pending
+
     def _ended(self) -> set[str]:
         return self._over | {turn_id for turn_id, turn in self._turns.items()
                              if turn_id and turn.ended}

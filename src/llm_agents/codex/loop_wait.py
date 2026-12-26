@@ -219,7 +219,10 @@ class LoopWait(MainAttempt):
             return None
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
         target = self.extra_turn_id if pinned else self.stream.turn_id
-        if (pinned or not continuing) and not wire.codex_app_in_turn(message, target):
+        # The child wait can start before the initial buffer reaches its
+        # reply. Keep that output filter through the last buffered event.
+        if (pinned or self.turns.awaiting_reply or not continuing) and not wire.codex_app_in_turn(
+                message, target):
             if self.turns.ended(name):
                 return None
             if method == wire.APP_TURN_COMPLETED and name:

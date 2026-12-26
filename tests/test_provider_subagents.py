@@ -260,6 +260,19 @@ def test_initial_stream_automatic_error(buffered, announced, after, monkeypatch)
     assert diagnostics == (["codex.unattributed_pre_reply_error"] if after and not identified else [])
 
 
+def test_initial_pre_reply_continuation_during_wait():
+    server = Server("completed")
+    buffered = [server.events.popleft() for _ in range(3)]
+    buffered.extend([turn("turn/started", "root", "auto"),
+                     turn("turn/completed", "root", "auto", status="failed", error="auto")])
+    # Only a successful initial answer lets the late child report through.
+    proc = providers._CodexAppProcess(server, buffered, "root", "first")
+    events = list(proc.stdout)
+    assert [call["method"] for call in server.calls] == ["turn/start"]
+    assert proc.stdout._wait.turns.reported.status == "completed"
+    assert events[-1] == {"type": "turn.completed"}
+
+
 def test_worker_pre_reply_error_diagnostic():
     from llm_agents.codex.turn import TurnRunner
 
