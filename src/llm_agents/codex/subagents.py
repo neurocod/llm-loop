@@ -759,8 +759,9 @@ class SubAgentTracker:
                 child.provisional = None
             child.ended.add(child.owner)
             child.early.pop(child.owner, None)
-        # Naming a held spawn preserves its clock. Replacing an observed
-        # turn takes the first start's clock, even without a nameless start.
+        # Even a sole message tag can be stale. Until a start is observed
+        # the first name inherits the held spawn's clock. An active drain
+        # has its own candidate snapshot, handled by _retire_drain above.
         fresh = not child.running or (superseded and bool(child.opened))
         if fresh:
             self._set_opening_clock(child, pending)

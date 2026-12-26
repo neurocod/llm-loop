@@ -732,6 +732,89 @@ def test_verdict_without_opening(reader_name, later_start, follow_up, monkeypatc
     assert run(False) == run(True)
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("tags", [("a",), ("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("draining", [False, True])
+def test_tagged_spawn_clock(reader_name, tags, draining, monkeypatch):
+    from types import SimpleNamespace
+    from llm_agents.codex import subagent_wait
+
+    monkeypatch.setattr(subagent_wait, "time",
+                        SimpleNamespace(monotonic=lambda: 100, strftime=time.strftime))
+
+    def run(linked):
+        server = Server("timeout")
+        calls = []
+        server.send_request = lambda method, params: calls.append((method, params))
+        reader = _spawn_reader(reader_name, server)
+        subs = reader.subs
+        receive = reader.on_event
+        for tag in tags:
+            receive(message("kid", tag, tag.upper()))
+        subs.open_window(100)
+        subs.retry_prompt("resume", "w", 10)
+        subs.begin_resend(held=True)
+        receive(turn("turn/started", "root", "resend"))
+        wait = subagent_wait.SubAgentWait(lambda event: None, None)
+        assert subs.next_due() == 100
+        if draining:
+            subagent_wait.enforce_deadlines(server, reader, wait)
+            assert not calls
+        if linked:
+            receive(anonymous("turn/started", "b"))
+            receive(link_record("b"))
+        else:
+            receive(turn("turn/started", "kid", "b"))
+        assert subs.open_threads() == {"kid": "b"}
+        replacement = draining and "b" not in tags
+        assert subs.open_threads(late_only=True) == ({} if replacement else {"kid": "b"})
+        if not draining:
+            assert subs.next_due() == 100
+        subagent_wait.enforce_deadlines(server, reader, wait)
+        subagent_wait.enforce_deadlines(server, reader, wait)
+        interrupt = ("turn/interrupt", {"threadId": "kid", "turnId": "b"})
+        assert calls == ([] if replacement else [interrupt])
+        assert subs.next_due() == (None if replacement else 100 + subagents.SUB_AGENT_INTERRUPT_S)
+        receive(turn("turn/completed", "kid", "b", status="completed"))
+        receive(turn("turn/completed", "root", "resend", status="completed"))
+        subs.main_answered()
+        fate = subs.fates(["kid"])[-1]
+        assert fate.late == (not replacement)
+        assert fate.answer == ("B" if "b" in tags else "")
+        return subs.fates()
+
+    assert run(False) == run(True)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("tags", [("a",), ("a", "b"), ("b", "a")])
+@pytest.mark.parametrize("linked", [False, True])
+def test_tagged_spawn_verdict_without_start(reader_name, tags, linked):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    receive = reader.on_event
+    for tag in tags:
+        receive(message("kid", tag, tag.upper()))
+    subs.open_window(100)
+    receive(turn("turn/started", "root", "continuation"))
+    if linked:
+        receive(anonymous("turn/completed", "b", status="completed"))
+        receive(link_record("b"))
+    else:
+        receive(turn("turn/completed", "kid", "b", status="completed"))
+    # A verdict alone cannot displace the first directly tagged stream.
+    if tags[0] == "a":
+        assert subs.open_threads(late_only=True) == {"kid": ""}
+        assert subs.next_due() == 100
+        receive(turn("turn/completed", "kid", "a", status="completed"))
+    assert not subs.open_threads() and subs.next_due() is None
+    receive(turn("turn/completed", "root", "continuation", status="completed"))
+    subs.main_answered()
+    fate, = subs.fates()
+    assert fate.late and fate.maybe_read and fate.answer == tags[0].upper()
+    assert subs.turn_prompt("", "w") is None
+
+
 @pytest.mark.parametrize("start", ["nameless", "direct", "linked"])
 def test_spawn_inherited_lateness_across_link_order(start):
     def run(link):
