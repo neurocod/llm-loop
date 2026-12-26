@@ -598,6 +598,10 @@ class _Report:
         return self.delivery[1] or not self.message
 
     @property
+    def fully_told(self) -> bool:
+        return self.end_told and self.text_told
+
+    @property
     def told_part(self) -> bool:
         sent, _ = self.delivery
         return self.end_told and sent is not None and not (sent.whole and self.text_told)
@@ -610,7 +614,7 @@ class _Report:
         result = self.result
         if result.maybe_read or (result.cut and result.opened < result.child.settled):
             return False
-        return not (self.end_told and self.text_told)
+        return not self.fully_told
 
 
 @dataclass(frozen=True)
@@ -1581,7 +1585,7 @@ class SubAgentTracker:
                         files=list(child.files), told=report.end_told,
                         told_part=report.told_part, late=result.late,
                         maybe_read=result.maybe_read,
-                        answer="" if report.end_told and report.text_told else report.text,
+                        answer="" if report.fully_told else report.text,
                         status=result.status, error=result.error,
                         error_kind=result.error_kind, restarted=restarted))
         return fates
