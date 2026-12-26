@@ -88,6 +88,34 @@ def test_untagged_completion(reader_name, params):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("method, field", [("thread/started", "thread"),
+                                          ("thread/tokenUsage/updated", "tokenUsage")])
+def test_invalid_thread_payload(reader_name, method, field):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "next"))
+    for bad in ([1], [], False, "bad"):
+        event = {"method": method, "params": {"turnId": "next", field: bad}}
+        if reader_name == "worker":
+            reader.on_event(event)
+        else:
+            assert reader.observe(event) is None
+    assert not reader.done
+    reader.on_event(turn("turn/completed", "root", "next", status="completed"))
+    assert reader.done
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_null_nested_fields(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "next"))
+    params = {"threadId": "root", "turnId": "next", "turn": None,
+              "thread": None, "tokenUsage": None, "item": None}
+    reader.on_event({"method": "item/completed", "params": params})
+    reader.on_event({"method": "turn/completed", "params": params})
+    assert reader.done
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("child", [False, True])
 @pytest.mark.parametrize("field", ["item", "turn"])
 def test_invalid_nested_notification(reader_name, child, field):
@@ -143,7 +171,8 @@ def test_invalid_items_before_dispatch():
     steering = steer.SteeringServer(server, None, None, raw.append, fresh=False)
     seen = []
     for method in ("item/started", "item/completed", "turn/completed"):
-        for params in ([1], [], False, {"item": [1]}, {"item": []}, {"turn": False}):
+        for params in ([1], [], False, {"item": [1]}, {"item": []}, {"turn": False},
+                       {"thread": [1]}, {"tokenUsage": [1]}, {"tokenUsage": {"total": [1]}}):
             invalid = {"method": method, "params": params}
             server._dispatch(invalid, seen.append)
             assert raw[-1] == invalid and not seen
@@ -155,6 +184,11 @@ def test_invalid_items_before_dispatch():
     server._send = replies.append
     server._dispatch({"method": protocol.M_COMMAND_APPROVAL, "id": 12, "params": [1]}, None)
     assert replies[0]["id"] == 12 and replies[0]["error"]["code"] == -32602
+    server._dispatch({"method": protocol.M_COMMAND_APPROVAL, "id": 13,
+                      "params": {"item": [1]}}, seen.append)
+    assert replies[1] == {"jsonrpc": "2.0", "id": 13,
+                          "error": {"code": -32602, "message": "non-object item"}}
+    assert seen == [valid]
 
 
 def test_trace_skips_conflicting_turn_ids(tmp_path):

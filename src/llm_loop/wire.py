@@ -627,15 +627,20 @@ def codex_app_turn_id(result: dict) -> str:
 
 
 def codex_app_params_error(params: object) -> str:
-    """Missing or null params are legacy untagged notifications. A malformed
-    payload must not become an untagged verdict by falling back to {}."""
+    """Legacy nulls mean absent, including an optional turn next to a
+    direct turnId. Other non-objects must not fall back to an empty verdict."""
     if params is None:
         return ""
     if not isinstance(params, dict):
         return "non-object params"
-    for field in ("turn", "item"):
-        if field in params and not isinstance(params[field], dict):
+    for field in ("turn", "item", "thread", "tokenUsage"):
+        if params.get(field) is not None and not isinstance(params[field], dict):
             return f"non-object {field}"
+    usage = params.get("tokenUsage")
+    if usage:
+        for field in ("total", "last"):
+            if usage.get(field) is not None and not isinstance(usage[field], dict):
+                return f"non-object tokenUsage.{field}"
     return ""
 
 
@@ -750,6 +755,8 @@ def codex_app_token_usage(message: dict) -> Optional[dict]:
     their sum (`codex_app_usage_sum`)."""
     if message.get("method") != APP_TOKEN_USAGE_UPDATED:
         return None
+    if codex_app_params_error(message.get("params")):
+        return {}
     params = message.get("params") or {}
     usage = (params.get("tokenUsage") or {}).get("total") or {}
     if not usage:
@@ -822,6 +829,8 @@ def codex_app_event(message: dict, usage: Optional[dict] = None) -> Optional[dic
     return ``None``.
     """
     method = message.get("method")
+    if codex_app_params_error(message.get("params")):
+        return None
     params = message.get("params") or {}
     if method == APP_TOKEN_USAGE_UPDATED:
         return {"type": TOKEN_USAGE_UPDATED,

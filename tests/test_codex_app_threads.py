@@ -94,6 +94,13 @@ def test_which_main_thread_notifications_are_the_turn_we_started(message, ours):
     assert wire.codex_app_in_turn(message, "t-main") is ours
 
 
+@pytest.mark.parametrize("usage", [[1], {"total": [1]}, {"last": [1]}])
+def test_invalid_usage(usage):
+    event = _note("thread/tokenUsage/updated", tokenUsage=usage)
+    assert wire.codex_app_token_usage(event) == {}
+    assert wire.codex_app_event(event) is None
+
+
 def test_a_log_reader_learns_the_main_thread_from_its_first_start():
     """A resumed thread's log holds no `thread/started` and no responses; the
     main turn's `turn/started` names it, and a child's start after it does

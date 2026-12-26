@@ -742,11 +742,12 @@ def test_a_sub_agent_wait_stays_running_across_main_turns(
     assert "(1 idle agent(s) not listed" in _cli(capsys, "status", "--running")
 
 
-def test_null_completion_in_legacy_log(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("params", [None, {"turnId": "next", "turn": None}])
+def test_null_completion_in_legacy_log(tmp_path, monkeypatch, capsys, params):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     store = AgentStore("legacy")
     store.append_events([{"_meta": events.TURN_META},
-                         {"method": "turn/completed", "params": None}])
+                         {"method": "turn/completed", "params": params}])
     assert store.last_turn().ended
     cli.cmd_logs(cli.build_parser().parse_args(["logs", "legacy"]))
     assert "ignored" not in capsys.readouterr().out
