@@ -225,6 +225,8 @@ class _Opening:
     order: int
     after: int
     stamp: Optional[tuple[int, int]]
+    # Also identifies the drain group for starts between main turns.
+    generation: int
 
 
 @dataclass
@@ -635,12 +637,14 @@ class SubAgentTracker:
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
+        # Retiring the old owner (here or by timeout) leaves the nameless
+        # start available for a different owner to confirm.
+        pending = child.pending_start if child.running or superseded else None
         if superseded:
             self._retire_drain(child, turn_id)
         # A spawn has no start yet. Once live, only a different owner
         # proves succession. Naming a turn cannot change when it began.
         new_start = not child.running or not child.opened or superseded
-        pending = child.pending_start if child.running else None
         tentative = not turn_id and bool(child.owner)
         if (new_start or tentative) and not (source or spawn or pending):
             self._starts += 1
@@ -688,8 +692,11 @@ class SubAgentTracker:
                 child.owner = ""
                 if last.cut and source and source.results:
                     self._place_after(last, source.results[0])
-            child.late_since = None if self.main_running else self._main_turns
-            child.deadline = None if self.main_running else self.window
+            # Proof during a later main turn cannot make an earlier start timely.
+            generation = pending.generation if pending else self._main_turns
+            inside = self.main_running and generation == self._main_turns
+            child.late_since = None if inside else generation
+            child.deadline = None if inside else self.window
             child.cut_by = None
         elif superseded:
             if child.provisional:
@@ -713,7 +720,7 @@ class SubAgentTracker:
                 child.begin_drain(source.cut_by, source.cut_after)
         # Either stream can announce the replacement first. Keep its
         # message boundary and main-turn stamp together through the link.
-        start = _Opening(opened, opened_at, opened_in)
+        start = _Opening(opened, opened_at, opened_in, self._main_turns)
         if pending and pending.order <= opened:
             start = pending
         if new_start and not spawn:
@@ -1142,17 +1149,20 @@ class SubAgentTracker:
 
     def _resolve_running(self, child: _Child, turn_id: str) -> bool:
         """Can this verdict close the live turn? Retire a superseded drain first."""
+        if (child.pending_start and child.cut_by is not None
+                and turn_id and turn_id != child.owner):
+            # A verdict can name the replacement even after the old drain
+            # timed out. Give it the same opening as an explicit start.
+            self._open(child, turn_id)
+            return True
         if not child.running or child.turn_id not in ("", turn_id):
             return False
         if turn_id and child.owner and turn_id != child.owner:
-            # Only a nameless start can introduce a replacement. Preserve
-            # the previous owner's partial if its drain is still underway.
+            # Only a nameless start can introduce a replacement.
             if not child.pending_start:
                 return False
-            self._retire_drain(child, turn_id)
-            if child.running:
-                child.claims.setdefault(child.owner, child.opened_at)
-                self._confirm_start(child, child.pending_start)
+            child.claims.setdefault(child.owner, child.opened_at)
+            self._confirm_start(child, child.pending_start)
         return child.running
 
     def on_turn_completed(self, thread: ChildKey, turn: dict) -> None:

@@ -231,6 +231,41 @@ def test_a_cut_the_answered_main_turn_restarted_is_dealt_with(answers, told):
         assert [fate.state for fate in tracker.fates()] == ["cut", "finished"]
 
 
+@pytest.mark.parametrize("proof", ["direct", "linked", "named"])
+@pytest.mark.parametrize("timeout", [False, True])
+@pytest.mark.parametrize("inside", [False, True])
+def test_nameless_restart_counts_when_it_started_not_when_identified(proof, timeout, inside):
+    tracker = subagents.SubAgentTracker()
+    tracker.main_started()
+    tracker.on_turn_started("kid", "a")
+    tracker.on_item("kid", "a", _says("half")["items"][0])
+    tracker.interrupt_open(10.0)
+    if inside:
+        tracker.on_turn_started("kid", "")
+    tracker.main_completed()
+    tracker.main_answered()
+    if not inside:
+        tracker.on_turn_started("kid", "")
+    if timeout:
+        tracker.write_off(10.0)
+        assert tracker.turn_prompt("", "w").kind == subagents.RESTART_TURN
+    if proof == "linked":
+        tracker.on_turn_completed(("b",), {"id": "b", **_says("whole")})
+        tracker.on_record({"type": "subAgentActivity", "kind": "completed",
+                           "agentThreadId": "kid", "id": "subagent-completed-b"})
+    else:
+        if proof == "named":
+            tracker.on_turn_started("kid", "b")
+        _ended(tracker, "b", "whole")
+
+    prompt = tracker.turn_prompt("", "w")
+    assert prompt.kind == (subagents.DONE_TURN if inside else subagents.RESTART_TURN)
+    assert "whole" in prompt.text and ("half" in prompt.text) == (not inside)
+    # Even a settled cut retains its fragment if a late verdict upgrades it.
+    tracker.on_turn_completed("kid", {"id": "a", "status": "completed"})
+    assert [f.answer for f in tracker.fates()] == ["half", "whole"]
+
+
 def test_a_restarted_child_cut_again_is_owed_and_so_is_a_late_completion():
     """Only the cut BEFORE the restart is settled by it, and only as a cut."""
     tracker = _cut_kid()
