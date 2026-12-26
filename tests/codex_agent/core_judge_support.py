@@ -41,9 +41,28 @@ _SLOT_FILES = {
     ".gitmodules": f'[submodule "vendor"]\n\tpath = {SUBMODULE}\n\turl = ./vendor\n'}
 
 
-def pool_slot(tmp_path, name="main-wt1"):
-    """A linked worktree `<main>-wtN` of a repository holding `_SLOT_FILES`."""
+_SLOT = "main-wt1"
+_slot_template = None  # Bound by _core_host; standalone mutation runs build in place.
+
+
+def build_slot(tmp_path, name=_SLOT):
     return testing.pool_slot(tmp_path, _SLOT_FILES, ["docs/vault/z.txt"], name)
+
+
+def pool_slot(tmp_path, name=_SLOT):
+    """Copy the first detached slot. Let git register siblings against the
+    current main and choose the admin directory for nonstandard names."""
+    if (_slot_template is None or name != _SLOT or (tmp_path / "main").exists()
+            or (tmp_path / name).exists()):
+        return build_slot(tmp_path, name)
+
+    from pool_support import copy_checkouts
+    # .gitmodules has only a relative URL. Refresh both stat caches without
+    # resetting the staged deletion in the slot.
+    copy_checkouts(_slot_template(), tmp_path, ("main", name))
+    for repo in (tmp_path / "main", tmp_path / name):
+        git_in(repo, "update-index", "--refresh")
+    return tmp_path / name
 
 
 def slot_with_submodule(tmp_path):

@@ -116,6 +116,14 @@ _TESTS = Path(__file__).parent
 _CORE_TESTS = _TESTS / "codex_agent"
 
 
+@pytest.fixture(scope="session")
+def judge_slot_template(tmp_path_factory):
+    from core_judge_support import build_slot
+    root = tmp_path_factory.mktemp("judge-slot")
+    build_slot(root)
+    return root
+
+
 @pytest.fixture(autouse=True)
 def _core_host(request):
     """Every core test (`codex_agent/`) runs under the core's own test host
@@ -147,6 +155,10 @@ def _core_host(request):
     temp = request.getfixturevalue("tmp_path") / "temp"
     temp.mkdir(exist_ok=True)
     monkeypatch = request.getfixturevalue("monkeypatch")
+    # Only tests actually asking for a slot need a git repository.
+    import core_judge_support
+    monkeypatch.setattr(core_judge_support, "_slot_template",
+                        lambda: request.getfixturevalue("judge_slot_template"))
     for name in ("TEMP", "TMP", "TMPDIR"):
         monkeypatch.setenv(name, str(temp))
     with host_policy.installed(CORE_POLICY):

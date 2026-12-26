@@ -120,6 +120,22 @@ def hidden(folder):
             if path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN]
 
 
+def copy_checkouts(template, root, names):
+    """Copy independent trees and relocate git's paths. The caller refreshes
+    each index and handles any paths in committed content."""
+    moves = list(zip(_spellings(template), _spellings(root)))
+    for name in names:
+        shutil.copytree(template / name, root / name, symlinks=True)
+        move_paths(root / name, moves)
+        # `copytree` drops the attribute from folders, and before Python 3.12
+        # from files; code that opens a hidden `.git` with "w" fails, and must
+        # fail in a copy too.
+        for path in hidden(template / name):
+            if not ctypes.windll.kernel32.SetFileAttributesW(
+                    str(root / name / path), stat.FILE_ATTRIBUTE_HIDDEN):
+                raise ctypes.WinError()
+
+
 def copy_pool(template, root):
     """The pool `build_pool` made in `template`, as if it had made it in `root`.
 
@@ -133,17 +149,7 @@ def copy_pool(template, root):
     Why copy: 204 tests take a pool, and building it, `submodule add` and
     `submodule update` above all, was 548 s of the 1009 s they ran (measured
     2026-12-22 on a busy machine)."""
-    moves = list(zip(_spellings(template), _spellings(root)))
-    for name in (UPSTREAM, MAIN, SLOT):
-        shutil.copytree(template / name, root / name, symlinks=True)
-        move_paths(root / name, moves)
-        # `copytree` drops the attribute from folders, and before Python 3.12
-        # from files; code that opens a hidden `.git` with "w" fails, and must
-        # fail in a copy too.
-        for path in hidden(template / name):
-            if not ctypes.windll.kernel32.SetFileAttributesW(
-                    str(root / name / path), stat.FILE_ATTRIBUTE_HIDDEN):
-                raise ctypes.WinError()
+    copy_checkouts(template, root, (UPSTREAM, MAIN, SLOT))
     main, slot = root / MAIN, root / SLOT
     run(main, "commit", "-q", "--amend", "--no-edit", "--", ".gitmodules")
     # Where `worktree add` leaves the branch's commit (not every git does), the
