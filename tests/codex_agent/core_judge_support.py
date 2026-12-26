@@ -59,6 +59,7 @@ def _slot_git():
         # Empty environment values don't survive on Windows.
         os.environ.update(
             GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+            GIT_DEFAULT_REF_FORMAT="files", GIT_DEFAULT_HASH="sha1",
             GIT_CONFIG_PARAMETERS=(
                 "'init.templateDir'='' 'core.hooksPath'='/dev/null' "
                 "'worktree.useRelativePaths'='false' 'core.splitIndex'='false' "
@@ -92,7 +93,8 @@ def pool_slot(tmp_path, name=_SLOT):
 def slot_with_submodule(tmp_path):
     """`pool_slot` with its declared submodule added and checked out."""
     slot = pool_slot(tmp_path)
-    checkout, source = testing.add_submodule(tmp_path, slot, SUBMODULE, "vendor")
+    with _slot_git():
+        checkout, source = testing.add_submodule(tmp_path, slot, SUBMODULE, "vendor")
     return slot, checkout, source
 
 

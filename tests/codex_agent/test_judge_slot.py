@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import core_judge_support
 from core_judge_support import git_in, pool_slot
-from pool_support import _spellings, hidden
+from pool_support import _spellings, copy_checkouts, hidden
 
 
 def _files(root):
@@ -14,7 +14,17 @@ def _files(root):
             for path in root.rglob("*") if path.is_file()}
 
 
-def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template):
+def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template, monkeypatch):
+    def stale_indexes(template, root, names):
+        copy_checkouts(template, root, names)
+        # Even minimal stat checks compare whole seconds. A plain copy can
+        # preserve mtime and leave both indexes apparently fresh.
+        for name in names:
+            tracked = root / name / ".gitmodules"
+            stat = tracked.stat()
+            os.utime(tracked, (stat.st_atime, stat.st_mtime + 10))
+
+    monkeypatch.setattr("pool_support.copy_checkouts", stale_indexes)
     template = judge_slot_template
     before = _files(template)
     first, second = tmp_path / "a space Ω", tmp_path / "b"
@@ -32,7 +42,8 @@ def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template
 
     for repo in (main, slot):
         # status would repair stale stat information.
-        git_in(repo, "diff-files", "--quiet")
+        git_in(repo, "-c", "core.checkStat=minimal", "-c", "core.trustctime=false",
+               "diff-files", "--quiet")
         assert Path(git_in(repo, "rev-parse", "--show-toplevel").stdout.strip()) == repo
     assert not git_in(main, "status", "--porcelain").stdout
     deleted = "D  docs/vault/z.txt\n"
@@ -46,6 +57,19 @@ def test_judge_slots_are_independent_git_checkouts(tmp_path, judge_slot_template
     assert git_in(other, "status", "--porcelain").stdout == deleted
     assert git_in(other, "rev-parse", "HEAD").stdout == git_in(main, "rev-parse", "HEAD").stdout
     assert _files(template) == before
+
+
+def test_submodule_setup_uses_the_slot_format_and_restores_worker_settings(tmp_path, monkeypatch):
+    monkeypatch.setenv("GIT_DEFAULT_HASH", "sha256")
+    monkeypatch.setenv("GIT_DEFAULT_REF_FORMAT", "reftable")
+    inherited = dict(os.environ)
+    slot, checkout, source = core_judge_support.slot_with_submodule(tmp_path)
+    assert dict(os.environ) == inherited
+    for repo in (slot, checkout, source):
+        assert git_in(repo, "rev-parse", "--show-object-format").stdout.strip() == "sha1"
+    assert (source / ".git/refs/heads/main").is_file()
+    gitlink = git_in(slot, "rev-parse", f":{core_judge_support.SUBMODULE}").stdout
+    assert gitlink == git_in(source, "rev-parse", "HEAD").stdout
 
 
 def test_judge_slot_added_to_existing_main_uses_its_current_head(tmp_path):
