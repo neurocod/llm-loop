@@ -682,6 +682,14 @@ class SubAgentTracker:
             return pending
         return None
 
+    def _set_opening_clock(self, child: _Child, pending: Optional[_Opening]) -> None:
+        # A replacement belongs to the generation that saw its start, even
+        # if its owner is still running or no deadline has been set yet.
+        generation = pending.generation if pending else self._main_turns
+        inside = self.main_running and generation == self._main_turns
+        child.late_since = None if inside else generation
+        child.deadline = pending.deadline if pending else (None if inside else self.window)
+
     def _open(self, child: _Child, turn_id: str, *, source: Optional[_Child] = None,
               spawn: bool = False, verdict: bool = False) -> None:
         superseded = bool(child.owner and turn_id and turn_id != child.owner)
@@ -742,11 +750,6 @@ class SubAgentTracker:
                 child.owner = ""
                 if last.cut and source and source.results:
                     self._place_after(last, source.results[0])
-            # Proof during a later main turn cannot make an earlier start timely.
-            generation = pending.generation if pending else self._main_turns
-            inside = self.main_running and generation == self._main_turns
-            child.late_since = None if inside else generation
-            child.deadline = pending.deadline if pending else (None if inside else self.window)
             child.cut_by = None
         elif superseded:
             if child.provisional:
@@ -756,6 +759,8 @@ class SubAgentTracker:
                 child.provisional = None
             child.ended.add(child.owner)
             child.early.pop(child.owner, None)
+        if not child.running or (superseded and pending):
+            self._set_opening_clock(child, pending)
         if not child.running or superseded:
             child.interrupt_sent = False
         if source:
@@ -1219,6 +1224,7 @@ class SubAgentTracker:
             if not child.pending_start:
                 return False
             child.claims.setdefault(child.owner, child.opened_at)
+            self._set_opening_clock(child, child.pending_start)
             self._confirm_start(child, child.pending_start)
         return child.running
 

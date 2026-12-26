@@ -539,7 +539,7 @@ def test_link_during_drain(reader_name, proof, inside, status, kind, answers, mo
     assert run(False) == run(True)
 
 
-def _continuation_before_interrupt(reader_name, monkeypatch):
+def _continuation_before_interrupt(reader_name, monkeypatch, inside, window):
     from types import SimpleNamespace
     from llm_agents.codex import subagent_wait
 
@@ -553,19 +553,26 @@ def _continuation_before_interrupt(reader_name, monkeypatch):
     receive = reader.on_event
     subs.main_answered()
     receive(turn("turn/started", "kid", "a"))
-    subs.open_window(100)
-    receive(turn("turn/started", "kid", ""))
+    if window:
+        subs.open_window(100)
+    if not inside:
+        receive(turn("turn/started", "kid", ""))
     receive(turn("turn/started", "root", "continuation"))
+    if inside:
+        receive(turn("turn/started", "kid", ""))
     return reader, server, calls
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("status", ["interrupted", "completed"])
-def test_link_before_interrupt(reader_name, status, monkeypatch):
+@pytest.mark.parametrize("inside,window,status", [
+    (False, True, "interrupted"), (False, True, "completed"),
+    (True, True, "completed"), (False, False, "completed"), (True, False, "completed"),
+])
+def test_link_before_interrupt(reader_name, inside, window, status, monkeypatch):
     from llm_agents.codex import subagent_wait
 
     def run(delayed):
-        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch)
+        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch, inside, window)
         subs = reader.subs
         receive = reader.on_event
         receive(anonymous("turn/started", "b"))
@@ -575,18 +582,22 @@ def test_link_before_interrupt(reader_name, status, monkeypatch):
         if delayed:
             receive(link_record("b"))
         assert subs.open_threads() == {"kid": "b"}
-        assert subs.next_due() == 100
+        assert subs.open_threads(late_only=True) == ({} if inside else {"kid": "b"})
+        due = window and not inside
+        assert subs.next_due() == (100 if due else None)
         wait = subagent_wait.SubAgentWait(lambda event: None, None)
         subagent_wait.enforce_deadlines(server, reader, wait)
-        assert calls == [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
-        assert subs.next_due() == 100 + subagents.SUB_AGENT_INTERRUPT_S
+        interrupt = ("turn/interrupt", {"threadId": "kid", "turnId": "b"})
+        assert calls == ([interrupt] if due else [])
+        assert subs.next_due() == (100 + subagents.SUB_AGENT_INTERRUPT_S if due else None)
         receive(message("kid", "b", "B"))
         receive(turn("turn/completed", "kid", "b", status=status))
         assert subs.next_due() is None
         receive(turn("turn/completed", "root", "continuation", status="completed"))
         subs.main_answered()
-        fate, = subs.fates()
-        assert fate.late and fate.answer == "B" and not fate.told
+        fate, = subs.fates(["kid"])
+        assert fate.late == (not inside) and fate.answer == "B" and not fate.told
+        assert subs.fates() == ([] if inside else [fate])
         prompt = subs.turn_prompt("", "w")
         if status == "interrupted":
             assert fate.state == "cut" and not fate.maybe_read
@@ -606,11 +617,13 @@ def test_link_before_interrupt(reader_name, status, monkeypatch):
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("follow_up", [False, True])
-def test_verdict_before_owner_finishes(reader_name, follow_up, monkeypatch):
+@pytest.mark.parametrize("inside", [False, True])
+@pytest.mark.parametrize("window", [False, True])
+def test_verdict_before_owner_finishes(reader_name, follow_up, inside, window, monkeypatch):
     from llm_agents.codex import subagent_wait
 
     def run(delayed):
-        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch)
+        reader, server, calls = _continuation_before_interrupt(reader_name, monkeypatch, inside, window)
         subs = reader.subs
         receive = reader.on_event
         if not delayed:
@@ -636,8 +649,8 @@ def test_verdict_before_owner_finishes(reader_name, follow_up, monkeypatch):
         fate, = subs.fates(["kid"])
         assert fate.state == "finished" and fate.maybe_read and not fate.told
         assert fate.answer == ("C" if follow_up else "B")
-        assert fate.late == (not follow_up)
-        assert subs.fates() == ([] if follow_up else [fate])
+        assert fate.late == (not follow_up and not inside)
+        assert subs.fates() == ([] if follow_up or inside else [fate])
         return fate, subs.fates()
 
     assert run(False) == run(True)
