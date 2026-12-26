@@ -596,6 +596,74 @@ def test_write_off_stream_order(phase, expected, link):
         assert (partial.state, finished.state) == ("cut", "finished")
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("verdict", ["a", None])
+@pytest.mark.parametrize("final", [False, True])
+@pytest.mark.parametrize("before, after, preview, identified", [
+    ([None], ["a"], "first second", "first second"),
+    ([], ["a", None], "first second", "first second"),
+    ([], ["a"], "first", "first"),
+    ([], ["a", "b"], "", "first"),
+    ([], ["a", None, "b"], "second", "first second"),
+    (["anonymous"], [None], "first second", "first second"),
+])
+def test_write_off_missing_ids(reader_name, verdict, final, before, after, preview, identified):
+    from llm_agents.codex.turn import TurnRunner
+
+    if reader_name == "worker":
+        reader = TurnRunner()
+        reader.outcome.thread_id = "root"
+    else:
+        reader = providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+    reader.on_event(turn("turn/started", "root", "first"))
+    spawn = link_record()
+    spawn["params"]["item"]["kind"] = "started"
+    reader.on_event(spawn)
+    reader.on_event(turn("turn/completed", "root", "first", status="completed"))
+    for index, tag in enumerate(before + after):
+        if index == len(before):
+            reader.subs.interrupt_open(0)
+            reader.subs.write_off(0)
+        event = message("kid", tag, ("first", "second", "third")[index])
+        if tag is None:
+            del event["params"]["turnId"]
+        elif tag == "anonymous":
+            del event["params"]["threadId"]
+            event["params"].update(turnId="a", turn={"id": "a", "rootTurnId": "first"})
+        if final:
+            event["params"]["item"]["phase"] = "final_answer"
+        reader.on_event(event)
+    if "anonymous" in before:
+        reader.on_event(link_record())
+    partial, = reader.subs.fates()
+    end = turn("turn/completed", "kid", verdict, status="completed", items=[])
+    if verdict is None:
+        del end["params"]["turn"]["id"]
+    reader.on_event(end)
+    finished, = reader.subs.fates()
+    assert (partial.state, finished.state) == ("cut", "finished")
+
+    def expected(words):
+        return "\n\n".join(words.split()) if final else words.split(" ")[-1]
+
+    assert partial.answer == expected(preview)
+    assert finished.answer == expected(identified if verdict else preview)
+
+
+def test_linked_verdict_keeps_untagged_spawn_message():
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    live = message("kid", "", "live")
+    del live["params"]["turnId"]
+    tracker.on_child_message(live)
+    tracker.on_child_message(anonymous("turn/completed", "a", items=[]))
+    tracker.identity_record(link_record())
+    fate, = tracker.fates()
+    assert fate.state == "finished" and fate.answer == "live"
+
+
 @pytest.mark.parametrize("order", list(permutations(("named", "verdict", "link"))))
 def test_write_off_competing_turns(order):
     tracker = subagents.SubAgentTracker()
