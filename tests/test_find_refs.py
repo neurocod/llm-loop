@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 
 import find_refs
+from llm_agents.codex.testing import foreign_repository
 
 TOOLS = Path(__file__).resolve().parents[1] / "agent-tools"
 # Each run is two git greps over a three-file repository, well under a second;
@@ -17,7 +18,7 @@ TOOLS = Path(__file__).resolve().parents[1] / "agent-tools"
 CAP_S = 60
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def isolated_git(monkeypatch, tmp_path):
     # Cover setup, in-process searches and CLI children, including tests
     # without the repo fixture. Keep the repository's own grep.patternType.
@@ -27,11 +28,13 @@ def isolated_git(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
-    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'core.longpaths'='true'")
+    # Git also reads XDG's git/ignore without any global config file.
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS",
+                       f"'core.longpaths'='true' 'core.excludesFile'='{os.devnull}'")
 
 
 @pytest.fixture
-def repo(tmp_path):
+def repo(tmp_path, isolated_git):
     root = tmp_path / "repo"
     root.mkdir()
     subprocess.run(["git", "init", "--quiet"], cwd=root, check=True)
@@ -47,6 +50,33 @@ def _gate(*args: str, cwd: Path) -> subprocess.CompletedProcess:
     return subprocess.run([sys.executable, str(TOOLS / "rename_gate.py"), *args],
                           cwd=cwd, capture_output=True, text=True, encoding="utf-8",
                           check=False, timeout=CAP_S)
+
+
+def test_fixture_ignores_foreign_git_routes_and_global_ignore(tmp_path, monkeypatch, request, capsys):
+    foreign, routes = foreign_repository(tmp_path)
+
+    def snapshot():
+        return {p.relative_to(foreign): p.read_bytes() for p in foreign.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    assert before[Path(".git/index")]
+    for key, value in routes.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("GIT_CONFIG", str(foreign / ".git/config"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    (tmp_path / "git").mkdir()
+    (tmp_path / "git/ignore").write_bytes(b"live.txt\n")
+
+    # Request setup only after installing the inherited environment.
+    root = request.getfixturevalue("repo")
+    subprocess.run(["git", "config", "grep.patternType", "fixed"], cwd=root, check=True)
+    subprocess.run(["git", "add", "notes"], cwd=root, check=True)
+    assert snapshot() == before
+    assert find_refs.run(["staleName"], False, False, [], gate=True, repo=str(root)) == 1
+    assert "live.txt:1:staleName" in capsys.readouterr().out
+    done = _gate("staleName", cwd=root)
+    assert done.returncode == 1 and "live.txt:1:staleName" in done.stdout
+    assert snapshot() == before
 
 
 def test_an_excluded_glob_is_never_a_hit(repo, capsys):
@@ -519,7 +549,7 @@ def test_the_gate_runs_from_anywhere_with_repo_and_a_later_repo_wins(repo, tmp_p
     assert "3 live hit(s)" in done.stdout
 
 
-def test_without_a_repository_the_gate_judges_nothing(tmp_path):
+def test_without_a_repository_the_gate_judges_nothing(tmp_path, isolated_git):
     lonely = tmp_path / "lonely"
     lonely.mkdir()
     done = _gate("--repo", str(lonely), "staleName", cwd=lonely)
@@ -527,7 +557,7 @@ def test_without_a_repository_the_gate_judges_nothing(tmp_path):
     assert "not inside a git work tree" in done.stderr
 
 
-def test_a_missing_repo_directory_is_named_as_such(tmp_path):
+def test_a_missing_repo_directory_is_named_as_such(tmp_path, isolated_git):
     missing = tmp_path / "no-such-dir"
     done = _gate("--repo", str(missing), "staleName", cwd=tmp_path)
     assert done.returncode == find_refs.NO_REPO_EXIT, done.stdout + done.stderr
