@@ -24,7 +24,7 @@ from llm_agents.codex import sandbox
 from llm_agents.codex.command_rebase import BROKER
 from llm_agents.codex.registry import AgentRecord
 from llm_agents.git import rebase as broker
-from llm_agents.codex.testing import PS, control_git_env, redirected_control
+from llm_agents.codex.testing import PS, control_git_env, planted_hook_control, redirected_control
 from core_judge_support import (commit_judge, git_in, junction, nested_filter, pool_slot,
                                 slot_with_submodule)
 from core_policy import CORE_POLICY
@@ -237,7 +237,9 @@ def test_the_broker_runs_no_hook_the_worker_planted(tmp_path, monkeypatch):
     assert (slot / "src/a.ts").read_text(encoding="utf-8") == "t\n"
     assert not marker.exists(), marker.read_text(encoding="utf-8")
     # The control: the same hooks DO run under a plain git in this fixture.
-    _plain_git(slot, "checkout", "--quiet", "--detach")
+    with planted_hook_control(monkeypatch):
+        checkout = _plain_git(slot, "checkout", "--quiet", "--detach")
+    assert checkout.returncode == 0, checkout.stderr
     assert "post-checkout" in marker.read_text(encoding="utf-8")
 
 

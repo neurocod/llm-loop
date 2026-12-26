@@ -187,7 +187,16 @@ def redirected_control(tmp_path: Path, monkeypatch: Any):
         worker.setenv("GIT_TRACE", trace.as_posix())
         yield
     assert snapshot() == before
-    assert trace.read_bytes(), "Git did not inherit the worker's GIT_TRACE"
+    assert trace.is_file() and trace.stat().st_size, "Git did not inherit the worker's GIT_TRACE"
+
+
+@contextmanager
+def planted_hook_control(monkeypatch: Any):
+    """Let the fixture's local core.hooksPath win over inherited command-line config."""
+    with monkeypatch.context() as control:
+        control.delenv("GIT_CONFIG_PARAMETERS", raising=False)
+        control.delenv("GIT_CONFIG_COUNT", raising=False)
+        yield
 
 
 def pool_slot(tmp_path: Path, files: Mapping[str, str], deleted: Iterable[str] = (),

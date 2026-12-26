@@ -24,7 +24,8 @@ import pytest
 from llm_agents import host_policy
 from llm_agents.codex import command_brokers, sandbox
 from llm_agents.codex.command_commit import BROKER
-from llm_agents.codex.testing import PS, control_git_env, junction, redirected_control
+from llm_agents.codex.testing import (
+    PS, control_git_env, junction, planted_hook_control, redirected_control)
 from llm_agents.git import commit_broker
 from llm_agents.git.commit_identity import ENV as APPROVALS
 from core_judge_support import (commit_judge, foreign_repository, git_in, nested_filter,
@@ -497,7 +498,8 @@ def test_the_bridge_path_carries_git_bash_s_bare_git(tmp_path, monkeypatch):
     monkeypatch.setenv("MSYSTEM", bare.parents[1].name.upper())
     set_bridge_path(monkeypatch)
     assert Path(shutil.which("git")).resolve() == bare.resolve()
-    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "hooked", control=True)
+    with planted_hook_control(monkeypatch):
+        git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "hooked", control=True)
     assert "pre-commit" in marker.read_text(encoding="utf-8")
     git_in(slot, "submodule", "status", control=True)
 
@@ -517,7 +519,8 @@ def test_the_commit_runs_the_host_s_hooks_not_the_planted_ones(tmp_path, monkeyp
     assert "Host-Hook: ran" in _head_message(slot)
     assert not marker.exists(), marker.read_text(encoding="utf-8")
     # The control: the same planted hooks DO run under a plain commit here.
-    git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "control", control=True)
+    with planted_hook_control(monkeypatch):
+        git_in(slot, "commit", "--quiet", "--allow-empty", "-m", "control", control=True)
     assert "pre-commit" in marker.read_text(encoding="utf-8")
 
 
