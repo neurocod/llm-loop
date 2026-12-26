@@ -10,6 +10,7 @@ bounds below at call time — tests shorten them by patching this module.
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from typing import Collection, Iterator, Optional, Union
 
 from llm_loop.wire import codex_app_event_thread
@@ -325,7 +326,12 @@ class _Child:
         self.cut_after = ends
         self.cut_candidates = frozenset(self.early) if not self.opened else frozenset()
 
-    def interval_messages(self, target: "_Result") -> list[tuple[int, dict]]:
+    def reports(self) -> Iterator[_Report]:
+        intervals = self.interval_messages()
+        for result in self.results:
+            yield _Report(result, intervals.get(result, []))
+
+    def interval_messages(self) -> dict[_Result, list[tuple[int, dict]]]:
         """Partition by original event order, independently of link order.
 
         Idle output leads into the next start or verdict. A write-off
@@ -333,7 +339,7 @@ class _Child:
         close it earlier. A provisional preview shares its result's owner.
         """
         if not self.unassigned:
-            return []
+            return {}
         # The child stands for a live or displaced owner without a result.
         boundaries = {at: ("start", self) for at in self.openings.values()}
         for at in self.claims.values():
@@ -355,7 +361,7 @@ class _Child:
             while preview:
                 boundaries[preview.written_off_at] = ("preview", self)
                 preview = preview.provisional
-        items = []
+        items = {}
         active = None
         previewing = False
         seen = set()
@@ -370,8 +376,8 @@ class _Child:
             successor = kind == "end" and previewing
             recipient = owner if successor or active is None else active
             while index < len(self.unassigned) and self.unassigned[index][0] <= at:
-                if recipient is target:
-                    items.append(self.unassigned[index])
+                if recipient is not self:
+                    items.setdefault(recipient, []).append(self.unassigned[index])
                 index += 1
             if kind != "end":
                 active = owner
@@ -381,8 +387,8 @@ class _Child:
             elif active is owner or successor:
                 active = None
                 previewing = False
-        if active is target:
-            items.extend(self.unassigned[index:])
+        if active is not None and active is not self:
+            items.setdefault(active, []).extend(self.unassigned[index:])
         return items
 
     def message_owner(self) -> str:
@@ -454,7 +460,7 @@ class _Result:
     opened: int
     # "" when it was written off before its turn was announced.
     turn_id: str
-    # Read through: a message that arrives after the write-off is in `text`.
+    # A report also includes messages that arrived after the write-off.
     said: _Messages
     # Interrupted, and did not complete by itself.
     cut: bool
@@ -515,18 +521,11 @@ class _Result:
     def written_off(self) -> bool:
         return self.cut and not self.status
 
-    @property
-    def text(self) -> str:
-        partial = self.cut or self.status in ("failed", "interrupted")
-        said = self._messages()
-        return said.answer or (said.commentary if partial else "")
-
-    def _messages(self) -> _Messages:
+    def _messages(self, items: list[tuple[int, dict]]) -> _Messages:
         said = self.said
         if self.written_off and not self.turn_id and self is self.child.last:
             said = self.child.early_messages(self.child.message_owner(), consume=False)
             said.merge(self.said)
-        items = self.child.interval_messages(self)
         if self.provisional or items:
             merged = _Messages(live=items)
             for previous in self._previews():
@@ -541,48 +540,75 @@ class _Result:
             yield previous
             previous = previous.provisional
 
-    @property
-    def delivery(self) -> Optional[_Sent]:
-        if self.cut and self.provisional:
-            return self.cut_delivery(self.told, *(p.told for p in self._previews()))
-        return self.told
 
-    @property
-    def end_told(self) -> bool:
-        sent = self.delivery
-        return sent is not None and sent.cut == self.cut
+@dataclass
+class _Report:
+    """One query's view of a result. A late link can change even old intervals."""
+    result: _Result
+    items: list[tuple[int, dict]]
 
-    @property
-    def text_told(self) -> bool:
-        text = self.text.strip()
-        sent = self.delivery
-        return not text or (sent is not None and self._quoted_text(sent, text))
+    @cached_property
+    def messages(self) -> _Messages:
+        return self.result._messages(self.items)
 
-    def _quoted_text(self, sent: _Sent, text: str) -> bool:
-        if sent.text == text:
+    @cached_property
+    def text(self) -> str:
+        partial = self.result.cut or self.result.status in ("failed", "interrupted")
+        return self.messages.answer or (self.messages.commentary if partial else "")
+
+    @cached_property
+    def message(self) -> str:
+        return self.text.strip()
+
+    @cached_property
+    def finals(self) -> frozenset[int]:
+        return self.messages._final_events()
+
+    def _quoted_text(self, sent: _Sent) -> bool:
+        if sent.text == self.message:
             return True
-        if not sent.whole or not sent.finals:
-            return False
-        finals = self._messages()._final_events()
-        return bool(finals) and finals <= sent.finals
+        return sent.whole and bool(sent.finals) and bool(self.finals) and self.finals <= sent.finals
 
-    def cut_delivery(self, *records: Optional[_Sent]) -> Optional[_Sent]:
+    def cut_delivery(self, *records: Optional[_Sent]) -> tuple[Optional[_Sent], bool]:
         """A prompt may have announced the cut and quoted its message under
-        separate identities. Keep the best actual quote of the current text."""
+        separate identities. Keep the best actual quote and whether it matches."""
         sent = [record for record in records if record is not None]
         if not sent:
-            return None
-        text = self.text.strip()
-        quote = max(sent, key=lambda record: (self._quoted_text(record, text), record.whole))
-        return _Sent(any(record.cut for record in sent), quote.text, quote.whole,
-                     finals=quote.finals)
+            return None, False
+        matches, quote = max(((self._quoted_text(record), record) for record in sent),
+                             key=lambda pair: (pair[0], pair[1].whole))
+        return (_Sent(any(record.cut for record in sent), quote.text, quote.whole,
+                      finals=quote.finals), matches)
+
+    @cached_property
+    def delivery(self) -> tuple[Optional[_Sent], bool]:
+        result = self.result
+        if result.cut and result.provisional:
+            return self.cut_delivery(result.told, *(p.told for p in result._previews()))
+        sent = result.told
+        return sent, sent is not None and self._quoted_text(sent)
+
+    @cached_property
+    def end_told(self) -> bool:
+        sent, _ = self.delivery
+        return sent is not None and sent.cut == self.result.cut
+
+    @cached_property
+    def text_told(self) -> bool:
+        return self.delivery[1] or not self.message
+
+    @property
+    def told_part(self) -> bool:
+        sent, _ = self.delivery
+        return self.end_told and sent is not None and not (sent.whole and self.text_told)
 
     @property
     def owed(self) -> bool:
         """No main turn that answered accounts for it, or for all of it. One
         that ended inside such a turn is quoted to the caller instead
         (`SubAgentTracker.fates`), not sent back."""
-        if self.maybe_read or (self.cut and self.opened < self.child.settled):
+        result = self.result
+        if result.maybe_read or (result.cut and result.opened < result.child.settled):
             return False
         return not (self.end_told and self.text_told)
 
@@ -814,12 +840,13 @@ class SubAgentTracker:
         if provisional is None:
             return
         sent = self._carried.pop(provisional, None)
-        if result.cut:
-            result.told = result.cut_delivery(result.told, provisional.told)
+        if result.cut and (sent or provisional.told or result.told or result in self._carried):
+            report = _Report(result, result.child.interval_messages().get(result, []))
+            result.told, _ = report.cut_delivery(result.told, provisional.told)
             # An in-flight quote counts only if this main turn answers.
             carried = self._carried.get(result)
             if sent or carried:
-                delivery = result.cut_delivery(carried, sent, result.told)
+                delivery, _ = report.cut_delivery(carried, sent, result.told)
                 assert delivery is not None
                 self._carried[result] = delivery
 
@@ -1345,8 +1372,9 @@ class SubAgentTracker:
                     child.settled = max(child.settled, start)
             child.reopened_in = {stamp: start for stamp, start in child.reopened_in.items()
                                  if stamp[0] > generation}
-            for result in child.results:
-                if not result.cut and result.owed:
+            for report in child.reports():
+                result = report.result
+                if not result.cut and report.owed:
                     result.maybe_read = self._covered(result.main_turn)
 
     def begin_resend(self, *, held: bool) -> None:
@@ -1456,12 +1484,12 @@ class SubAgentTracker:
         child = self._children.get(thread)
         return child.path if child is not None else "?"
 
-    def _owed(self) -> list[_Result]:
+    def _owed(self) -> list[_Report]:
         """What the main thread is owed, cut ones first, each kind in the order
         it ended."""
-        return sorted((result for child in self._children.values()
-                       for result in child.results if result.owed),
-                      key=lambda result: (not result.cut, result.order))
+        return sorted((report for child in self._children.values()
+                       for report in child.reports() if report.owed),
+                      key=lambda report: (not report.result.cut, report.result.order))
 
     def turn_prompt(self, report_clause: str, agent: str) -> Optional[Prompt]:
         """The one turn to send the main thread about its children, or None
@@ -1470,7 +1498,7 @@ class SubAgentTracker:
         owed = self._owed()
         if not owed:
             return None
-        cut = any(result.cut and not result.end_told for result in owed)
+        cut = any(report.result.cut and not report.end_told for report in owed)
         return self._prompt(
             RESTART_TURN if cut else DONE_TURN,
             (RESTART_PROMPT if cut else DONE_PROMPT).format(
@@ -1495,7 +1523,7 @@ class SubAgentTracker:
             [result.child.path for result in self._carried if result.cut is cut]
             for cut in (False, True)))
 
-    def _quoted(self, results: list[_Result], agent: str) -> str:
+    def _quoted(self, reports: list[_Report], agent: str) -> str:
         """Each result's verdict, the child's files and its message, capped, for
         the next prompt. What it delivers becomes `_carried`: a message left
         out for want of room is not delivered by the command that prints it,
@@ -1503,14 +1531,15 @@ class SubAgentTracker:
         self._carried = {}
         self._carried_in = None
         parts, room = [], PROMPT_CHARS
-        for result in results:
+        for report in reports:
+            result = report.result
             child = result.child
             files = ", ".join(child.files) if child.files else "none"
             verdict = "" if result.cut else _verdict(result)
             since = "" if result is child.last else " (it was given another turn since)"
-            if result.cut and result.end_told:
+            if result.cut and report.end_told:
                 since += " (you were told of this; its message is what you were not sent)"
-            message = result.text.strip()
+            message = report.message
             quote = _capped(message, ANSWER_CHARS, agent, child.path) or "(no message)"
             fits = agent is None or len(quote) <= room
             if fits:
@@ -1524,7 +1553,7 @@ class SubAgentTracker:
                     result.cut, message if fits else None,
                     whole=quote in (message, "(no message)"),
                     owner=result.turn_id or child.message_owner(),
-                    finals=result._messages()._final_events() if fits else frozenset())
+                    finals=report.finals if fits else frozenset())
             label = ("Its last message:" if result.status == "completed"
                      else "Its last message (PARTIAL — its turn did not "
                           "complete):")
@@ -1538,19 +1567,21 @@ class SubAgentTracker:
         child that outlived a main turn, was cut, was restarted after a cut, or
         is among the threads `named`; in spawn order. One that ran and ended
         inside one main turn that answered is not news."""
-        return [SubAgentFate(path=child.path, thread_id=child.thread,
-                             state="cut" if result.cut else "finished",
-                             files=list(child.files), told=result.end_told,
-                             told_part=result.end_told and not (
-                                 result.delivery.whole and result.text_told),
-                             late=result.late, maybe_read=result.maybe_read,
-                             answer="" if result.end_told and result.text_told
-                             else result.text,
-                             status=result.status, error=result.error,
-                             error_kind=result.error_kind,
-                             restarted=result is child.last and child.restarted)
-                for child in self._children.values()
-                for result in child.results
-                if result.owed or (result is child.last and (
-                    result.late or result.cut or child.restarted
-                    or child.thread in named))]
+        fates = []
+        for child in self._children.values():
+            for report in child.reports():
+                result = report.result
+                last = result is child.last
+                restarted = last and child.restarted
+                if report.owed or (last and (result.late or result.cut or restarted
+                                             or child.thread in named)):
+                    fates.append(SubAgentFate(
+                        path=child.path, thread_id=child.thread,
+                        state="cut" if result.cut else "finished",
+                        files=list(child.files), told=report.end_told,
+                        told_part=report.told_part, late=result.late,
+                        maybe_read=result.maybe_read,
+                        answer="" if report.end_told and report.text_told else report.text,
+                        status=result.status, error=result.error,
+                        error_kind=result.error_kind, restarted=restarted))
+        return fates

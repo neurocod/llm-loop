@@ -1895,12 +1895,13 @@ def test_verdict_only_answer_survives_late_completion(reader_name, started, link
     reader.on_event(turn("turn/completed", "kid", "x", status="completed"))
     if link == "after":
         reader.on_event(link_record("b"))
-    x, b = subs._children["kid"].results
+    x, b = subs._children["kid"].reports()
     assert (x.text, b.text) == ("original", "successor")
     assert subs.turn_prompt("", "w").text.count("successor") == int(link == "after")
     reader.on_event(turn("turn/started", "kid", "c"))
     reader.on_event(turn("turn/completed", "kid", "c", status="completed"))
-    assert subs._children["kid"].last.text == "third"
+    kid = subs._children["kid"]
+    assert next(r.text for r in kid.reports() if r.result is kid.last) == "third"
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
@@ -2065,10 +2066,11 @@ def test_three_turn_message_owners(reader_name, state, starts):
                 reader.on_event(anonymous("turn/completed", name, status="completed"))
             else:
                 reader.on_event(turn("turn/completed", "kid", name, status="completed"))
-        results = subs._children["kid"].results
-        assert sorted((r.turn_id, r.text) for r in results) == sorted(expected.items()), schedule
+        kid = subs._children["kid"]
+        actual = sorted((r.result.turn_id, r.text) for r in kid.reports())
+        assert actual == sorted(expected.items()), schedule
         if "" in expected:
-            previous, = (r for r in results if not r.turn_id)
+            previous, = (r for r in kid.results if not r.turn_id)
             assert previous in subs._carried
         assert not subs.open_threads()
 
@@ -2220,7 +2222,7 @@ def test_spawn_prefix_link_order(reader_name, order, late):
         subs.main_answered()
     if late and order != "between":
         reader.on_event(link_record())
-    first, second = subs._children["kid"].results
+    first, second = subs._children["kid"].reports()
     assert (first.text, second.text) == ("original", "successor")
     if order == "delivered":
         prompt = subs.turn_prompt("", "w")
@@ -3168,6 +3170,72 @@ def test_write_off_competing_turns(order):
     assert [f.answer for f in tracker.fates()] == [""]
     tracker.on_child_message(anonymous("turn/completed", "a", items=[]))
     assert [(f.thread_id, f.answer) for f in tracker.fates()] == [("kid", ""), ("kid", "only A")]
+
+
+def test_one_partition_per_query(monkeypatch):
+    tracker = subagents.SubAgentTracker()
+    for name in "abc":
+        tracker.on_turn_started("kid", name)
+        tracker.on_item("kid", "", message("kid", "", name)["params"]["item"])
+        tracker.on_turn_completed("kid", {"id": name})
+
+    partitions = []
+    reads = []
+    partition = subagents._Child.interval_messages
+    read = subagents._Result._messages
+
+    def intervals(child):
+        partitions.append(child.thread)
+        return partition(child)
+
+    def messages(result, items):
+        reads.append(result.turn_id)
+        return read(result, items)
+
+    monkeypatch.setattr(subagents._Child, "interval_messages", intervals)
+    monkeypatch.setattr(subagents._Result, "_messages", messages)
+    assert tracker.turn_prompt("", "w")
+    assert partitions == ["kid"] and reads == list("abc")
+    tracker.main_started()
+    tracker.main_completed()
+    tracker.main_answered()
+    partitions.clear()
+    reads.clear()
+    fate, = tracker.fates()
+    assert fate.told and not fate.answer
+    assert partitions == ["kid"] and reads == list("abc")
+
+
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("announced", [False, True])
+def test_failed_delivery_then_late_link(started, announced):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record(dict(link_record()["params"]["item"], kind="started"))
+    if started:
+        tracker.on_turn_started("kid", "")
+    tracker.interrupt_open(0)
+    tracker.write_off(0)
+    if announced:
+        assert tracker.turn_prompt("", "w").cut
+        tracker.main_started()
+        tracker.main_completed()
+        tracker.main_answered()
+    item = message("", "a", "partial", phase="final_answer")["params"]["item"]
+    tracker.on_child_message(anonymous("turn/completed", "a", status="failed", items=[item]))
+    assert len(tracker.fates()) == 2
+    assert "partial" in tracker.turn_prompt("", "w").text
+    tracker.main_started()
+    tracker.main_completed()  # No answer, so the quote is still owed.
+    tracker.identity_record(link_record())
+    pending, = tracker.fates()
+    assert pending.state == "cut" and pending.told == announced and pending.answer == "partial"
+    assert tracker.retry_prompt("retry", "w", 0).text.count("partial") == 1
+    tracker.main_started()
+    tracker.main_completed()
+    tracker.main_answered()
+    delivered, = tracker.fates()
+    assert delivered.told and not delivered.told_part and not delivered.answer
+    assert tracker.turn_prompt("", "w") is None
 
 
 @pytest.mark.parametrize("capped", [False, True])
