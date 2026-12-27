@@ -813,6 +813,8 @@ def test_child_pending_usage_in_resend():
     resent.on_event(_child_edit("a"))
 
     assert (resent.outcome.input_tokens, resent.outcome.output_tokens) == (100, 6)
+    assert resent.subs is first.subs
+    assert resent.subs.usage["child"] == {"input_tokens": 100, "output_tokens": 6}
     assert not resent.subs._pending_usage
     assert ("kid",) not in resent.subs.usage
 
