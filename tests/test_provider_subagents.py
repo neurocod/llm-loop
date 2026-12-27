@@ -1771,10 +1771,64 @@ def test_network_during_sibling_drain(monkeypatch, phase, replay):
     assert network.started is None and network.total_s == 2.0
 
 
-def network_retry(name):
-    return {"method": "error", "params": {"threadId": "root", "turnId": name,
+def network_retry(name, thread="root"):
+    return {"method": "error", "params": {"threadId": thread, "turnId": name,
             "willRetry": True, "error": {"codexErrorInfo": "responseStreamDisconnected",
                                         "message": "Waiting for network"}}}
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_network_late_child_completion(monkeypatch, reader):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    network = wait.network
+    wait.on_event(network_retry("T1", "A"))
+    now = 10.0
+    wait.on_event(network_retry("T2", "A"))
+    now = 20.0
+    wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
+    now = 30.0
+    assert network.seconds(now) == 30
+    assert network.pending_turns == {"A": "T2"}
+    wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    assert not network.pending
+    assert network.total_s == network.child_s == 30
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("case", ["child", "shared", "unknown", "retry"])
+def test_network_bare_turn_id_during_concurrent_waits(monkeypatch, reader, case):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    network = wait.network
+    current = "first" if case == "shared" else "T2"
+    wait.on_event(network_retry("first"))
+    now = 10.0
+    wait.on_event(network_retry(current, "A"))
+    now = 20.0
+    if case == "retry":
+        retry = network_retry(current)
+        del retry["params"]["threadId"]
+        wait.on_event(retry)
+    else:
+        name = "unknown" if case == "unknown" else current
+        wait.on_event({"method": "item/started", "params": {"turnId": name}})
+    now = 30.0
+    assert network.seconds(now) == 30
+    assert network.tries == 2
+    assert network.pending_turns == {"root": "first", "A": current}
+    if case == "shared":
+        wait.on_event(message("root", "first", "answer"))
+    else:
+        wait.on_event({"method": "item/started", "params": {"turnId": "first"}})
+    assert network.pending == {"A": 10}
+    now = 40.0
+    wait.on_event(turn("turn/completed", "A", current, status="completed"))
+    assert not network.pending
+    assert network.total_s == 40
+    assert network.child_s == 10
 
 
 def _named_reader(reader):

@@ -270,13 +270,21 @@ class NetworkWait:
         self.main_thread = main_thread or self.main_thread
         thread = codex_app_event_thread(message)
         turn = codex_app_event_turn(message.get("params")) or ""
-        if codex_app_from_sub_agent(message, self.main_thread):
+        child = codex_app_from_sub_agent(message, self.main_thread)
+        if child:
             if not thread:
                 thread = self.child_threads.get(turn, "")
                 if not thread or thread == self.main_thread or self.pending_turns.get(thread) != turn:
                     return False
             elif turn and self.child_threads.setdefault(turn, thread) != thread:
                 self.child_threads[turn] = ""
+        elif not thread and turn:
+            # A bare ID cannot prove child origin, even if a child used it.
+            # With concurrent waits, require a match before assuming main.
+            if turn in self.child_threads or (
+                    len(self.pending) > 1 and self.main_thread in self.pending
+                    and self.pending_turns.get(self.main_thread) != turn):
+                return False
         thread = thread or self.main_thread
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
@@ -295,6 +303,11 @@ class NetworkWait:
             return True
         if thread in self.pending and (
                 method == "error" or method.startswith(("item/", "turn/"))):
+            # A retry can replace a child's turn before its old verdict arrives.
+            # Main turns instead transfer the wait to the current network owner.
+            pending_turn = self.pending_turns.get(thread)
+            if child and turn and pending_turn and turn != pending_turn:
+                return False
             del self.pending[thread]
             self.pending_turns.pop(thread, None)
             if not self.pending:
