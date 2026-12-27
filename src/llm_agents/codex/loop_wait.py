@@ -219,6 +219,48 @@ class LoopWait(MainAttempt):
                 wire.TURN_COMPLETED, wire.TURN_FAILED, wire.ERROR):
             self.events.append(event)
 
+    def _record_work(self, message, item, linked):
+        self.stream.observe_usage(message)
+        if item and not linked:
+            self.subs.on_record(item)
+
+    def _observe_unselected(self, message, name, item, linked, continuing):
+        method = message.get("method")
+        if self.turns.ended(name):
+            return None
+        announced = self.turns.announced(name)
+        # NetworkWait keys recovery by thread. Only the turn we are
+        # following can report a retry or progress on that thread.
+        if announced and name == self.stream.turn_id:
+            self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
+        if method == wire.APP_TURN_STARTED and name:
+            self.early_messages.pop(name, None)
+        if method == wire.APP_TURN_COMPLETED and name:
+            self.turns.heard(method, message["params"], name)
+            self.early_messages.pop(name, None)
+            selected = self.turns.reported
+            if continuing and not self.turns.awaiting_reply and selected and selected.ended:
+                if self.turns.active:
+                    self.stream.follow_turn(self.turns.active)
+                else:
+                    self.done = True
+        agent_message = item and item.get("type") == "agentMessage"
+        if name and agent_message:
+            if not announced:
+                self.early_messages.setdefault(name, []).append(message)
+            return None
+        pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
+        if not announced and not (continuing and (pinned or self.turns.awaiting_reply)):
+            return None
+        # An automatic continuation cannot acknowledge the prompt. Keep
+        # its usage, work and spawn records without publishing its answer.
+        if agent_message:
+            item = None
+        self._record_work(message, item, linked)
+        if item:
+            return wire.codex_app_event(message, self.stream.aggregate_usage())
+        return None
+
     def observe(self, message, continuing=False):
         name = event_turn_id(message.get("params"))
         if name is None:
@@ -246,48 +288,14 @@ class LoopWait(MainAttempt):
         # supply the answer, even while we wait out an older sibling.
         target = self.turns.reported_id or ""
         if not wire.codex_app_in_turn(message, target):
-            if self.turns.ended(name):
-                return None
-            # NetworkWait keys recovery by thread. Only the turn we are
-            # following can report a retry or progress on that thread.
-            if self.turns.announced(name) and name == self.stream.turn_id:
-                self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
-            if starting:
-                self.early_messages.pop(name, None)
-            if method == wire.APP_TURN_COMPLETED and name:
-                self.turns.heard(method, params, name)
-                self.early_messages.pop(name, None)
-                selected = self.turns.reported
-                if continuing and not self.turns.awaiting_reply and selected and selected.ended:
-                    if self.turns.active:
-                        self.stream.follow_turn(self.turns.active)
-                    else:
-                        self.done = True
-            if name and item and item.get("type") == "agentMessage":
-                if not self.turns.announced(name):
-                    self.early_messages.setdefault(name, []).append(message)
-                return None
-            pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
-            if not self.turns.announced(name) and not (
-                    continuing and (pinned or self.turns.awaiting_reply)):
-                return None
-            # An automatic continuation cannot acknowledge the prompt. Keep
-            # its usage, work and spawn records without publishing its answer.
-            self.stream.observe_usage(message)
-            if item and item.get("type") != "agentMessage":
-                if not linked:
-                    self.subs.on_record(item)
-                return wire.codex_app_event(message, self.stream.aggregate_usage())
-            return None
+            return self._observe_unselected(message, name, item, linked, continuing)
         if continuing and starting:
             self.stream.follow_turn(name)
             self.main_started()
             for early in self.early_messages.pop(name, []):
                 self.on_event(early)
         self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
-        self.stream.observe_usage(message)
-        if item and not linked:
-            self.subs.on_record(item)
+        self._record_work(message, item, linked)
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
             # answer through silent turns and ignore replays after completion.
