@@ -1536,9 +1536,14 @@ def main():
                 opener_overload()
             if SCENARIO.startswith("message-replay") and method == "thread/resume":
                 if SCENARIO in ("message-replay-old-loose", "message-replay-old-limit",
-                                "message-replay-old-unnamed"):
+                                "message-replay-old-unnamed", "message-replay-retired",
+                                "message-replay-retired-limit"):
                     old_id = "" if SCENARIO == "message-replay-old-unnamed" else "t-old"
                     root_turn(old_id)
+                    if SCENARIO.startswith("message-replay-retired"):
+                        # A child finishing the same ID cannot end the main replay.
+                        child_turn("th-child", old_id)
+                        child_done("th-child", old_id)
                     note("error", {"threadId": "th-fake", "willRetry": False,
                                    "error": {"message": "old overload",
                                              "codexErrorInfo": "serverOverloaded"}})
@@ -1554,7 +1559,10 @@ def main():
                     root_turn("t1")
                     says_in("t1", "first")
                     root_done("t1")
-                if SCENARIO in ("message-replay-limit", "message-replay-old-limit"):
+                if SCENARIO.startswith("message-replay-retired"):
+                    opener_overload()
+                if SCENARIO in ("message-replay-limit", "message-replay-old-limit",
+                                "message-replay-retired-limit"):
                     note("error", {"threadId": "th-fake", "willRetry": False,
                                    "error": {"message": "live limit",
                                              "codexErrorInfo": "usageLimitExceeded"}})
@@ -1566,7 +1574,8 @@ def main():
                 if SCENARIO in ("message-replay-live-refused", "message-replay-live-accepted"):
                     opener_overload(disconnect=False)
                 if SCENARIO in ("message-replay-resume-refused", "message-replay-failed",
-                                "message-replay-old-loose", "message-replay-old-unnamed"):
+                                "message-replay-old-loose", "message-replay-old-unnamed",
+                                "message-replay-retired"):
                     refuse_start(request_id)
                     continue
             if SCENARIO == "held-die" and method == "thread/resume":

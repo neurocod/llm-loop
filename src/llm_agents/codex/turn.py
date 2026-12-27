@@ -306,6 +306,7 @@ class TurnRunner(MainAttempt):
         self.start_requested = False
         self._last_success = ""
         self._resume_errors: Optional[dict[Optional[str], MainTurnErrors]] = None
+        self._replay_open: dict[str, None] = {}
         self._saved_turn: Optional[MainTurn] = None
         self._saved_answer: Optional[tuple] = None
         self.report = AttemptReport()
@@ -452,6 +453,15 @@ class TurnRunner(MainAttempt):
         child = codex_app_from_sub_agent(message, self.outcome.thread_id)
         item = completed_item(message)
         if not child:
+            # A previous attempt may have retired this ID. Its replay still
+            # brackets loose errors even when started() and heard() ignore it.
+            if self._resume_errors is not None and method in (N_TURN_STARTED, N_TURN_COMPLETED):
+                replay_id = name or next(reversed(self._replay_open), "")
+                if method == N_TURN_STARTED:
+                    self._replay_open[replay_id] = None
+                else:
+                    self._replay_open.pop(replay_id, None)
+                    self._resume_errors.pop(replay_id, None)
             self.turns.request_event(name, method, params, item)
             # A new continuation can take over the network account on
             # this very start, before it sends any other progress.
@@ -524,6 +534,7 @@ class TurnRunner(MainAttempt):
                 self.outcome.error = error.error
                 self.outcome.error_kind = error.error_kind
             self._resume_errors = None
+            self._replay_open.clear()
             self.turns.finish_replay()
             self.done = False
 
@@ -533,7 +544,7 @@ class TurnRunner(MainAttempt):
             return
         if self._resume_errors is not None and method == N_ERROR and not turn_id:
             # None means outside a turn. Older servers can announce a turn with ID "".
-            owner = self.turns.context_turn
+            owner = next(reversed(self._replay_open), None)
             self._resume_errors.setdefault(owner, MainTurnErrors()).record_error(params)
             return
         identified = self.export is not None and identifies_turn(params, self.outcome.thread_id, turn_id)
@@ -546,8 +557,6 @@ class TurnRunner(MainAttempt):
             return
         reported = self.turns.reported
         if turn.ended:
-            if self._resume_errors is not None:
-                self._resume_errors.pop(turn_id, None)
             turn.identified_verdict = identified
             pending = self._pending_usage
             held = self._held_checkpoint

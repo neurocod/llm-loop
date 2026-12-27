@@ -175,6 +175,27 @@ def test_only_live_resume_errors_trigger_retry(tmp_path, monkeypatch, worker_rep
         assert path.read_bytes() == "complete café".encode()
 
 
+@pytest.mark.parametrize("scenario", ["message-replay-retired", "message-replay-retired-limit"])
+def test_repeated_resume_discards_retired_turn_errors(tmp_path, monkeypatch, worker_report, scenario):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
+    outcome = turn.run_turn(record=record, prompt="again", resume=True,
+                            sleep=lambda _: None, reachable=lambda: True)
+    assert outcome.status == "failed"
+    if scenario.endswith("-limit"):
+        assert outcome.error.startswith("live limit") and outcome.error_kind == "usageLimitExceeded"
+    else:
+        assert "no such thread" in outcome.error and not outcome.error_kind
+    store = AgentStore("w")
+    assert outcome.service_retries == events.last_turn_trace(store.events_path).retries == 1
+    assert [e["reason"] for e in store.events()
+            if e.get("_meta") == events.RETRY_META and e.get("waiting")] == ["serverOverloaded"]
+    assert len(wire.turn_starts(tmp_path)) == 1
+    assert path.read_bytes() == b"first"
+
+
 @pytest.mark.parametrize("resume", [False, True])
 def test_successful_opener_cannot_mask_start_refusal(tmp_path, monkeypatch, worker_report, resume):
     record, _ = worker_report
