@@ -2203,29 +2203,80 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     assert selection["source"] == "file" and selection["read_error"] == "AmbiguousReportWriter"
 
 
-def test_locked_wrapper_comparison_retry(tmp_path, monkeypatch, worker_report, held_turn):
+@pytest.mark.parametrize("status", ["failed", "completed"])
+@pytest.mark.parametrize("failure", ["once", "twice", "stat", "capture", "interrupt"])
+def test_locked_wrapper_comparison_retry(tmp_path, monkeypatch, worker_report, held_turn,
+                                         status, failure):
     record, report = worker_report
-    unlink = type(report).unlink
-    blocked, deny = _deny_reads(report, 1)
+    unlink, stat, read = type(report).unlink, type(report).stat, type(report).read_bytes
+    original = TurnRunner.on_event
+    blocked, rereads = [], []
 
     def locked(path, **kwargs):
         if path == report and path.exists():
             raise PermissionError
         return unlink(path, **kwargs)
 
-    monkeypatch.setattr(type(report), "unlink", locked)
-    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-wrap"),
-                   lambda: monkeypatch.setattr(type(report), "read_bytes", deny))
-    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
-                                 sandbox=record.sandbox, role=record.role)
-    assert len(blocked) == 1 and not outcome.report_read_error
-    assert outcome.report_source == "file" and outcome.text.startswith("## Report\n### Done\nfirst")
-    assert "waiting for the last report" in outcome.text
-    assert AgentStore("w").read_answer() == outcome.text
-    assert b"### Done\nfirst" in report.read_bytes()
+    def deny(path):
+        if path == report:
+            if len(blocked) < (1 if failure in ("once", "interrupt") else 2):
+                blocked.append(path)
+                if failure == "interrupt":
+                    raise KeyboardInterrupt
+                raise PermissionError
+            rereads.append(path)
+        return read(path)
+
+    def deny_stat(path, **kwargs):
+        if path == report:
+            blocked.append(path)
+            raise PermissionError
+        return stat(path, **kwargs)
+
+    def deliver(runner, message):
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            message["params"]["turn"]["status"] = status
+        original(runner, message)
+
+    def lock():
+        if failure != "once":
+            report.write_bytes(b"unverified")
+        if failure == "stat":
+            monkeypatch.setattr(type(report), "stat", deny_stat)
+        monkeypatch.setattr(type(report), "read_bytes", deny)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    if failure not in ("stat", "capture"):
+        monkeypatch.setattr(type(report), "unlink", locked)
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-wrap"), lock)
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                  sandbox=record.sandbox, role=record.role)
+
+    store = AgentStore("w")
+    if failure == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        outcome = run()
+        assert outcome.text == store.read_answer()
+        assert outcome.report_source == "file"
+        assert bool(outcome.report_read_error) == (failure != "once")
+    assert store.read_answer().startswith("## Report\n### Done\nfirst")
+    assert "waiting for the last report" in store.read_answer()
+    assert len(blocked) == (2 if failure in ("twice", "capture") else 1)
+    if failure == "once":
+        assert b"### Done\nfirst" in read(report)
+    else:
+        assert not rereads and read(report) == b"unverified"
+        selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+        assert selection["source"] == "file" and selection["read_error"]
 
 
-@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("replace", [
+    None, b"", b" \r\n", b"\xef\xbb\xbf", b"\xff\xfe", " \t".encode("utf-16"),
+    b"final report", "final report".encode("utf-16")])
 def test_successful_child_after_failed_writer(tmp_path, monkeypatch, worker_report, held_turn, replace):
     record, report = worker_report
     original = TurnRunner.on_event
@@ -2237,8 +2288,8 @@ def test_successful_child_after_failed_writer(tmp_path, monkeypatch, worker_repo
             report.write_bytes(b"rejected")
             original(runner, _event(protocol.N_TURN_COMPLETED, {
                 "threadId": "th-other", "turn": {"id": "t-other", "status": "failed"}}))
-        if replace and _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
-            report.write_bytes(b"final report")
+        if replace is not None and _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            report.write_bytes(replace)
         original(runner, message)
 
     monkeypatch.setattr(TurnRunner, "on_event", deliver)
@@ -2246,13 +2297,15 @@ def test_successful_child_after_failed_writer(tmp_path, monkeypatch, worker_repo
                                  sandbox=record.sandbox, role=record.role)
     assert AgentStore("w").read_answer() == outcome.text
     assert outcome.report_source == "file"
-    if replace:
+    assert report.read_bytes() == (b"rejected" if replace is None else replace)
+    if replace in (b"final report", "final report".encode("utf-16")):
         assert not outcome.report_read_error and outcome.text.startswith("final report")
-        assert report.read_bytes() == b"final report"
     else:
         assert outcome.report_read_error == "AmbiguousReportWriter"
         assert outcome.text.startswith("## Report\n### Done\nfirst")
-        assert report.read_bytes() == b"rejected"
+        assert "waiting for the last report" in outcome.text
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert disputed.read_bytes() == b"rejected"
 
 
 def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
@@ -2658,7 +2711,14 @@ def test_automatic_stop_after_child_report(
     assert selection["status"] == "completed"
     assert len(wire.turn_starts(tmp_path)) == (1 if peer else 2)
     if last == "unreadable":
-        assert selection["source"] == "message" and selection["read_error"] == "PermissionError"
+        assert selection["read_error"] == "PermissionError"
+        if peer:
+            assert selection["source"] == "message"
+        else:
+            # Only the wrapper had a confirmed report before the lock.
+            assert selection["source"] == "file"
+            assert answer.startswith("## Report\n### Done\nfirst")
+            assert "waiting for the last report" in answer
         return
     assert answer.startswith("selected report A")
     assert selection["source"] == "file"

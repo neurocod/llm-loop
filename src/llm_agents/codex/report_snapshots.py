@@ -12,6 +12,16 @@ from typing import Callable, Optional
 Snapshot = tuple[Path, Optional[bytes]]
 
 
+def report_text(data: Optional[bytes]) -> str:
+    """Decode a publishable report, preserving its original spacing."""
+    if not data:
+        return ""
+    # PowerShell 5.1 redirection writes UTF-16; its UTF-8 encoding adds a BOM.
+    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    text = data.decode(encoding, errors="replace")
+    return text if text.strip() else ""
+
+
 def _read_snapshot(report: Path) -> Snapshot:
     """Read once. Only a missing file establishes absence."""
     try:
@@ -204,11 +214,11 @@ class ReportSnapshots:
         if attempt.saved_report is None or self.preserve_file:
             attempt.report_error = self.report_error or self.snapshot_error
 
-    def dispute_wrapper(self, saved: Snapshot) -> None:
+    def dispute_wrapper(self, saved: Snapshot, error: str) -> None:
         self.report_restore = saved
         self.preserve_file = True
         self.snapshot_error = ""
-        self.report_error = "AmbiguousReportWriter"
+        self.report_error = error or "AmbiguousReportWriter"
 
     @staticmethod
     def archive_dispute(candidate: Optional[Snapshot], log: Callable[[dict], None]) -> None:

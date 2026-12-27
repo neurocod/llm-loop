@@ -36,7 +36,7 @@ from .subagent_wait import (
     settle_sub_agents,
 )
 from .held_report import _HeldReport
-from .report_snapshots import AttemptReport, OriginalReport
+from .report_snapshots import AttemptReport, OriginalReport, report_text
 from .main_turns import MainTurn, MainTurns
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
@@ -1163,12 +1163,8 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
     if report is None or outcome.status != "completed" or outcome.error:
         return
     data, outcome.report_read_error = runner.report.read(report)
-    if data is None:
-        return
-    # PowerShell 5.1 redirection writes UTF-16; its UTF-8 encoding adds a BOM.
-    encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
-    text = data.decode(encoding, errors="replace")
-    if text.strip():
+    text = report_text(data)
+    if text:
         outcome.report_differs = text.strip() != outcome.message_text.strip()
         outcome.text = text
         outcome.report_source = "file"
