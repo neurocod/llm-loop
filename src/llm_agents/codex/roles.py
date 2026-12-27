@@ -65,6 +65,10 @@ def _worker_briefing(worktree_briefed: bool, scratch: Optional[Path],
         lines.append(f"Write the complete report to {report} as UTF-8 on every turn; "
                      "the wrapper reads that file as your answer. Your final message "
                      "is only a fallback when the file is missing or empty.")
+    elif scratch is not None:
+        lines.append("Put the complete report in your final message on every turn. "
+                     "The wrapper publishes it. Neither you nor your children "
+                     "should write a report file.")
     else:
         lines.append("There is no report file for this mode (full access has no "
                      "scratch root); put the complete report in your final message.")

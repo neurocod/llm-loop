@@ -387,6 +387,25 @@ def _remove_staged_report(staged: Path) -> None:
             raise
 
 
+def publish_message(report: Path, text: str, current: Optional[bytes]) -> None:
+    """Publish a complete UTF-8 file without truncating through a link."""
+    data = text.encode("utf-8")
+    target = tempfile.NamedTemporaryFile(dir=report.parent, delete=False)
+    staged = Path(target.name)
+    try:
+        with target:
+            if target.write(data) != len(data):
+                raise OSError("Short report write")
+        if current is None:
+            os.link(staged, report)
+        elif report.read_bytes() == current:
+            staged.replace(report)
+        else:
+            raise FileExistsError("Report changed after shutdown")
+    finally:
+        _remove_staged_report(staged)
+
+
 def _restore_report(report: Optional[Path], data: Optional[bytes], *,
                     only_if_missing: bool = False) -> None:
     if report is None:

@@ -639,10 +639,17 @@ def held_child_turn():
                 child_done("th-kid", "t-kid", "the kid's result")
             if "-prior-" in SCENARIO:
                 root_turn("t-prior")
-                root_says("successful message")
+                if "-tagged-" in SCENARIO:
+                    says_in("t-prior", "successful message")
+                else:
+                    root_says("successful message")
                 root_done("t-prior")
             root_turn("t-self")
-            root_says("automatic answer" if SCENARIO.endswith("-success") else "discard me")
+            answer = "automatic answer" if SCENARIO.endswith("-success") else "discard me"
+            if "-tagged-" in SCENARIO:
+                says_in("t-self", answer)
+            else:
+                root_says(answer)
             if "-child-inside-" in SCENARIO:
                 child_done("th-kid", "t-kid", "the kid's result")
             if SCENARIO.endswith("-success"):
@@ -767,7 +774,12 @@ def held_child_turn():
                 child_done("th-kid", "t-kid2", "child finished")
                 sys.exit(1)
         else:
+            if "-tagged-" in SCENARIO and SCENARIO.endswith("-replacement"):
+                says_in(turn_id, "resend message")
             root_done(turn_id)
+            if early:
+                PENDING_START = request_id
+                accept(turn_id)
         return
     if attempt == 2:
         if SCENARIO == "held-limit-early":
@@ -1082,6 +1094,13 @@ def on_steer(request_id, params):
 
 
 def run_turn():
+    if SCENARIO == "message-replacement":
+        attempt = attempt_number()
+        selected = f"t{attempt}"
+        root_turn(selected)
+        says_in(selected, "first" if attempt == 1 else "complete café")
+        root_done(selected)
+        return
     if SCENARIO in ("sibling-open", "sibling-expect", "child-open"):
         if SCENARIO == "sibling-expect" and attempt_number() == 1:
             root_turn("t1")

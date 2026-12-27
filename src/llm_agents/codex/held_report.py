@@ -4,11 +4,79 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 from .main_turns import MainTurn, MainTurns
-from .report_snapshots import ReportSnapshots, Snapshot, _HeldBytes
+from .report_snapshots import (
+    DisputeCopy, ReportSnapshots, Snapshot, _HeldBytes, _read_snapshot, publish_message,
+)
 from .subagents import ChildWriter, SubAgentTracker
+
+
+@dataclass(frozen=True)
+class ConfirmedMessage:
+    thread_id: str
+    turn_id: str
+    text: str
+
+
+@dataclass
+class MessageReport:
+    """Output only. Even a child's write before the first observation or
+    bytes identical to a final message cannot establish authorship."""
+
+    path: Path
+    log: Callable[[dict], None]
+    pending: list[DisputeCopy] = field(default_factory=list)
+    observed: Optional[DisputeCopy] = None
+    error: str = ""
+    disputed: bool = False
+
+    def observe(self, *, previous: bool = False) -> Optional[bytes]:
+        try:
+            candidate = _read_snapshot(self.path)
+        except OSError as exc:
+            self.error = type(exc).__name__
+            self.log({"_meta": "report_disputed", "error": self.error,
+                      "original": str(self.path)})
+            return None
+        if candidate[1] is None:
+            return None
+        if self.observed is None or self.observed.candidate != candidate:
+            self.observed = DisputeCopy(candidate)
+        copy = self.observed
+        if copy.event is None and all(item is not copy for item in self.pending):
+            # Share the shutdown retry queue. A second writer may displace
+            # this candidate even while its archive is temporarily locked.
+            self.pending.append(copy)
+            event = ReportSnapshots.archive_dispute(copy)
+            if previous and "path" in event:
+                event["_meta"] = "report_previous"
+            else:
+                self.disputed = True
+            self.log({**event, "original": str(self.path)})
+            if "path" in event:
+                copy.event = event
+                self.pending.remove(copy)
+            else:
+                self.error = event["error"]
+        return candidate[1]
+
+    def finish(self, answer: Optional[ConfirmedMessage]) -> str:
+        """Called after shutdown, with the store already holding the answer."""
+        current = self.observe()
+        if answer and not self.error:
+            try:
+                if current is not None:
+                    # The writer had access to scratch until shutdown. Verify
+                    # the archived bytes still exist before displacing them.
+                    assert self.observed and self.observed.target
+                    if self.observed.target.read_bytes() != current:
+                        return "DisputeCopyChanged"
+                publish_message(self.path, answer.text, current)
+            except (OSError, UnicodeError) as exc:
+                self.error = type(exc).__name__
+        return self.error or ("AmbiguousReportWriter" if self.disputed else "")
 
 
 @dataclass(frozen=True)

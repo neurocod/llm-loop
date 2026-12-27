@@ -19,6 +19,7 @@ from .. import ownership_lock
 from .paths import state_dir
 
 REGISTRY_NAME = "registry.json"
+MESSAGE_REPORT = "message-v2"
 
 
 def _strings(field: str, values: object) -> list[str]:
@@ -62,6 +63,9 @@ class AgentRecord:
     # Field and key keep their first host's word: records on disk carry
     # `allowOnlineProbes`, and the format does not change with the host.
     allow_online_probes: bool = False
+    # Opt in at thread creation only. Existing workers were instructed to
+    # write their only complete answer to a file, including on resume.
+    report_contract: str = ""
 
     @property
     def effective_sandbox(self) -> str:
@@ -87,6 +91,7 @@ class AgentRecord:
             "writable": _strings("writable", self.writable), "role": self.role,
             "gates": _strings("gates", self.gates),
             "allowOnlineProbes": self.allow_online_probes,
+            **({"reportContract": self.report_contract} if self.report_contract else {}),
         }
 
     @staticmethod
@@ -106,6 +111,7 @@ class AgentRecord:
             role=str(raw.get("role") or ""),
             gates=_strings("gates", raw.get("gates", [])),
             allow_online_probes=bool(raw.get("allowOnlineProbes")),
+            report_contract=raw.get("reportContract", ""),
         )
 
 

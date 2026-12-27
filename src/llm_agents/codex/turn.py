@@ -36,9 +36,9 @@ from .subagent_wait import (
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
     settle_sub_agents,
 )
-from .held_report import _HeldReport
+from .held_report import ConfirmedMessage, MessageReport, _HeldReport
 from .report_snapshots import AttemptReport, OriginalReport, report_text
-from .main_turns import MainTurn, MainTurns
+from .main_turns import MainTurn, MainTurns, identifies_turn
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
 from .steer import (
@@ -317,6 +317,9 @@ class TurnRunner(MainAttempt):
         self.follows = earlier is not None
         self._work = earlier._work if earlier else CompletedWork()
         self.servers = servers or (earlier.servers if earlier else None)
+        self.export: Optional[MessageReport] = earlier.export if earlier else None
+        self.confirmed: Optional[ConfirmedMessage] = earlier.confirmed if earlier else None
+        self._named_request = False
         self.network = NetworkWait(earlier.outcome.network_wait_s if earlier else 0.0)
         self.network.child_s = earlier.network.child_s if earlier else 0.0
         self.event_log: Callable[[dict], None] = lambda _message: None
@@ -430,6 +433,9 @@ class TurnRunner(MainAttempt):
 
     def on_event(self, message: dict) -> None:
         method = message.get("method")
+        if self.export and (method in (N_TURN_STARTED, N_TURN_COMPLETED)
+                            or completed_item(message)):
+            self.export.observe()
         name = event_turn_id(message.get("params"))
         if name is None:
             return
@@ -496,12 +502,17 @@ class TurnRunner(MainAttempt):
         # A retryable error is already being handled by the server.
         if method == N_ERROR and params.get("willRetry"):
             return
+        identified = self.export is not None and identifies_turn(params, self.outcome.thread_id, turn_id)
+        if self.export and method not in (N_ERROR, N_TURN_COMPLETED) and (
+                not identified or params["item"].get("phase") != "final_answer"):
+            return
         turn_id = turn_id or self.turns.active
         turn = self.turns.heard(method, params, turn_id)
         if turn is None:
             return
         reported = self.turns.reported
         if turn.ended:
+            turn.identified_verdict = identified
             pending = self._pending_usage
             held = self._held_checkpoint
             if held is not None:
@@ -576,7 +587,14 @@ class TurnRunner(MainAttempt):
         self.outcome.error_kind = turn.error_kind
         # A live draft belongs only to its author. A silent successor
         # inherits the last successful answer, even across several starts.
-        self.outcome.text = self.outcome.message_text = turn.text or self._last_success
+        text = turn.text
+        if self.export:
+            name = self.turns.reported_id
+            if (self._named_request and name and turn.identified_verdict
+                    and _completed(self.outcome) and text):
+                self.confirmed = ConfirmedMessage(self.outcome.thread_id, name, text)
+            text = self.confirmed.text if self.confirmed else ""
+        self.outcome.text = self.outcome.message_text = text or self._last_success
         if turn.ended and _completed(self.outcome):
             self._last_success = self.outcome.message_text
         self.done = turn.ended
@@ -592,6 +610,7 @@ class TurnRunner(MainAttempt):
         return self.outcome.thread_id, self.active_turn
 
     def turn_start_sent(self) -> None:
+        self._named_request = False
         self._pending_usage = _PendingUsage(self._totals.copy())
         self.turns.asked(self.subs)
         self.main_started()
@@ -601,6 +620,7 @@ class TurnRunner(MainAttempt):
         # A pre-reply verdict is indistinguishable from the old turn's
         # completion, so we ignore it and never replay that ID's readings.
         reused = self.turns.retired(turn_id)
+        self._named_request = bool(turn_id) and not reused
         turn = self.turns.answered(turn_id)
         held = self._held_checkpoint
         if held is not None:
@@ -866,7 +886,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # These diagnostics can run after an answer is confirmed, even
             # while unwinding Ctrl+C. Keep the transport's own failure path.
             meta = message.get("_meta")
-            if not (closing_opener or meta in (REPORT_META, END_META, GATE_META, FOLLOWUP_META)
+            if not (closing_opener or meta in (REPORT_META, END_META, GATE_META, FOLLOWUP_META,
+                                              "report_disputed", "report_previous")
                     or (meta == "report_unlink_error" and attempts[-1].follow_up_kind)
                     or (meta == NETWORK_WAIT_META and not message["active"])):
                 raise
@@ -909,13 +930,18 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         # one that was running — including when an exception escapes.
         attempts = [TurnRunner(week_used=counter.report_week_used,
                                servers=_Servers(record, append, job, live.add_process))]
-        report = sandbox.report_path(record)
+        path = sandbox.report_path(record)
+        report = sandbox.report_input(record)
+        if path is not None and report is None:
+            attempts[0].export = MessageReport(path, log, attempts[0].servers.wait.pending_disputes)
         try:
             # Clear only at the caller-turn boundary, before any attempt: a
             # send must not inherit yesterday's report, but a service retry
             # must retain the file its interrupted attempt already wrote.
             if report is not None:
                 attempts[0].report.original = OriginalReport.clear(report, log)
+            elif attempts[0].export:
+                attempts[0].export.observe(previous=True)
             try:
                 _run_turn_logged(record, prompt,
                                  record.thread_id if resume else "",
@@ -969,7 +995,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                         base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
                     _join_expect(base, runner)
-            if _completed(outcome) or runner.follow_up_kind:
+            if _completed(outcome) or runner.follow_up_kind or runner.confirmed:
                 try:
                     outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
                 except OSError as exc:
@@ -989,10 +1015,28 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 raise
             outcome.sub_agents, outcome.text = account, text
         finally:
+            interrupted = None
+            proof = {}
+            last = attempts[-1]
+            if last.export:
+                outcome = last.outcome
+                outcome.report_source = "message"
+                if last.confirmed:
+                    proof = {"threadId": last.confirmed.thread_id, "turnId": last.confirmed.turn_id}
+                elif _completed(outcome):
+                    outcome.error = "No confirmed final worker message"
+                try:
+                    outcome.report_read_error = (last.export.finish(last.confirmed)
+                                                 if last.servers.session is None
+                                                 else "ReportWriterStillRunning")
+                except KeyboardInterrupt as exc:
+                    interrupted = exc
+                    outcome.report_read_error = "KeyboardInterrupt"
+                outcome.report_note = outcome.report_read_error
             if attempts[-1].outcome.report_source:
                 outcome = attempts[-1].outcome
                 log({"_meta": REPORT_META, "name": record.name,
-                     "path": str(report) if report is not None else None,
+                     "path": str(path) if path is not None else None, **proof,
                      "source": outcome.report_source, "status": outcome.status,
                      "differs": outcome.report_differs,
                      **({"read_error": outcome.report_read_error}
@@ -1007,6 +1051,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             log({"_meta": END_META, "name": record.name,
                  "status": attempts[-1].outcome.status or "aborted",
                  "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            if interrupted:
+                raise interrupted
 
     if log_errors:
         outcome.error = "\n".join(filter(None, [outcome.error, *log_errors]))
@@ -1023,6 +1069,9 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     account = SubAgentAccount.fold([runner.outcome.sub_agents for runner in attempts])
     last = attempts[-1]
     text = last.outcome.text
+    if last.export and not last.confirmed:
+        # Gate output alone must not replace a previous call's answer.
+        return account, text
     # Interrupt recovery may have just restored a failed follow-up's base.
     if text:
         text += last.unfinished_gates
@@ -1219,7 +1268,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     error = wait.reports.report_error if live else ended.report.report_error
     runner._held_checkpoint = _HeldReport.for_resend(
         wait.reports, ended._held_checkpoint, live=live, error=error,
-        report=sandbox.report_path(ended.servers.record) if error else None)
+        report=sandbox.report_input(ended.servers.record) if error else None)
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)
@@ -1351,6 +1400,9 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         sent += 1
         prompt = (EXPECT_FOLLOWUP_PROMPT.format(pattern=expect) if report is None
                   else REPORT_FOLLOWUP_PROMPT.format(pattern=expect, report=report))
+        if attempts[-1].export:
+            prompt = (f"Your report does not match /{expect}/. {FINISH_TASK_CLAUSE}"
+                      "put the COMPLETE replacement report in your final message.")
         ok = _send_follow_up(
             record=record, attempts=attempts, done=done, kind=FOLLOWUP_EXPECT,
             meta={"expect": expect, "report_source": done.report_source,
@@ -1370,6 +1422,8 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
 
 
 def _join_expect(base: TurnRunner, runner: TurnRunner) -> None:
+    if runner.export:
+        return  # A complete replacement, or silence retaining the last proof.
     done, followed = base.outcome, runner.outcome
     if followed.report_source != "file":
         # Ctrl+C can replay this join after text already contains both answers.
@@ -1710,7 +1764,7 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
                 mark_not_carried(carried, exc, log)
                 raise
             mark_carried(carried, turn_id_of(started), log)
-            report = sandbox.report_path(record)
+            report = sandbox.report_input(record)
             await_main_and_sub_agents(steering, runner, turn_params, timeout,
                                       report, wait,
                                       resume_main=lambda: runner.resume_main(wait, report))

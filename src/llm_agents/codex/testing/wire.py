@@ -136,7 +136,7 @@ def turn_steers(tmp_path: Path) -> list:
 
 def run_fake_turn(tmp_path: Path, monkeypatch: Any, scenario: str, *, name: str = "w",
                   escalate: str = "", sandbox: str = "read-only", role: str = "",
-                  cwd: Optional[Path] = None, **kwargs):
+                  cwd: Optional[Path] = None, report_contract: str = "", **kwargs):
     """One `turn.run_turn` against the stand-in playing `scenario`, the
     agent's state under `tmp_path`; `kwargs` go to `run_turn` (a 30 s
     `timeout` unless given). An AssertionError when the stand-in waited for a
@@ -144,7 +144,7 @@ def run_fake_turn(tmp_path: Path, monkeypatch: Any, scenario: str, *, name: str 
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     install_fake_server(monkeypatch, tmp_path, scenario)
     record = AgentRecord(name=name, cwd=str(cwd or tmp_path), sandbox=sandbox,
-                         escalate=escalate, role=role)
+                         escalate=escalate, role=role, report_contract=report_contract)
     kwargs.setdefault("timeout", 30.0)
     try:
         return turn.run_turn(record=record, prompt="do the thing",

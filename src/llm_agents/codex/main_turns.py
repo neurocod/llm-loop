@@ -20,6 +20,15 @@ from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 
 
+def identifies_turn(params: dict, thread: str, name: str) -> bool:
+    """An inferred active turn or thread cannot certify a worker report."""
+    turn = params.get("turn") or {}
+    return bool(thread and name and params.get("threadId") == thread
+                and (params.get("thread") or {}).get("id", thread) == thread
+                and turn.get("threadId", thread) == thread
+                and params.get("turnId", name) == name and turn.get("id", name) == name)
+
+
 @dataclass
 class MainTurn(MainTurnErrors):
     """What one main turn has said so far."""
@@ -30,6 +39,7 @@ class MainTurn(MainTurnErrors):
     status: str = ""
     text: str = ""
     _finals: tuple[str, ...] = ()
+    identified_verdict: bool = False
 
     def hear(self, method: str, params: dict) -> None:
         if method == N_ERROR:

@@ -27,7 +27,7 @@ from .command_shell import unreadable_character
 from .file_renewal import renew_file  # re-exported for edit-judge callers
 from .gates import escalate_pattern
 from .paths import host_root, scratch_dir
-from .registry import AgentRecord
+from .registry import AgentRecord, MESSAGE_REPORT
 from .roles import role_briefing
 from .command_commit import BROKER as COMMIT_BROKER
 from .command_rebase import BROKER
@@ -124,6 +124,15 @@ def report_path(record: AgentRecord) -> Optional[Path]:
     """
     scratch = scratch_root(record)
     return scratch / "report.md" if record.role == "worker" and scratch else None
+
+
+def report_input(record: AgentRecord) -> Optional[Path]:
+    """Only legacy workers authorize reading the public path as an answer."""
+    if record.report_contract == MESSAGE_REPORT:
+        return None
+    if record.report_contract != "":
+        raise ValueError("Unknown worker report contract")
+    return report_path(record)
 
 
 def turn_sandbox_policy(record: AgentRecord) -> Optional[dict]:
@@ -1188,7 +1197,7 @@ def thread_params(record: AgentRecord) -> dict:
     if record.role:
         briefing = role_briefing(
             record.role, worktree_briefed=bool(worktree_fact),
-            scratch=scratch_root(record), report=report_path(record))
+            scratch=scratch_root(record), report=report_input(record))
         existing = params.get("developerInstructions", "")
         params["developerInstructions"] = existing + ("\n\n" if existing else "") + briefing
     existing = params.get("developerInstructions", "")

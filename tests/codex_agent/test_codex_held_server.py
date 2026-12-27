@@ -1652,6 +1652,88 @@ def test_child_refresh_error_before_unfinished_turn(
         assert outcome.report_read_error == "PermissionError"
 
 
+@pytest.mark.parametrize("stop,author,answer", [
+    ("failed", "t-prior", "successful message"),
+    ("shared-failed", "t-prior", "successful message"),
+    ("success", "t-self", "automatic answer"),
+    ("replacement", "t-main2", "resend message"),
+    ("early-replacement", "t-main2", "resend message"),
+    ("redrop-failed", "t-prior", "successful message"),
+])
+def test_message_report_before_first_hold_observation(held_turn, worker_report, stop, author, answer):
+    record, report = worker_report
+    # The writer has run ahead of our reader, even before it sees the drop.
+    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "partial report",
+                   lambda: report.write_bytes(b"automatic file"))
+    prefix = "child-first-" if stop == "failed" else ""
+    outcome = held_turn("held-draft-tagged-" + prefix + "prior-" + stop,
+                        arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                        report_contract="message-v2",
+                        sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed" and not outcome.error
+    assert outcome.service_retries == (2 if "redrop" in stop else 1)
+    assert outcome.text.startswith(answer)
+    store = AgentStore("w")
+    assert store.read_answer() == outcome.text
+    assert report.read_bytes() == answer.encode()
+    assert outcome.report_read_error == "AmbiguousReportWriter"
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert selection["source"] == outcome.report_source == "message"
+    assert (selection["threadId"], selection["turnId"]) == ("th-fake", author)
+    assert selection["path"] == str(report)
+    assert selection["read_error"] == outcome.report_read_error
+    archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
+    copy, = report.parent.glob("report.disputed.*.md")
+    assert archived["path"] == str(copy) and copy.read_bytes() == b"automatic file"
+
+
+@pytest.mark.parametrize("tagged", [False, True])
+def test_message_report_child_file_only(held_turn, worker_report, tagged):
+    record, report = worker_report
+    store = AgentStore("w")
+    store.write_answer("previous call")
+    held_turn.when(KID_ENDED, lambda: report.write_bytes(b"child file"))
+    scenario = "held-draft-" + ("tagged-" if tagged else "prior-") + "failed"
+    outcome = held_turn(scenario, arrives=KID_ENDED, sandbox=record.sandbox,
+                        role=record.role, report_contract="message-v2")
+    assert outcome.error == "No confirmed final worker message"
+    assert not outcome.text and store.read_answer() == "previous call"
+    assert report.read_bytes() == b"child file"
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert "turnId" not in selection and selection["read_error"] == "AmbiguousReportWriter"
+
+
+@pytest.mark.parametrize("locked", [False, True, "once"])
+def test_message_report_late_writer(monkeypatch, held_turn, worker_report, locked):
+    record, report = worker_report
+    held_turn.when(KID_ENDED, lambda: report.write_bytes(b"early"))
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-main2"),
+                   lambda: report.write_bytes(b"late"))
+    if locked:
+        archive = report_snapshots.ReportSnapshots.archive_dispute
+        failures = []
+
+        def blocked(copy):
+            if locked == "once" and failures:
+                return archive(copy)
+            failures.append(copy)
+            return {"_meta": "report_disputed", "error": "PermissionError"}
+
+        monkeypatch.setattr(report_snapshots.ReportSnapshots, "archive_dispute",
+                            staticmethod(blocked))
+    outcome = held_turn("held-draft-tagged-prior-replacement", arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role, report_contract="message-v2")
+    assert outcome.text.startswith("resend message")
+    assert AgentStore("w").read_answer() == outcome.text
+    if locked:
+        assert outcome.report_read_error == "PermissionError" and report.read_bytes() == b"late"
+    else:
+        assert report.read_bytes() == b"resend message"
+    if locked is not True:
+        assert sorted(p.read_bytes() for p in report.parent.glob("report.disputed.*.md")) == [
+            b"early", b"late"]
+
+
 @pytest.mark.parametrize("prior", ["absent", "partial", "success"])
 @pytest.mark.parametrize("stop", [
     "failed", "unfinished", "silent", "success", "updated", "replacement",
