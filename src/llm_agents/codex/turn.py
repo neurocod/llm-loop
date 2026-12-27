@@ -270,7 +270,7 @@ class _PendingUsage:
     context_boundary: int = 0
 
 
-@dataclass
+@dataclass(frozen=True)
 class _HeldBytes:
     snapshot: Optional[tuple[Path, Optional[bytes]]]
     error: str = ""
@@ -288,11 +288,10 @@ class _HeldReport:
     checkpoint: tuple[Path, Optional[bytes]]
     first: Optional[str] = None
     boundary: Optional[_HeldBytes] = None
-    retained: list[_HeldBytes] = field(default_factory=list)
     active: set[str] = field(default_factory=set)
     owners: frozenset[str] = frozenset()
     child_finished: bool = False
-    pending: list[tuple[Optional[MainTurn], str, _HeldBytes, frozenset[str], bool]] = field(
+    pending: list[tuple[Optional[MainTurn], str, _HeldBytes, frozenset[str], bool, bool]] = field(
         default_factory=list)
     selected: bool = False
 
@@ -327,31 +326,25 @@ class _HeldReport:
 
     def observe(self) -> _HeldBytes:
         current = self.capture(self.checkpoint[0])
-        if self.boundary is not None and current == self.boundary:
-            return self.boundary
-        # A missed boundary cannot establish exclusive authorship.
-        if self.boundary and self.boundary.error:
-            self.owners = self.owners.union(self.active)
-        else:
-            self.owners = frozenset(self.active)
+        if self.boundary is not None:
+            if self.boundary.snapshot is None:
+                # Across any number of missed boundaries the first readable
+                # bytes are only a baseline. Only a subsequent change can
+                # be attributed to the writers active in a known interval.
+                current = _HeldBytes(current.snapshot, self.boundary.error)
+            elif current.snapshot == self.boundary.snapshot:
+                return self.boundary
+        self.owners = frozenset(self.active)
         self.boundary = current
-        # The RPC can be delayed indefinitely. Share unchanged snapshots
-        # and retain the first and seven recent versions. Keep every verdict
-        # in order, failing closed if its bytes have been evicted.
-        if len(self.retained) == 8:
-            old = self.retained.pop(1)
-            old.snapshot = None
-            old.error = "AmbiguousReportWriter"
-        self.retained.append(current)
         return current
 
-    def child_completed(self, wait: SubAgentWait, awaiting_reply: bool) -> None:
+    def child_completed(self, wait: SubAgentWait, awaiting_reply: bool, success: bool) -> None:
         if self.active:
             self.child_finished = True
         elif not self.selected:
             # A child can be the only writer between two main turns.
             current = self.observe()
-            self.pending.append((None, "", current, self.owners, False))
+            self.pending.append((None, "", current, self.owners, False, success))
             if not awaiting_reply:
                 self.settled(wait, None)
 
@@ -362,8 +355,8 @@ class _HeldReport:
             return
         if self.first is None:
             self.first = name
-            if self.boundary is None:
-                self.boundary = _HeldBytes(wait.failed_draft or self.checkpoint)
+        if self.boundary is None:
+            self.boundary = _HeldBytes(wait.failed_draft or self.checkpoint)
         elif not self.selected:
             self.observe()
         self.active.add(name)
@@ -384,28 +377,26 @@ class _HeldReport:
             return
         current = self.observe()
         self.active.remove(name)
-        self.pending.append((turn, name, current, self.owners, self.child_finished))
+        success = turn.status == "completed" and not turn.error
+        self.pending.append((turn, name, current, self.owners, self.child_finished, success))
         if not self.active:
             self.child_finished = False
         if not awaiting_reply:
             self.settled(wait, requested)
 
     def settled(self, wait: SubAgentWait, requested: Optional[MainTurn]) -> None:
-        for candidate, name, observed, owners, child in self.pending:
+        for candidate, name, observed, owners, child, success in self.pending:
             if self.selected:
                 break
             idle_child = candidate is None
-            success = idle_child or (candidate.status == "completed" and not candidate.error)
             ours = not idle_child and candidate is requested
             self.selected = ours and success
             current = observed.snapshot
-            if current is None:
-                self.uncertain(wait, observed.error)
-                if observed.error == "AmbiguousReportWriter":
-                    # Eviction loses the payload, not the later intervals'
-                    # observations. A later exclusive success still counts.
-                    wait.report_error = ""
-            elif current == wait.failed_draft:
+            if observed.error:
+                self.uncertain(wait, observed.error, current)
+                continue
+            assert current is not None
+            if current == wait.failed_draft:
                 wait.report_restore = self.checkpoint
             elif idle_child and owners:
                 continue  # No change since the previous main verdict.
@@ -413,19 +404,19 @@ class _HeldReport:
                 self.uncertain(wait, "AmbiguousReportWriter", current)
             elif ours and not success and owners == {name}:
                 continue  # Only the resend's own partial can survive a drop.
-            elif (idle_child or owners == {name}) and success and not wait.report_error:
+            elif (idle_child or owners == {name}) and success:
                 self.checkpoint = wait.report_restore = current
                 wait.failed_draft = None
+                wait.report_error = ""
                 wait.snapshot_error = ""
                 wait.preserve_file = False
             elif current == self.checkpoint:
                 wait.report_restore = self.checkpoint
-            elif owners == {name} or ours:
+            elif idle_child or owners == {name} or ours:
                 # The requested answer must not inherit a still-running
                 # sibling's draft, even when that sibling ends after the RPC.
                 self.failed(wait, current, child)
         self.pending.clear()
-        self.retained.clear()
 
     @staticmethod
     def confirm(wait: SubAgentWait, report: Path) -> bool:
@@ -671,10 +662,14 @@ class TurnRunner(MainAttempt):
             self._on_sub_agent(message, item)
             held = self._held_checkpoint
             if held is not None and self.subs.last_child_completion > child_completion:
+                success = not self.subs.last_child_completion_error
                 if self._held_answer is None:
-                    held.child_completed(self.servers.wait, self._pending_usage is not None)
+                    held.child_completed(self.servers.wait, self._pending_usage is not None, success)
                 elif held.first is None:
-                    self.checkpoint_hold(held.checkpoint[0])
+                    if success:
+                        self.checkpoint_hold(held.checkpoint[0])
+                    else:
+                        held.paused_verdict(self.servers.wait, False)
                 elif not self.turns.ended(held.first):
                     held.child_finished = True
             return
@@ -1376,6 +1371,10 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
         report = sandbox.report_path(ended.servers.record)
         if report is not None:
             _HeldReport.uncertain(wait, error, _HeldReport.read(wait, report))
+            if runner._held_checkpoint is not None:
+                # If the pause ended under a lock, the first start may
+                # provide the first readable baseline for the resend.
+                runner._held_checkpoint.boundary = _HeldBytes(wait.failed_draft, error)
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)

@@ -908,18 +908,91 @@ def test_drop_with_sibling(held_turn, worker_report, write_on_start, order, hold
         _check_report(outcome, report, b"partial", retries=2)
 
 
-@pytest.mark.parametrize("first", [True, False])
-def test_many_versions_before_reply(held_turn, worker_report, write_on_start, first):
+@pytest.mark.parametrize("position", [0, 1, 11, None])
+def test_many_versions_before_reply(held_turn, worker_report, write_on_start, position):
     record, report = worker_report
-    write_on_start("t-main2", b"confirmed")
-    sequence = "rR" if first else ""
+    write_on_start("t-main1", b"partial")
+    if position is not None:
+        write_on_start("t-main2", b"confirmed")
+    sequence = []
     for name in "abcefijlmno":
         write_on_start("t-" + name, name.encode())
-        sequence += name + name.upper()
-    sequence += "p" if first else "rRp"
-    outcome = held_turn("held-writers-" + sequence, arrives=KID_ENDED,
+        sequence.append(name + name.upper())
+    sequence.insert(position if position is not None else len(sequence), "rR")
+    outcome = held_turn("held-writers-" + "".join(sequence) + "p", arrives=KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
-    _check_report(outcome, report, b"confirmed")
+    _check_report(outcome, report, b"confirmed" if position is not None else b"partial")
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("pause", [True, False])
+def test_idle_child_with_error(held_turn, worker_report, write_on_start, reply, replace, pause):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                   lambda: report.write_bytes(b"draft"))
+    if replace:
+        write_on_start("t-main2", b"final")
+    order = "rR" if pause else "aAKrR"
+    scenario = "held-writers-error-" if pause else "held-writers-"
+    outcome = held_turn(scenario + ("p" + order if reply == "before" else order + "p"),
+                        arrives=KID_ENDED if pause else None,
+                        sandbox=record.sandbox, role=record.role)
+    _check_report(outcome, report, b"final" if replace else b"partial")
+    assert not outcome.report_read_error
+    assert "draft" not in AgentStore("w").read_answer()
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("mode", ["locked", "first", "repeated", "start", "pause"])
+@pytest.mark.parametrize("replace", [False, True])
+def test_idle_child_recovery(
+        held_turn, worker_report, write_on_start, monkeypatch, reply, mode, replace):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    if replace:
+        write_on_start("t-main2", b"final")
+    read = type(report).read_bytes
+    failures = []
+    count = 4 if mode in ("repeated", "pause") else 2
+
+    def locked(path):
+        if path == report and len(failures) < count:
+            failures.append(path)
+            raise PermissionError
+        return read(path)
+
+    if mode in ("repeated", "start"):
+        write_on_start("t-b", b"first")
+        write_on_start("t-a", b"draft")
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
+                       lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+        order = "bBaAkrR"
+        if mode == "repeated":
+            for name in "cefijl":
+                write_on_start("t-" + name, name.encode())
+            order = "bBaAkcCeEfFiIjJlLrR"
+    else:
+        order = {"first": "krR", "locked": "aAkrR", "pause": "rR"}[mode]
+
+        def child_write():
+            report.write_bytes(b"draft")
+            monkeypatch.setattr(type(report), "read_bytes", locked)
+
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       child_write)
+    outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
+                        arrives=KID_ENDED if mode == "pause" else None,
+                        sandbox=record.sandbox, role=record.role)
+    assert len(failures) == count
+    if replace:
+        _check_report(outcome, report, b"final")
+        assert not outcome.report_read_error
+    else:
+        assert outcome.report_read_error == "PermissionError"
+        assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+    assert "draft" not in AgentStore("w").read_answer()
 
 
 @pytest.mark.parametrize("replace", [True, False])

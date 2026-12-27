@@ -570,8 +570,10 @@ def held_child_turn():
         if SCENARIO.startswith("held-writers-") or SCENARIO == "held-locked-rehold":
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
-            if SCENARIO.startswith("held-writers-") and not set("kh").intersection(SCENARIO.split("-")[-1]):
-                child_done("th-kid", "t-kid", "the kid's result")
+            if (SCENARIO.startswith("held-writers-")
+                    and not set("kKh").intersection(SCENARIO.split("-")[-1])):
+                child_done("th-kid", "t-kid", "the kid's result",
+                           error="child failed" if "-error-" in SCENARIO else None)
             return
         if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
                 or SCENARIO in ("held-self-fail-file", "held-self-late-fail-file",
@@ -664,8 +666,9 @@ def held_child_turn():
                 fail(DROP_MESSAGE, "other", reconnect=True, turn_id=turn_id)
             elif event == "h":
                 sys.exit(1)
-            elif event == "k":
-                child_done("th-kid", "t-kid", "the kid's result")
+            elif event in ("k", "K"):
+                child_done("th-kid", "t-kid", "the kid's result",
+                           error="child failed" if event == "K" else None)
             elif event.islower():
                 root_turn(name)
             elif event in ("R", "S"):
