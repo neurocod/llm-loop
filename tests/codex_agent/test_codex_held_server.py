@@ -1049,6 +1049,10 @@ def test_unchanged_after_locked_start(
     ("disputed", "abABrR", 2),
     ("disputed-silent", "abABrR", 2),
     ("disputed", "abABrXRZ", 2),
+    ("disputed", "abABrkR", 2),
+    ("disputed", "abABrkcCR", 2),
+    ("disputed-after-child", "abABrkcCR", 2),
+    ("disputed", "abABrcCXZR", 2),
     ("after-dispute", "abABcCrR", 1),
     ("verdict", "aArcCR", 3),
     ("verdict-after-lock", "aArbBcCR", 4),
@@ -1057,8 +1061,10 @@ def test_reused_readable_draft(
         held_turn, worker_report, write_on_start, monkeypatch, change, order, draft_reads, reply):
     record, report = worker_report
     silent = change.endswith("-silent")
-    shared = "X" in order
-    change = change.removesuffix("-silent")
+    child_inside = "k" in order
+    after_child = change == "disputed-after-child"
+    shared = "rX" in order
+    change = change.removesuffix("-silent").removesuffix("-after-child")
     write_on_start("t-main1", b"partial")
     writer = "t-b" if change == "disputed" else "t-a"
     if change == "after-dispute":
@@ -1084,7 +1090,15 @@ def test_reused_readable_draft(
         if not silent:
             held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
                            lambda: report.write_bytes(b"other"))
-            write_on_start("t-new" if shared else "t-main2", b"draft")
+            if after_child:
+                # C saw the unchanged baseline after the child ended.
+                held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-c"),
+                               lambda: report.write_bytes(b"draft"))
+            elif child_inside:
+                held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                               lambda: report.write_bytes(b"draft"))
+            else:
+                write_on_start("t-new" if shared else "t-main2", b"draft")
     else:
         # Only C sees the change. R then writes the old bytes as sole owner.
         if change == "verdict-after-lock":
@@ -1097,12 +1111,14 @@ def test_reused_readable_draft(
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-c"),
                        lambda: report.write_bytes(b"draft"))
     outcome = held_turn("held-writers-" + _reply_order(order, reply),
-                        arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
+                        arrives=None if child_inside else KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
     if change in ("locked-start", "verdict-after-lock"):
         assert len(failures) == 2
-    expected = [b"draft"] * draft_reads + ([b"draft", b"draft"] if silent else [b"other", b"draft"])
+    baseline = b"draft" if silent else b"other"
+    expected = [b"draft"] * draft_reads + [baseline] * (3 if after_child else 1) + [b"draft"]
     assert reads[:len(expected)] == expected
-    if silent or shared:
+    if silent or shared or (child_inside and not after_child):
         assert report.read_bytes() == b"draft"
         error = "PermissionError" if change == "locked-start" else "AmbiguousReportWriter"
         _check_partial_message(outcome, error)

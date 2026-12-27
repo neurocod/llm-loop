@@ -19,6 +19,8 @@ class _PendingVerdict:
     owners: frozenset[str]
     child_finished: bool
     success: bool
+    # Open during the interval that produced the observed bytes, even
+    # if the child had already finished by the time of this verdict.
     child_open: bool = False
 
 
@@ -41,6 +43,8 @@ class _HeldReport:
     active: set[str] = field(default_factory=set)
     owners: frozenset[str] = frozenset()
     possible_children: frozenset[ChildWriter] = frozenset()
+    child_since_read: bool = False
+    child_at_change: bool = False
     child_finished: bool = False
     pending: list[Union[_HeldBytes, _PendingVerdict]] = field(default_factory=list)
     selected: bool = False
@@ -80,6 +84,10 @@ class _HeldReport:
 
     def observe(self, subs: SubAgentTracker) -> _HeldBytes:
         current = self.reports.capture(self.report)
+        # A successful child can close without triggering a read. It can
+        # account for a change up to this observation, never a later one.
+        finished = self.child_since_read
+        self.child_since_read = False
         if self.boundary is not None:
             if self.boundary.snapshot is None:
                 # Across any number of missed boundaries the first readable
@@ -92,6 +100,7 @@ class _HeldReport:
         # A child open when these bytes first appeared can still fail
         # after another start observes them. Later children cannot own them.
         self.possible_children = subs.open_writers()
+        self.child_at_change = finished
         self.boundary = current
         return current
 
@@ -115,6 +124,7 @@ class _HeldReport:
             return
         if self.active:
             self.child_finished = True
+            self.child_since_read = True
             if success:
                 return
         if self.boundary is None:
@@ -225,7 +235,7 @@ class _HeldReport:
         self.active.remove(name)
         self.pending.append(_PendingVerdict(
             turn, name, current, self.owners, self.child_finished, success,
-            child_open=bool(self.possible_children)))
+            child_open=bool(self.possible_children) or self.child_at_change))
         if not self.active:
             self.child_finished = False
         if not awaiting_reply:
@@ -260,7 +270,7 @@ class _HeldReport:
             # disputed bytes. Silence retains the earlier owners. Use the
             # writers at observation even if the RPC reply arrives last.
             if (ours and event.success and owners == {event.name} and not observed.error
-                    and not event.child_open and not event.child_finished):
+                    and not event.child_open):
                 self.confirm_bytes(current)
             else:
                 self.reports.report_restore = self.checkpoint
