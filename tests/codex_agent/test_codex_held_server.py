@@ -1152,14 +1152,20 @@ def test_inherited_report_completion(first, second, name, fresh):
     current = subagents.SubAgentTracker(earlier)
     if fresh:
         deliver(current, protocol.N_TURN_STARTED, second)
+    elif not name:
+        current.on_record({"type": "subAgentActivity", "kind": "started",
+                           "agentThreadId": second})
+        assert second in current.open_threads()
     deliver(current, protocol.N_TURN_COMPLETED, second)
+    assert second not in current.open_threads()
     assert bool(current.last_child_completion) == fresh
 
 
 @pytest.mark.parametrize("write_report", [True, False])
 @pytest.mark.parametrize("stop, completion", [
     (stop, completion) for stop in ("timeout", "ctrl-c", "failed")
-    for completion in ("before", "drain", "interrupted", "previous", "inherited", "fresh")
+    for completion in ("before", "drain", "interrupted", "previous", "inherited", "fresh",
+                       "collision-replay", "collision-fresh")
 ] + [("ctrl-c", "unreadable")])
 def test_automatic_stop_with_overlapping_child(
         tmp_path, monkeypatch, worker_report, held_turn, write_report, stop, completion):
@@ -1170,8 +1176,9 @@ def test_automatic_stop_with_overlapping_child(
     pump = steer.SteeringServer.pump
     pending = False
     drained = False
-    inherited = completion in ("inherited", "fresh")
-    keep_child = completion in ("before", "drain", "unreadable", "fresh")
+    collision = completion in ("collision-replay", "collision-fresh")
+    inherited = collision or completion in ("inherited", "fresh")
+    keep_child = completion in ("before", "drain", "unreadable", "fresh", "collision-fresh")
     if completion == "unreadable":
         read = type(report).read_bytes
 
@@ -1182,9 +1189,9 @@ def test_automatic_stop_with_overlapping_child(
 
         monkeypatch.setattr(type(report), "read_bytes", locked)
 
-    def finish(on_event, name="t-kid"):
+    def finish(on_event, name="t-kid", thread="th-kid"):
         on_event(_event(protocol.N_TURN_COMPLETED, {
-            "threadId": "th-kid", "turn": {"id": name, "status": "completed"}}))
+            "threadId": thread, "turn": {"id": name, "status": "completed"}}))
 
     def advance(server, deadline, on_event):
         def receive(message):
@@ -1193,7 +1200,18 @@ def test_automatic_stop_with_overlapping_child(
             if inherited and _turn_event(protocol.N_TURN_STARTED, "t1")(message):
                 # The expect follow-up inherits this verdict. Replaying it
                 # after the next checkpoint cannot confirm a fresh write.
-                finish(on_event, "earlier" if completion == "fresh" else "t-kid")
+                if collision:
+                    on_event(_event(protocol.N_TURN_COMPLETED, {
+                        "turn": {"id": "t-kid", "status": "completed", "rootTurnId": "t1"}}))
+                else:
+                    finish(on_event, "earlier" if completion == "fresh" else "t-kid")
+            if collision and _turn_event(protocol.N_TURN_STARTED, "t2")(message):
+                # Bind the anonymous verdict before sibling-expect starts
+                # th-kid with the same turn ID on a different thread.
+                on_event(_event(protocol.N_ITEM_COMPLETED, {
+                    "threadId": "th-fake", "turnId": "t2", "item": {
+                        "type": "subAgentActivity", "kind": "completed",
+                        "agentThreadId": "th-first", "id": "subagent-completed-t-kid"}}))
             if completion == "previous" and _turn_event(protocol.N_TURN_COMPLETED, "t1")(message):
                 # Already finished before the checkpoint. Only the sibling
                 # writes afterwards, so its draft must be rolled back.
@@ -1201,7 +1219,9 @@ def test_automatic_stop_with_overlapping_child(
             if (events.completed_item(message) or {}).get("text") == "unfinished":
                 pending = True
                 report.write_bytes(b"child report B" if keep_child else b"draft")
-                if completion in ("before", "inherited", "unreadable", "fresh"):
+                if completion == "collision-replay":
+                    finish(on_event, thread="th-first")
+                elif completion in ("before", "inherited", "unreadable", "fresh", "collision-fresh"):
                     finish(on_event)
 
         if pending:
@@ -1248,11 +1268,15 @@ def test_automatic_stop_with_overlapping_child(
         assert outcome.status == "completed" and outcome.sub_agents.failure
         if stop == "failed":
             assert "automatic failed" in outcome.sub_agents.note
-    assert drained == (completion in ("drain", "interrupted"))
+    assert drained == (completion in ("drain", "interrupted", "collision-replay"))
     store = AgentStore("w")
     use_file = write_report and completion != "unreadable"
     answer = store.read_answer()
-    assert ("selected report A" if use_file else "selected answer") in answer
+    selected = "selected report A" if use_file else "selected answer"
+    if inherited and not use_file:
+        assert answer.startswith("first part") and selected in answer
+    else:
+        assert answer.startswith(selected)
     assert "child report B" not in answer and "draft" not in answer
     if not keep_child:
         assert (report.read_bytes() if report.exists() else None) == (

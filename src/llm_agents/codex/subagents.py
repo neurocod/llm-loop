@@ -765,6 +765,7 @@ class SubAgentTracker:
         # A follow-up inherits the bill but starts with a fresh child roster.
         # Keep resolved verdicts, including those delivered without an ID.
         self._ended_children: set[tuple[str, str]] = set()
+        self._bound_report_verdicts: set[tuple[str, str]] = set()
         self._child_work = earlier._child_work if earlier else CompletedWork()
         self.usage: dict[ChildKey, dict] = dict(earlier.usage) if earlier else {}
         # Share pending readings with the turn identities across attempts.
@@ -773,6 +774,7 @@ class SubAgentTracker:
             earlier._pending_usage if earlier else {})
         if earlier:
             self._ended_children.update(earlier._ended_children)
+            self._bound_report_verdicts.update(earlier._bound_report_verdicts)
             for child in earlier._children.values():
                 # Match _Child.past: a cut can be written off without a verdict.
                 past = child.ended.union(child.displaced, (r.turn_id for r in child.results))
@@ -1073,6 +1075,10 @@ class SubAgentTracker:
 
     def _note_thread(self, thread: str, name: str) -> None:
         if self._child_work.note_thread(thread, name):
+            # Another thread can later reuse this ID and make the lookup
+            # ambiguous. Keep the first binding for report recovery alone.
+            if ("", name) in self._ended_children:
+                self._bound_report_verdicts.add((thread, name))
             self.usage.pop((name,), None)
             # Each snapshot must respect the bill at binding. _apply_usage
             # replaces dictionaries, so live resets never move this floor.
@@ -1656,6 +1662,7 @@ class SubAgentTracker:
         if not name:
             return not result.opened and (thread, "") in self._ended_children
         return ((thread, name) in self._ended_children or
+                (thread, name) in self._bound_report_verdicts or
                 (self._child_work.threads.get(name) != "" and ("", name) in self._ended_children))
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
