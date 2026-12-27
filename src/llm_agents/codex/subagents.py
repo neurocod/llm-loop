@@ -1902,8 +1902,15 @@ class SubAgentTracker:
 
     def open_writers(self) -> frozenset[ChildWriter]:
         """An opening keeps its identity when its missing turn id arrives."""
-        return frozenset(child.opened or thread for thread, child in self._children.items()
-                         if child.running)
+        writers: set[ChildWriter] = set()
+        for thread, child in self._children.items():
+            if child.running:
+                writers.add(child.opened or thread)
+            # A later link can assign a threadless start to this earlier
+            # opening, even after the previous owner has finished.
+            if child.pending_start:
+                writers.add(child.pending_start.order)
+        return frozenset(writers)
 
     def open_threads(self, *, late_only: bool = False) -> dict[ChildKey, str]:
         """thread -> open turn id ("" before its `turn/started`)."""

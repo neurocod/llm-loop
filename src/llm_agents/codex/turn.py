@@ -382,6 +382,28 @@ class _HeldReport:
             self.observe(subs)
         self.active.add(name)
 
+    def missed_read(self, wait: SubAgentWait, error: str) -> None:
+        # Keep a known draft across missed reads, never a disputed observation.
+        if not wait.snapshot_error:
+            self.known_draft = wait.failed_draft
+        self.uncertain(wait, error)
+
+    def recover_draft(self, wait: SubAgentWait, current: tuple[Path, Optional[bytes]]) -> bool:
+        known, self.known_draft = self.known_draft, None
+        if current != known:
+            return False
+        self.clear_uncertainty(wait)
+        wait.failed_draft = current
+        wait.report_restore = self.checkpoint
+        return True
+
+    def paused_failure(self, wait: SubAgentWait, child_finished: bool) -> None:
+        observed = self.capture(self.report)
+        if observed.snapshot is None:
+            self.missed_read(wait, observed.error)
+        elif not self.recover_draft(wait, observed.snapshot):
+            self.failed(wait, observed.snapshot, child_finished)
+
     def failed(self, wait: SubAgentWait, current: tuple[Path, Optional[bytes]],
                child_finished: bool) -> None:
         if current == wait.failed_draft:
@@ -419,21 +441,15 @@ class _HeldReport:
             self.selected = ours and success
             current = observed.snapshot
             if current is None:
-                # Keep a known draft across missed reads, never a disputed
-                # observation. Only the next readable verdict can match it.
-                if not wait.snapshot_error:
-                    self.known_draft = wait.failed_draft
-                self.uncertain(wait, observed.error)
+                self.missed_read(wait, observed.error)
                 continue
-            if current == self.known_draft:
-                self.clear_uncertainty(wait)
-                wait.failed_draft = current
-            self.known_draft = None
-            if current == wait.failed_draft:
-                wait.report_restore = self.checkpoint
+            if self.recover_draft(wait, current):
                 continue
             if current == self.checkpoint:
                 self.confirm_bytes(wait, current)
+                continue
+            if current == wait.failed_draft:
+                wait.report_restore = self.checkpoint
                 continue
             if observed.error:
                 self.uncertain(wait, observed.error, current)
@@ -487,9 +503,7 @@ class _HeldReport:
                 assert wait.report_restore is not None
                 self.checkpoint = wait.report_restore
         else:
-            current = self.read(wait, self.report)
-            if current is not None:
-                self.failed(wait, current, self.child_finished)
+            self.paused_failure(wait, self.child_finished)
         self.first = None
         self.child_finished = False
 
@@ -498,7 +512,8 @@ class _HeldReport:
         # have named. Preserve any subsequent write, including on Ctrl+C.
         self.settled(wait, None)
         current = self.read(wait, self.report)
-        if current and current != self.checkpoint and current != wait.failed_draft:
+        if (current and not self.recover_draft(wait, current)
+                and current != self.checkpoint and current != wait.failed_draft):
             self.uncertain(wait, "AmbiguousReportWriter", current)
 
 
@@ -653,12 +668,13 @@ class TurnRunner(MainAttempt):
             else:
                 outcome.text, outcome.message_text = self._held_answer
 
-    def checkpoint_hold(self, report: Path) -> None:
+    def checkpoint_hold(self, report: Path, *, refresh: bool = False) -> None:
         wait = self.servers.wait
         if not _HeldReport.confirm(wait, report):
-            # Even without a publishable checkpoint a later failed writer
-            # must update the quarantined bytes before another resend.
-            self._held_checkpoint = _HeldReport(report, wait.report_restore)
+            # A failed child refresh leaves the paused checkpoint available
+            # for comparison, even when rollback has not been armed.
+            if not refresh:
+                self._held_checkpoint = _HeldReport(report, wait.report_restore)
             return
         # Keep a known draft quarantined. Otherwise only an automatic start
         # should arm rollback, even on the second hold of the same server.
@@ -711,17 +727,14 @@ class TurnRunner(MainAttempt):
                                          success, self.subs, openings)
                 elif held.first is None:
                     if success:
-                        self.checkpoint_hold(held.report)
+                        self.checkpoint_hold(held.report, refresh=True)
                     else:
                         held.child_finished = bool(self.subs.open_threads())
                         held.paused_verdict(self.servers.wait, False)
                 elif not self.turns.ended(held.first):
                     held.child_finished = True
                     if not success:
-                        wait = self.servers.wait
-                        current = held.read(wait, held.report)
-                        if current is not None:
-                            held.failed(wait, current, True)
+                        held.paused_failure(self.servers.wait, True)
             return
         if method == N_THREAD_STARTED:
             # The first one is ours: a sub-agent's thread can only start
@@ -1416,7 +1429,9 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     wait = ended.servers.wait
     if ended.servers.session is not None:
         if wait.report_restore is not None:
-            runner._held_checkpoint = _HeldReport(wait.report_restore[0], wait.report_restore)
+            held = ended._held_checkpoint
+            runner._held_checkpoint = _HeldReport(wait.report_restore[0], wait.report_restore,
+                                                  known_draft=held.known_draft if held else None)
         else:
             runner._held_checkpoint = ended._held_checkpoint
     # The old server is closed or the held main thread is idle. Only

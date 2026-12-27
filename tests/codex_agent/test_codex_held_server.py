@@ -944,7 +944,7 @@ def test_known_draft_before_failed_child(held_turn, worker_report, write_on_star
 
 @pytest.mark.parametrize("reply", ["before", "after"])
 @pytest.mark.parametrize("order", ["aAKrR", "raKAR", "unnamed-raKAR", "unnamed-raTKAR",
-                                   "raXZAR", "rakYAR", "rR"])
+                                   "raXZAR", "rakYAR", "rUaYAR", "rR"])
 def test_child_at_observation(held_turn, worker_report, write_on_start, reply, order):
     record, report = worker_report
     write_on_start("t-main1", b"partial")
@@ -960,9 +960,9 @@ def test_child_at_observation(held_turn, worker_report, write_on_start, reply, o
         write_on_start("t-main2", b"observed")
     prefix, sep, steps = order.rpartition("-")
     scenario = "held-writers-" + prefix + sep + _reply_order(steps, reply)
-    outcome = held_turn(scenario, arrives=None if "k" in steps.lower() else KID_ENDED,
+    outcome = held_turn(scenario, arrives=None if set("kKU").intersection(steps) else KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
-    if steps in ("raKAR", "raTKAR", "rR"):
+    if steps in ("raKAR", "raTKAR", "rUaYAR", "rR"):
         assert report.read_bytes() == b"observed"
         assert outcome.status == "completed" and outcome.report_source == "message"
         assert outcome.report_read_error == "AmbiguousReportWriter"
@@ -996,6 +996,39 @@ def test_unchanged_after_locked_start(
     assert not outcome.report_read_error
 
 
+@pytest.mark.parametrize("mode", ["unanswered", "disputed", "pause", "child"])
+def test_recover_after_missed_read(
+        held_turn, worker_report, write_on_start, monkeypatch, mode):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    failures, locked = _deny_reads(report, 2)
+    arrives = None
+    if mode == "child":
+        scenario = "held-writers-prR"
+        arrives = KID_ENDED
+
+        def before(message):
+            return (events.completed_item(message) or {}).get("text") == "the kid's result"
+    else:
+        write_on_start("t-a", b"draft")
+        before = _turn_event(protocol.N_TURN_STARTED, "t-b")
+        scenario = "held-writers-aAbBh" if mode == "disputed" else "held-writers-kaAbBh"
+        if mode == "pause":
+            scenario = "held-writers-double-prR"
+            arrives = _turn_event(protocol.N_TURN_COMPLETED, "t-b")
+    held_turn.when(before, lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    outcome = held_turn(scenario, arrives=arrives, sandbox=record.sandbox, role=record.role)
+    assert len(failures) == 2
+    if mode == "disputed":
+        # Without k the child is still open when a fails.
+        assert report.read_bytes() == b"draft"
+        assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        return
+    _check_report(outcome, report, b"partial")
+    assert not outcome.report_read_error
+
+
 @pytest.mark.parametrize("scenario", [
     "held-draft-child-inside-failed", "held-writers-aAkrRp", "held-draft-failed-die"])
 def test_locked_hold_then_deleted(held_turn, worker_report, write_on_start, monkeypatch, scenario):
@@ -1016,7 +1049,9 @@ def test_locked_hold_then_deleted(held_turn, worker_report, write_on_start, monk
     assert len(failures) == 2
     if scenario.endswith("-die"):
         assert report.read_bytes() == b"child file"
-        return
+        assert "child file" not in outcome.text
+        assert AgentStore("w").read_answer() == outcome.text
+    assert outcome.status == "completed"
     assert outcome.report_read_error == "PermissionError"
     assert outcome.report_source == "message" and outcome.text.startswith("partial report")
 

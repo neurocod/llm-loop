@@ -581,7 +581,12 @@ def held_child_turn():
                 spawn("th-fake", "th-peer", "/root/peer", "t-peer")
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
-            if "-known-" in SCENARIO:
+            if "-double-" in SCENARIO:
+                writer_child_done()
+                for name in ("t-a", "t-b"):
+                    root_turn(name)
+                    fail("automatic failed", "other", turn_id=name)
+            elif "-known-" in SCENARIO:
                 writer_child_done()
                 root_turn("t-a")
                 fail("automatic failed", "other", turn_id="t-a")
@@ -601,7 +606,7 @@ def held_child_turn():
                     fail("automatic failed", "other", turn_id="t-a")
                     writer_child_done()
             elif (SCENARIO.startswith("held-writers-")
-                    and not set("kKh").intersection(SCENARIO.split("-")[-1])):
+                    and not set("kKhU").intersection(SCENARIO.split("-")[-1])):
                 writer_child_done("-error-" in SCENARIO)
             return
         if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
@@ -702,6 +707,10 @@ def held_child_turn():
                 writer_child_done(event == "K")
             elif event == "T":
                 child_turn("th-kid", "t-kid")
+            elif event == "U":
+                child_turn("th-kid", "")
+                note("turn/started", {"turn": {
+                    "id": "t-next", "rootTurnId": turn_id, "status": "inProgress"}})
             elif event == "Y":
                 child_turn("th-kid", "t-next")
                 child_done("th-kid", "t-next", status="failed")
