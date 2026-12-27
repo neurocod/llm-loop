@@ -2604,6 +2604,56 @@ def test_terminal_log_failure(tmp_path, monkeypatch, worker_report, held_turn,
         assert report.read_bytes() == disputed.read_bytes() == b"rejected"
 
 
+@pytest.mark.parametrize("kind", ["expect", "gate"])
+@pytest.mark.parametrize("denials", [2, 3])
+def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, denials):
+    record, report = worker_report
+    follow = turn._send_follow_up
+    deliver = TurnRunner.on_event
+    archive = report_snapshots.ReportSnapshots.archive_dispute
+    copies = []
+
+    def replay(**kwargs):
+        # Give the follow-up its own main turn and late wrapper.
+        (tmp_path / "attempts.txt").write_text("0", encoding="utf-8")
+        return follow(**kwargs)
+
+    def contested(runner, message):
+        if runner.follows:
+            # The second pair of writers must have fresh thread IDs.
+            message = json.loads(json.dumps(message).replace("th-kid", "th-kid2")
+                                 .replace("th-late", "th-late2"))
+        if _turn_event(protocol.N_TURN_STARTED, "t-late")(message):
+            report.write_bytes(b"B" if runner.follows else b"A")
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            message["params"]["turn"]["status"] = "failed"
+        deliver(runner, message)
+
+    def deny_first(dispute):
+        data = dispute.candidate[1]
+        copies.append(data)
+        if data == b"A" and copies.count(data) <= denials:
+            return {"_meta": "report_disputed", "error": "PermissionError"}
+        return archive(dispute)
+
+    monkeypatch.setattr(turn, "_send_follow_up", replay)
+    monkeypatch.setattr(TurnRunner, "on_event", contested)
+    monkeypatch.setattr(report_snapshots.ReportSnapshots, "archive_dispute", staticmethod(deny_first))
+    outcome = wire.gated_turn(tmp_path, monkeypatch, "subrep-late",
+                              wire.GateRunner({wire.GATES[0]: [1, 0]}), record=record,
+                              commands=wire.GATES[:1] if kind == "gate" else [],
+                              expect="^MISSING" if kind == "expect" else "")
+    assert outcome.status == "completed" and not outcome.error
+    assert outcome.text.startswith("## Report\n### Done\nfirst")
+    assert AgentStore("w").read_answer() == outcome.text
+    assert copies == [b"A", b"A", b"A", b"B"] + ([b"A"] if denials == 3 else [])
+    files = list(report.parent.glob("report.disputed.*.md"))
+    assert sorted(p.read_bytes() for p in files) == [b"A", b"B"]
+    paths = [m["path"] for m in AgentStore("w").events()
+             if m.get("_meta") == "report_disputed" and "path" in m]
+    assert sorted(paths) == sorted(map(str, files))
+
+
 @pytest.mark.parametrize("stage", [
     "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
     "retry-denied", "retry-partial", "retry-log", "retry-before",

@@ -168,7 +168,7 @@ class SubAgentWait:
     stopped: float = 0.0
     reports: ReportSnapshots = field(default_factory=ReportSnapshots)
     wrapper: Optional[_WrapperCandidate] = None
-    pending_dispute: Optional[DisputeCopy] = None
+    pending_disputes: list[DisputeCopy] = field(default_factory=list)
     child_only: bool = False
     overlap_checkpoint: Optional[int] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -271,7 +271,8 @@ class SubAgentWait:
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
         if wrapper and wrapper.archived is None and archive and report_text(archive[1]):
-            self.pending_dispute = wrapper.archived = DisputeCopy(archive)
+            wrapper.archived = DisputeCopy(archive)
+            self.pending_disputes.append(wrapper.archived)
         self.retry_dispute()
         self.reports.restore_report(stopped=stopped)
         if stopped:
@@ -280,9 +281,12 @@ class SubAgentWait:
 
     def retry_dispute(self) -> None:
         """Retry just the unfinished operation, even after server shutdown."""
-        dispute = self.pending_dispute
-        if dispute is None:
-            return
+        # Follow-ups share this wait. A still locked copy must neither
+        # block a later candidate nor be displaced by it.
+        for dispute in self.pending_disputes.copy():
+            self._retry_copy(dispute)
+
+    def _retry_copy(self, dispute: DisputeCopy) -> None:
         event = dispute.event
         if event is None:
             event = self.reports.archive_dispute(dispute)
@@ -303,7 +307,7 @@ class SubAgentWait:
                 raise unwinding from error
             raise
         if dispute.event is not None:
-            self.pending_dispute = None
+            self.pending_disputes.remove(dispute)
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
         # A natural failure is also "finished". Only a successful late
