@@ -817,6 +817,86 @@ def test_child_finishing_inside_failed_automatic_turn(held_turn, worker_report, 
     assert outcome.report_read_error == "AmbiguousReportWriter"
 
 
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("order, write, expected", [
+    ("raAbBR", "b", None), ("arAbBR", "b", None),
+    ("rabABR", "b", None), ("abrBAR", "b", None), ("rabBAR", "a", None),
+    ("rabcABCR", "c", None),
+    ("aAbBrR", "b", b"partial"), ("aAbBrR", "r", b"final"),
+    ("rakRA", "", b"partial"), ("akrRA", "", b"partial"),
+    ("rkaRA", "child", b"final"), ("akrRA", "a", None),
+    ("raAbBR", "r", b"final"), ("raAbBR", "empty", b""),
+    ("rabABR", "late", b"final"),
+    ("sSaAbBrR", "several", b"good"),
+    ("rabABR", "recover", b"partial"),
+])
+def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, order, write, expected):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    if write == "child":
+        held_turn.when(KID_ENDED, lambda: report.write_bytes(b"final"))
+    elif write == "several":
+        write_on_start("t-s", b"good")
+        write_on_start("t-a", b"first draft")
+        write_on_start("t-b", b"second draft")
+    elif write in ("late", "recover"):
+        write_on_start("t-a", b"ambiguous")
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
+                       lambda: report.write_bytes(expected))
+    elif write in ("r", "empty"):
+        write_on_start("t-main2", b"final" if write == "r" else b"")
+    elif write:
+        write_on_start("t-" + write, b"draft")
+    events = "p" + order if reply == "before" else order + "p"
+    outcome = held_turn("held-writers-" + events, arrives=None if "k" in order else KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed"
+    assert report.read_bytes() == (expected if expected is not None else b"draft")
+    assert outcome.report_read_error == ("AmbiguousReportWriter" if expected is None else "")
+    assert outcome.report_source == ("file" if expected else "message")
+    assert outcome.text.startswith(expected.decode() if expected else "partial report")
+    assert AgentStore("w").read_answer() == outcome.text
+
+
+def test_completed_before_later_writers_and_reply(held_turn, worker_report, write_on_start):
+    record, report = worker_report
+    write_on_start("t-main2", b"confirmed")
+    write_on_start("t-a", b"first draft")
+    write_on_start("t-b", b"second draft")
+    outcome = held_turn("held-writers-rRaAbBp", arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    _check_report(outcome, report, b"confirmed")
+    assert AgentStore("w").read_answer() == outcome.text
+
+
+@pytest.mark.parametrize("replace", [True, False])
+def test_locked_rehold(monkeypatch, held_turn, worker_report, write_on_start, replace):
+    record, report = worker_report
+    read = type(report).read_bytes
+    failures = []
+
+    def locked(path):
+        if path == report and len(failures) < 2:
+            failures.append(path)
+            raise PermissionError
+        return read(path)
+
+    write_on_start("t-main1", b"partial")
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main1"),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    write_on_start("t-a", b"draft")
+    if replace:
+        write_on_start("t-main3", b"final")
+    arrivals = [_turn_event(protocol.N_TURN_COMPLETED, "t-main1")]
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"), lambda: arrivals.append(KID_ENDED))
+    outcome = held_turn("held-locked-rehold", arrives=lambda m: arrivals[-1](m),
+                        sandbox=record.sandbox, role=record.role)
+    assert len(failures) == 2 and outcome.service_retries == 2
+    assert outcome.text.startswith("final" if replace else "partial report")
+    assert "draft" not in AgentStore("w").read_answer()
+    assert outcome.report_read_error == ("" if replace else "PermissionError")
+
+
 @pytest.mark.parametrize("early", [True, False])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("rewrite", [True, False])

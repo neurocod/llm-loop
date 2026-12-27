@@ -272,18 +272,21 @@ class _PendingUsage:
 
 @dataclass
 class _HeldReport:
-    """Track the exclusive interval before overlap and the first verdict.
+    """Attribute changes between consecutive starts and verdicts.
 
-    At that verdict the shared bytes either still belong to the first
-    writer or have no provable owner. Only the remaining writer can change
-    them afterwards. The start reply may identify the writers later.
+    An unchanged snapshot keeps its original possible writers even as
+    siblings come and go. The RPC reply can identify the requested turn
+    after any number of these verdicts.
     """
 
     checkpoint: tuple[Path, Optional[bytes]]
     first: Optional[str] = None
     boundary: Optional[tuple[Path, Optional[bytes]]] = None
+    active: set[str] = field(default_factory=set)
+    owners: frozenset[str] = frozenset()
     child_finished: bool = False
-    pending: Optional[tuple[MainTurn, str, tuple[Path, Optional[bytes]]]] = None
+    pending: list[tuple[MainTurn, str, tuple[Path, Optional[bytes]], frozenset[str], bool]] = field(
+        default_factory=list)
     selected: bool = False
 
     @staticmethod
@@ -308,61 +311,73 @@ class _HeldReport:
         wait.snapshot_error = error
         wait.report_error = "" if current else error
 
-    def started(self, wait: SubAgentWait, name: str, automatic: bool, overlap: bool) -> None:
+    def observe(self, wait: SubAgentWait) -> Optional[tuple[Path, Optional[bytes]]]:
+        current = self.read(wait, self.checkpoint[0])
+        if current is not None and current != self.boundary:
+            self.owners = frozenset(self.active)
+            self.boundary = current
+        return current
+
+    def started(self, wait: SubAgentWait, name: str, automatic: bool) -> None:
         if automatic:
             wait.report_restore = self.checkpoint
             self.first = name
-        elif self.first is None:
+            return
+        if self.first is None:
             self.first = name
-        elif overlap and self.boundary is None:
-            self.boundary = self.read(wait, self.checkpoint[0])
+            self.boundary = wait.failed_draft or self.checkpoint
+        elif not self.selected:
+            self.observe(wait)
+        self.active.add(name)
 
-    def failed(self, wait: SubAgentWait, name: Optional[str],
-               current: tuple[Path, Optional[bytes]]) -> None:
+    def failed(self, wait: SubAgentWait, current: tuple[Path, Optional[bytes]],
+               child_finished: bool) -> None:
         if wait.report_error:
             self.uncertain(wait, wait.report_error, current)
-        elif ((self.child_finished and current != self.checkpoint)
-              or (self.boundary is not None and current != self.boundary)):
+        elif child_finished and current != self.checkpoint:
             self.uncertain(wait, "AmbiguousReportWriter", current)
-        elif name == self.first and current != self.checkpoint:
+        elif current != self.checkpoint:
             wait.report_restore = self.checkpoint
             wait.failed_draft = current
 
     def ended(self, wait: SubAgentWait, turn: MainTurn, name: str,
               awaiting_reply: bool, requested: Optional[MainTurn]) -> None:
-        if self.pending is not None or self.selected:
+        if name not in self.active or self.selected:
             return
-        if self.boundary is None and not wait.report_error:
-            # Outside an overlap only a failed automatic turn can leave
-            # a draft. Before the reply we don't know whose failure it is.
-            if name != self.first or (turn.status == "completed" and not turn.error):
-                return
-        current = self.read(wait, self.checkpoint[0])
+        current = self.observe(wait)
+        self.active.remove(name)
         if current is not None:
-            self.pending = turn, name, current
-            if not awaiting_reply:
-                self.settled(wait, requested)
+            self.pending.append((turn, name, current, self.owners, self.child_finished))
+        if not self.active:
+            self.child_finished = False
+        if not awaiting_reply:
+            self.settled(wait, requested)
 
     def settled(self, wait: SubAgentWait, requested: Optional[MainTurn]) -> None:
-        if self.pending is None:
-            return
-        candidate, name, current = self.pending
-        self.pending = None
-        if candidate is not requested:
-            if candidate.status != "completed" or candidate.error:
-                self.failed(wait, name, current)
-            self.boundary = None
-        elif self.boundary is not None:
-            # The resend ended first. Freeze its answer now, before a
-            # sibling can overwrite it, even if the reply is still in flight.
-            self.selected = True
-            if current != self.boundary or self.child_finished:
-                self.uncertain(wait, "AmbiguousReportWriter", current)
-            elif name == self.first and current != wait.failed_draft:
-                wait.report_restore = current
-                wait.snapshot_error = ""
-            else:
+        for candidate, name, current, owners, child in self.pending:
+            if self.selected:
+                break
+            success = candidate.status == "completed" and not candidate.error
+            if candidate is requested:
+                if not success:
+                    continue  # A service drop can still leave a useful partial.
+                self.selected = True
+            if current == wait.failed_draft:
                 wait.report_restore = self.checkpoint
+            elif len(owners) > 1 and current != self.checkpoint:
+                self.uncertain(wait, "AmbiguousReportWriter", current)
+            elif owners == {name} and success and not wait.report_error:
+                self.checkpoint = wait.report_restore = current
+                wait.failed_draft = None
+                wait.snapshot_error = ""
+                wait.preserve_file = False
+            elif current == self.checkpoint:
+                wait.report_restore = self.checkpoint
+            elif owners == {name} or candidate is requested:
+                # The requested answer must not inherit a still-running
+                # sibling's draft, even when that sibling ends after the RPC.
+                self.failed(wait, current, child)
+        self.pending.clear()
 
     @staticmethod
     def confirm(wait: SubAgentWait, report: Path) -> bool:
@@ -391,7 +406,7 @@ class _HeldReport:
         else:
             current = self.read(wait, self.checkpoint[0])
             if current is not None:
-                self.failed(wait, self.first, current)
+                self.failed(wait, current, self.child_finished)
         self.first = None
         self.child_finished = False
 
@@ -558,6 +573,10 @@ class TurnRunner(MainAttempt):
     def checkpoint_hold(self, report: Path) -> None:
         wait = self.servers.wait
         if not _HeldReport.confirm(wait, report):
+            # Even without a publishable checkpoint a later failed writer
+            # must update the quarantined bytes before another resend.
+            baseline = wait.report_restore or wait.failed_draft or (report, None)
+            self._held_checkpoint = _HeldReport(baseline)
             return
         # Keep a known draft quarantined. Otherwise only an automatic start
         # should arm rollback, even on the second hold of the same server.
@@ -583,8 +602,7 @@ class TurnRunner(MainAttempt):
                     return
                 held = self._held_checkpoint
                 if held is not None:
-                    held.started(self.servers.wait, name, self._held_answer is not None,
-                                 held.first is not None and not self.turns.ended(held.first))
+                    held.started(self.servers.wait, name, self._held_answer is not None)
                 self.main_started()
                 self._report()
         owner = self.turns.network_owner
@@ -608,7 +626,7 @@ class TurnRunner(MainAttempt):
                 if held.first is None:
                     # A child may finish during the pause or the start RPC.
                     self.checkpoint_hold(held.checkpoint[0])
-                elif not self.turns.ended(held.first):
+                elif held.active or not self.turns.ended(held.first):
                     held.child_finished = True
             return
         if method == N_THREAD_STARTED:

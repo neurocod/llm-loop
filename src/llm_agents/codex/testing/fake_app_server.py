@@ -567,6 +567,12 @@ def held_child_turn():
             child_edit("th-kid", "kid.py")
         if SCENARIO == "held-ended-first":
             child_done("th-a", "t-a", "A's result")
+        if SCENARIO.startswith("held-writers-") or SCENARIO == "held-locked-rehold":
+            root_says("partial report")
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            if SCENARIO.startswith("held-writers-") and "k" not in SCENARIO.split("-")[-1]:
+                child_done("th-kid", "t-kid", "the kid's result")
+            return
         if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
                 or SCENARIO in ("held-self-fail-file", "held-self-late-fail-file",
                                 "held-self-failed-refused")):
@@ -631,6 +637,33 @@ def held_child_turn():
             root_done("t-self")
         elif SCENARIO == "held-wakes-stuck":
             root_turn("t-self")  # and never ends
+        return
+    if SCENARIO == "held-locked-rehold":
+        root_turn(turn_id)
+        if attempt == 2:
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            root_turn("t-a")
+            fail("automatic failed", "other", turn_id="t-a")
+            child_done("th-kid", "t-kid", "the kid's result")
+        else:
+            root_done(turn_id)
+        return
+    if SCENARIO.startswith("held-writers-") and attempt == 2:
+        # Lowercase starts a writer, uppercase ends it. r is our resend, s a successful sibling.
+        request_id, PENDING_START = PENDING_START, None
+        for event in SCENARIO.split("-")[-1]:
+            name = turn_id if event.lower() == "r" else "t-" + event.lower()
+            if event == "p":
+                PENDING_START = request_id
+                accept(turn_id)
+            elif event == "k":
+                child_done("th-kid", "t-kid", "the kid's result")
+            elif event.islower():
+                root_turn(name)
+            elif event in ("R", "S"):
+                root_done(name)
+            else:
+                fail("automatic failed", "other", turn_id=name)
         return
     if SCENARIO.startswith("held-draft-"):
         early = attempt == 2 and "-early-" in SCENARIO
