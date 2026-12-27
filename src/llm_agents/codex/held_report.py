@@ -19,6 +19,7 @@ class _PendingVerdict:
     owners: frozenset[str]
     child_finished: bool
     success: bool
+    child_open: bool = False
 
 
 @dataclass
@@ -222,7 +223,9 @@ class _HeldReport:
             return
         current = self.observe(subs)
         self.active.remove(name)
-        self.pending.append(_PendingVerdict(turn, name, current, self.owners, self.child_finished, success))
+        self.pending.append(_PendingVerdict(
+            turn, name, current, self.owners, self.child_finished, success,
+            child_open=bool(self.possible_children)))
         if not self.active:
             self.child_finished = False
         if not awaiting_reply:
@@ -253,7 +256,14 @@ class _HeldReport:
             self.confirm_bytes(current)
             return
         if current == self.reports.failed_draft:
-            self.reports.report_restore = self.checkpoint
+            # A readable change during the requested turn can reproduce
+            # disputed bytes. Silence retains the earlier owners. Use the
+            # writers at observation even if the RPC reply arrives last.
+            if (ours and event.success and owners == {event.name} and not observed.error
+                    and not event.child_open and not event.child_finished):
+                self.confirm_bytes(current)
+            else:
+                self.reports.report_restore = self.checkpoint
             return
         if observed.error:
             self.reports.uncertain(observed.error, current)

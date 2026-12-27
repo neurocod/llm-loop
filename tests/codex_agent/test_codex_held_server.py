@@ -1044,7 +1044,11 @@ def test_unchanged_after_locked_start(
 @pytest.mark.parametrize("change, order, draft_reads", [
     ("start", "aArR", 1),
     ("locked-start", "aArR", 1),
+    ("locked-start-silent", "aArR", 1),
+    ("locked-start", "aArXRZ", 1),
     ("disputed", "abABrR", 2),
+    ("disputed-silent", "abABrR", 2),
+    ("disputed", "abABrXRZ", 2),
     ("after-dispute", "abABcCrR", 1),
     ("verdict", "aArcCR", 3),
     ("verdict-after-lock", "aArbBcCR", 4),
@@ -1052,6 +1056,9 @@ def test_unchanged_after_locked_start(
 def test_reused_readable_draft(
         held_turn, worker_report, write_on_start, monkeypatch, change, order, draft_reads, reply):
     record, report = worker_report
+    silent = change.endswith("-silent")
+    shared = "X" in order
+    change = change.removesuffix("-silent")
     write_on_start("t-main1", b"partial")
     writer = "t-b" if change == "disputed" else "t-a"
     if change == "after-dispute":
@@ -1074,9 +1081,10 @@ def test_reused_readable_draft(
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-main1"),
                        lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
     if change in ("start", "locked-start", "disputed", "after-dispute"):
-        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
-                       lambda: report.write_bytes(b"other"))
-        write_on_start("t-main2", b"draft")
+        if not silent:
+            held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
+                           lambda: report.write_bytes(b"other"))
+            write_on_start("t-new" if shared else "t-main2", b"draft")
     else:
         # Only C sees the change. R then writes the old bytes as sole owner.
         if change == "verdict-after-lock":
@@ -1092,14 +1100,15 @@ def test_reused_readable_draft(
                         arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
     if change in ("locked-start", "verdict-after-lock"):
         assert len(failures) == 2
-    expected = [b"draft"] * draft_reads + [b"other", b"draft"]
+    expected = [b"draft"] * draft_reads + ([b"draft", b"draft"] if silent else [b"other", b"draft"])
     assert reads[:len(expected)] == expected
-    if change in ("disputed", "locked-start"):
+    if silent or shared:
         assert report.read_bytes() == b"draft"
         error = "PermissionError" if change == "locked-start" else "AmbiguousReportWriter"
         _check_partial_message(outcome, error)
         return
     _check_report(outcome, report, b"draft")
+    assert AgentStore("w").read_answer() == outcome.text
     assert not outcome.report_read_error
 
 
