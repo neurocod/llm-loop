@@ -2511,11 +2511,12 @@ def test_interrupt_expect_before_gate_rerun(tmp_path, monkeypatch, worker_report
     assert f"Previously failed: {wire.GATES[0]}" in saved
 
 
-@pytest.mark.parametrize("boundary", ["attached", "gate-attached", "write",
+@pytest.mark.parametrize("gate_failed", [False, True])
+@pytest.mark.parametrize("boundary", ["normal", "attached", "write",
                                       events.REPORT_META, events.END_META])
-def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_report, boundary):
+def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_report, boundary,
+                                             gate_failed):
     record, report = worker_report
-    gate_failed = boundary == "gate-attached"
     failed_kind = events.FOLLOWUP_GATES if gate_failed else events.FOLLOWUP_EXPECT
     command = wire.GATES[0]
     runner = wire.GateRunner({command: [1, 0]})
@@ -2534,7 +2535,7 @@ def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_repor
     def attached(outcome, *args):
         attach(outcome, *args)
         answers.append(outcome.text)
-        if boundary in ("attached", "gate-attached"):
+        if boundary == "attached":
             raise interrupt
 
     @contextmanager
@@ -2558,10 +2559,19 @@ def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_repor
             raise interrupt
 
         monkeypatch.setattr(AgentStore, "write_answer", truncate)
-    with pytest.raises(KeyboardInterrupt) as caught:
-        wire.gated_turn(tmp_path, monkeypatch, "report-gate-regress", runner,
-                        commands=[command], record=record, expect="^### Not done")
-    assert caught.value is interrupt
+
+    def run():
+        return wire.gated_turn(tmp_path, monkeypatch, "report-gate-regress", runner,
+                               commands=[command], record=record, expect="^### Not done")
+
+    if boundary == "normal":
+        outcome = run()
+        assert outcome.status == "failed" and "first answer is kept" in outcome.error
+        assert outcome.text == AgentStore("w").read_answer()
+    else:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            run()
+        assert caught.value is interrupt
     expected, = answers
     assert AgentStore("w").read_answer() == expected
     if gate_failed:
@@ -2572,8 +2582,7 @@ def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_repor
     else:
         assert expected.startswith("fixed\n\n## Wrapper gates (1/1 green, after 1 gate follow-up)")
         assert f"- PASS `{command}`" in expected
-        if boundary == "attached":
-            assert report.read_text(encoding="utf-8") == "fixed"
+        assert report.read_text(encoding="utf-8") == "fixed"
 
 
 @pytest.mark.parametrize("rerun", [False, True, "failed-expect"])

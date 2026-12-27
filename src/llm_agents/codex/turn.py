@@ -1280,6 +1280,8 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     _carry_over(done, followed)
     if followed.status != "completed" or followed.error:
         _keep_answer(done, followed)
+        # Restore the same answer on disk before gate reruns or publication.
+        attempts[-2].report.restore()
         followed.expect_met = done.expect_met
         followed.error = follow_up_failed(what, followed.error or followed.status)
         return False
