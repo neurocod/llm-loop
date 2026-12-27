@@ -515,6 +515,8 @@ class TurnRunner(MainAttempt):
             # A new success supersedes the previous answer. If the failed
             # draft was unreadable, its bytes cannot identify a replacement.
             wait.child_only = not self.turns.active
+            wait.overlap_checkpoint = (
+                self.subs.last_child_completion if report is not None and self.turns.active else None)
             if wait.draft_error or wait.report_error:
                 wait.snapshot_error = wait.draft_error or wait.report_error
             elif wait.silent_wrapper:
@@ -1480,6 +1482,16 @@ class _Servers:
                     if self.session is None:
                         self.wait.finish_report()
             finally:
+                # An overlapping automatic turn shares the path with children.
+                # A child may confirm its write only during _cut_open. Earlier
+                # completions cannot explain a draft written since the snapshot.
+                checkpoint = self.wait.overlap_checkpoint
+                interrupted = isinstance(interrupt, KeyboardInterrupt)
+                if (checkpoint is not None and (interrupted or runner.sub_agents.failure)
+                        and runner.subs.last_child_completion > checkpoint):
+                    self.wait.preserve_file = True
+                    if interrupted:
+                        self.wait.report_error = "KeyboardInterrupt"
                 runner.saved_report = self.wait.selected_report()
                 # With a valid checkpoint, failure to unlink the old file
                 # is not a read error. A failed refresh still belongs in the log.

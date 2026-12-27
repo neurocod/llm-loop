@@ -1135,36 +1135,79 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
 
 
 @pytest.mark.parametrize("write_report", [True, False])
+@pytest.mark.parametrize("stop", ["timeout", "ctrl-c"])
+@pytest.mark.parametrize("completion", ["before", "drain", "previous"])
 def test_automatic_timeout_with_finished_child(
-        tmp_path, monkeypatch, worker_report, held_turn, write_report):
+        tmp_path, monkeypatch, worker_report, held_turn, write_report, stop, completion):
     record, report = worker_report
     if write_report:
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
                        lambda: report.write_bytes(b"selected report A"))
     pump = steer.SteeringServer.pump
+    pending = False
+    drained = False
+
+    def finish(on_event):
+        on_event(_event(protocol.N_TURN_COMPLETED, {
+            "threadId": "th-kid", "turn": {"id": "t-kid", "status": "completed"}}))
 
     def advance(server, deadline, on_event):
         def receive(message):
+            nonlocal pending
             on_event(message)
+            if completion == "previous" and _turn_event(protocol.N_TURN_COMPLETED, "t1")(message):
+                # Already finished before the checkpoint. Only the sibling
+                # writes afterwards, so its draft must be rolled back.
+                finish(on_event)
             if (events.completed_item(message) or {}).get("text") == "unfinished":
-                report.write_bytes(b"child report B")
-                on_event(_event(protocol.N_TURN_COMPLETED, {
-                    "threadId": "th-kid", "turn": {"id": "t-kid", "status": "completed"}}))
+                pending = True
+                report.write_bytes(b"draft" if completion == "previous" else b"child report B")
+                if completion == "before":
+                    finish(on_event)
 
-        if server._main.turns.reported_id == "t1" and server._main.subs.fates():
+        if pending:
+            if stop == "ctrl-c":
+                raise KeyboardInterrupt
             held_turn.clock.skip(deadline - held_turn.clock.monotonic())
             raise TimeoutError
         pump(server, deadline, receive)
 
+    drain = TurnRunner.on_sub_agent_event
+
+    def settle(runner, message):
+        nonlocal drained
+        if completion == "drain" and _turn_event(protocol.N_TURN_COMPLETED, "t-kid")(message):
+            drained = True
+            message["params"]["turn"]["status"] = "completed"
+        drain(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_sub_agent_event", settle)
     monkeypatch.setattr(steer.SteeringServer, "pump", advance)
-    outcome = held_turn("sibling-open", sandbox=record.sandbox, role=record.role)
-    assert outcome.status == "completed" and outcome.sub_agents.failure
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "sibling-open",
+                                  sandbox=record.sandbox, role=record.role)
+
+    if stop == "ctrl-c":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        outcome = run()
+        assert outcome.status == "completed" and outcome.sub_agents.failure
+    assert drained == (completion == "drain")
     store = AgentStore("w")
     assert store.read_answer().startswith("selected report A" if write_report else "selected answer")
-    assert report.read_bytes() == b"child report B"
+    if completion == "previous":
+        assert (report.read_bytes() if report.exists() else None) == (
+            b"selected report A" if write_report else None)
+    else:
+        assert report.read_bytes() == b"child report B"
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
     assert selection["source"] == ("file" if write_report else "message")
-    assert selection.get("read_error") == (None if write_report else "FileNotFoundError")
+    if stop == "ctrl-c" and completion != "previous":
+        assert selection["read_error"] == "KeyboardInterrupt"
+    else:
+        assert selection.get("read_error") == (None if write_report else "FileNotFoundError")
 
 
 @pytest.mark.parametrize("scenario", ["sub-agent-mixed", "subrep-late"])

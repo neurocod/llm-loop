@@ -795,6 +795,9 @@ class SubAgentTracker:
         self._starts = 0
         # One clock survives links between independently observed threads.
         self._event_order = 0
+        # A checkpoint can outlive an overlapping main turn. Count only
+        # newly accepted completions, never replays or interrupt requests.
+        self.last_child_completion = 0
         self._answered: dict[int, int] = {}
         self._answer_from: dict[int, int] = {}
         self._request_starts: set[str] = set()
@@ -1642,6 +1645,8 @@ class SubAgentTracker:
         if result is child.last:
             result.close_pending()
         result.cut = result.cut and result.status != "completed"
+        if result.status == "completed":
+            self.last_child_completion = self._event_order
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event

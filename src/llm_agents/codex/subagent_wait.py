@@ -137,6 +137,7 @@ class SubAgentWait:
     failed_draft: Optional[tuple[Path, Optional[bytes]]] = None
     draft_error: str = ""
     child_only: bool = False
+    overlap_checkpoint: Optional[int] = None
     # The wrapper already selected the checkpoint. Its first resume must
     # not snapshot a late child's write in progress as the wrapper's answer.
     silent_wrapper: bool = False
@@ -268,6 +269,7 @@ class SubAgentWait:
                 _restore_report(*selected)
             self.preserve_file = False
             self.final_report = None
+            self.overlap_checkpoint = None
             self.silent_wrapper = False
             self.report_restore = None
             self.failed_draft = None
@@ -602,6 +604,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     # The previous child wait remains on the accounting clock during
     # this request. Only the next selected answer can start a new wait.
     wait.child_only = False
+    wait.overlap_checkpoint = None
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()
@@ -677,11 +680,8 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
     running, but the settling drain keeps the restored answer."""
     reason = _extra_main_turn(server, attempt, timeout, wait)
     if reason:
-        # Unlike an explicit wrapper request, an automatic turn never
-        # cleared the path. A child can finish before it wakes the main
-        # thread, or while an overlapping main turn is being drained.
-        if wait.report_restore and (wait.child_only or any(
-                f.state == "finished" and not f.told for f in attempt.subs.fates())):
+        # Overlapping turns are checked after the interrupt drain.
+        if wait.report_restore and wait.child_only:
             wait.preserve_file = True
         _keep_first_answer(attempt, kept, "the main thread's own continuation",
                            reason)
