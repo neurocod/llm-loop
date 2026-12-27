@@ -1593,7 +1593,7 @@ def test_withdrawn_owner(reader_name, scenario):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("stage", ["live", "expired", "next_window", "linked_first"])
+@pytest.mark.parametrize("stage", ["live", "expired", "next_window", "linked_first", "dispatched"])
 def test_split_clock(reader_name, stage):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
@@ -1601,14 +1601,18 @@ def test_split_clock(reader_name, stage):
     subs.open_window(1)
     reader.on_event(anonymous("turn/started", "a"))
     reader.on_event(anonymous("turn/completed", "a"))
-    if stage != "linked_first":
+    linked_first = stage in ("linked_first", "dispatched")
+    if not linked_first:
         assert subs.interrupt_overdue(1, 2) == {"kid": ""}
     subs.begin_resend(held=True)
     subs.main_started()
     reader.on_event(anonymous("turn/started", "b"))
     reader.on_event(link_record("b"))
-    if stage == "linked_first":
+    if linked_first:
         assert subs.interrupt_overdue(1, 2) == {"kid": "b"}
+    if stage == "dispatched":
+        assert subs.pending_interrupts() == {"kid": "b"}
+        subs.mark_interrupted("kid")
     if stage != "live":
         subs.write_off(2)
     if stage == "next_window":
@@ -1618,6 +1622,15 @@ def test_split_clock(reader_name, stage):
         subs.main_started()
     reader.on_event(link_record())
     assert subs.interrupt_overdue(3, 4) == {}
+    if stage == "dispatched":
+        assert not subs.open_threads()
+        assert subs.fates()[-1].state == "cut"
+        reader.on_event(anonymous("turn/completed", "b", status="failed", error="stopped B"))
+        a, b = subs.fates()
+        assert (a.status, a.state) == ("completed", "finished")
+        assert (b.status, b.error, b.state) == ("failed", "stopped B", "cut")
+        assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+        return
     if stage != "next_window":
         assert subs.open_threads(late_only=True) == {}
         assert subs.next_due() is None
