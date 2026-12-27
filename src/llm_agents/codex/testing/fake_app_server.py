@@ -570,7 +570,7 @@ def held_child_turn():
         if SCENARIO.startswith("held-writers-") or SCENARIO == "held-locked-rehold":
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
-            if SCENARIO.startswith("held-writers-") and "k" not in SCENARIO.split("-")[-1]:
+            if SCENARIO.startswith("held-writers-") and not set("kh").intersection(SCENARIO.split("-")[-1]):
                 child_done("th-kid", "t-kid", "the kid's result")
             return
         if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
@@ -648,6 +648,10 @@ def held_child_turn():
         else:
             root_done(turn_id)
         return
+    if SCENARIO.startswith("held-writers-") and attempt > 2:
+        root_turn(turn_id)
+        root_done(turn_id)
+        return
     if SCENARIO.startswith("held-writers-") and attempt == 2:
         # Lowercase starts a writer, uppercase ends it. r is our resend, s a successful sibling.
         request_id, PENDING_START = PENDING_START, None
@@ -656,6 +660,10 @@ def held_child_turn():
             if event == "p":
                 PENDING_START = request_id
                 accept(turn_id)
+            elif event == "D":
+                fail(DROP_MESSAGE, "other", reconnect=True, turn_id=turn_id)
+            elif event == "h":
+                sys.exit(1)
             elif event == "k":
                 child_done("th-kid", "t-kid", "the kid's result")
             elif event.islower():

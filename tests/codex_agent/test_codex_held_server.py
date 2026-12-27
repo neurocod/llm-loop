@@ -824,6 +824,7 @@ def test_child_finishing_inside_failed_automatic_turn(held_turn, worker_report, 
     ("rabcABCR", "c", None),
     ("aAbBrR", "b", b"partial"), ("aAbBrR", "r", b"final"),
     ("rakRA", "", b"partial"), ("akrRA", "", b"partial"),
+    ("aAkrR", "child", b"final"), ("aAkrR", "draft-child", b"final"),
     ("rkaRA", "child", b"final"), ("akrRA", "a", None),
     ("raAbBR", "r", b"final"), ("raAbBR", "empty", b""),
     ("rabABR", "late", b"final"),
@@ -833,8 +834,11 @@ def test_child_finishing_inside_failed_automatic_turn(held_turn, worker_report, 
 def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, order, write, expected):
     record, report = worker_report
     write_on_start("t-main1", b"partial")
-    if write == "child":
-        held_turn.when(KID_ENDED, lambda: report.write_bytes(b"final"))
+    if write.endswith("child"):
+        if write == "draft-child":
+            write_on_start("t-a", b"draft")
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       lambda: report.write_bytes(b"final"))
     elif write == "several":
         write_on_start("t-s", b"good")
         write_on_start("t-a", b"first draft")
@@ -847,8 +851,8 @@ def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, orde
         write_on_start("t-main2", b"final" if write == "r" else b"")
     elif write:
         write_on_start("t-" + write, b"draft")
-    events = "p" + order if reply == "before" else order + "p"
-    outcome = held_turn("held-writers-" + events, arrives=None if "k" in order else KID_ENDED,
+    outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
+                        arrives=None if "k" in order else KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
     assert outcome.status == "completed"
     assert report.read_bytes() == (expected if expected is not None else b"draft")
@@ -858,15 +862,64 @@ def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, orde
     assert AgentStore("w").read_answer() == outcome.text
 
 
-def test_completed_before_later_writers_and_reply(held_turn, worker_report, write_on_start):
+@pytest.mark.parametrize("locked", [True, False])
+def test_completed_before_later_writers_and_reply(
+        held_turn, worker_report, write_on_start, monkeypatch, locked):
     record, report = worker_report
     write_on_start("t-main2", b"confirmed")
     write_on_start("t-a", b"first draft")
     write_on_start("t-b", b"second draft")
+    read = type(report).read_bytes
+    errors = []
+
+    def lock(path):
+        if path == report and len(errors) < 2:
+            errors.append(path)
+            raise PermissionError
+        return read(path)
+
+    if locked:
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-a"),
+                       lambda: monkeypatch.setattr(type(report), "read_bytes", lock))
     outcome = held_turn("held-writers-rRaAbBp", arrives=KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
+    assert len(errors) == (2 if locked else 0)
     _check_report(outcome, report, b"confirmed")
     assert AgentStore("w").read_answer() == outcome.text
+
+
+@pytest.mark.parametrize("order", ["ra", "ar"])
+@pytest.mark.parametrize("hold", [True, False])
+def test_drop_with_sibling(held_turn, worker_report, write_on_start, order, hold):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-a", b"draft")
+    scenario = "held-writers-p" + order + "D" + ("h" if hold else "")
+    outcome = held_turn(scenario, arrives=None if hold else KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed" and outcome.service_retries == 2
+    assert "draft" not in outcome.text
+    assert AgentStore("w").read_answer() == outcome.text
+    if order == "ra":
+        assert outcome.text.startswith("partial report")
+        assert report.read_bytes() == b"draft"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+    else:
+        _check_report(outcome, report, b"partial", retries=2)
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_many_versions_before_reply(held_turn, worker_report, write_on_start, first):
+    record, report = worker_report
+    write_on_start("t-main2", b"confirmed")
+    sequence = "rR" if first else ""
+    for name in "abcefijlmno":
+        write_on_start("t-" + name, name.encode())
+        sequence += name + name.upper()
+    sequence += "p" if first else "rRp"
+    outcome = held_turn("held-writers-" + sequence, arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    _check_report(outcome, report, b"confirmed")
 
 
 @pytest.mark.parametrize("replace", [True, False])
