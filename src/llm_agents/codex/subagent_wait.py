@@ -34,7 +34,7 @@ from .events import (
     SUB_AGENTS_WAITING,
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
-from .report_snapshots import ReportSnapshots
+from .report_snapshots import AttemptReport, ReportSnapshots
 from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -163,6 +163,54 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
+
+    def select_report(self, subs: SubAgentTracker, report: Optional[Path], *,
+                      overlapping: bool, frozen: bool) -> None:
+        reports = self.reports
+        # A new success supersedes the previous answer. If the failed
+        # draft was unreadable, its bytes cannot identify a replacement.
+        self.child_only = not overlapping
+        self.overlap_checkpoint = (
+            subs.last_child_completion if report is not None and overlapping else None)
+        if reports.draft_error or reports.report_error:
+            reports.snapshot_error = reports.draft_error or reports.report_error
+        elif reports.silent_wrapper or frozen:
+            # Already frozen at the first verdict or by the wrapper.
+            reports.silent_wrapper = False
+        elif report is not None and (
+                reports.failed_draft or reports.snapshot_error
+                or overlapping or subs.open_threads()):
+            try:
+                reports.snapshot_error = reports.save_report(report)
+            except KeyboardInterrupt:
+                reports.snapshot_error = "KeyboardInterrupt"
+                raise
+        else:
+            reports.report_restore = None
+
+    def prepare_wrapper(self, subs: SubAgentTracker, kind: str,
+                        report: Optional[Path]) -> Optional[bytes]:
+        # A child may have finished the report since the main answer.
+        saved = self.reports._set_report_aside(report, self.can_refresh(subs, kind))
+        # The previous child wait remains on the accounting clock during
+        # this request. Only the next selected answer can start a new wait.
+        self.child_only = False
+        self.overlap_checkpoint = None
+        return saved
+
+    def finish_attempt(self, subs: SubAgentTracker, attempt: AttemptReport, *,
+                       failed: bool, interrupted: bool, stopped: bool) -> None:
+        # An overlapping automatic turn shares the path with children.
+        # A child may confirm its write only during _cut_open. Earlier
+        # completions cannot explain a draft written since the snapshot.
+        checkpoint = self.overlap_checkpoint
+        if (checkpoint is not None and (interrupted or failed)
+                and subs.last_child_completion > checkpoint):
+            self.reports.preserve_automatic_report(interrupted=interrupted)
+        self.reports.publish(attempt)
+        self.reports.restore_report(stopped=stopped)
+        if stopped:
+            self.overlap_checkpoint = None
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
         # A natural failure is also "finished". Only a successful late
@@ -444,13 +492,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     (`sub_agents.reply`, `turn._read_report`)."""
     kept = attempt.answer()
     message_before = attempt.message()
-    # A child may have finished the report since the main answer.
-    # Refresh only after normal settlement with no competing main writer.
-    saved = wait.reports._set_report_aside(report, wait.can_refresh(attempt.subs, kind))
-    # The previous child wait remains on the accounting clock during
-    # this request. Only the next selected answer can start a new wait.
-    wait.child_only = False
-    wait.overlap_checkpoint = None
+    saved = wait.prepare_wrapper(attempt.subs, kind, report)
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()

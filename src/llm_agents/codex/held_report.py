@@ -6,15 +6,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Union
 
-from .main_turns import MainTurn
-from .report_snapshots import ReportSnapshots, Snapshot
+from .main_turns import MainTurn, MainTurns
+from .report_snapshots import ReportSnapshots, Snapshot, _HeldBytes
 from .subagents import ChildWriter, SubAgentTracker
-
-
-@dataclass(frozen=True)
-class _HeldBytes:
-    snapshot: Optional[Snapshot]
-    error: str = ""
 
 
 @dataclass(frozen=True)
@@ -36,6 +30,7 @@ class _HeldReport:
     after any number of these verdicts.
     """
 
+    reports: ReportSnapshots
     report: Path
     # No checkpoint differs from confirmed absence (report, None).
     checkpoint: Optional[Snapshot]
@@ -49,41 +44,41 @@ class _HeldReport:
     pending: list[Union[_HeldBytes, _PendingVerdict]] = field(default_factory=list)
     selected: bool = False
 
-    @staticmethod
-    def capture(report: Path) -> _HeldBytes:
-        for retry in (False, True):
-            try:
-                return _HeldBytes((report, report.read_bytes()))
-            except FileNotFoundError:
-                return _HeldBytes((report, None))
-            except OSError as exc:
-                if retry:
-                    return _HeldBytes(None, type(exc).__name__)
-        raise AssertionError("unreachable")
+    @classmethod
+    def from_checkpoint(cls, reports: ReportSnapshots, report: Path,
+                        previous: Optional[_HeldReport]) -> _HeldReport:
+        return cls(reports, report, reports.report_restore,
+                   known_draft=previous.known_draft if previous else None)
 
-    @staticmethod
-    def read(reports: ReportSnapshots, report: Path) -> Optional[Snapshot]:
-        current = _HeldReport.capture(report)
-        if current.error:
-            _HeldReport.uncertain(reports, current.error)
-        return current.snapshot
+    def checkpoint_hold(self) -> None:
+        if not self.confirm():
+            return
+        # Keep a known draft quarantined. Otherwise only an automatic start
+        # should arm rollback, even on the second hold of the same server.
+        assert self.reports.report_restore is not None
+        self.checkpoint = self.reports.report_restore
+        if not self.reports.failed_draft:
+            self.reports.report_restore = None
 
-    @staticmethod
-    def uncertain(reports: ReportSnapshots, error: str,
-                  current: Optional[Snapshot] = None) -> None:
-        # With known bytes save_report can recognize a later replacement.
-        # Without them, wait for a new baseline before trusting any read.
-        reports.preserve_file = True
-        reports.failed_draft = current
-        # A dispute can retire on the next distinct failed draft. It must
-        # not downgrade a missed read that still protects the live file.
-        if error == "AmbiguousReportWriter" and reports.snapshot_error:
-            error = reports.snapshot_error
-        reports.snapshot_error = error
-        reports.report_error = "" if current else error
+    @classmethod
+    def for_resend(cls, reports: ReportSnapshots, previous: Optional[_HeldReport],
+                   *, live: bool, error: str, report: Optional[Path]) -> Optional[_HeldReport]:
+        held = previous if live else None
+        if live and reports.report_restore is not None:
+            held = cls.from_checkpoint(reports, reports.report_restore[0], previous)
+        # The old server is closed or the held main thread is idle. Only
+        # bytes written after this point can resolve an earlier uncertainty.
+        if error and report is not None:
+            reports.uncertain(error, reports.read(report))
+            if held is not None:
+                # If the pause ended under a lock, the first start may
+                # provide the first readable baseline for the resend.
+                held.boundary = _HeldBytes(reports.failed_draft, error)
+                held.matches_draft(reports.failed_draft)
+        return held
 
     def observe(self, subs: SubAgentTracker) -> _HeldBytes:
-        current = self.capture(self.report)
+        current = self.reports.capture(self.report)
         if self.boundary is not None:
             if self.boundary.snapshot is None:
                 # Across any number of missed boundaries the first readable
@@ -99,8 +94,22 @@ class _HeldReport:
         self.boundary = current
         return current
 
-    def child_completed(self, reports: ReportSnapshots, awaiting_reply: bool, success: bool,
-                        subs: SubAgentTracker, openings: frozenset[ChildWriter]) -> None:
+    def child_completed(self, subs: SubAgentTracker, turns: MainTurns, *,
+                        paused: bool, awaiting_reply: bool) -> None:
+        _, success, openings = subs.last_child_verdict
+        if paused:
+            if self.first is None:
+                if success:
+                    self.child_finished = False
+                    self.checkpoint_hold()
+                else:
+                    self.child_finished = bool(subs.open_threads())
+                    self.paused_verdict(False)
+            elif not turns.ended(self.first):
+                self.child_finished = True
+                if not success:
+                    self.paused_failure(True)
+            return
         if self.selected:
             return
         if self.active:
@@ -108,7 +117,7 @@ class _HeldReport:
             if success:
                 return
         if self.boundary is None:
-            self.boundary = _HeldBytes(reports.failed_draft or self.checkpoint)
+            self.boundary = _HeldBytes(self.reports.failed_draft or self.checkpoint)
         previous = self.boundary
         current = self.observe(subs)
         # A failed child sharing the path cannot identify the writer.
@@ -117,19 +126,20 @@ class _HeldReport:
                 and (current is not previous or openings & self.possible_children)
                 and not current.error):
             self.boundary = current = _HeldBytes(current.snapshot, "AmbiguousReportWriter")
-        self.pending.append(_PendingVerdict(None, "", current, self.owners, child_finished=False, success=success))
+        self.pending.append(_PendingVerdict(
+            None, "", current, self.owners, child_finished=False, success=success))
         if not awaiting_reply:
-            self.settled(reports, None)
+            self.settled(None)
 
-    def started(self, reports: ReportSnapshots, name: str, automatic: bool, subs: SubAgentTracker) -> None:
+    def started(self, name: str, automatic: bool, subs: SubAgentTracker) -> None:
         if automatic:
-            reports.report_restore = self.checkpoint
+            self.reports.report_restore = self.checkpoint
             self.first = name
             return
         if self.first is None:
             self.first = name
         if self.boundary is None:
-            self.boundary = _HeldBytes(reports.failed_draft or self.checkpoint)
+            self.boundary = _HeldBytes(self.reports.failed_draft or self.checkpoint)
         # Even the first start can follow an unreported write, for
         # example from a child cut without a terminal notification.
         if not self.selected:
@@ -139,17 +149,16 @@ class _HeldReport:
             if self.pending:
                 self.pending.append(observed)
             else:
-                self.matches_draft(reports, observed.snapshot)
+                self.matches_draft(observed.snapshot)
         self.active.add(name)
 
-    def missed_read(self, reports: ReportSnapshots, error: str) -> None:
+    def missed_read(self, error: str) -> None:
         # Keep a known draft across missed reads, never a disputed observation.
-        if not reports.snapshot_error:
-            self.known_draft = reports.failed_draft
-        self.uncertain(reports, error)
+        if not self.reports.snapshot_error:
+            self.known_draft = self.reports.failed_draft
+        self.reports.uncertain(error)
 
-    def matches_draft(self, reports: ReportSnapshots,
-                      current: Optional[Snapshot]) -> bool:
+    def matches_draft(self, current: Optional[Snapshot]) -> bool:
         # A missed read leaves the draft possible. A readable change ends
         # its lifetime, even if a later writer reproduces the same bytes.
         if current is None:
@@ -157,71 +166,74 @@ class _HeldReport:
         if self.known_draft is None:
             # A snapshot error protects disputed bytes and drafts without
             # a readable checkpoint, even if a later turn reproduces them.
-            if not reports.snapshot_error and current != reports.failed_draft:
-                reports.failed_draft = None
+            if not self.reports.snapshot_error and current != self.reports.failed_draft:
+                self.reports.failed_draft = None
             return False
         if current == self.known_draft:
             return True
-        if reports.failed_draft == self.known_draft:
-            reports.failed_draft = None
+        if self.reports.failed_draft == self.known_draft:
+            self.reports.failed_draft = None
         self.known_draft = None
         return False
 
-    def recover_draft(self, reports: ReportSnapshots, current: Snapshot) -> bool:
-        if not self.matches_draft(reports, current):
+    def recover_draft(self, current: Snapshot) -> bool:
+        if not self.matches_draft(current):
             return False
-        self.clear_uncertainty(reports)
-        reports.failed_draft = current
-        reports.report_restore = self.checkpoint
+        self.clear_uncertainty()
+        self.reports.failed_draft = current
+        self.reports.report_restore = self.checkpoint
         return True
 
-    def paused_failure(self, reports: ReportSnapshots, child_finished: bool) -> None:
-        observed = self.capture(self.report)
+    def paused_failure(self, child_finished: bool) -> None:
+        observed = self.reports.capture(self.report)
         if observed.snapshot is None:
-            self.missed_read(reports, observed.error)
-        elif not self.recover_draft(reports, observed.snapshot):
-            self.failed(reports, observed.snapshot, child_finished)
+            self.missed_read(observed.error)
+        elif not self.recover_draft(observed.snapshot):
+            self.failed(observed.snapshot, child_finished)
 
-    def failed(self, reports: ReportSnapshots, current: Snapshot,
-               child_finished: bool) -> None:
-        if current == reports.failed_draft:
+    def failed(self, current: Snapshot, child_finished: bool) -> None:
+        if current == self.reports.failed_draft:
             return
         if current == self.checkpoint:
             # A failed child alone must not arm rollback during the pause.
-            self.clear_uncertainty(reports)
-        elif reports.report_error:
-            self.uncertain(reports, reports.report_error, current)
+            self.clear_uncertainty()
+        elif self.reports.report_error:
+            self.reports.uncertain(self.reports.report_error, current)
         elif child_finished or self.checkpoint is None:
             # Without a readable checkpoint a silent resend would otherwise
             # publish this failed draft directly from the live path.
-            self.uncertain(reports, "AmbiguousReportWriter", current)
+            self.reports.uncertain("AmbiguousReportWriter", current)
         else:
             # A dispute belongs to the previous bytes. A missed read can
             # hide a child's report, so a failed writer cannot resolve it.
-            if reports.snapshot_error == "AmbiguousReportWriter":
-                self.clear_uncertainty(reports)
-            reports.report_restore = self.checkpoint
-            reports.failed_draft = current
+            if self.reports.snapshot_error == "AmbiguousReportWriter":
+                self.clear_uncertainty()
+            self.reports.report_restore = self.checkpoint
+            self.reports.failed_draft = current
 
-    def ended(self, reports: ReportSnapshots, turn: MainTurn, name: str,
-              awaiting_reply: bool, requested: Optional[MainTurn], subs: SubAgentTracker) -> None:
-        if name not in self.active or self.selected:
+    def ended(self, turn: MainTurn, name: str, subs: SubAgentTracker, *,
+              paused: bool, awaiting_reply: bool, requested: Optional[MainTurn]) -> None:
+        success = turn.status == "completed" and not turn.error
+        if not success and subs.open_threads():
+            # An open child may already have written its report before
+            # the automatic turn fails. Its verdict can arrive later.
+            self.child_finished = True
+        if paused or name not in self.active or self.selected:
             return
         current = self.observe(subs)
         self.active.remove(name)
-        success = turn.status == "completed" and not turn.error
         self.pending.append(_PendingVerdict(turn, name, current, self.owners, self.child_finished, success))
         if not self.active:
             self.child_finished = False
         if not awaiting_reply:
-            self.settled(reports, requested)
+            self.settled(requested)
 
-    def settled(self, reports: ReportSnapshots, requested: Optional[MainTurn]) -> None:
+    def settled(self, requested: Optional[MainTurn]) -> None:
         for event in self.pending:
             if self.selected:
                 break
             if isinstance(event, _HeldBytes):
-                self.matches_draft(reports, event.snapshot)
+                self.matches_draft(event.snapshot)
                 continue
             observed, owners = event.observed, event.owners
             idle_child = event.turn is None
@@ -229,79 +241,92 @@ class _HeldReport:
             self.selected = ours and event.success
             current = observed.snapshot
             if current is None:
-                self.missed_read(reports, observed.error)
+                self.missed_read(observed.error)
                 continue
-            if self.recover_draft(reports, current):
+            if self.recover_draft(current):
                 continue
             if current == self.checkpoint:
-                self.confirm_bytes(reports, current)
+                self.confirm_bytes(current)
                 continue
-            if current == reports.failed_draft:
-                reports.report_restore = self.checkpoint
+            if current == self.reports.failed_draft:
+                self.reports.report_restore = self.checkpoint
                 continue
             if observed.error:
-                self.uncertain(reports, observed.error, current)
+                self.reports.uncertain(observed.error, current)
                 continue
             if idle_child and owners:
                 continue  # No change since the previous main verdict.
             elif len(owners) > 1 or (not owners and not idle_child):
-                self.uncertain(reports, "AmbiguousReportWriter", current)
+                self.reports.uncertain("AmbiguousReportWriter", current)
             elif ours and not event.success and owners == {event.name}:
                 continue  # Only the resend's own partial can survive a drop.
             elif (idle_child or owners == {event.name}) and event.success:
-                self.confirm_bytes(reports, current)
+                self.confirm_bytes(current)
             elif idle_child or owners == {event.name} or ours:
                 # The requested answer must not inherit a still-running
                 # sibling's draft, even when that sibling ends after the RPC.
-                self.failed(reports, current, event.child_finished)
+                self.failed(current, event.child_finished)
         self.pending.clear()
 
-    def confirm_bytes(self, reports: ReportSnapshots, current: Snapshot) -> None:
-        self.checkpoint = reports.report_restore = current
-        self.clear_uncertainty(reports)
+    def confirm_bytes(self, current: Snapshot) -> None:
+        self.checkpoint = self.reports.report_restore = current
+        self.clear_uncertainty()
 
-    def clear_uncertainty(self, reports: ReportSnapshots) -> None:
-        self.known_draft = reports.failed_draft = None
-        reports.report_error = ""
-        reports.snapshot_error = ""
-        reports.preserve_file = False
+    def clear_uncertainty(self) -> None:
+        self.known_draft = self.reports.failed_draft = None
+        self.reports.report_error = ""
+        self.reports.snapshot_error = ""
+        self.reports.preserve_file = False
 
-    def confirm(self, reports: ReportSnapshots) -> bool:
+    def confirm(self) -> bool:
         # Never turn a previously unreadable draft into a checkpoint
         # just because the path became readable at a later verdict.
-        if reports.report_error:
-            current = self.read(reports, self.report)
-            if current and self.recover_draft(reports, current):
+        if self.reports.report_error:
+            current = self.reports.read(self.report)
+            if current and self.recover_draft(current):
                 return True
-            self.uncertain(reports, reports.report_error, current)
+            self.reports.uncertain(self.reports.report_error, current)
             return False
-        error = reports.save_report(self.report)
+        error = self.reports.save_report(self.report)
         if error:
-            error = reports.save_report(self.report)
+            error = self.reports.save_report(self.report)
         if error:
-            if not reports.failed_draft or error != reports.snapshot_error:
-                self.missed_read(reports, error)
+            if not self.reports.failed_draft or error != self.reports.snapshot_error:
+                self.missed_read(error)
             return False
         self.known_draft = None
-        reports.snapshot_error = ""
-        reports.preserve_file = False
+        self.reports.snapshot_error = ""
+        self.reports.preserve_file = False
         return True
 
-    def paused_verdict(self, reports: ReportSnapshots, success: bool) -> None:
+    def paused_verdict(self, success: bool) -> None:
         if success:
-            if self.confirm(reports):
-                assert reports.report_restore is not None
-                self.checkpoint = reports.report_restore
+            if self.confirm():
+                assert self.reports.report_restore is not None
+                self.checkpoint = self.reports.report_restore
         else:
-            self.paused_failure(reports, self.child_finished)
+            self.paused_failure(self.child_finished)
         self.first = None
         self.child_finished = False
 
-    def unanswered(self, reports: ReportSnapshots) -> None:
+    def stopped(self) -> None:
+        if self.first is not None and self.child_finished:
+            self.paused_verdict(False)
+
+    @staticmethod
+    def finish_resend(reports: ReportSnapshots, held: Optional[_HeldReport], *,
+                      awaiting_reply: bool) -> None:
+        if held is not None and awaiting_reply and held.first is not None:
+            held.unanswered()
+        if reports.report_restore is not None and not reports.report_error:
+            # Timeout, refusal and Ctrl+C can all leave a new partial.
+            reports.snapshot_error = reports.save_report(reports.report_restore[0])
+
+    def unanswered(self) -> None:
         # A failed candidate is a draft whichever turn the reply would
         # have named. Preserve any subsequent write, including on Ctrl+C.
-        self.settled(reports, None)
-        current = self.read(reports, self.report)
-        if (current and not self.recover_draft(reports, current)
-                and current != self.checkpoint and current != reports.failed_draft):
-            self.uncertain(reports, "AmbiguousReportWriter", current)
+        self.settled(None)
+        current = self.reports.read(self.report)
+        if (current and not self.recover_draft(current)
+                and current != self.checkpoint and current != self.reports.failed_draft):
+            self.reports.uncertain("AmbiguousReportWriter", current)

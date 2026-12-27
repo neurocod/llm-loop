@@ -13,6 +13,12 @@ Snapshot = tuple[Path, Optional[bytes]]
 
 
 @dataclass(frozen=True)
+class _HeldBytes:
+    snapshot: Optional[Snapshot]
+    error: str = ""
+
+
+@dataclass(frozen=True)
 class OriginalReport:
     """The entry left behind at the start of a chain of service retries."""
 
@@ -96,6 +102,36 @@ class ReportSnapshots:
     preserve_file: bool = False
     final_report: Optional[Path] = None
 
+    @staticmethod
+    def capture(report: Path) -> _HeldBytes:
+        for retry in (False, True):
+            try:
+                return _HeldBytes((report, report.read_bytes()))
+            except FileNotFoundError:
+                return _HeldBytes((report, None))
+            except OSError as exc:
+                if retry:
+                    return _HeldBytes(None, type(exc).__name__)
+        raise AssertionError("unreachable")
+
+    def read(self, report: Path) -> Optional[Snapshot]:
+        current = self.capture(report)
+        if current.error:
+            self.uncertain(current.error)
+        return current.snapshot
+
+    def uncertain(self, error: str, current: Optional[Snapshot] = None) -> None:
+        # With known bytes save_report can recognize a later replacement.
+        # Without them, wait for a new baseline before trusting any read.
+        self.preserve_file = True
+        self.failed_draft = current
+        # A dispute can retire on the next distinct failed draft. It must
+        # not downgrade a missed read that still protects the live file.
+        if error == "AmbiguousReportWriter" and self.snapshot_error:
+            error = self.snapshot_error
+        self.snapshot_error = error
+        self.report_error = "" if current else error
+
     def preserve_automatic_report(self, *, interrupted: bool) -> None:
         self.preserve_file = True
         if interrupted and not (self.report_error or self.snapshot_error):
@@ -162,6 +198,13 @@ class ReportSnapshots:
             # replacement. A transient final error must not taint that read.
             error = self.refresh_report(report)
         self.snapshot_error = error
+
+    def publish(self, attempt: AttemptReport) -> None:
+        attempt.saved_report = self.selected_report()
+        # With a valid checkpoint, failure to unlink the old file
+        # is not a read error. A failed refresh still belongs in the log.
+        if attempt.saved_report is None or self.preserve_file:
+            attempt.report_error = self.report_error or self.snapshot_error
 
     def restore_report(self, *, stopped: bool) -> None:
         """Restore only after shutdown. A timed-out writer may still be live."""
