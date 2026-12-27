@@ -676,6 +676,13 @@ def _check_report(outcome, report, expected, retries=1):
         assert outcome.report_source == "file" and outcome.text.startswith(expected.decode())
 
 
+def _check_partial_message(outcome, error):
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+    assert outcome.report_read_error == error
+    assert AgentStore("w").read_answer() == outcome.text
+
+
 @pytest.mark.parametrize("stop", ["failed", "unfinished"])
 def test_held_child_before_draft(held_turn, worker_report, held_draft, stop):
     record, report = worker_report
@@ -1088,12 +1095,9 @@ def test_reused_readable_draft(
     expected = [b"draft"] * draft_reads + [b"other", b"draft"]
     assert reads[:len(expected)] == expected
     if change in ("disputed", "locked-start"):
-        assert outcome.status == "completed" and outcome.service_retries == 1
         assert report.read_bytes() == b"draft"
-        assert outcome.report_read_error == (
-            "PermissionError" if change == "locked-start" else "AmbiguousReportWriter")
-        assert outcome.report_source == "message" and outcome.text.startswith("partial report")
-        assert AgentStore("w").read_answer() == outcome.text
+        error = "PermissionError" if change == "locked-start" else "AmbiguousReportWriter"
+        _check_partial_message(outcome, error)
         return
     _check_report(outcome, report, b"draft")
     assert not outcome.report_read_error
@@ -1181,10 +1185,7 @@ def test_recover_after_missed_read(
         # A's draft was disputed before B's locked verdict. Reading it
         # again after the unanswered RPC cannot resolve the missed read.
         assert report.read_bytes() == b"draft"
-        assert outcome.status == "completed" and outcome.service_retries == 1
-        assert outcome.report_source == "message" and outcome.text.startswith("partial report")
-        assert outcome.report_read_error == "PermissionError"
-        assert AgentStore("w").read_answer() == outcome.text
+        _check_partial_message(outcome, "PermissionError")
         assert next(m for m in AgentStore("w").events()
                     if m.get("_meta") == events.REPORT_META)["read_error"] == "PermissionError"
         return
@@ -1212,10 +1213,7 @@ def test_failed_writer_without_checkpoint(
         arrives = KID_ENDED
     outcome = held_turn(scenario, arrives=arrives, sandbox=record.sandbox, role=record.role)
     assert len(failures) == 2 and report.read_bytes() == b"draft"
-    assert outcome.status == "completed" and outcome.service_retries == 1
-    assert outcome.report_source == "message" and outcome.text.startswith("partial report")
-    assert outcome.report_read_error == "PermissionError"
-    assert AgentStore("w").read_answer() == outcome.text
+    _check_partial_message(outcome, "PermissionError")
 
 
 @pytest.mark.parametrize("scenario", [

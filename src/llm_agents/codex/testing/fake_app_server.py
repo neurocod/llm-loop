@@ -541,9 +541,10 @@ def replay_child_work():
         "total": {"inputTokens": 100}}})
 
 
-def writer_child_done(error=False):
-    child_done("th-kid", "t-kid", "the kid's result",
-               status="failed" if "-failed-" in SCENARIO else "completed",
+def writer_child_done(error=False, *, status=None):
+    if status is None:
+        status = "failed" if "-failed-" in SCENARIO else "completed"
+    child_done("th-kid", "t-kid", "the kid's result", status=status,
                error="child failed" if error else None)
     if "-pair-" in SCENARIO:
         child_done("th-peer", "t-peer", "peer finished")
@@ -583,8 +584,7 @@ def held_child_turn():
             fail(DROP_MESSAGE, "other", reconnect=True)
             if "-overlap-" in SCENARIO:
                 # Only the explicit double failure also rejects the child.
-                child_done("th-kid", "t-kid", "the kid's result",
-                           status="failed" if "-both-failed-" in SCENARIO else "completed")
+                writer_child_done(status="failed" if "-both-failed-" in SCENARIO else "completed")
                 root_turn("t-a")
                 says_in("t-a", "older answer")
                 root_turn("t-b")

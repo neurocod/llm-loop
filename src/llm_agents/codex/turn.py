@@ -444,7 +444,7 @@ class _HeldReport:
         elif child_finished or self.checkpoint is None:
             # Without a readable checkpoint a silent resend would otherwise
             # publish this failed draft directly from the live path.
-            self.uncertain(wait, wait.snapshot_error or "AmbiguousReportWriter", current)
+            self.uncertain(wait, "AmbiguousReportWriter", current)
         else:
             # A dispute belongs to the previous bytes. A missed read can
             # hide a child's report, so a failed writer cannot resolve it.
