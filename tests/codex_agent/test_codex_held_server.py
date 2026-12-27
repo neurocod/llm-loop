@@ -583,7 +583,10 @@ def test_context_of_held_turn_spanning_reachability(tmp_path, monkeypatch, held_
 
 
 @pytest.mark.parametrize("reply", ["noted", ""])
-def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop(reply):
+@pytest.mark.parametrize("draft", [None, "failed", "unfinished"])
+@pytest.mark.parametrize("silent_successor", [False, True])
+def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop(
+        reply, draft, silent_successor):
     """Its answer is kept for a resend that says nothing, but as the attempt's
     verdict it would end the retries with half a task."""
     runner = TurnRunner()
@@ -591,11 +594,13 @@ def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop(repl
 
     def main_turn(turn_id, text, status, **fields):
         yield _event(protocol.N_TURN_STARTED, {"threadId": "th-main", "turn": {"id": turn_id}})
-        yield _event(protocol.N_ITEM_COMPLETED, {
-            "threadId": "th-main", "turnId": turn_id,
-            "item": {"type": "agentMessage", "phase": "final_answer", "text": text}})
-        yield _event(protocol.N_TURN_COMPLETED, {"threadId": "th-main", "turn": {
-            "id": turn_id, "status": status, **fields}})
+        if text:
+            yield _event(protocol.N_ITEM_COMPLETED, {
+                "threadId": "th-main", "turnId": turn_id,
+                "item": {"type": "agentMessage", "phase": "final_answer", "text": text}})
+        if status:
+            yield _event(protocol.N_TURN_COMPLETED, {"threadId": "th-main", "turn": {
+                "id": turn_id, "status": status, **fields}})
 
     for message in main_turn("t-1", "half", "failed", error=LOGGED_DROP["params"]["error"]):
         runner.on_event(message)
@@ -603,16 +608,33 @@ def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop(repl
     assert turn._service_drop(runner.outcome) and not runner.subs.main_running
     running = []
     for message in main_turn("t-2", reply, "completed"):
-        if not reply and message["method"] == protocol.N_ITEM_COMPLETED:
-            continue
         runner.on_held_event(message)
         running.append(runner.subs.main_running)
         assert runner.main_verdict() == verdict and turn._service_drop(runner.outcome)
     assert running == ([True, True, False] if reply else [True, False])
+    if draft:
+        for message in main_turn("t-3", "discard me", "failed" if draft == "failed" else None):
+            runner.on_held_event(message)
+    if silent_successor:
+        for message in main_turn("t-4", "", "completed"):
+            runner.on_held_event(message)
+    assert runner.subs.main_running == (draft == "unfinished")
+    assert runner.main_verdict() == verdict and turn._service_drop(runner.outcome)
     assert runner.outcome.text == runner.outcome.message_text == (reply or "half")
+    assert runner._held_answer == ("half", "half")
     resent = TurnRunner()
     turn._carry_over(runner.outcome, resent.outcome)
     assert resent.outcome.text == (reply or "half")
+
+
+@pytest.mark.parametrize("stop", ["failed", "unfinished"])
+def test_silent_resend_after_held_draft(tmp_path, held_turn, stop):
+    outcome = held_turn(f"held-draft-{stop}", arrives=KID_ENDED)
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    assert len(held_turn.servers) == (2 if stop == "unfinished" else 1)
+    assert len(wire.turn_starts(tmp_path)) == 2
+    for answer in (outcome.text, AgentStore("w").read_answer()):
+        assert answer.startswith("partial report") and "discard me" not in answer
 
 
 def test_a_main_turn_of_its_own_that_never_ends_gives_up_the_held_server(

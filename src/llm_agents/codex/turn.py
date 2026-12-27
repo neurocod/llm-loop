@@ -413,7 +413,11 @@ class TurnRunner(MainAttempt):
             self.on_event(message)
         finally:
             outcome.status, outcome.error, outcome.error_kind = verdict
-            if not outcome.text:
+            # A resend can start after any event, even without a verdict.
+            # Leave drafts on their MainTurn until _report selects a success.
+            if self._last_success:
+                outcome.text = outcome.message_text = self._last_success
+            else:
                 outcome.text, outcome.message_text = self._held_answer
 
     def on_event(self, message: dict) -> None:

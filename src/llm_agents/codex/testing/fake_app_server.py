@@ -567,7 +567,18 @@ def held_child_turn():
             child_edit("th-kid", "kid.py")
         if SCENARIO == "held-ended-first":
             child_done("th-a", "t-a", "A's result")
+        if SCENARIO.startswith("held-draft-"):
+            root_says("partial report")
         fail(DROP_MESSAGE, "other", reconnect=True)
+        if SCENARIO.startswith("held-draft-"):
+            root_turn("t-self")
+            root_says("discard me")
+            if SCENARIO == "held-draft-failed":
+                fail("automatic failed", "other", turn_id="t-self")
+            child_done("th-kid", "t-kid", "the kid's result")
+            if SCENARIO == "held-draft-unfinished":
+                sys.exit(1)
+            return
         if SCENARIO == "held-die":
             child_done("th-a", "t-a", "A's result")
             sys.exit(1)
@@ -603,6 +614,10 @@ def held_child_turn():
             root_turn("t-self")  # and never ends
         return
     if attempt == 2:
+        if SCENARIO.startswith("held-draft-"):
+            root_turn(turn_id)
+            root_done(turn_id)
+            return
         if SCENARIO in ("held-always", "held-twice"):
             root_turn(turn_id)
             fail(DROP_MESSAGE, "other", reconnect=True)
