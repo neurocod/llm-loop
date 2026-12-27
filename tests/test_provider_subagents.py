@@ -1910,6 +1910,96 @@ def test_network_announced_child_transport(monkeypatch, reader, recovery, order)
     assert wait.network.seconds(400) == wait.network.child_s == now - 10
 
 
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("late", ["item", "completion"])
+@pytest.mark.parametrize("delayed_start", [False, True])
+def test_network_repeated_child_wait(monkeypatch, reader, late, delayed_start):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    wait.on_event(network_retry("X", "A"))
+    now = 10.0
+    if late == "item":
+        wait.on_event(message("A", "T1", "answer"))
+    else:
+        wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
+    assert not wait.network.pending
+    if delayed_start:
+        wait.on_event(turn("turn/started", "A", "X"))
+    now = 20.0
+    wait.on_event(network_retry("X", "A"))
+    assert wait.network.pending == {"A": 20}
+    if delayed_start:
+        wait.on_event(message("A", "T1", "late"))
+        assert wait.network.pending == {"A": 20}
+    now = 30.0
+    owner = "T1" if late == "item" and not delayed_start else "X"
+    wait.on_event(turn("turn/completed", "A", owner, status="completed"))
+    assert not wait.network.pending
+    assert wait.network.seconds(400) == wait.network.child_s == 20
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_network_delayed_start_after_retry_replacement(monkeypatch, reader):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(network_retry("X", "A"))
+    wait.on_event(network_retry("Y", "A"))
+    now = 10.0
+    wait.on_event(network_retry("X", "A"))
+    assert wait.network.pending_turns == {"A": "Y"}
+    wait.on_event(turn("turn/started", "A", "X"))
+    assert not wait.network.pending
+    now = 20.0
+    wait.on_event(network_retry("X", "A"))
+    assert wait.network.pending == {"A": 20}
+    now = 30.0
+    wait.on_event(turn("turn/completed", "A", "X", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 20
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_network_threadless_announced_child(monkeypatch, reader, shared):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    if shared:
+        wait.on_event(turn("turn/started", "B", "T1"))
+    wait.on_event(network_retry("transport", "A"))
+    now = 10.0
+    end = turn("turn/completed", "A", "T1", rootTurnId="first", status="completed")
+    del end["params"]["threadId"]
+    wait.on_event(end)
+    if shared:
+        assert wait.network.pending == {"A": 0}
+        now = 20.0
+        wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
+    assert not wait.network.pending
+    assert wait.network.child_s == now
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_network_unseen_child_item_completion(monkeypatch, reader):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T2"))
+    wait.on_event(network_retry("T2", "A"))
+    now = 10.0
+    wait.on_event(message("A", "T1", "late"))
+    assert wait.network.pending_turns == {"A": "T2"}
+    now = 300.0
+    wait.on_event(network_retry("T2", "A"))
+    assert wait.network.pending == {"A": 300}
+    now = 400.0
+    wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 400
+
+
 def test_network_worker_bare_transport_heartbeat(monkeypatch):
     now = 0.0
     monkeypatch.setattr(time, "monotonic", lambda: now)

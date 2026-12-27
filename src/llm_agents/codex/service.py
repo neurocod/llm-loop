@@ -198,6 +198,9 @@ class NetworkWait:
     # Thread -> (latest ID, explicitly started turn, if any).
     current_child_turns: dict[str, tuple[str, str]] = field(default_factory=dict)
     superseded: set[tuple[str, str]] = field(default_factory=set)
+    # Displaced without a definitive turn boundary. A start can still
+    # establish this ID, even when it first appeared as a retry.
+    displaced: set[tuple[str, str]] = field(default_factory=set)
     main_thread: str = ""
     child_s: float = 0.0
     credited_at: Optional[float] = None
@@ -270,26 +273,43 @@ class NetworkWait:
     def _child_progress(self, thread: str, turn: str, method: str, retry: bool) -> bool:
         # A turn may never reconnect, or recover before its successor.
         # Keep its place in the thread's history independently of credit.
-        if (thread, turn) in self.superseded:
+        key = (thread, turn)
+        if key in self.superseded:
             return False
         previous, announced = self.current_child_turns.get(thread, ("", ""))
+        starting = method == "turn/started"
         ending = method == "turn/completed"
-        # A retry may name a transport. It replaces the previous retry but
-        # cannot retire an explicit start. Live progress can establish a
-        # successor even if its start was lost; an unseen verdict cannot.
-        if ending and announced and turn not in (previous, announced):
-            self.superseded.add((thread, turn))
-            return False
-        keep = announced if retry or turn == announced else ""
-        if method == "turn/started":
-            keep = turn
-        for retired in {previous, announced} - {"", turn, keep}:
-            self.superseded.add((thread, retired))
         if ending:
-            self.superseded.add((thread, turn))
-            self.current_child_turns.pop(thread, None)
+            self.superseded.add(key)
+        if starting:
+            self.displaced.discard(key)
+        elif key in self.displaced:
+            return False
+        # A lone completion can be late. Unlike live work it cannot
+        # establish a successor to an explicitly started turn.
+        completion = ending or method == "item/completed"
+        if completion and announced and turn not in (previous, announced):
+            if not ending:
+                self.displaced.add(key)
+            return False
+        # Recovery on the announced turn says nothing about the lifetime
+        # of its transport ID. Another retry, however, replaces that ID.
+        recovering = not retry and turn == announced
+        if previous and previous not in (turn, announced) and not recovering:
+            self.displaced.add((thread, previous))
+        if announced and turn != announced and not (retry or completion):
+            retired = self.superseded if starting else self.displaced
+            retired.add((thread, announced))
+            announced = ""
+        if starting:
+            announced = turn
+        if ending:
+            if announced and announced != turn:
+                self.current_child_turns[thread] = (announced, announced)
+            else:
+                self.current_child_turns.pop(thread, None)
         else:
-            self.current_child_turns[thread] = (turn, keep)
+            self.current_child_turns[thread] = (turn, announced)
         return True
 
     def observe(self, message: dict, now: float, stamp: str,
@@ -302,7 +322,10 @@ class NetworkWait:
         if child:
             if not thread:
                 thread = self.child_threads.get(turn, "")
-                if not thread or thread == self.main_thread or self.pending_turns.get(thread) != turn:
+                if not thread or thread == self.main_thread or thread not in self.pending:
+                    return False
+                _, announced = self.current_child_turns.get(thread, ("", ""))
+                if turn not in (self.pending_turns.get(thread), announced):
                     return False
             elif turn and self.child_threads.setdefault(turn, thread) != thread:
                 self.child_threads[turn] = ""

@@ -1368,6 +1368,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     runner.network.child_threads = dict(ended.network.child_threads)
     runner.network.current_child_turns = ended.network.current_child_turns.copy()
     runner.network.superseded = ended.network.superseded.copy()
+    runner.network.displaced = ended.network.displaced.copy()
     runner.report.original = ended.report.original
     runner.subs.begin_resend(held=ended.servers.session is not None)
     attempts.append(runner)
