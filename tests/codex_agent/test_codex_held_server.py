@@ -1161,6 +1161,57 @@ def test_inherited_report_completion(first, second, name, fresh):
     assert bool(current.last_child_completion) == fresh
 
 
+def _finish_report_child(on_event, name="t-kid", thread="th-kid"):
+    on_event(_event(protocol.N_TURN_COMPLETED, {
+        "threadId": thread, "turn": {"id": name, "status": "completed"}}))
+
+
+def _report_child_history(message, on_event, completion, binding):
+    def usage():
+        on_event(_event(protocol.N_TOKEN_USAGE, {
+            "threadId": "th-first", "turnId": "t-kid",
+            "tokenUsage": {"total": {"totalTokens": 42}}}))
+
+    if ((binding or completion in ("inherited", "fresh"))
+            and _turn_event(protocol.N_TURN_STARTED, "t1")(message)):
+        # The expect follow-up inherits this verdict. Replaying it
+        # after the next checkpoint cannot confirm a fresh write.
+        if binding:
+            if binding == "usage-before":
+                usage()
+            on_event(_event(protocol.N_TURN_COMPLETED, {
+                "turn": {"id": "t-kid", "status": "completed", "rootTurnId": "t1"}}))
+            if binding == "usage-after":
+                usage()
+        else:
+            _finish_report_child(on_event, "earlier" if completion == "fresh" else "t-kid")
+    # Identify the old verdict on either side of th-kid's explicit start.
+    if ((binding == "early" and _turn_event(protocol.N_TURN_STARTED, "t2")(message))
+            or (binding == "late" and _turn_event(protocol.N_TURN_STARTED, "t-kid")(message))):
+        on_event(_event(protocol.N_ITEM_COMPLETED, {
+            "threadId": "th-fake", "turnId": "t2", "item": {
+                "type": "subAgentActivity", "kind": "completed",
+                "agentThreadId": "th-first", "id": "subagent-completed-t-kid"}}))
+    if completion == "previous" and _turn_event(protocol.N_TURN_COMPLETED, "t1")(message):
+        # Already finished before the checkpoint. Only the sibling
+        # writes afterwards, so its draft must be rolled back.
+        _finish_report_child(on_event)
+
+
+def _run_automatic_stop(tmp_path, monkeypatch, scenario, record, stop, **options):
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                                  sandbox=record.sandbox, role=record.role, **options)
+
+    if stop == "ctrl-c":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        return None
+    outcome = run()
+    assert outcome.status == "completed" and outcome.sub_agents.failure
+    return outcome
+
+
 @pytest.mark.parametrize("write_report", [True, False])
 @pytest.mark.parametrize("stop, completion, binding", [
     (stop, completion, None) for stop in ("timeout", "ctrl-c", "failed")
@@ -1193,49 +1244,18 @@ def test_automatic_stop_with_overlapping_child(
 
         monkeypatch.setattr(type(report), "read_bytes", locked)
 
-    def finish(on_event, name="t-kid", thread="th-kid"):
-        on_event(_event(protocol.N_TURN_COMPLETED, {
-            "threadId": thread, "turn": {"id": name, "status": "completed"}}))
-
     def advance(server, deadline, on_event):
-        def usage():
-            on_event(_event(protocol.N_TOKEN_USAGE, {
-                "threadId": "th-first", "turnId": "t-kid",
-                "tokenUsage": {"total": {"totalTokens": 42}}}))
-
         def receive(message):
             nonlocal pending
             on_event(message)
-            if inherited and _turn_event(protocol.N_TURN_STARTED, "t1")(message):
-                # The expect follow-up inherits this verdict. Replaying it
-                # after the next checkpoint cannot confirm a fresh write.
-                if collision:
-                    if binding == "usage-before":
-                        usage()
-                    on_event(_event(protocol.N_TURN_COMPLETED, {
-                        "turn": {"id": "t-kid", "status": "completed", "rootTurnId": "t1"}}))
-                    if binding == "usage-after":
-                        usage()
-                else:
-                    finish(on_event, "earlier" if completion == "fresh" else "t-kid")
-            # Identify the old verdict on either side of th-kid's explicit start.
-            if ((binding == "early" and _turn_event(protocol.N_TURN_STARTED, "t2")(message))
-                    or (binding == "late" and _turn_event(protocol.N_TURN_STARTED, "t-kid")(message))):
-                on_event(_event(protocol.N_ITEM_COMPLETED, {
-                    "threadId": "th-fake", "turnId": "t2", "item": {
-                        "type": "subAgentActivity", "kind": "completed",
-                        "agentThreadId": "th-first", "id": "subagent-completed-t-kid"}}))
-            if completion == "previous" and _turn_event(protocol.N_TURN_COMPLETED, "t1")(message):
-                # Already finished before the checkpoint. Only the sibling
-                # writes afterwards, so its draft must be rolled back.
-                finish(on_event)
+            _report_child_history(message, on_event, completion, binding)
             if (events.completed_item(message) or {}).get("text") == "unfinished":
                 pending = True
                 report.write_bytes(b"child report B" if keep_child else b"draft")
                 if completion == "collision-replay":
-                    finish(on_event, thread="th-first")
+                    _finish_report_child(on_event, thread="th-first")
                 elif completion in ("before", "inherited", "unreadable", "fresh", "collision-fresh"):
-                    finish(on_event)
+                    _finish_report_child(on_event)
 
         if pending:
             if stop == "ctrl-c":
@@ -1267,20 +1287,11 @@ def test_automatic_stop_with_overlapping_child(
     monkeypatch.setattr(TurnRunner, "on_sub_agent_event", settle)
     monkeypatch.setattr(steer.SteeringServer, "pump", advance)
 
-    def run():
-        scenario = "sibling-expect" if inherited else "sibling-open"
-        return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
-                                  expect="selected" if inherited else "",
-                                  sandbox=record.sandbox, role=record.role)
-
-    if stop == "ctrl-c":
-        with pytest.raises(KeyboardInterrupt):
-            run()
-    else:
-        outcome = run()
-        assert outcome.status == "completed" and outcome.sub_agents.failure
-        if stop == "failed":
-            assert "automatic failed" in outcome.sub_agents.note
+    scenario = "sibling-expect" if inherited else "sibling-open"
+    outcome = _run_automatic_stop(tmp_path, monkeypatch, scenario, record, stop,
+                                  expect="selected" if inherited else "")
+    if stop == "failed":
+        assert "automatic failed" in outcome.sub_agents.note
     assert drained == (completion in ("drain", "interrupted", "collision-replay"))
     store = AgentStore("w")
     use_file = write_report and completion != "unreadable"
@@ -1367,16 +1378,7 @@ def test_automatic_stop_after_child_report(
     monkeypatch.setattr(TurnRunner, "on_event", wake)
     monkeypatch.setattr(steer.SteeringServer, "pump", interrupt)
 
-    def run():
-        return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
-                                  sandbox=record.sandbox, role=record.role)
-
-    if stop == "ctrl-c":
-        with pytest.raises(KeyboardInterrupt):
-            run()
-    else:
-        outcome = run()
-        assert outcome.status == "completed" and outcome.sub_agents.failure
+    _run_automatic_stop(tmp_path, monkeypatch, scenario, record, stop)
     store = AgentStore("w")
     answer = store.read_answer()
     assert "automatic draft" not in answer and "child report B" not in answer
