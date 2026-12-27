@@ -21,7 +21,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
 
-from llm_loop.wire import codex_app_event_thread, codex_app_from_sub_agent
+from llm_loop.wire import codex_app_event_thread, codex_app_event_turn, codex_app_from_sub_agent
 
 from ..answer_contract import reports_usage_limit
 
@@ -191,6 +191,7 @@ class NetworkWait:
     tries: int = 0
     since: str = ""
     pending: dict[str, float] = field(default_factory=dict)
+    pending_turns: dict[str, str] = field(default_factory=dict)
     main_thread: str = ""
     child_s: float = 0.0
     credited_at: Optional[float] = None
@@ -266,9 +267,13 @@ class NetworkWait:
         self.main_thread = main_thread or self.main_thread
         thread = codex_app_event_thread(message)
         if not thread and codex_app_from_sub_agent(message, self.main_thread):
-            # rootTurnId identifies a child but cannot tell us which
-            # thread reconnected. Never charge or clear the main wait.
-            return False
+            # rootTurnId alone cannot identify the recovering child.
+            turn = codex_app_event_turn(message.get("params"))
+            matches = [key for key, name in self.pending_turns.items()
+                       if turn and name == turn and key != self.main_thread]
+            if len(matches) != 1:
+                return False
+            thread = matches[0]
         thread = thread or self.main_thread
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
@@ -282,11 +287,13 @@ class NetworkWait:
                 self.credited_at = now
             self.last = now
             self.pending[thread] = now
+            self.pending_turns[thread] = codex_app_event_turn(message.get("params")) or ""
             self.tries += 1
             return True
         if thread in self.pending and (
                 method == "error" or method.startswith(("item/", "turn/"))):
             del self.pending[thread]
+            self.pending_turns.pop(thread, None)
             if not self.pending:
                 self.stop(now)
             else:

@@ -579,6 +579,21 @@ def _compare_follow_up(initial, before, after, records=None):
     return worker.outcome, events
 
 
+def test_network_unknown_child_never_charges_main_or_resolves_ambiguous_wait():
+    from llm_agents.codex.service import NetworkWait
+
+    network = NetworkWait()
+    params = {"turn": {"id": "shared", "rootTurnId": "first"}, "willRetry": True,
+              "error": {"message": "waiting for network",
+                        "codexErrorInfo": "responseStreamDisconnected"}}
+    assert not network.observe({"method": "error", "params": params}, 0, "", "root")
+    assert not network.pending and network.seconds(10) == 0
+    for thread in ("one", "two"):
+        assert network.observe({"method": "error", "params": dict(params, threadId=thread)}, 10, "")
+    assert not network.observe({"method": "turn/completed", "params": params}, 20, "")
+    assert set(network.pending) == {"one", "two"}
+
+
 def _run_worker_stream(monkeypatch, server, initial):
     from types import SimpleNamespace
     from llm_agents.codex import turn as worker
@@ -610,7 +625,7 @@ def _run_worker_stream(monkeypatch, server, initial):
 @pytest.mark.parametrize("phase", [
     "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt",
     "failed-chain", "network", "child-network", "nested-child", "anonymous-child",
-    "near-end", "late-child"])
+    "threadless", "nested-threadless", "near-end", "late-child"])
 def test_sibling_wait_boundary(monkeypatch, reader, phase):
     from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
 
@@ -631,7 +646,7 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
     start = _main_work("auto", "cmd")
     start["method"] = "item/started"
     work = _main_work("auto", "cmd")
-    child_retry = phase in ("child-network", "nested-child")
+    child_retry = phase in ("child-network", "nested-child", "threadless", "nested-threadless")
     reconnect = child_retry or phase in ("network", "anonymous-child")
     timeout = reconnect or phase in ("timeout", "chain", "late-child")
     drain = timeout or phase in ("live", "buffered", "failed-chain", "near-end")
@@ -660,7 +675,7 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
             if child_retry:
                 server.events.append(child)
                 thread, name = "child", "child-turn"
-            identity = {"thread": {"id": thread}} if phase == "nested-child" else {"threadId": thread}
+            identity = {"thread": {"id": thread}} if phase.startswith("nested-") else {"threadId": thread}
             server.events.append({"method": "error", "params": {
                 **identity, "turnId": name, "willRetry": True,
                 "error": {"message": "waiting for network",
@@ -671,7 +686,11 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
         if reconnect or phase in ("chain", "near-end"):
             server.events.append(turn("turn/started", "root", "brief"))
             if child_retry:
-                server.events.append(turn("turn/completed", "child", "child-turn", status="completed"))
+                completion = turn("turn/completed", "child", "child-turn", status="completed")
+                if phase.endswith("threadless"):
+                    del completion["params"]["threadId"]
+                    completion["params"]["turn"]["rootTurnId"] = "first"
+                server.events.append(completion)
             server.events.append(turn("turn/completed", "root", "brief", status="completed"))
         if phase == "failed-chain":
             server.events.extend([
