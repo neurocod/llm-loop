@@ -2210,8 +2210,9 @@ def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_
 @pytest.mark.parametrize("stage", [
     "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
     "retry-denied", "retry-partial", "retry-log", "retry-before",
+    "rename", "renamed", "collision", "interrupt-cleanup", "log-error", "log-masked", "log-bug",
 ])
-def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage):
+def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage, caplog):
     record, report = worker_report
     original, read = TurnRunner.on_event, type(report).read_bytes
     create = report_snapshots.tempfile.NamedTemporaryFile
@@ -2219,7 +2220,34 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     copies, logs = [], []
     retry = stage.startswith("retry-")
     failure = stage.removeprefix("retry-")
-    if failure == "cleanup":
+    log_failure = failure in ("log", "before", "log-error", "log-masked", "log-bug")
+    copy_error = failure in ("denied", "partial", "short", "cleanup", "close", "rename", "collision")
+    if failure == "collision":
+        exists = type(report).exists
+
+        def occupied(path):
+            if not stopped and path.name.startswith("report.disputed.") and path.suffix == ".md":
+                stopped.append(stage)
+                return True
+            return exists(path)
+
+        monkeypatch.setattr(type(report), "exists", occupied)
+
+    if failure in ("rename", "renamed"):
+        rename = type(report).rename
+
+        def move(path, target):
+            if not stopped and path.name.startswith("report.disputed."):
+                if failure == "renamed":
+                    rename(path, target)
+                    interrupt()
+                stopped.append(stage)
+                raise OSError
+            return rename(path, target)
+
+        monkeypatch.setattr(type(report), "rename", move)
+
+    if failure in ("cleanup", "interrupt-cleanup"):
         unlink = type(report).unlink
 
         def deny_cleanup(path, **kwargs):
@@ -2258,12 +2286,13 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
         if failure in ("create", "denied") and not stopped:
             interrupt()
         stream = create(**kwargs)
-        if not stopped and failure in ("write", "partial", "short", "cleanup", "close"):
+        if not stopped and failure in ("write", "partial", "short", "cleanup", "close",
+                                      "interrupt-cleanup"):
             write = stream.write
 
             def partial(data):
                 count = write(data[:2])
-                if failure == "write":
+                if failure in ("write", "interrupt-cleanup"):
                     interrupt()
                 stopped.append(stage)
                 if failure == "short":
@@ -2289,13 +2318,20 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
             message["params"]["turn"]["status"] = "failed"
             if retry:
                 report.write_bytes(b"later draft")
-            if failure in ("log", "before"):
+            if log_failure:
                 wait = runner.servers.wait
                 log = wait.log
 
                 def log_once(message):
                     if message.get("_meta") == "report_disputed":
                         logs.append(message["path"])
+                        if failure == "log-error" and not stopped:
+                            stopped.append(stage)
+                            raise OSError("first append failed")
+                        if failure == "log-masked" and stopped:
+                            raise OSError("second append failed")
+                        if failure == "log-bug" and stopped:
+                            raise RuntimeError("second append failed")
                         if stage != "retry-log" and not stopped:
                             interrupt()
                     log(message)
@@ -2316,8 +2352,12 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
                                   sandbox=record.sandbox, role=record.role)
 
     store = AgentStore("w")
-    if stage in ("denied", "partial", "short", "cleanup", "close"):
+    if (copy_error and not retry) or stage == "log-error":
         assert run().text == store.read_answer()
+    elif stage == "interrupt-cleanup":
+        with pytest.warns(UserWarning, match="Cannot remove partial report"):
+            with pytest.raises(KeyboardInterrupt):
+                run()
     else:
         with pytest.raises(KeyboardInterrupt):
             run()
@@ -2328,20 +2368,27 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     assert disputed.read_bytes() == b"rejected"
     entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
     leftovers = list(report.parent.glob("report.disputed.*.tmp"))
-    if failure in ("log", "before"):
-        assert len(copies) == 1 and logs == [str(disputed)] * 2
-    else:
-        assert len(copies) == 2
-    if failure in ("denied", "partial", "short", "cleanup", "close"):
+    assert len(copies) == (1 if log_failure or stage == "renamed" else 2)
+    if log_failure:
+        assert logs == [str(disputed)] * 2
+    if copy_error:
         error = entries.pop(0)
-        assert error["error"] == ("PermissionError" if failure == "denied" else "OSError")
+        assert error["error"] == {
+            "denied": "PermissionError", "collision": "FileExistsError"}.get(failure, "OSError")
         if failure == "cleanup":
             leftover, = leftovers
             assert error["cleanup_error"] == "PermissionError"
             assert error["partial_path"] == str(leftover)
-    if failure != "cleanup":
+    if failure == "interrupt-cleanup":
+        assert len(leftovers) == 1
+    elif failure != "cleanup":
         assert not leftovers
-    assert [m["path"] for m in entries] == [str(disputed)] * (2 if stage == "retry-log" else 1)
+    if stage == "log-bug":
+        assert not entries
+    elif stage == "log-masked":
+        assert not entries and str(disputed) in caplog.text
+    else:
+        assert [m["path"] for m in entries] == [str(disputed)] * (2 if stage == "retry-log" else 1)
     assert store.read_answer().startswith("## Report\n### Done\nfirst")
     assert "waiting for the last report" in store.read_answer()
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]

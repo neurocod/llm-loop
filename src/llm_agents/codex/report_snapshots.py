@@ -61,6 +61,13 @@ class OriginalReport:
 
 
 @dataclass
+class DisputeCopy:
+    candidate: Snapshot
+    target: Optional[Path] = None
+    event: Optional[dict] = None
+
+
+@dataclass
 class AttemptReport:
     """Only the original file baseline carries over into a retry."""
 
@@ -222,14 +229,19 @@ class ReportSnapshots:
         self.report_error = error or "AmbiguousReportWriter"
 
     @staticmethod
-    def archive_dispute(candidate: Snapshot) -> dict:
+    def archive_dispute(dispute: DisputeCopy) -> dict:
         # The live entry may already contain a third version. Keep the
         # candidate separately without ever replacing a writer's path.
-        path, data = candidate
+        path, data = dispute.candidate
         assert data is not None
         event = {"_meta": "report_disputed"}
         staged = None
         try:
+            # Ctrl+C can land after the rename but before its return. Check
+            # the intended destination before allocating another copy.
+            if dispute.target is not None and _read_snapshot(dispute.target)[1] == data:
+                event["path"] = str(dispute.target)
+                return event
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix="report.disputed.",
                                              suffix=".tmp", delete=False) as copy:
                 staged = Path(copy.name)
@@ -239,6 +251,7 @@ class ReportSnapshots:
             target = staged.with_suffix(".md")
             if target.exists():
                 raise FileExistsError(target)
+            dispute.target = target
             staged.rename(target)
             event["path"] = str(target)
         except BaseException as exc:

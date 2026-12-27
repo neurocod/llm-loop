@@ -21,6 +21,8 @@ The bounds are read at call time from `subagents` (`SUB_AGENT_GRACE_S`,
 
 from __future__ import annotations
 
+import logging
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +36,7 @@ from .events import (
     SUB_AGENTS_WAITING,
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
-from .report_snapshots import AttemptReport, ReportSnapshots, Snapshot, report_text
+from .report_snapshots import AttemptReport, DisputeCopy, ReportSnapshots, Snapshot, report_text
 from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -128,7 +130,7 @@ class _WrapperCandidate:
     account: SubAgentAccount
     reply: str
     silent: bool = False
-    archived: Optional[dict] = None
+    archived: Optional[DisputeCopy] = None
 
     def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> str:
         """Return the reason to fall back, or an empty string to publish."""
@@ -166,7 +168,7 @@ class SubAgentWait:
     stopped: float = 0.0
     reports: ReportSnapshots = field(default_factory=ReportSnapshots)
     wrapper: Optional[_WrapperCandidate] = None
-    pending_dispute: Optional[_WrapperCandidate] = None
+    pending_dispute: Optional[DisputeCopy] = None
     child_only: bool = False
     overlap_checkpoint: Optional[int] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -268,8 +270,8 @@ class SubAgentWait:
         # Even Ctrl+C inside the archive or log must find the saved
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
-        if wrapper and not wrapper.archived and archive and report_text(archive[1]):
-            self.pending_dispute = wrapper
+        if wrapper and wrapper.archived is None and archive and report_text(archive[1]):
+            self.pending_dispute = wrapper.archived = DisputeCopy(archive)
         self.retry_dispute()
         self.reports.restore_report(stopped=stopped)
         if stopped:
@@ -278,19 +280,29 @@ class SubAgentWait:
 
     def retry_dispute(self) -> None:
         """Retry just the unfinished operation, even after server shutdown."""
-        wrapper = self.pending_dispute
-        if wrapper is None:
+        dispute = self.pending_dispute
+        if dispute is None:
             return
-        event = wrapper.archived
+        event = dispute.event
         if event is None:
-            assert wrapper.candidate is not None
-            event = self.reports.archive_dispute(wrapper.candidate)
+            event = self.reports.archive_dispute(dispute)
             if "path" in event:
-                wrapper.archived = event
+                dispute.event = event
         # A logger can be interrupted on either side of its write. Repeating
         # the same path is safer than losing it or creating a second copy.
-        self.log(event)
-        if wrapper.archived is not None:
+        unwinding = sys.exc_info()[1]
+        try:
+            self.log(event)
+        except OSError as error:
+            # A failed diagnostic must not prevent publishing the answer.
+            logging.getLogger(__name__).warning(
+                "Cannot log dispute %s: %s", event.get("path", event), error)
+            return
+        except Exception as error:
+            if isinstance(unwinding, KeyboardInterrupt):
+                raise unwinding from error
+            raise
+        if dispute.event is not None:
             self.pending_dispute = None
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
