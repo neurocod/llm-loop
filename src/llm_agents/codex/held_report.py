@@ -8,7 +8,7 @@ from typing import Callable, Optional, Union
 
 from .main_turns import MainTurn, MainTurns
 from .report_snapshots import (
-    DisputeCopy, ReportSnapshots, Snapshot, _HeldBytes, _read_snapshot, publish_message,
+    DisputeCopy, DisputeQueue, ReportSnapshots, Snapshot, _HeldBytes, _read_snapshot, publish_message,
 )
 from .subagents import ChildWriter, SubAgentTracker
 
@@ -27,7 +27,7 @@ class MessageReport:
 
     path: Path
     log: Callable[[dict], None]
-    pending: list[DisputeCopy] = field(default_factory=list)
+    pending: DisputeQueue = field(default_factory=DisputeQueue)
     copies: list[DisputeCopy] = field(default_factory=list)
     error: str = ""
     disputed: bool = False
@@ -52,21 +52,17 @@ class MessageReport:
         if copy is None or copy.candidate != candidate:
             copy = DisputeCopy(candidate)
             self.copies.append(copy)
-        if copy.event is None and all(item is not copy for item in self.pending):
-            # Share the shutdown retry queue. A second writer may displace
-            # this candidate even while its archive is temporarily locked.
-            self.pending.append(copy)
-            event = ReportSnapshots.archive_dispute(copy)
+
+        def log_observation(event: dict) -> None:
             if previous and "path" in event:
                 event["_meta"] = "report_previous"
             else:
                 self.disputed = True
             self.log({**event, "original": str(self.path)})
-            if "path" in event:
-                copy.event = event
-                self.pending.remove(copy)
-            else:
+            if "path" not in event:
                 self.error = event["error"]
+
+        self.pending.observe(copy, log_observation)
         return candidate[1]
 
     def finish(self, answer: Optional[ConfirmedMessage]) -> str:

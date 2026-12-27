@@ -70,6 +70,52 @@ class DisputeCopy:
     event: Optional[dict] = None
 
 
+class DisputeQueue:
+    """Keep unfinished archives and log writes across follow-ups and shutdown."""
+
+    def __init__(self) -> None:
+        self._pending: list[DisputeCopy] = []
+
+    def enqueue(self, candidate: Snapshot) -> DisputeCopy:
+        # Ctrl+C can leave the append committed but the wrapper marker unset.
+        # Equal bytes from another wrapper still need their own copy.
+        for copy in self._pending:
+            if copy.candidate is candidate:
+                return copy
+        copy = DisputeCopy(candidate)
+        self._pending.append(copy)
+        return copy
+
+    def observe(self, copy: DisputeCopy, log: Callable[[dict], None]) -> None:
+        if copy.event is not None or any(item is copy for item in self._pending):
+            return
+        self._pending.append(copy)
+        self._archive(copy, log)
+        if copy.event is not None:
+            self._pending.remove(copy)
+
+    @staticmethod
+    def _archive(copy: DisputeCopy, before_commit: Optional[Callable[[dict], None]] = None) -> dict:
+        if copy.event is not None:
+            return copy.event
+        event = ReportSnapshots.archive_dispute(copy)
+        # Only the initial message observation classifies and logs before
+        # committing. An interrupted observation retries as a plain dispute.
+        if before_commit is not None:
+            before_commit(event)
+        if "path" in event:
+            copy.event = event
+        return event
+
+    def retry(self, log: Callable[[dict], bool]) -> None:
+        # A locked copy must neither block a later candidate nor be displaced
+        # by it. Commit first so a failed log retries the very same path.
+        for copy in self._pending.copy():
+            event = self._archive(copy)
+            if log(event) and copy.event is not None:
+                self._pending.remove(copy)
+
+
 @dataclass
 class AttemptReport:
     """Only the original file baseline carries over into a retry."""

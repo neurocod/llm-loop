@@ -10,6 +10,7 @@ from llm_agents.codex import cli, events, held_report, protocol, report_snapshot
 from llm_agents.codex.held_report import ConfirmedMessage, MessageReport
 from llm_agents.codex.registry import AgentRecord, MESSAGE_REPORT, Registry
 from llm_agents.codex.store import AgentStore
+from llm_agents.codex.subagent_wait import SubAgentWait
 from llm_agents.codex.testing import wire
 from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F401
 
@@ -611,6 +612,45 @@ def test_export_requires_a_successful_final_read(tmp_path, monkeypatch, locked):
     copy, = path.parent.glob("report.disputed.*.md")
     assert copy.read_bytes() == b"child"
     assert any(event.get("error") == "PermissionError" for event in log)
+
+
+@pytest.mark.parametrize("failure", [KeyboardInterrupt, OSError])
+def test_dispute_log_failure_before_and_during_shutdown(tmp_path, failure):
+    path = tmp_path / "report.md"
+    path.write_bytes(b"previous")
+    events = []
+
+    def log(event):
+        events.append(event)
+        if len(events) <= 2:
+            raise failure
+
+    wait = SubAgentWait(log, "worker")
+    export = MessageReport(path, log, wait.pending_disputes)
+    with pytest.raises(failure):
+        export.observe(previous=True)
+    copy = export.observed
+    assert copy.event is None
+    target = copy.target
+    assert target.read_bytes() == b"previous"
+    assert events == [{"_meta": "report_previous", "path": str(target), "original": str(path)}]
+    export.observe()
+    assert len(events) == 1
+
+    # Shutdown retries the archive as a dispute and commits before logging.
+    if failure is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            wait.retry_dispute()
+    else:
+        wait.retry_dispute()
+    assert copy.event == events[1] == {"_meta": "report_disputed", "path": str(target)}
+    target.write_bytes(b"changed")
+    wait.retry_dispute()
+    wait.retry_dispute()
+    assert events[1:] == [events[1], events[1]]
+    assert list(tmp_path.glob("report.disputed.*.md")) == [target]
+    assert export.finish(ConfirmedMessage("main", "t", "answer")) == "DisputeCopyChanged"
+    assert path.read_bytes() == b"previous"
 
 
 def test_export_checks_even_a_displaced_archive(tmp_path):

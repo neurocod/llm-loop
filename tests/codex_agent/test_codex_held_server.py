@@ -3179,7 +3179,7 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
                         if not stopped:
                             interrupt()
 
-                runner.servers.wait.pending_disputes = Queue()
+                runner.servers.wait.pending_disputes._pending = Queue()
             if log_failure:
                 wait = runner.servers.wait
                 log = wait.log

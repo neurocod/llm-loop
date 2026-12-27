@@ -36,7 +36,9 @@ from .events import (
     SUB_AGENTS_WAITING,
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
-from .report_snapshots import AttemptReport, DisputeCopy, ReportSnapshots, Snapshot, report_text
+from .report_snapshots import (
+    AttemptReport, DisputeCopy, DisputeQueue, ReportSnapshots, Snapshot, report_text,
+)
 from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -222,7 +224,7 @@ class SubAgentWait:
     stopped: float = 0.0
     reports: ReportSnapshots = field(default_factory=ReportSnapshots)
     wrapper: Optional[_WrapperCandidate] = None
-    pending_disputes: list[DisputeCopy] = field(default_factory=list)
+    pending_disputes: DisputeQueue = field(default_factory=DisputeQueue)
     child_only: bool = False
     overlap_checkpoint: Optional[int] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -322,21 +324,8 @@ class SubAgentWait:
                 if decision.reply is not None:
                     wrapper.account.reply = decision.reply
             self.reports.publish(attempt)
-            if decision and decision.archive:
-                queue_dispute(decision.archive)
-
-        def queue_dispute(archive: Snapshot) -> None:
-            if not wrapper or wrapper.archived is not None:
-                return
-            # Ctrl+C can leave the append committed but the marker unset.
-            # Equal bytes from another wrapper still need their own copy.
-            for dispute in self.pending_disputes:
-                if dispute.candidate is archive:
-                    wrapper.archived = dispute
-                    return
-            dispute = DisputeCopy(archive)
-            self.pending_disputes.append(dispute)
-            wrapper.archived = dispute
+            if wrapper and decision and decision.archive and wrapper.archived is None:
+                wrapper.archived = self.pending_disputes.enqueue(decision.archive)
 
         try:
             # Even Ctrl+C inside the archive or log must find the saved
@@ -354,19 +343,9 @@ class SubAgentWait:
 
     def retry_dispute(self) -> None:
         """Retry just the unfinished operation, even after server shutdown."""
-        # Follow-ups share this wait. A still locked copy must neither
-        # block a later candidate nor be displaced by it.
-        for dispute in self.pending_disputes.copy():
-            self._retry_copy(dispute)
+        self.pending_disputes.retry(self._log_dispute)
 
-    def _retry_copy(self, dispute: DisputeCopy) -> None:
-        event = dispute.event
-        if event is None:
-            event = self.reports.archive_dispute(dispute)
-            if "path" in event:
-                dispute.event = event
-        # A logger can be interrupted on either side of its write. Repeating
-        # the same path is safer than losing it or creating a second copy.
+    def _log_dispute(self, event: dict) -> bool:
         unwinding = sys.exc_info()[1]
         try:
             self.log(event)
@@ -374,13 +353,12 @@ class SubAgentWait:
             # A failed diagnostic must not prevent publishing the answer.
             logging.getLogger(__name__).warning(
                 "Cannot log dispute %s: %s", event.get("path", event), error)
-            return
+            return False
         except Exception as error:
             if isinstance(unwinding, KeyboardInterrupt):
                 raise unwinding from error
             raise
-        if dispute.event is not None:
-            self.pending_disputes.remove(dispute)
+        return True
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
         # A natural failure is also "finished". Only a successful late
