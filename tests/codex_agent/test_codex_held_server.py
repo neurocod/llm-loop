@@ -633,7 +633,10 @@ def test_late_events_of_the_dropped_turn_neither_start_nor_end_another(
     in the pause, before the reply to the resend and after it: read as a new
     turn, they were waited for, and then ended the resend."""
     outcome = held_turn("held-delayed", arrives=KID_ENDED)
-    assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 180000
+    trace = AgentStore("w").last_turn()
+    assert trace.context_tokens == outcome.context_tokens == 180000
+    assert trace.commands == outcome.commands == 2
+    assert outcome.input_tokens == 30
     assert (outcome.status, outcome.error) == ("completed", "")
     assert outcome.message_text == "## Findings\nthe resend's own answer"
     assert outcome.service_retries == 1 and len(held_turn.servers) == 1

@@ -508,6 +508,14 @@ def live_child_turn():
         child_done("th-kid", "t-kid", "the kid's result")
 
 
+def delayed_work(turn_id, tokens):
+    params = {"threadId": "th-fake", "turnId": turn_id}
+    note("item/completed", {**params, "item": {
+        "type": "commandExecution", "id": "cmd", "command": "git status"}})
+    note("thread/tokenUsage/updated", {**params, "tokenUsage": {
+        "total": {"inputTokens": tokens}}})
+
+
 def held_child_turn():
     """The service drops the main turn while a child runs ("held-*"). The turns
     asked for are counted on disk, so a resend is told from the first turn
@@ -519,6 +527,8 @@ def held_child_turn():
     turn_id = f"t-main{attempt}"
     if attempt == 1:
         root_turn(turn_id)
+        if SCENARIO == "held-delayed":
+            delayed_work(turn_id, 10)
         if SCENARIO in ("held-die", "held-ended-first"):
             spawn("th-fake", "th-a", "/root/a", "t-a")
             child_edit("th-a", "a.py")
@@ -544,6 +554,7 @@ def held_child_turn():
         elif SCENARIO == "held-delayed":
             # The dropped turn's own events once more, late.
             root_turn(turn_id)
+            delayed_work(turn_id, 20)
             child_done("th-kid", "t-kid", "the kid's result")
         elif SCENARIO == "held-wakes":
             # The child's end wakes the main thread, which takes its time.
@@ -667,6 +678,8 @@ def held_child_turn():
                     accept(turn_id)
             root_turn(turn_id)
             write({"jsonrpc": "2.0", "method": "turn/started", "params": old})
+            delayed_work(turn_id, 30)
+            delayed_work("t-main1", 10)
             occupancy(turn_id, 180000)
             root_says("## Findings\nthe resend's own answer")
             root_done(turn_id)

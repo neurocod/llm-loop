@@ -29,7 +29,7 @@ from .events import (
     END_META, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, REPORT_META, RETRY_META,
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
-    TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
+    CompletedWork, TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
     item_work, logged_turn_id, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
@@ -537,9 +537,11 @@ def cmd_logs(args: argparse.Namespace) -> int:
     # `final_answer` read as the main thread's in the middle of the turn.
     main = ""
     sub_paths: dict[str, str] = {}  # thread -> agentPath
+    work = CompletedWork()
     for message in store.events():
         meta = message.get("_meta")
         if meta == TURN_META:
+            work = CompletedWork()
             lines.append(f"--- turn: {str(message.get('prompt', ''))[:100]}")
             main = ""
             continue
@@ -616,7 +618,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
             lines.append(f"--- {note}")
             continue
         item = completed_item(message)
-        if item is None:
+        if item is None or work.replay(message, item):
             continue
         mark = ""
         if codex_app_from_sub_agent(message, main):

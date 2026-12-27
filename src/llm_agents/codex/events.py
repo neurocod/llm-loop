@@ -16,7 +16,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from llm_loop.wire import (codex_app_event_turn, codex_app_from_sub_agent,
+from llm_loop.wire import (codex_app_event_thread, codex_app_event_turn, codex_app_from_sub_agent,
                            codex_app_learn_main_thread, codex_app_turn_payload, codex_app_verdict)
 
 from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED, N_TURN_STARTED
@@ -155,6 +155,28 @@ def text_of(item: dict) -> str:
             return joined
     message = item.get("message")
     return message if isinstance(message, str) else ""
+
+
+class CompletedWork:
+    """Work identities for one caller turn, including resends and follow-ups."""
+
+    def __init__(self) -> None:
+        self._seen: set[tuple[str, str, str]] = set()
+
+    def replay(self, message: dict, item: dict) -> bool:
+        if item.get("type") not in ("commandExecution", "fileChange"):
+            return False
+        name = logged_turn_id(message)
+        item_id = item.get("id")
+        # A late delivery can arrive under a different active turn. Only
+        # declared IDs distinguish it from a new execution of the same text.
+        if not name or not isinstance(item_id, str) or not item_id:
+            return False
+        key = codex_app_event_thread(message), name, item_id
+        if key in self._seen:
+            return True
+        self._seen.add(key)
+        return False
 
 
 def item_work(item: dict) -> tuple[int, int]:
@@ -577,6 +599,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
     for message in iter_log(path, start=_last_turn_offset(path)):
         meta = message.get("_meta")
         if meta == TURN_META:
+            work = CompletedWork()
             trace = TurnTrace(started=str(message.get("at") or ""),
                               timeout_s=float(message.get("timeout") or 0),
                               owned=bool(message.get("owned")))
@@ -716,7 +739,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.ended = bool(trace.status)
             continue
         item = completed_item(message)
-        if item is None:
+        if item is None or work.replay(message, item):
             continue
         commands, file_changes = item_work(item)
         trace.commands += commands

@@ -3975,6 +3975,75 @@ def _usage(total: dict, last: dict, window: int) -> dict:
         "total": total, "last": last, "modelContextWindow": window}})
 
 
+def test_worker_work_replays_in_summary_status_and_logs(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("w")
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main"
+    runner.turn_start_answered("first")
+
+    def edit(name="first", thread="main", key="edit"):
+        return _event("item/completed", {"threadId": thread, "turnId": name, "item": {
+            "type": "fileChange", "id": key, "changes": [{"path": "a"}, {"path": "b"}]}})
+
+    opened = {"_meta": events.TURN_META}
+    store.append_events([opened, edit(), opened])
+    live = [edit(), edit(), edit(thread="child"), edit(thread="child"),
+            edit("second"), edit(""), edit(""), edit(key=None), edit(key=None),
+            _event("turn/completed", {"threadId": "main", "turn": {
+                "id": "first", "status": "completed"}})]
+    drain = [edit(), edit(key="late"), edit(key="late")]
+    for stream, observe in ((live, runner.on_event), (drain, runner.on_sub_agent_event)):
+        store.append_events(stream)
+        for message in stream:
+            observe(message)
+    assert runner.outcome.file_changes == store.last_turn().file_changes == 16
+    assert list(store.events()) == [opened, edit(), opened, *live, *drain]
+    printed = _cli(capsys, "logs", "w", "--tail", "0")
+    assert printed.count("~ ") == 18
+
+
+@pytest.mark.parametrize("thread", ["main", "child"])
+def test_worker_late_usage_is_a_thread_snapshot(thread):
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main"
+    runner.turn_start_answered("first")
+
+    def report(total, name="first"):
+        runner.on_event(_event("thread/tokenUsage/updated", {
+            "threadId": thread, "turnId": name, "tokenUsage": {"total": total}}))
+
+    out = runner.outcome
+    report({"inputTokens": 23, "cachedInputTokens": 9, "outputTokens": 8})
+    runner.on_event(_event("turn/completed", {
+        "threadId": thread, "turn": {"id": "first", "status": "completed"}}))
+    report({"inputTokens": 25})
+    report({"inputTokens": 27, "cachedInputTokens": 8})
+    report({"outputTokens": 0})
+    assert (out.input_tokens, out.cached_input_tokens, out.output_tokens) == (25, 9, 8)
+    runner.on_event(_event("turn/started", {"threadId": thread, "turn": {"id": "second"}}))
+    report({"inputTokens": 30}, "second")
+    report({"inputTokens": 23})
+    assert out.input_tokens == 30
+    report({"inputTokens": 0}, "second")
+    assert out.input_tokens == 0
+
+
+def test_worker_usage_during_resume_and_interrupt_drain():
+    runner = TurnRunner()
+    runner.turn_start_answered("timed-out")
+    runner.on_event(_usage({"inputTokens": 20}, {}, 100))
+    retry = TurnRunner(runner)
+    retry.on_event(_usage({"inputTokens": 10}, {}, 100))
+    assert retry.outcome.input_tokens == 20
+    retry.turn_start_answered("new")
+    retry.on_event(_usage({"inputTokens": 0}, {"totalTokens": 5}, 100))
+    assert retry.outcome.input_tokens == 0
+    retry.on_sub_agent_event(_usage({"inputTokens": 30}, {"totalTokens": 8}, 100))
+    retry.on_sub_agent_event(_usage({"inputTokens": 25}, {"totalTokens": 7}, 100))
+    assert (retry.outcome.input_tokens, retry.outcome.context_tokens) == (30, 5)
+
+
 def test_worker_usage_survives_empty_updates_per_thread():
     runner = TurnRunner()
     runner.outcome.thread_id = "main"

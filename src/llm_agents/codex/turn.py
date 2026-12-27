@@ -45,7 +45,7 @@ from .beacon import announce
 from .events import (
     CONTEXT_META, END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
     OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
-    event_turn_id, update_context,
+    CompletedWork, event_turn_id, update_context,
 )
 from .paths import host_root
 from .protocol import (
@@ -292,6 +292,8 @@ class TurnRunner(MainAttempt):
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
+        self._work = earlier._work if earlier else CompletedWork()
+        self._ended_children = earlier._ended_children if earlier else set()
         self.servers = servers or (earlier.servers if earlier else None)
         self.network = NetworkWait(earlier.outcome.network_wait_s if earlier else 0.0)
         self.network.child_s = earlier.network.child_s if earlier else 0.0
@@ -355,7 +357,7 @@ class TurnRunner(MainAttempt):
         return self.outcome.message_text
 
     def on_sub_agent_event(self, message: dict) -> None:
-        """`on_event` for sub-agents' events only: the interrupt drain after
+        """Handle children and late accounting in the interrupt drain after
         the attempt's verdict is final, where a late main `turn/completed`
         (a failure, even a service drop) must not overwrite a timeout or
         send the attempt to `_retry_service_drops`."""
@@ -363,6 +365,14 @@ class TurnRunner(MainAttempt):
             self.on_event(message)
         elif event_turn_id(message.get("params")) is not None:
             self.subs.identity_record(message)
+            # The raw log includes the interrupt drain. Count newly delivered
+            # work even here, without reopening the verdict or context.
+            item = completed_item(message)
+            if item is not None and not self._work.replay(message, item):
+                self._count_work(item)
+            elif message.get("method") == N_TOKEN_USAGE:
+                self._on_usage(message.get("params") or {}, codex_app_event_thread(message),
+                               occupancy=False, late=True)
 
     def on_held_event(self, message: dict) -> None:
         """`on_event` between a drop and its resend. The main thread may start
@@ -424,11 +434,19 @@ class TurnRunner(MainAttempt):
             self.outcome.thread_id = (self.outcome.thread_id
                                       or codex_app_event_thread(message))
         elif item is not None:
+            if self._work.replay(message, item):
+                return
             self._on_item(item)
             if item.get("type") == "agentMessage":
                 self._on_answer(method, params, name)
         elif method == N_TOKEN_USAGE:
-            self._on_usage(params, codex_app_event_thread(message))
+            # A resume can replay totals before the new start, including
+            # after a timeout with no verdict. An untagged live update
+            # belongs to the active turn.
+            current = self.turns.context_turn
+            late = (name != current if name else
+                    current is None and (self.done or self.follows))
+            self._on_usage(params, codex_app_event_thread(message), late=late)
         elif method in (N_ERROR, N_TURN_COMPLETED):
             self._on_answer(method, params, name)
 
@@ -573,14 +591,18 @@ class TurnRunner(MainAttempt):
         main thread may answer before it is done. A grandchild's spawn is
         recorded on its parent's thread, so records count from any thread."""
         self.subs.on_child_message(message)
-        if item is not None:
+        thread = codex_app_event_thread(message)
+        name = event_turn_id(message.get("params"))
+        if message.get("method") == N_TURN_COMPLETED and name:
+            self._ended_children.add((thread, name))
+        if item is not None and not self._work.replay(message, item):
             self._count_work(item)
         elif message.get("method") == N_TOKEN_USAGE:
-            self._on_usage(message.get("params") or {}, codex_app_event_thread(message),
-                           occupancy=False)
+            self._on_usage(message.get("params") or {}, thread, occupancy=False,
+                           late=(thread, name) in self._ended_children)
 
     def _on_usage(self, params: dict, thread: str = "", *,
-                  occupancy: bool = True) -> None:
+                  occupancy: bool = True, late: bool = False) -> None:
         """Two different numbers arrive here, and confusing them misleads badly.
 
         `total` accumulates across every request the turn made, so it counts the
@@ -597,7 +619,12 @@ class TurnRunner(MainAttempt):
         """
         usage = params.get("tokenUsage") or {}
         total = usage.get("total") or {}
-        counts = codex_app_total_counts(total, self._totals.get(thread))
+        prior = self._totals.get(thread)
+        counts = codex_app_total_counts(total, prior)
+        # Match the provider drain: reject a stale snapshot as a whole.
+        # Live readings may explicitly reset individual counters to zero.
+        if late and prior and counts and any(new < old for new, old in zip(counts, prior)):
+            return
         if counts is not None:
             self._totals[thread] = counts
             self._sum_totals()
