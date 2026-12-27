@@ -2511,6 +2511,17 @@ def test_interrupt_expect_before_gate_rerun(tmp_path, monkeypatch, worker_report
     assert f"Previously failed: {wire.GATES[0]}" in saved
 
 
+def _fail_follow_up(monkeypatch, kind):
+    deliver = TurnRunner.on_event
+
+    def fail(attempt, message):
+        if attempt.follow_up_kind == kind and message.get("method") == protocol.N_TURN_COMPLETED:
+            message["params"]["turn"]["status"] = "failed"
+        deliver(attempt, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", fail)
+
+
 @pytest.mark.parametrize("gate_failed", [False, True])
 @pytest.mark.parametrize("boundary", ["normal", "attached", "write",
                                       events.REPORT_META, events.END_META])
@@ -2521,16 +2532,9 @@ def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_repor
     command = wire.GATES[0]
     runner = wire.GateRunner({command: [1, 0]})
     interrupt = KeyboardInterrupt()
-    deliver = TurnRunner.on_event
     attach = turn._attach_gates
     event_log = AgentStore.event_log
     answers = []
-
-    def fail_expect(attempt, message):
-        if (attempt.follow_up_kind == failed_kind
-                and message.get("method") == protocol.N_TURN_COMPLETED):
-            message["params"]["turn"]["status"] = "failed"
-        deliver(attempt, message)
 
     def attached(outcome, *args):
         attach(outcome, *args)
@@ -2547,7 +2551,7 @@ def test_interrupt_after_failed_expect_rerun(tmp_path, monkeypatch, worker_repor
                 append(message)
             yield write
 
-    monkeypatch.setattr(TurnRunner, "on_event", fail_expect)
+    _fail_follow_up(monkeypatch, failed_kind)
     monkeypatch.setattr(turn, "_attach_gates", attached)
     monkeypatch.setattr(AgentStore, "event_log", interrupted)
     if boundary == "write":
@@ -2608,15 +2612,7 @@ def test_gate_error_publish_interrupted(tmp_path, monkeypatch, worker_report, he
     monkeypatch.setattr(AgentStore, "write_answer", interrupt_once)
     nested = rerun == "failed-expect"
     if nested:
-        deliver = turn.TurnRunner.on_event
-
-        def fail_expect(attempt, message):
-            if (attempt.follow_up_kind == events.FOLLOWUP_EXPECT
-                    and message.get("method") == protocol.N_TURN_COMPLETED):
-                message["params"]["turn"]["status"] = "failed"
-            deliver(attempt, message)
-
-        monkeypatch.setattr(turn.TurnRunner, "on_event", fail_expect)
+        _fail_follow_up(monkeypatch, events.FOLLOWUP_EXPECT)
     with pytest.raises(KeyboardInterrupt) as caught:
         scenario = "report-gate-regress" if nested else "subrep-silent"
         wire.gated_turn(tmp_path, monkeypatch, scenario, gate,

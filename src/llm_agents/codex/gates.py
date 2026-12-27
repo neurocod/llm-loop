@@ -245,20 +245,16 @@ def run_gates(commands: list[str], project: Path, budget: float,
             result = GateRun(command, str(cwd), None,
                              f"[wrapper] not run: the gate budget of "
                              f"{budget:g}s was spent", skipped=True)
-            results.append(result)
+        else:
+            # A gate can occupy the whole timeout. The running event keeps
+            # the turn open in status until the verdict arrives.
             log({"_meta": GATE_META, "command": command, "cwd": str(cwd),
-                 "exit": None, "duration_s": 0.0, "skipped": True,
-                 "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-            continue
-        # A line before each gate as well as after: a gate may run for the
-        # turn's whole timeout, and `status` judges a silent log (`events.
-        # last_turn_trace` reopens the turn on this line).
-        log({"_meta": GATE_META, "command": command, "cwd": str(cwd),
-             "running": True, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        result = runner(command, cwd, remaining)
+                 "running": True, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            result = runner(command, cwd, remaining)
         results.append(result)
         log({"_meta": GATE_META, "command": command, "cwd": result.cwd,
              "exit": result.exit_code, "duration_s": round(result.duration_s, 1),
+             **({"skipped": True} if result.skipped else {}),
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     return results
 
