@@ -953,7 +953,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     # Attachment already kept the base text and added the
                     # gate block. The failed writer can still own the file.
                     if not runner.gates_attached:
-                        _keep_answer(base.outcome, outcome)
+                        _keep_answer(base, runner)
                         if runner.follow_up_kind == FOLLOWUP_GATES:
                             _attach_gates(outcome, base.outcome.gates, 0)
                             outcome.gate_note = "gate follow-up interrupted"
@@ -1054,7 +1054,7 @@ def _service_drop(outcome: TurnOutcome) -> str:
     return outcome.error_kind
 
 
-def _carry_over(dropped: TurnOutcome, resent: TurnOutcome) -> None:
+def _carry_over(base: TurnRunner, runner: TurnRunner) -> None:
     """Fold a dropped attempt into the attempt that replaced it.
 
     The caller asked for ONE turn and is owed one turn's numbers. The commands
@@ -1076,11 +1076,12 @@ def _carry_over(dropped: TurnOutcome, resent: TurnOutcome) -> None:
     Text carries over only if the resend produced none, for the reason
     `run_turn` guards `last.md`: an empty answer must never erase a real one.
     """
+    dropped, resent = base.outcome, runner.outcome
     resent.commands += dropped.commands
     resent.file_changes += dropped.file_changes
     resent.declined_edits[:0] = dropped.declined_edits
     if not resent.text:
-        _keep_answer(dropped, resent)
+        _keep_answer(base, runner)
     resent.thread_id = resent.thread_id or dropped.thread_id
     if not resent.context_tokens and not resent.context_invalidated:
         resent.context_tokens = dropped.context_tokens
@@ -1088,14 +1089,20 @@ def _carry_over(dropped: TurnOutcome, resent: TurnOutcome) -> None:
         resent.context_invalidated = dropped.context_invalidated
 
 
-def _keep_answer(kept: TurnOutcome, into: TurnOutcome) -> None:
+def _keep_report_source(base: TurnRunner, runner: TurnRunner) -> None:
+    runner.report.confirmed_report = base.report.confirmed_report
+    runner.outcome.report_source = base.outcome.report_source
+    runner.outcome.report_differs = base.outcome.report_differs
+
+
+def _keep_answer(base: TurnRunner, runner: TurnRunner) -> None:
     """Make `into` carry `kept`'s answer and everything that says where that
     answer came from. One list for both callers: a provenance field copied by
     one and forgotten by the other dropped the `--expect` note ("follow-up
     answered in the message") from the summary of a failed gate follow-up."""
+    kept, into = base.outcome, runner.outcome
     into.text = kept.text
-    into.report_source = kept.report_source
-    into.report_differs = kept.report_differs
+    _keep_report_source(base, runner)
     into.report_note = kept.report_note
     into.report_read_error = kept.report_read_error
 
@@ -1184,7 +1191,7 @@ def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
             _run_turn_logged(record, text, thread_id, timeout,
                              effort, on_thread, log, attempts[-1],
                              hold=slot < len(SERVICE_RETRY_PAUSES_S))
-            _carry_over(earlier.outcome, attempts[-1].outcome)
+            _carry_over(earlier, attempts[-1])
             if not attempts[-1].unstarted:
                 break
     attempts[-1].outcome.service_retries = retries
@@ -1231,9 +1238,8 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
         return
     data, outcome.report_read_error = runner.report.read(report)
     text = report_text(data)
-    if runner.report.saved_report is not None:
-        runner.report.confirmed_report = (report, data if text else None)
     if text:
+        runner.report.confirmed_report = (report, data)
         outcome.report_differs = text.strip() != outcome.message_text.strip()
         outcome.text = text
         outcome.report_source = "file"
@@ -1246,6 +1252,9 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
             # keeps the message too.
             outcome.text = (text.rstrip() + "\n\n"
                             + outcome.sub_agents.reply.strip() + "\n")
+    elif outcome.report_source != "file" and runner.report.saved_report is not None:
+        # A silent follow-up keeps its inherited file until it selects a replacement.
+        runner.report.confirmed_report = (report, None)
 
 
 def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
@@ -1279,9 +1288,9 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     followed = attempts[-1].outcome
     followed.follow_ups = done.follow_ups
     followed.expect = done.expect
-    _carry_over(done, followed)
+    _carry_over(attempts[-2], follow_up)
     if followed.status != "completed" or followed.error:
-        _keep_answer(done, followed)
+        _keep_answer(attempts[-2], follow_up)
         # Restore the same answer on disk before gate reruns or publication.
         attempts[-2].report.restore()
         followed.expect_met = done.expect_met
@@ -1354,9 +1363,7 @@ def _join_expect(base: TurnRunner, runner: TurnRunner) -> None:
     if followed.report_source != "file":
         followed.text = join_answers(done.text, followed.text)
         if done.report_source == "file" and followed.message_text:
-            runner.report.confirmed_report = base.report.confirmed_report
-            followed.report_source = "file"
-            followed.report_differs = done.report_differs
+            _keep_report_source(base, runner)
             followed.report_note = "follow-up answered in the message"
 
 

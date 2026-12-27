@@ -4316,7 +4316,7 @@ def test_retry_context_matches_logged_measurement(tmp_path, monkeypatch, last, e
         retry.event_log = log
         retry.turn_start_answered("second")
         retry.on_event(_usage({}, last, 100))
-        turn._carry_over(dropped.outcome, retry.outcome)
+        turn._carry_over(dropped, retry)
     trace = store.last_turn()
     assert (trace.context_tokens, trace.context_window) == expected
     assert (retry.outcome.context_tokens, retry.outcome.context_window) == expected
@@ -4369,7 +4369,9 @@ def test_context_summary_waits_for_current_turn_and_keeps_readings_paired():
     runner.on_event(_usage({}, {"totalTokens": 80}, 100))
     assert cli._context_share(runner.outcome) == "80/100 (80%)"
     runner.on_event(_usage({}, {"totalTokens": 85}, True))
-    turn._carry_over(TurnOutcome(context_tokens=70, context_window=100), runner.outcome)
+    dropped = TurnRunner()
+    dropped.outcome = TurnOutcome(context_tokens=70, context_window=100)
+    turn._carry_over(dropped, runner)
     assert cli._context_share(runner.outcome) == "85"
     assert not cli._context_pressure(runner.outcome)
 

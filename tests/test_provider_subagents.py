@@ -1422,7 +1422,7 @@ def test_child_files_in_resend(reader, order, tmp_path, monkeypatch, capsys):
         worker = attempts[-1]
         worker.outcome.thread_id = "root"
         deliver(edit("a", order == "anonymous-last"))
-        _carry_over(attempts[0].outcome, worker.outcome)
+        _carry_over(attempts[0], worker)
         assert worker.outcome.file_changes == 2
     else:
         deliver(edit("a", order == "anonymous-last"))

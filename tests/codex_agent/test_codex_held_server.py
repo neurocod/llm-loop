@@ -627,7 +627,7 @@ def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop(
     assert runner.outcome.text == runner.outcome.message_text == (reply or "half")
     assert runner._held_answer == ("half", "half")
     resent = TurnRunner()
-    turn._carry_over(runner.outcome, resent.outcome)
+    turn._carry_over(runner, resent)
     assert resent.outcome.text == (reply or "half")
 
 
@@ -4048,6 +4048,52 @@ def test_failed_follow_up_without_confirmed_file(tmp_path, monkeypatch, worker_r
         assert outcome.report_read_error == ("PermissionError" if stale else "FileNotFoundError")
     assert AgentStore("w").read_answer() == "Finished editing."
     assert not report.exists()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("silent", ["expect", "gate", "replacement"])
+def test_silent_follow_up_before_failure(tmp_path, monkeypatch, worker_report,
+                                         interrupted, silent):
+    record, report = worker_report
+    deliver = TurnRunner.on_event
+    kinds = []
+    expected = "## Report\n### Done\nEdited café."
+    if silent == "replacement":
+        expected = "replacement without a message"
+    chain = [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES]
+    if silent == "gate":
+        chain.append(events.FOLLOWUP_EXPECT)
+
+    def finish(runner, message):
+        if runner.follow_up_kind and message.get("method") == protocol.N_TURN_COMPLETED:
+            kinds.append(runner.follow_up_kind)
+            if len(kinds) == len(chain):
+                report.write_bytes(b"failed draft")
+                if interrupted:
+                    raise KeyboardInterrupt
+                message["params"]["turn"]["status"] = "failed"
+            elif silent == "replacement":
+                report.write_text(expected, encoding="utf-8")
+        deliver(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", finish)
+
+    def run():
+        return wire.gated_turn(tmp_path, monkeypatch, "report-silent",
+                               wire.GateRunner({wire.GATES[0]: [1, 0]}),
+                               commands=wire.GATES[:1], record=record, expect="^### Not done")
+
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        outcome = run()
+        assert "first answer is kept" in outcome.error and outcome.report_source == "file"
+        assert outcome.text == AgentStore("w").read_answer()
+    assert kinds == chain
+    heading = "Gates not rerun" if interrupted and silent == "gate" else "## Wrapper gates"
+    assert AgentStore("w").read_answer().startswith(expected + "\n\n" + heading)
+    assert report.read_text(encoding="utf-8") == expected
 
 
 @pytest.mark.parametrize("kind", ["expect", "gate", "joined", "silent", "absent"])
