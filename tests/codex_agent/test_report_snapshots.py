@@ -1,10 +1,76 @@
-"""Report restoration and cleanup under interruption."""
+"""Report selection, restoration and cleanup under interruption."""
 
 import os
 
 import pytest
 
 from llm_agents.codex import report_snapshots
+
+
+@pytest.mark.parametrize("error,protected", [
+    ("AmbiguousReportWriter", False),
+    ("PermissionError", True),
+])
+def test_distinct_failed_draft_after_uncertainty(tmp_path, error, protected):
+    report = tmp_path / "report.md"
+    checkpoint = report, b"answer"
+    reports = report_snapshots.ReportSnapshots()
+    reports.uncertain(error, (report, b"unattributed"))
+    draft = report, b"failed"
+    reports.record_failure(checkpoint, draft, child_finished=False)
+
+    assert reports.failed_draft == draft
+    assert reports.selected_report() == (None if protected else checkpoint)
+    report.write_bytes(b"late writer")
+    reports.restore_report(stopped=True)
+    assert report.read_bytes() == (b"late writer" if protected else b"answer")
+
+
+def test_known_draft_after_missed_read_keeps_confirmed_absence(tmp_path):
+    report = tmp_path / "report.md"
+    checkpoint = report, None
+    report.write_bytes(b"failed")
+    draft = report, b"failed"
+    reports = report_snapshots.ReportSnapshots()
+    reports.uncertain("PermissionError")
+    reports.recover_draft(checkpoint, draft)
+
+    assert not reports.confirm_hold(report)
+    assert reports.failed_draft == draft
+    assert reports.selected_report() == checkpoint
+    assert not reports.report_error
+    reports.restore_report(stopped=True)
+    assert not report.exists()
+
+
+@pytest.mark.parametrize("frozen", [True, False])
+def test_unreadable_draft_takes_priority_over_replacement_error(tmp_path, frozen):
+    report = tmp_path / "report.md"
+    reports = report_snapshots.ReportSnapshots(
+        report_restore=(report, b"answer"), draft_error="PermissionError",
+        report_error="OSError")
+    reports.select_report(report, overlapping=True, frozen=frozen, children_open=False)
+    assert reports.snapshot_error == "PermissionError"
+    assert reports.selected_report() is None
+
+
+def test_deferred_refresh_survives_failed_shutdown_only(tmp_path):
+    report = tmp_path / "report.md"
+    reports = report_snapshots.ReportSnapshots(report_restore=(report, b"first"))
+    reports.defer_refresh(report)
+    reports.restore_report(stopped=False)
+    report.write_bytes(b"late child")
+    reports.finish_report()
+    attempt = report_snapshots.AttemptReport()
+    reports.publish(attempt)
+    reports.restore_report(stopped=True)
+
+    report.write_bytes(b"next turn")
+    reports.finish_report()
+    reports.restore_report(stopped=True)
+    assert reports.selected_report() is None
+    assert attempt.read(report) == (b"late child", "")
+    assert report.read_bytes() == b"next turn"
 
 
 @pytest.mark.parametrize("locked", [False, True])

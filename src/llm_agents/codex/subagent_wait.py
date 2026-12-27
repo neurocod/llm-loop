@@ -210,38 +210,17 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
-
     def select_report(self, subs: SubAgentTracker, report: Optional[Path], *,
                       overlapping: bool, frozen: bool) -> None:
         reports = self.reports
-        # A new success supersedes the previous answer. If the failed
-        # draft was unreadable, its bytes cannot identify a replacement.
         self.child_only = not overlapping
         self.overlap_checkpoint = (
             subs.last_child_completion if report is not None and overlapping else None)
-        if reports.silent_wrapper:
-            reports.silent_wrapper = False
-            if overlapping and reports.snapshot_error:
-                # A concurrent main turn can replace an unreadable file
-                # before the retry. Keep the failed comparison in force.
-                reports.report_error = reports.snapshot_error
-            return
-        # A subsequent main success supersedes the wrapper verdict.
-        self.wrapper = None
-        if reports.draft_error or reports.report_error:
-            reports.snapshot_error = reports.draft_error or reports.report_error
-        elif frozen:
-            return
-        elif report is not None and (
-                reports.failed_draft or reports.snapshot_error
-                or overlapping or subs.open_threads()):
-            try:
-                reports.snapshot_error = reports.save_report(report)
-            except KeyboardInterrupt:
-                reports.snapshot_error = "KeyboardInterrupt"
-                raise
-        else:
-            reports.report_restore = None
+        if not reports.silent_wrapper:
+            # Supersede the wrapper verdict before any interruptible read.
+            self.wrapper = None
+        reports.select_report(report, overlapping=overlapping, frozen=frozen,
+                              children_open=bool(report is not None and subs.open_threads()))
 
     def prepare_wrapper(self, subs: SubAgentTracker, kind: str,
                         report: Optional[Path]) -> Optional[bytes]:
@@ -456,11 +435,8 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
             if account.turn:
                 # No more requests to send. A child of the wrapper turn
                 # may itself have finished the report after that answer.
-                if (report is not None and not wait.reports.report_error and not wait.reports.draft_error
-                        and wait.can_refresh(subs, account.turn)
-                        and (wait.reports.report_restore or wait.reports.snapshot_error)):
-                    wait.reports.preserve_file = True
-                    wait.reports.final_report = report
+                if report is not None and wait.can_refresh(subs, account.turn):
+                    wait.reports.defer_refresh(report)
                 return  # one turn per attempt; the rest is the block's
             clause = (f", and write that complete report to {report} again"
                       if report is not None else "")
@@ -652,11 +628,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
                 return True  # No readable comparison. Never accept a blind reread.
             candidate = reports.capture(report)
             wait.wrapper.candidate = candidate.snapshot
-            reports.report_restore = candidate.snapshot
-            if wait.wrapper.contested:
-                reports.report_error = candidate.error
-            else:
-                reports.snapshot_error = candidate.error  # Retry after close if still alone.
+            reports.record_candidate(candidate, contested=wait.wrapper.contested)
         else:
             wait.wrapper = None
     except KeyboardInterrupt:

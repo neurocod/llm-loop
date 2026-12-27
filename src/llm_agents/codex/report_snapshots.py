@@ -161,6 +161,74 @@ class ReportSnapshots:
         self.snapshot_error = error
         self.report_error = "" if current else error
 
+    def clear_uncertainty(self) -> None:
+        self.failed_draft = None
+        self.report_error = ""
+        self.snapshot_error = ""
+        self.preserve_file = False
+
+    def confirm_bytes(self, current: Snapshot) -> None:
+        self.report_restore = current
+        self.clear_uncertainty()
+
+    def checkpoint_held(self) -> None:
+        # Keep a known draft quarantined. Otherwise only an automatic start
+        # should arm rollback, even on the second hold of the same server.
+        if not self.failed_draft:
+            self.report_restore = None
+
+    def retire_draft(self, current: Snapshot, known: Optional[Snapshot]) -> None:
+        if known is not None:
+            if self.failed_draft == known:
+                self.failed_draft = None
+        elif not self.snapshot_error and current != self.failed_draft:
+            # A snapshot error protects disputed bytes and drafts without
+            # a readable checkpoint, even if a later turn reproduces them.
+            self.failed_draft = None
+
+    def recover_draft(self, checkpoint: Optional[Snapshot], current: Snapshot) -> None:
+        """A known draft survived a missed read. Keep it out of the answer."""
+        self.clear_uncertainty()
+        self.failed_draft = current
+        self.report_restore = checkpoint
+
+    def record_failure(self, checkpoint: Optional[Snapshot], current: Snapshot, *,
+                       child_finished: bool) -> None:
+        if current == self.failed_draft:
+            return
+        if current == checkpoint:
+            # A failed child alone must not arm rollback during the pause.
+            self.clear_uncertainty()
+        elif self.report_error:
+            self.uncertain(self.report_error, current)
+        elif child_finished or checkpoint is None:
+            # Without a readable checkpoint a silent resend would otherwise
+            # publish this failed draft directly from the live path.
+            self.uncertain("AmbiguousReportWriter", current)
+        else:
+            # A dispute belongs to the previous bytes. A missed read can
+            # hide a child's report, so a failed writer cannot resolve it.
+            if self.snapshot_error == "AmbiguousReportWriter":
+                self.clear_uncertainty()
+            self.report_restore = checkpoint
+            self.failed_draft = current
+
+    def confirm_hold(self, report: Path) -> str:
+        error = self.save_report(report)
+        if error:
+            error = self.save_report(report)
+        if not error:
+            # An unchanged failed draft can leave the checkpoint valid.
+            # Keep the draft for comparison with the next writer.
+            self.snapshot_error = ""
+            self.preserve_file = False
+        return error
+
+    def finish_resend(self) -> None:
+        if self.report_restore is not None and not self.report_error:
+            # Timeout, refusal and Ctrl+C can all leave a new partial.
+            self.snapshot_error = self.save_report(self.report_restore[0])
+
     def preserve_automatic_report(self, *, interrupted: bool) -> None:
         self.preserve_file = True
         if interrupted and not (self.report_error or self.snapshot_error):
@@ -186,6 +254,36 @@ class ReportSnapshots:
         self.report_restore = current
         self.failed_draft = None
         return ""
+
+    def select_report(self, report: Optional[Path], *, overlapping: bool,
+                      frozen: bool, children_open: bool) -> None:
+        if self.silent_wrapper:
+            self.silent_wrapper = False
+            if overlapping and self.snapshot_error:
+                # A concurrent main turn can replace an unreadable file
+                # before the retry. Keep the failed comparison in force.
+                self.report_error = self.snapshot_error
+            return
+        # An unreadable draft cannot identify a replacement.
+        if self.draft_error or self.report_error:
+            self.snapshot_error = self.draft_error or self.report_error
+        elif frozen:
+            return
+        elif report is not None and (
+                self.failed_draft or self.snapshot_error or overlapping or children_open):
+            try:
+                self.snapshot_error = self.save_report(report)
+            except KeyboardInterrupt:
+                self.snapshot_error = "KeyboardInterrupt"
+                raise
+        else:
+            self.report_restore = None
+
+    def defer_refresh(self, report: Path) -> None:
+        if (not self.report_error and not self.draft_error
+                and (self.report_restore or self.snapshot_error)):
+            self.preserve_file = True
+            self.final_report = report
 
     def discard_draft(self) -> None:
         if self.report_restore is None:
@@ -230,6 +328,13 @@ class ReportSnapshots:
         # is not a read error. A failed refresh still belongs in the log.
         if attempt.saved_report is None or self.preserve_file:
             attempt.report_error = self.report_error or self.snapshot_error
+
+    def record_candidate(self, candidate: _HeldBytes, *, contested: bool) -> None:
+        self.report_restore = candidate.snapshot
+        if contested:
+            self.report_error = candidate.error
+        else:
+            self.snapshot_error = candidate.error  # Retry after close if still alone.
 
     def dispute_wrapper(self, saved: Snapshot, error: str) -> None:
         self.report_restore = saved
