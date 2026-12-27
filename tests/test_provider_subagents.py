@@ -3477,7 +3477,8 @@ def _tool_interrupts(reader, *, cut=False):
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("method, kind", [
     ("item/started", "commandExecution"), ("item/completed", "commandExecution"),
-    ("item/started", "fileChange"),
+    ("item/started", "fileChange"), ("item/started", "mcpToolCall"),
+    ("item/started", "agentMessage"), ("item/started", "reasoning"),
 ])
 @pytest.mark.parametrize("scenario", ["finish", "competing", "interrupt"])
 def test_child_tool_before_start(reader_name, method, kind, scenario):
@@ -3513,8 +3514,9 @@ def test_child_tool_before_start(reader_name, method, kind, scenario):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
-@pytest.mark.parametrize("kind", ["commandExecution", "fileChange"])
-@pytest.mark.parametrize("scenario", ["finish", "drain", "verdict_only"])
+@pytest.mark.parametrize("kind", ["commandExecution", "fileChange", "mcpToolCall",
+                                  "agentMessage", "reasoning"])
+@pytest.mark.parametrize("scenario", ["finish", "drain", "drain_before_message", "verdict_only"])
 def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
@@ -3526,8 +3528,9 @@ def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
         reader.on_event(verdict)
     else:
         reader.on_event(anonymous("turn/started", "b"))
-        reader.on_event(anonymous_message("b", "answer B"))
-        if scenario == "drain":
+        if scenario != "drain_before_message":
+            reader.on_event(anonymous_message("b", "answer B"))
+        if scenario.startswith("drain"):
             subs.interrupt_open(0)
             assert not subs.pending_interrupts()
     reader.on_event(tool)
@@ -3540,7 +3543,9 @@ def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
     else:
         assert subs.open_threads() == {"kid": "b"}
         expected = [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
-        assert _tool_interrupts(reader) == (expected if scenario == "drain" else [])
+        assert _tool_interrupts(reader) == (expected if scenario.startswith("drain") else [])
+        if scenario == "drain_before_message":
+            reader.on_event(anonymous_message("b", "answer B"))
         reader.on_event(verdict)
         assert [(f.thread_id, f.answer) for f in subs.fates()] == [("kid", "answer B")]
     assert not subs.open_threads()

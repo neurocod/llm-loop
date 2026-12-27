@@ -770,7 +770,7 @@ class SubAgentTracker:
 
     def __init__(self) -> None:
         self._children: dict[ChildKey, _Child] = {}
-        # A tool or parent record can identify a thread before turn/started
+        # An item or parent record can identify a thread before turn/started
         # without claiming the spawn's messages or opening a turn.
         self._linked_threads: dict[str, str] = {}
         # What the prompt sent last says, until its turn has answered.
@@ -1068,14 +1068,14 @@ class SubAgentTracker:
             return
         params = message.get("params") or {}
         item = completed_item(message)
-        tool = params.get("item") if message.get("method") == N_ITEM_STARTED else item
-        if thread and turn_id and tool and tool.get("type") in ("fileChange", "commandExecution"):
+        if thread and turn_id and message.get("method") == N_ITEM_STARTED:
+            # The envelope gives the address even before a long MCP call
+            # returns. Only join an existing turn, never claim a message.
             self._linked_threads.setdefault(turn_id, thread)
-            if item is None:
-                # A threadless start or verdict may already be waiting for
-                # this address. Completed items resolve it below.
-                self._turn_key(thread, turn_id)
+            self._turn_key(thread, turn_id)
         if item:
+            if thread and turn_id and item.get("type") in ("fileChange", "commandExecution"):
+                self._linked_threads.setdefault(turn_id, thread)
             self.on_record(item)
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED, N_ERROR):
