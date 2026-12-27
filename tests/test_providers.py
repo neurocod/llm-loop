@@ -723,6 +723,7 @@ class _Lockstep(appserver.Connection):
     (1234, 0, "ctx 1k"),
     (1234, True, "ctx 1k"),
     (None, None, ""),
+    (None, 1000, ""),
     (-1, None, ""),
     ("1234", None, ""),
     (True, None, ""),

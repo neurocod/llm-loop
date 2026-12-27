@@ -599,7 +599,7 @@ class TurnRunner(MainAttempt):
         total = usage.get("total") or {}
         counts = codex_app_total_counts(total, self._totals.get(thread))
         if counts is not None:
-            self._totals[thread] = tuple(int(value or 0) for value in counts)
+            self._totals[thread] = counts
             self._sum_totals()
         if occupancy and update_context(self.outcome, params, self.turns.context_turn):
             self.outcome.context_invalidated = not self.outcome.context_tokens

@@ -427,13 +427,14 @@ def test_drain_usage(late_total, sibling_total):
         reading(late_total, 10, 200), reading(17, 15, 100),
         reading(23, 0, 200), reading(23, 0, 200),
         reading(24), reading(24, 0, 200),
+        reading(24, True, 200), reading(24, True, 200),
         reading(sibling_total, 16, 100, "auto"),
         turn("turn/completed", "root", "auto", status="completed"),
     ]
     events = list(providers._CodexAppProcess(server, buffered, "root", "first").stdout)
     assert events[-1]["usage"]["input_tokens"] == max(24, sibling_total)
     assert [wire.codex_context_usage(e) for e in events if "tokenUsage" in e] == [
-        (20, 100), None, (10, 100), (10, 200), (0, 200), None]
+        (20, 100), None, (10, 100), (10, 200), (0, 200), None, (None, 200)]
 
 
 def test_partial_totals_in_both_codex_readers():
@@ -445,20 +446,26 @@ def test_partial_totals_in_both_codex_readers():
     worker.outcome.thread_id = "root"
     worker.turn_start_answered("first")
 
-    def report(thread, total, expected):
+    def report(thread, total, expected, *, late=False):
         event = {"method": "thread/tokenUsage/updated", "params": {
             "threadId": thread, "turnId": "first", "tokenUsage": {"total": total}}}
-        reader.observe_usage(event)
+        reader.observe_usage(event, late=late)
         worker.on_event(event)
         out = worker.outcome
         assert wire.codex_token_counts({"usage": reader.aggregate_usage()}) == expected
-        assert (out.input_tokens, out.cached_input_tokens, out.output_tokens) == expected
+        assert (out.input_tokens, out.cached_input_tokens, out.output_tokens) == (
+            expected or (0, 0, 0))
 
+    report("root", {"inputTokens": None}, None)
     report("root", {"inputTokens": 23, "cachedInputTokens": 9, "outputTokens": 8}, (23, 9, 8))
     report("child", {"inputTokens": 7}, (30, 9, 8))
     report("root", {"inputTokens": 24}, (31, 9, 8))
     report("root", {"totalTokens": 32}, (31, 9, 8))
-    report("root", {"cachedInputTokens": 0}, (31, 0, 8))
+    for bad in (None, True, False, -1, 1.5, "42", [], {}):
+        report("root", {"inputTokens": bad, "cachedInputTokens": bad, "outputTokens": bad},
+               (31, 9, 8))
+    report("root", {"inputTokens": 25, "outputTokens": None}, (32, 9, 8), late=True)
+    report("root", {"cachedInputTokens": 0}, (32, 0, 8))
     report("root", {"inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0}, (7, 0, 0))
 
 

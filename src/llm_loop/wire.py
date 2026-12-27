@@ -756,12 +756,18 @@ def codex_app_in_turn(message: dict, turn_id: str) -> bool:
 
 
 def codex_app_total_counts(total: dict, prior: Optional[tuple]) -> Optional[tuple]:
-    """Fill only omitted counters from this thread. A complete snapshot
+    """Fill omitted or invalid counters from this thread. A complete snapshot
     replaces all three, including a reset to zero."""
-    fields = ("inputTokens", "cachedInputTokens", "outputTokens")
-    if not isinstance(total, dict) or not any(field in total for field in fields):
+    if not isinstance(total, dict):
         return None
-    return tuple(total.get(field, old) for field, old in zip(fields, prior or (0, 0, 0)))
+    counts = list(prior or (0, 0, 0))
+    measured = False
+    for index, field in enumerate(("inputTokens", "cachedInputTokens", "outputTokens")):
+        value = total.get(field)
+        if type(value) is int and value >= 0:
+            counts[index] = value
+            measured = True
+    return tuple(counts) if measured else None
 
 
 def codex_app_token_usage(message: dict, prior: Optional[dict] = None) -> Optional[dict]:
