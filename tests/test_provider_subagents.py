@@ -3534,7 +3534,10 @@ def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
             subs.interrupt_open(0)
             assert not subs.pending_interrupts()
     reader.on_event(tool)
+    expected = [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
+    assert _tool_interrupts(reader) == (expected if scenario.startswith("drain") else [])
     reader.on_event(tool)
+    assert _tool_interrupts(reader) == []
     if scenario == "verdict_only":
         assert subs.open_threads() == {"kid": ""}
         assert [(f.thread_id, f.answer) for f in subs.fates()] == [("kid", "")]
@@ -3542,8 +3545,6 @@ def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
         assert [f.answer for f in subs.fates()] == ["", "answer A"]
     else:
         assert subs.open_threads() == {"kid": "b"}
-        expected = [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
-        assert _tool_interrupts(reader) == (expected if scenario.startswith("drain") else [])
         if scenario == "drain_before_message":
             reader.on_event(anonymous_message("b", "answer B"))
         reader.on_event(verdict)
