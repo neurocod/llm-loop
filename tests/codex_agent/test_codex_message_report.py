@@ -108,6 +108,7 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
     record.thread_id = first.thread_id
     resumed = AgentRecord.from_json(record.name, record.to_json())
     outcome = turn.run_turn(record=resumed, prompt="send", resume=True)
+    assert not outcome.report_read_error
     assert wire.first_request(tmp_path, "thread/resume")["params"]["threadId"] == "th-fake"
     store = AgentStore("w")
     # The old final was delivered twice, including before the resume reply.
