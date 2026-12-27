@@ -442,13 +442,13 @@ class TurnRunner(MainAttempt):
         self._held_checkpoint.checkpoint_hold()
 
     def on_event(self, message: dict) -> None:
+        name = event_turn_id(message.get("params"))
+        if name is None:
+            return
         method = message.get("method")
         item = completed_item(message)
         if self.export and (method in (N_TURN_STARTED, N_TURN_COMPLETED) or item):
             self.export.observe()
-        name = event_turn_id(message.get("params"))
-        if name is None:
-            return
         params = message.get("params") or {}
         child = codex_app_from_sub_agent(message, self.outcome.thread_id)
         if not child:

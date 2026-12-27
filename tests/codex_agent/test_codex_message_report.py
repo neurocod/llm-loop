@@ -172,6 +172,21 @@ def _end(runner, name):
     _event(runner, protocol.N_TURN_COMPLETED, turn={"id": name, "status": "completed"})
 
 
+@pytest.mark.parametrize("method, params", [
+    ("item/completed", [1]),
+    ("item/completed", {"item": "bad"}),
+    ("turn/started", False),
+    ("turn/completed", {"turnId": "a", "turn": {"id": "b"}}),
+])
+def test_invalid_notification_does_not_trigger_export_snapshot(tmp_path, method, params):
+    runner = _runner(tmp_path)
+    runner.export.path.write_bytes(b"draft")
+    runner.on_event({"method": method, "params": params})
+    assert runner.export.observed is None
+    _event(runner, protocol.N_TURN_STARTED, turn={"id": "a"})
+    assert runner.export.observed is not None
+
+
 @pytest.mark.parametrize("selected", ["a", "b"])
 def test_only_rpc_selected_final_confirms(tmp_path, selected):
     runner = _runner(tmp_path)
