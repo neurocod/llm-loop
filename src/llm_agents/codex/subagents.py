@@ -766,6 +766,7 @@ class SubAgentTracker:
         # Keep resolved verdicts, including those delivered without an ID.
         self._ended_children: set[tuple[str, str]] = set()
         self._bound_report_verdicts: dict[str, str] = {}
+        self._report_starts: set[tuple[str, str]] = set()
         self._child_work = earlier._child_work if earlier else CompletedWork()
         self.usage: dict[ChildKey, dict] = dict(earlier.usage) if earlier else {}
         # Share pending readings with the turn identities across attempts.
@@ -1102,12 +1103,20 @@ class SubAgentTracker:
         if not late or not self._stale_usage(prior, reading):
             self.usage[key] = {**prior, **reading}
 
+    def _bind_report_verdict(self, thread: str, name: str) -> None:
+        # A reading or completed activity after this pair's own start
+        # can belong to the new turn. Other turns on the thread do not matter.
+        if (thread and name and ("", name) in self._ended_children
+                and (thread, name) not in self._report_starts):
+            self._bound_report_verdicts.setdefault(name, thread)
+
     def observe_usage(self, message: dict, *, late: bool = False) -> None:
         thread = codex_app_event_thread(message)
         name = event_turn_id(message.get("params"))
         if name is None:
             return
         self._note_thread(thread, name)
+        self._bind_report_verdict(thread, name)
         reading = codex_app_token_usage(message, sparse=True)
         if reading:
             key = thread or self._child_work.threads.get(name) or (name,)
@@ -1562,8 +1571,7 @@ class SubAgentTracker:
                 child = self._child(thread)
                 # A completed activity can identify the old verdict even
                 # after another child has started with the same ID.
-                if ("", turn_id) in self._ended_children and not child.opened:
-                    self._bound_report_verdicts.setdefault(turn_id, thread)
+                self._bind_report_verdict(thread, turn_id)
                 if child.path == "?":
                     child.path = str(item.get("agentPath") or "?")
             return
@@ -1574,6 +1582,8 @@ class SubAgentTracker:
 
     def on_turn_started(self, thread: ChildKey, turn_id: str) -> None:
         child = self._child(thread)
+        if child.thread and ("", turn_id) in self._ended_children:
+            self._report_starts.add((child.thread, turn_id))
         if turn_id and child.past(turn_id):
             return
         self._open(child, turn_id)
@@ -1667,14 +1677,14 @@ class SubAgentTracker:
         thread = result.child.thread or self._child_work.threads.get(name, "")
         if not name:
             return not result.opened and (thread, "") in self._ended_children
-        if thread and (thread, name) in self._ended_children:
+        owner = self._bound_report_verdicts.get(name)
+        # Replaying a known pair may include its start as well as its end.
+        if thread and ((thread, name) in self._ended_children or owner == thread):
             return True
         # An explicit start cannot identify an anonymous predecessor.
         # Preserve a possible new report when ownership is ambiguous.
-        if result.opened or ("", name) not in self._ended_children:
+        if owner or result.opened or ("", name) not in self._ended_children:
             return False
-        if owner := self._bound_report_verdicts.get(name):
-            return owner == thread
         return self._child_work.threads.get(name) != ""
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:

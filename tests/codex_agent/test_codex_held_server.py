@@ -1166,10 +1166,26 @@ def _finish_report_child(on_event, name="t-kid", thread="th-kid"):
         "threadId": thread, "turn": {"id": name, "status": "completed"}}))
 
 
+def test_report_binding_survives_usage_only_followup():
+    earlier = subagents.SubAgentTracker()
+    _finish_report_child(earlier.on_child_message, thread="")
+    middle = subagents.SubAgentTracker(earlier)
+    middle.on_child_message(_event(protocol.N_TOKEN_USAGE, {
+        "threadId": "th-first", "turnId": "t-kid",
+        "tokenUsage": {"total": {"totalTokens": 42}}}))
+    current = subagents.SubAgentTracker(middle)
+    current.on_child_message(_event(protocol.N_TURN_STARTED, {
+        "threadId": "th-kid", "turn": {"id": "t-kid"}}))
+    _finish_report_child(current.on_child_message, thread="th-first")
+    assert not current.last_child_completion
+    _finish_report_child(current.on_child_message)
+    assert current.last_child_completion
+
+
 def _report_child_history(message, on_event, completion, binding):
-    def usage():
+    def usage(thread="th-first"):
         on_event(_event(protocol.N_TOKEN_USAGE, {
-            "threadId": "th-first", "turnId": "t-kid",
+            "threadId": thread, "turnId": "t-kid",
             "tokenUsage": {"total": {"totalTokens": 42}}}))
 
     if ((binding or completion in ("inherited", "fresh"))
@@ -1181,13 +1197,22 @@ def _report_child_history(message, on_event, completion, binding):
                 usage()
             on_event(_event(protocol.N_TURN_COMPLETED, {
                 "turn": {"id": "t-kid", "status": "completed", "rootTurnId": "t1"}}))
-            if binding == "usage-after":
+            if binding in ("usage-after", "restart"):
                 usage()
         else:
             _finish_report_child(on_event, "earlier" if completion == "fresh" else "t-kid")
+    followup = _turn_event(protocol.N_TURN_STARTED, "t2")(message)
+    if followup and binding == "usage-followup":
+        usage()
+    if followup and binding in ("restart", "other-turn"):
+        on_event(_event(protocol.N_TURN_STARTED, {
+            "threadId": "th-first", "turn": {"id": "t-kid" if binding == "restart" else "t-next"}}))
+    child_start = _turn_event(protocol.N_TURN_STARTED, "t-kid")(message)
+    if child_start and binding == "own-usage":
+        usage("th-kid")
     # Identify the old verdict on either side of th-kid's explicit start.
-    if ((binding == "early" and _turn_event(protocol.N_TURN_STARTED, "t2")(message))
-            or (binding == "late" and _turn_event(protocol.N_TURN_STARTED, "t-kid")(message))):
+    if ((binding in ("early", "other-turn") and followup)
+            or (binding == "late" and child_start)):
         on_event(_event(protocol.N_ITEM_COMPLETED, {
             "threadId": "th-fake", "turnId": "t2", "item": {
                 "type": "subAgentActivity", "kind": "completed",
@@ -1220,7 +1245,11 @@ def _run_automatic_stop(tmp_path, monkeypatch, scenario, record, stop, **options
     (stop, completion, binding) for stop in ("timeout", "ctrl-c", "failed")
     for completion in ("collision-replay", "collision-fresh")
     for binding in ("early", "late", "usage-before", "usage-after", "unknown")
-    if binding != "unknown" or completion == "collision-fresh"
+] + [
+    (stop, "collision-replay", binding) for stop in ("timeout", "ctrl-c", "failed")
+    for binding in ("restart", "other-turn", "usage-followup")
+] + [
+    (stop, "collision-fresh", "own-usage") for stop in ("timeout", "ctrl-c", "failed")
 ] + [("ctrl-c", "unreadable", None)])
 def test_automatic_stop_with_overlapping_child(
         tmp_path, monkeypatch, worker_report, held_turn, write_report, stop, completion, binding):
@@ -1233,7 +1262,8 @@ def test_automatic_stop_with_overlapping_child(
     drained = False
     collision = binding is not None
     inherited = collision or completion in ("inherited", "fresh")
-    keep_child = completion in ("before", "drain", "unreadable", "fresh", "collision-fresh")
+    keep_child = binding == "unknown" or completion in (
+        "before", "drain", "unreadable", "fresh", "collision-fresh")
     if completion == "unreadable":
         read = type(report).read_bytes
 
