@@ -22,6 +22,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -347,11 +348,12 @@ def test_a_launch_that_never_answers_is_a_verdict_naming_its_argv(
     assert re.fullmatch(expected.replace("PATH", "[^']+"), text), text
 
 
-@pytest.mark.parametrize("kind", ["argv", "hook"])
+@pytest.mark.parametrize("kind", ["argv", "hook", "early_exit"])
 def test_timeout_releases_inherited_handles(kind, monkeypatch, tmp_path):
     # The grandchild holds a lock as well as both output handles. A prompt
     # verdict alone would miss a change that left that process running.
     marker = tmp_path / "locked"
+    ready = tmp_path / "ready"
     release = tmp_path / "release"
     child = """
 import os, sys, time
@@ -364,23 +366,45 @@ with open(sys.argv[1], 'w+b') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
     stream.write(b'ready')
     stream.flush()
+    open(sys.argv[3], 'w').close()
     end = time.monotonic() + 30
     while time.monotonic() < end and not os.path.exists(sys.argv[2]):
         time.sleep(0.05)
 """
-    command = [sys.executable, "-c", child, str(marker), str(release)]
-    relay = [sys.executable, "-c", f"import subprocess; subprocess.call({command!r})"]
-    # 0.51 s including a 0.5 s timeout on Windows 3.13.13, 2026-12-27.
-    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 5)
-    start = time.monotonic()
+    command = [sys.executable, "-c", child, str(marker), str(release), str(ready)]
+    body = f"import subprocess, os, time; p = subprocess.Popen({command!r})"
+    if kind == "early_exit":
+        body += f"\nwhile not os.path.exists({str(ready)!r}): time.sleep(0.01)\nprint('done')"
+    else:
+        body += "; p.wait()"
+    relay = [sys.executable, "-c", body]
+    wait = _PARITY._wait
+    start = None
+
+    def wait_until_ready(process):
+        nonlocal start
+        deadline = time.monotonic() + SHORT_TIMEOUT
+        while not ready.exists():
+            assert time.monotonic() < deadline, f"no grandchild ready after {SHORT_TIMEOUT}s"
+            time.sleep(0.01)
+        start = time.monotonic()
+        return wait(process)
+
+    monkeypatch.setattr(_PARITY, "_wait", wait_until_ready)
+    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 2)
     try:
-        if kind == "argv":
+        if kind == "early_exit":
+            result = _PARITY.launch(relay)
+            assert result is not None and result.returncode == 0 and result.stdout.strip() == b"done", result
+        elif kind == "argv":
             code, text = _PARITY.argv_verdict(relay, ["--check", "ls"])
         else:
             code, text = _PARITY.hook_verdict(relay, b"x" * (1 << 20))
+        assert start is not None, "never waited for the relay"
         elapsed = time.monotonic() - start
         assert elapsed < 20, f"{kind} waited {elapsed:.3f}s for the grandchild"
-        assert code == _PARITY.TIMED_OUT, text
+        if kind != "early_exit":
+            assert code == _PARITY.TIMED_OUT, text
         assert not _PARITY._LAUNCHES._live
         with marker.open("r+b") as stream:
             # The grandchild can finish releasing its lock after its parent.
@@ -396,11 +420,113 @@ with open(sys.argv[1], 'w+b') as stream:
                     break
                 except OSError:
                     if time.monotonic() >= deadline:
-                        raise
+                        pytest.fail(f"{kind}: grandchild still holds {marker} after cleanup")
                     time.sleep(0.05)
             assert stream.read() == b"ready"
     finally:
         release.touch()  # also stop a survivor when testing a regression
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows job termination")
+def test_job_termination_needs_no_second_kill(monkeypatch):
+    def denied(process):
+        pytest.fail(f"duplicate kill for pid={process.pid} after TerminateJobObject")
+
+    monkeypatch.setattr(subprocess.Popen, "kill", denied)
+    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 0)
+    assert _PARITY.launch(SLEEPER) is None
+
+
+def test_abort_continues_after_a_denied_kill(monkeypatch, capsys):
+    launches = _PARITY._Launches()
+    launches._live.update([1, 2])
+    seen = []
+
+    def denied(process):
+        seen.append(process)
+        if len(seen) == 1:
+            raise PermissionError("already exiting")
+
+    monkeypatch.setattr(_PARITY, "_stop", denied)
+    launches.abort()
+    assert len(seen) == 2
+    assert "already exiting" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("event", ["exit", "zombie", "lost"])
+def test_posix_group_signal_precedes_reap(monkeypatch, event):
+    calls = []
+    process = SimpleNamespace(pid=42, returncode=None)
+
+    def waitid(kind, pid, flags):
+        assert (kind, pid, flags) == (0, 42, 7), "exit observation must include WNOWAIT"
+        calls.append("observe")
+        if event == "lost":
+            raise ChildProcessError
+        return SimpleNamespace(si_pid=pid)
+
+    def killpg(pid, sig):
+        assert process.returncode is None, "PID could have been reused"
+        calls.append("group")
+        if event == "zombie":
+            raise PermissionError("Darwin zombie")
+
+    def reap(timeout=None):
+        calls.append("reap")
+        process.returncode = 0
+        return 0
+
+    process.poll = process.wait = reap
+    monkeypatch.setattr(_PARITY, "os", SimpleNamespace(
+        name="posix", waitid=waitid, P_PID=0, WEXITED=1, WNOHANG=2, WNOWAIT=4, killpg=killpg))
+    monkeypatch.setattr(_PARITY, "signal", SimpleNamespace(
+        SIGKILL=9, SIGCHLD=17, SIG_IGN=1, getsignal=lambda sig: 0))
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: process)
+    try:
+        with _PARITY._posix_child(["relay"]) as child:
+            _PARITY._wait(child)
+    except ChildProcessError:
+        assert event == "lost"
+    assert calls == (["observe", "reap"] if event == "lost" else ["observe", "group", "reap"])
+
+
+@pytest.mark.parametrize("outcome", ["exit", "before_registration", "timeout"])
+def test_kqueue_without_waitid(monkeypatch, outcome):
+    import contextlib
+    import select
+
+    def control(events, count, timeout):
+        assert events == [(42, 1, 2, 4)]
+        assert count == 1 and timeout == _PARITY.LAUNCH_TIMEOUT
+        if outcome == "before_registration":
+            raise ProcessLookupError
+        return [object()] if outcome == "exit" else []
+
+    queue = SimpleNamespace(control=control)
+    monkeypatch.setattr(_PARITY, "os", SimpleNamespace(name="posix"))
+    for key, value in dict(kqueue=lambda: contextlib.nullcontext(queue),
+                           kevent=lambda pid, filter, flags, fflags: (pid, filter, flags, fflags),
+                           KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_NOTE_EXIT=4).items():
+        monkeypatch.setattr(select, key, value, raising=False)
+    expected = pytest.raises(subprocess.TimeoutExpired) if outcome == "timeout" else contextlib.nullcontext()
+    with expected:
+        _PARITY._wait(SimpleNamespace(pid=42, args=["relay"]))
+
+
+def test_slow_reap_keeps_timeout_diagnostic(monkeypatch, capsys):
+    wait = subprocess.Popen.wait
+
+    def slow(process, timeout=None):
+        if timeout == _PARITY.REAP_TIMEOUT:
+            wait(process, timeout)
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        return wait(process, timeout)
+
+    monkeypatch.setattr(subprocess.Popen, "wait", slow)
+    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 0)
+    assert _PARITY.launch(SLEEPER) is None
+    diagnostic = capsys.readouterr().err
+    assert "still pending" in diagnostic and "parity timeout pid=" in diagnostic, diagnostic
 
 
 def test_parallel_launches_keep_both_binary_streams():

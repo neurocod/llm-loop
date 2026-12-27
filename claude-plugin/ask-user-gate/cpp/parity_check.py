@@ -585,44 +585,105 @@ def _windows_child(argv, **streams):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         process = subprocess.Popen(argv, creationflags=0x00000004, **streams)  # CREATE_SUSPENDED
+        assigned = False
         try:
-            if not kernel.AssignProcessToJobObject(job, int(process._handle)):
+            assigned = kernel.AssignProcessToJobObject(job, int(process._handle))
+            if not assigned:
                 raise ctypes.WinError(ctypes.get_last_error())
             if resume(int(process._handle)):
                 raise OSError("cannot resume the parity child")
             yield process
         finally:
-            try:
-                if not kernel.TerminateJobObject(job, 1):
-                    raise ctypes.WinError(ctypes.get_last_error())
-            finally:
-                if process.returncode is None:
-                    process.kill()  # also covers failure before assignment
-                    process.wait(timeout=REAP_TIMEOUT)
+            # Termination is asynchronous. A second kill can get access
+            # denied while the process is still reporting STILL_ACTIVE.
+            ended = assigned and kernel.TerminateJobObject(job, 1)
+            error = ctypes.WinError(ctypes.get_last_error()) if assigned and not ended else None
+            if not ended:
+                with contextlib.suppress(PermissionError):
+                    process.kill()
+            _reap(process)
+            if error:
+                raise error
     finally:
         kernel.CloseHandle(job)
 
 
 def _stop(process):
+    # Wake the worker. Only its context manager ends the tree.
     if os.name == "nt":
-        process.kill()  # wakes wait(), then _windows_child ends the job
-    elif process.returncode is None:
+        process.kill()
+    else:
+        # Popen.kill() polls and can reap. Keep the PID reserved until
+        # the worker unregisters under the same lock and signals the group.
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(process.pid, signal.SIGKILL)
+
+
+def _reap(process):
+    if process.returncode is None:
         try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+            process.wait(timeout=REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            print(f"parity cleanup: pid={process.pid} still pending after "
+                  f"{REAP_TIMEOUT}s argv={ascii(process.args)}", file=sys.stderr)
 
 
 @contextlib.contextmanager
 def _posix_child(argv, **streams):
-    # Popen.__exit__ would wait without a deadline even after a failed reap.
+    if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
+        raise RuntimeError("parity requires waitable children to reserve process group IDs")
     process = subprocess.Popen(argv, start_new_session=True, **streams)
+    owned = True
     try:
         yield process
+    except ChildProcessError:
+        # Another waiter already consumed this PID. Never signal its number.
+        owned = False
+        raise
     finally:
-        if process.returncode is None:
-            _stop(process)
-            process.wait(timeout=REAP_TIMEOUT)
+        # _wait never reaps, even on success. The leader still reserves its
+        # PID when an early-exiting relay has left writers in the group.
+        try:
+            if owned and process.returncode is None:
+                os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin can deny a signal to a zombie-only group.
+            if process.poll() is None:
+                raise
+        finally:
+            _reap(process)
+
+
+def _wait(process):
+    if os.name == "nt":
+        process.wait(timeout=LAUNCH_TIMEOUT)
+        return
+    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
+        # Some macOS Python builds expose kqueue but not waitid.
+        import select
+        with select.kqueue() as queue:
+            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+                                  flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+            try:
+                if queue.control([event], 1, LAUNCH_TIMEOUT):
+                    return
+            except ProcessLookupError:
+                return  # already exited before registration
+    else:
+        deadline = time.monotonic() + LAUNCH_TIMEOUT
+        delay = 0.001
+        while True:
+            status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            if status and status.si_pid:
+                return
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            time.sleep(min(delay, left))
+            delay = min(2 * delay, 0.01)
+    raise subprocess.TimeoutExpired(process.args, LAUNCH_TIMEOUT)
 
 
 class _Launches:
@@ -645,8 +706,8 @@ class _Launches:
                 self._live.add(process)
                 aborted = self._aborted
             try:
-                if aborted:  # abort() missed this launch during Popen
-                    _stop(process)
+                if aborted:  # leave the context to end this tree immediately
+                    raise RuntimeError("the parity run was aborted")
                 yield process
             finally:
                 self.finish(process)
@@ -658,9 +719,11 @@ class _Launches:
     def abort(self) -> None:
         with self._lock:
             self._aborted = True
-            live = list(self._live)
-        for process in live:
-            _stop(process)
+            for process in self._live:
+                try:
+                    _stop(process)
+                except OSError as error:
+                    print(f"parity abort: {error}", file=sys.stderr)
 
     def reopen(self) -> None:
         """Only once no worker is left: the next main() starts afresh."""
@@ -704,7 +767,7 @@ def launch(argv: "list[str]", payload: "bytes | None" = None
         with _LAUNCHES.start(argv, stdin=stdin, stdout=stdout, stderr=stderr) as process:
             waiting = time.monotonic()
             try:
-                process.wait(timeout=LAUNCH_TIMEOUT)
+                _wait(process)
             except subprocess.TimeoutExpired:
                 expired = time.monotonic()
             else:
@@ -714,6 +777,8 @@ def launch(argv: "list[str]", payload: "bytes | None" = None
                   f"wait={expired-waiting:.3f}s cleanup={time.monotonic()-expired:.3f}s "
                   f"exit={process.returncode} argv={ascii(argv)}", file=sys.stderr)
             return None
+        if process.returncode is None:
+            raise subprocess.TimeoutExpired(argv, REAP_TIMEOUT)
         stdout.seek(0)
         stderr.seek(0)
         return subprocess.CompletedProcess(argv, process.returncode, stdout.read(), stderr.read())
