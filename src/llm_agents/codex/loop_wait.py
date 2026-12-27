@@ -8,7 +8,7 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .events import completed_item, event_turn_id
+from .events import CompletedWork, completed_item, event_turn_id
 from .main_turns import MainTurns
 from .steer import start_reply_id
 from .service import NetworkWait
@@ -85,6 +85,8 @@ class LoopWait(MainAttempt):
         self.last_success = ("", 0)
         self.early_messages = {}
         self.completed_work = set()
+        self._main_work = CompletedWork()
+        self._accounted_turns = {stream.turn_id}
         self.settling = False
         self.stopped = False
         self.stop_deadline = None
@@ -199,6 +201,7 @@ class LoopWait(MainAttempt):
         return result
 
     def _follow_request(self, turn_id):
+        self._accounted_turns.add(turn_id)
         self.extra_done = self.turns.answered(turn_id, buffered=True).ended
         self.extra_turn_id = turn_id
         self.stream.follow_turn(turn_id)
@@ -221,8 +224,11 @@ class LoopWait(MainAttempt):
                 wire.TURN_COMPLETED, wire.TURN_FAILED, wire.ERROR):
             self.events.append(event)
 
-    def _record_work(self, item, linked, name, *, late=False):
-        if name and item and item.get("type") != "agentMessage":
+    def _record_work(self, message, item, linked, name, *, late=False):
+        if item and item.get("type") in (wire.APP_COMMAND_EXECUTION, wire.APP_FILE_CHANGE):
+            if self._main_work.replay(message, item):
+                return False
+        elif name and item and item.get("type") != "agentMessage":
             item_id = item.get("id")
             if isinstance(item_id, str) and item_id:
                 key = name, item_id
@@ -263,8 +269,7 @@ class LoopWait(MainAttempt):
             return None
         if agent_message:
             item = None
-        self._record_work(item, linked, name)
-        if item:
+        if item and self._record_work(message, item, linked, name):
             return wire.codex_app_event(message, self.stream.aggregate_usage())
         return None
 
@@ -286,15 +291,15 @@ class LoopWait(MainAttempt):
             self.turns.heard(method, params, name)
         linked = self.subs.identity_record(message)
         if self.turns.ended(name):
-            # A failed start can leave the drain without a selected turn.
-            # Bill announced work even then, without publishing its context.
+            # A request retires old announcements, but deliveries from a
+            # known turn still count. A stray verdict alone proves no work.
             selected = self.turns.reported_id
-            if name != selected and not (selected is None and self.turns.announced(name)):
+            if name != selected and name not in self._accounted_turns:
                 return None
             if method == wire.APP_TOKEN_USAGE_UPDATED:
                 return self.stream.observe_usage(message, late=True, visible=name == selected)
             if (item and item.get("type") != "agentMessage" and
-                    self._record_work(item, linked, name, late=True)):
+                    self._record_work(message, item, linked, name, late=True)):
                 return wire.codex_app_event(message)
             return None
         # Track every main start even when the stream stays on the requested
@@ -303,6 +308,8 @@ class LoopWait(MainAttempt):
         previous = self.turns.reported_id
         if starting and not self.turns.started(name):
             return None
+        if starting:
+            self._accounted_turns.add(name)
         if name and name == self.turns.network_owner:
             self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         # Steering follows the running turn. Only the selected turn can
@@ -319,7 +326,8 @@ class LoopWait(MainAttempt):
                 self.on_event(early)
         if method == wire.APP_TOKEN_USAGE_UPDATED:
             return self.stream.observe_usage(message, visible=True)
-        self._record_work(item, linked, name)
+        if not self._record_work(message, item, linked, name):
+            return None
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
             # answer through silent turns and ignore replays after completion.

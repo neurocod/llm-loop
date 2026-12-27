@@ -478,6 +478,93 @@ def test_drain_usage(late_total, sibling_total):
         (20, 100), None, (10, 100), (10, 200), (0, 200), None, (None, 200)]
 
 
+def _main_reading(name, total):
+    return {"method": "thread/tokenUsage/updated", "params": {
+        "threadId": "root", "turnId": name, "tokenUsage": {
+            "total": {"inputTokens": total}, "last": {"totalTokens": total},
+            "modelContextWindow": 200}}}
+
+
+def _main_work(name, key, kind="commandExecution"):
+    item = {"type": kind, "id": key}
+    if kind == "commandExecution":
+        item.update(command=key, exitCode=0)
+    else:
+        item["changes"] = [{"path": "edited.py", "kind": "update"}]
+    return {"method": "item/completed", "params": {
+        "threadId": "root", "turnId": name, "item": item}}
+
+
+@pytest.mark.parametrize("before_reply", [True, False])
+@pytest.mark.parametrize("kind", ["work", "usage"])
+def test_previous_turn_after_send(before_reply, kind):
+    server = Server("completed")
+    worker = _named_reader("worker")
+    initial = [_main_work("first", "seen"), _main_reading("first", 24)]
+    server.events.extendleft(reversed(initial))
+    for event in server.events:
+        worker.on_event(event)
+    late = [_main_work("first", "seen"), _main_work("first", "fresh"),
+            _main_work("first", "fresh"), _main_work("first", "edit", "fileChange"),
+            _main_work("first", "edit", "fileChange")] if kind == "work" else [
+                _main_reading("first", 29), _main_reading("first", 17)]
+    late.append(message("root", "first", "stale answer"))
+
+    def request(body, on_other, on_poll):
+        worker.turn_start_sent()
+        for event in [turn("turn/started", "root", "follow-up"),
+                      _main_work("follow-up", "seen"), _main_reading("follow-up", 25),
+                      *(late if before_reply else [])]:
+            worker.on_event(event)
+            on_other(event)
+        worker.turn_start_answered("follow-up")
+        tail = [*([] if before_reply else late), message("root", "follow-up", "answer"),
+                turn("turn/completed", "root", "follow-up", status="completed")]
+        server.events.extend(tail)
+        for event in tail:
+            worker.on_event(event)
+        return {"turn": {"id": "follow-up"}}
+
+    server.request = request
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
+    assert proc.stdout._wait.message() == worker.message() == "answer"
+    assert "stale answer" not in str(events)
+    assert events[-1]["type"] == "turn.completed"
+    if kind == "work":
+        items = [e["item"] for e in events if "item" in e]
+        assert [i["command"] for i in items if i["type"] == "command_execution"] == [
+            "seen", "seen", "fresh"]
+        assert worker.outcome.commands == 3
+        assert sum(i["type"] == "file_change" for i in items) == worker.outcome.file_changes == 1
+    else:
+        assert events[-1]["usage"]["input_tokens"] == worker.outcome.input_tokens == 29
+        assert [e["tokenUsage"]["last"]["totalTokens"] for e in events
+                if "tokenUsage" in e] == [24, 25]
+        assert worker.outcome.context_tokens == 25
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+def test_final_interrupt_main_accounting(reader):
+    attempt = _named_reader(reader)
+    for event in [_main_work("first", "seen"), _main_reading("first", 24),
+                  message("root", "first", "answer"),
+                  turn("turn/completed", "root", "first", status="completed")]:
+        attempt.on_event(event)
+    for event in [_main_work("first", "seen"), _main_work("first", "fresh"),
+                  _main_work("first", "fresh"), _main_reading("first", 29),
+                  message("root", "first", "ignored"),
+                  turn("turn/completed", "root", "first", status="failed")]:
+        attempt.on_sub_agent_event(event)
+    assert attempt.message() == "answer" and attempt.main_verdict() is None
+    if reader == "worker":
+        assert attempt.outcome.commands == 2
+        assert attempt.outcome.input_tokens == 29 and attempt.outcome.context_tokens == 24
+    else:
+        assert "fresh" not in str(attempt.events)
+        assert _input_tokens(reader, attempt) == 24
+
+
 def test_worker_overlap_bills_live_turn_without_changing_context():
     worker = _named_reader("worker")
 
