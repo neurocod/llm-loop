@@ -778,6 +778,12 @@ class SubAgentTracker:
         if child.running and child.cut_by is not None and (
                 child.opened or turn_id not in child.cut_candidates):
             self._end(child, child.owner)
+        elif (child.running and child.provisional and child.provisional.opened
+              and child.opened_at < child.provisional.written_off_at):
+            # This start identified a drain already written off before
+            # the link. Its successor must still leave room for a verdict.
+            result = self._end(child, child.owner)
+            result.cut = result.borrowed_cut = True
 
     @staticmethod
     def _restore_history(child: _Child, result: _Result, preview_until: int = 0) -> None:
@@ -1120,18 +1126,42 @@ class SubAgentTracker:
             if known.opened == later.opened:
                 known.opened, known.opened_at = start.order, start.at
             known.openings[start.order] = start.at
-            if child.last and child.last.status:
+            if child.running and (child.cut_by is not None or start.cut_after is not None):
+                earlier = self._end(child)
+                if child.cut_by is None:
+                    earlier.cut = earlier.borrowed_cut = True
+            if child.last:
                 child.last.linked_start = _LinkedStart(child.opened, child.opened_at, start.cut_after)
                 child.last.opened = original
                 child.last.provisional, later.provisional = later.provisional, None
-                child.last.apply_errors(known)
+                if child.last.status:
+                    child.last.apply_errors(known)
             later.opened = start.order
             later.linked_start = None
             if isinstance(later, _Result):
-                self._restore_verdict(later)
-            elif start.borrowed_drain and not known.interrupt_sent:
+                if later.written_off and start.borrowed_drain:
+                    self._undo_timeout(known, later)
+                else:
+                    self._restore_verdict(later)
+            elif start.borrowed_drain:
                 known.cut_by = None
             break
+
+    def _undo_timeout(self, child: _Child, result: _Result) -> None:
+        """Withdraw an inherited timeout without reopening over a successor."""
+        self._carried.pop(result, None)
+        child.results.remove(result)
+        if result.said.live:
+            child.early.setdefault(result.turn_id, []).extend(result.said.live)
+        if child.observed is result:
+            child.observed = None
+        if child.opened == result.opened:
+            child.running = True
+            child.cut_by = None
+        else:
+            # A successor already owns the live stream. A late verdict
+            # can still recover the displaced turn's untagged output.
+            child.claims[result.turn_id] = child.openings[result.opened]
 
     def _join(self, known: _Child, child: _Child, turn_id: str) -> None:
         """Only the thread address was missing. Keep the original result
@@ -1269,14 +1299,8 @@ class SubAgentTracker:
             if last.written_off:
                 if not current or drain.successor_expired:
                     return
-                # Undo a write-off on the inherited deadline, including
-                # any messages consumed when the successor had an owner.
-                self._carried.pop(last, None)
-                known.results.remove(last)
-                known.observed = None
-                if last.said.live:
-                    known.early.setdefault(last.turn_id, []).extend(last.said.live)
-                known.running = True
+                self._undo_timeout(known, last)
+                known.cut_by = drain.successor_cut_by
             elif drain.successor_cut_by is None:
                 last.cut = False
                 last.late = not (drain.opened_in and last.main_turn
@@ -1485,8 +1509,7 @@ class SubAgentTracker:
         detail = error.get("message") if isinstance(error, dict) else error
         result.error = str(detail or "")
         result.error_kind = error_kind(error)
-        if result.borrowed_cut or (result.linked_start and result.linked_start.borrowed_drain
-                                   and not child.interrupt_sent):
+        if result.borrowed_cut or (result.linked_start and result.linked_start.borrowed_drain):
             result.cut = False
         result.apply_errors(child)
         result.starts_seen = self._starts
@@ -1636,6 +1659,10 @@ class SubAgentTracker:
     def mark_interrupted(self, thread: str) -> None:
         child = self._children[thread]
         child.interrupt_sent = True
+        # Dispatch makes the interrupt this turn's own. Keep that fact
+        # with the opening when a successor resets interrupt_sent.
+        if child.linked_start and child.linked_start.borrowed_drain:
+            child.linked_start = replace(child.linked_start, borrowed_drain=False)
         if child.spawn_drain and child.opened == child.spawn_drain.opening:
             child.spawn_drain.sent = True
 

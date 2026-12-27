@@ -1478,6 +1478,81 @@ def test_live_opening_owner(reader_name, when, write_off, late):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("order", ["wab", "wba", "awb", "bwa", "abw", "baw"])
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("finished_b", [False, True])
+def test_unfinished_split(reader_name, order, own, finished_b):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "lost"}})
+    if not own:
+        subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous_message("a", "answer A"))
+    if own:
+        subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "b"))
+    if finished_b:
+        reader.on_event(anonymous("turn/completed", "b"))
+    for event in order:
+        if event == "w":
+            subs.write_off(0)
+        else:
+            reader.on_event(link_record(event))
+    reader.on_event(anonymous("turn/completed", "a"))
+    if not finished_b:
+        assert subs.open_threads() == {"kid": "b"}
+        reader.on_event(anonymous("turn/completed", "b"))
+    a, b = subs.fates()
+    assert (a.status, a.error, a.state, a.answer) == ("failed", "lost", "cut", "answer A")
+    assert (b.status, b.error, b.state) == ("completed", "", "finished")
+    assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("sent", [False, True])
+@pytest.mark.parametrize("successor", [False, True])
+@pytest.mark.parametrize("split_first", [False, True])
+@pytest.mark.parametrize("status", ["failed", ""])
+@pytest.mark.parametrize("early_cancel", [False, True])
+def test_borrowed_timeout(reader_name, sent, successor, split_first, status, early_cancel):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    if early_cancel:
+        subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a"))
+    if not early_cancel:
+        subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "b"))
+    reader.on_event(link_record("b"))
+    reader.on_event(message("kid", "", "answer B"))
+    if sent:
+        subs.mark_interrupted("kid")
+    subs.write_off(0)
+    if successor:
+        reader.on_event(turn("turn/started", "kid", "c"))
+    if split_first:
+        reader.on_event(link_record("a"))
+        if not sent:
+            assert subs.open_threads() == {"kid": "c" if successor else "b"}
+            assert subs.turn_prompt("", "w").kind == subagents.DONE_TURN
+    reader.on_event(anonymous("turn/completed", "b", status=status))
+    if not split_first:
+        reader.on_event(link_record("a"))
+    assert subs.open_threads() == ({"kid": "c"} if successor else {})
+    a, b = subs.fates()
+    assert (a.status, a.state) == ("completed", "finished")
+    assert (a.answer, b.answer) == ("", "answer B")
+    cut = sent and bool(status)
+    assert (b.status, b.state) == (status or "completed", "cut" if cut else "finished")
+    assert subs.turn_prompt("", "w").kind == (
+        subagents.RESTART_TURN if cut else subagents.DONE_TURN)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("independent", [False, True])
 def test_opening_owner_independent_cut(reader_name, independent):
     reader = _spawn_reader(reader_name)
