@@ -18,6 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -182,7 +183,7 @@ class _ChildTurnHistory:
     transport: str = ""
     seen_starts: set[str] = field(default_factory=set)
     isolated: set[str] = field(default_factory=set)
-    displaced: set[str] = field(default_factory=set)
+    displaced: OrderedDict[str, None] = field(default_factory=OrderedDict)
     superseded: set[str] = field(default_factory=set)
 
     def _start(self, turn: str) -> bool:
@@ -190,16 +191,20 @@ class _ChildTurnHistory:
         if turn in self.seen_starts:
             return False
         self.seen_starts.add(turn)
-        # A displaced ID's first start is late. It can recover the wait,
-        # but cannot establish that the intervening IDs are older.
-        delayed = turn in self.displaced
-        self.displaced.update({self.announced, self.active, self.transport} - {"", turn})
-        self.displaced.discard(turn)
+        # A delayed start confirms only its predecessors in displacement
+        # order. Leave later IDs eligible for their own first start.
+        for name in (self.announced, self.active, self.transport):
+            if name and name != turn:
+                self.displaced[name] = None
+        while self.displaced:
+            name, _ = self.displaced.popitem(last=False)
+            if name == turn:
+                break
+            self.superseded.add(name)
+        # An isolated completion has no evidence of later activity.
         self.isolated.discard(turn)
-        if not delayed:
-            self.superseded.update(self.displaced, self.isolated)
-            self.displaced.clear()
-            self.isolated.clear()
+        self.superseded.update(self.isolated)
+        self.isolated.clear()
         self.announced = self.active = turn
         self.transport = ""
         return True
@@ -208,9 +213,9 @@ class _ChildTurnHistory:
         # A transport survives recovery on its owner, but a different
         # retry replaces it. A retry alone never replaces a known start.
         if self.transport and self.transport not in (turn, self.announced):
-            self.displaced.add(self.transport)
+            self.displaced[self.transport] = None
         if self.active and self.active not in (turn, self.announced):
-            self.displaced.add(self.active)
+            self.displaced[self.active] = None
             self.active = ""
         self.transport = turn
         return True
@@ -245,10 +250,10 @@ class _ChildTurnHistory:
         if self.transport == turn:
             self.transport = ""
         elif self.transport and turn != self.announced:
-            self.displaced.add(self.transport)
+            self.displaced[self.transport] = None
             self.transport = ""
         if self.active and self.active != turn:
-            self.displaced.add(self.active)
+            self.displaced[self.active] = None
         if self.announced != turn or ending:
             self.announced = ""
         self.active = "" if ending else turn

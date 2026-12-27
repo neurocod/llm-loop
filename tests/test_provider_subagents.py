@@ -1987,6 +1987,54 @@ def test_network_delayed_start_after_retry_replacement(monkeypatch, reader):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("retries,order", [
+    (retries, "".join(order)) for retries in ("PQR", "SQPR") for order in permutations(retries)
+])
+def test_network_start_order_after_retries(monkeypatch, reader, retries, order):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    for name in retries:
+        wait.on_event(network_retry(name, "A"))
+    # Only a turn later in retry order can replace the last confirmed owner.
+    owner = ""
+    for name in order:
+        now += 10
+        wait.on_event(turn("turn/started", "A", name))
+        if not owner or retries.index(name) > retries.index(owner):
+            owner = name
+            assert not wait.network.pending
+        else:
+            assert wait.network.pending_turns == {"A": owner}
+        wait.on_event(network_retry(owner, "A"))
+        assert wait.network.pending == {"A": now}
+    now += 10
+    wait.on_event(turn("turn/completed", "A", retries[-1], status="completed"))
+    assert not wait.network.pending and wait.network.child_s == now
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_network_isolated_before_delayed_start(monkeypatch, reader):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    wait.on_event(message("A", "W", "old"))
+    wait.on_event(network_retry("X", "A"))
+    wait.on_event(network_retry("Z", "A"))
+    now = 10.0
+    wait.on_event(turn("turn/started", "A", "X"))
+    wait.on_event(network_retry("X", "A"))
+    now = 20.0
+    wait.on_event({"method": "item/started", "params": {
+        "threadId": "A", "turnId": "W", "item": {"type": "commandExecution", "id": "work"}}})
+    assert wait.network.pending_turns == {"A": "X"}
+    now = 30.0
+    wait.on_event(turn("turn/completed", "A", "X", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 30
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
 def test_network_successor_after_delayed_start(monkeypatch, reader):
     now = 0.0
     monkeypatch.setattr(time, "monotonic", lambda: now)
