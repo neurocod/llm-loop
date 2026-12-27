@@ -1,5 +1,6 @@
 """A dropped Codex turn keeps its server while its children run."""
 
+import os
 import re
 import time
 
@@ -720,7 +721,7 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worke
             if report is not None:
                 report.write_bytes(b"half-written")
                 if mode == "linked":
-                    (tmp_path / "other").hardlink_to(report)
+                    os.link(report, tmp_path / "other")
                 if mode == "locked":
                     replace = type(report).replace
 
