@@ -27,6 +27,7 @@ import json
 import math
 import multiprocessing as mp
 import os
+import queue
 import re
 import shutil
 import socket
@@ -67,6 +68,23 @@ from codex_wire_support import _cli, _completed_item, _event
 from codex_wire_support import network_clock, network_clock_base, servers  # noqa: F401
 
 WRITERS = 6
+
+
+@pytest.mark.parametrize("budget", [steer.STEER_POLL_S, protocol.THREAD_OPEN_TIMEOUT_S])
+def test_network_clock_fails_on_real_silence_without_spending_virtual_time(
+        network_clock, budget):
+    waits = []
+
+    def empty(timeout):
+        waits.append(timeout)
+        raise queue.Empty
+
+    server = SimpleNamespace(_inbox=SimpleNamespace(get=empty))
+    began = appserver.time.monotonic()
+    with pytest.raises(pytest.fail.Exception, match="turn"):
+        appserver.Connection.take(server, began + budget, "turn")
+    assert waits == [pytest.approx(max(budget, protocol.STARTUP_TIMEOUT_S))]
+    assert appserver.time.monotonic() == began
 
 
 # Bases that made float credit sums miss exact totals before

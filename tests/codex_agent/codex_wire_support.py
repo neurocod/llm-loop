@@ -101,13 +101,24 @@ def network_clock(monkeypatch, network_clock_base):
     def timed_take(server, deadline, what):
         message = getattr(server, "_test_pending_message", None)
         if message is None:
-            message = original_take(server, deadline, what)
+            # A virtual steer poll can be arbitrarily short. Give the real
+            # pipe at least the startup budget, keeping longer request limits.
+            # A real timeout cannot be retried: the frozen clock would never
+            # reach the caller's deadline. Only a future stamp below can
+            # simulate a timeout.
+            limit = now[0] + protocol.STARTUP_TIMEOUT_S
+            if deadline is not None:
+                limit = max(limit, deadline)
+            try:
+                message = original_take(server, limit, what)
+            except TimeoutError:
+                pytest.fail(f"fake app-server silent for {limit - now[0]:g}s during {what}")
         if "emittedAtMs" in message:
             if not hasattr(server, "_test_network_epoch"):
                 server._test_network_epoch = now[0]
             arrives = (server._test_network_epoch
                        + (message["emittedAtMs"] - NETWORK_WAIT_TIMES[0]) / 1000)
-            if arrives > deadline:
+            if deadline is not None and arrives > deadline:
                 # Model the empty queue waking BEFORE the next event. Merely
                 # jumping the clock in on_event skips this deadline entirely.
                 server._test_pending_message = message
