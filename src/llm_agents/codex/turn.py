@@ -319,6 +319,10 @@ class TurnRunner(MainAttempt):
         # dropped 433k from the follow-up of review-a).
         self._totals: dict[str, tuple[int, int, int]] = (
             dict(earlier._totals) if earlier is not None else {})
+        # Until turn/start replies, any verdict might close the selected
+        # turn. Keep live billing provisional past each such boundary.
+        self._billing_boundaries = {}
+        self._pending_readings = []
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
         # resend takes them over (`_next_attempt`): what the dropped turn did
         # not account for is still owed.
@@ -445,7 +449,10 @@ class TurnRunner(MainAttempt):
             # after a timeout with no verdict. An untagged live update
             # belongs to the active turn.
             late = self.turns.usage_late(name, resuming=self.follows, done=self.done)
-            self._on_usage(params, codex_app_event_thread(message), late=late)
+            thread = codex_app_event_thread(message)
+            if self._billing_boundaries:
+                self._pending_readings.append((params, thread))
+            self._on_usage(params, thread, late=late)
         elif method in (N_ERROR, N_TURN_COMPLETED):
             self._on_answer(method, params, name)
 
@@ -458,6 +465,9 @@ class TurnRunner(MainAttempt):
         if turn is None:
             return
         if turn.ended:
+            if self.turns.awaiting_reply and turn_id:
+                self._billing_boundaries[turn_id] = (
+                    self._totals.copy(), len(self._pending_readings))
             # While turn/start is pending even an announced completion may
             # be automatic. Keep the request open until the reply selects
             # its verdict, preserving the boundary for each candidate.
@@ -509,11 +519,24 @@ class TurnRunner(MainAttempt):
         return self.outcome.thread_id, self.active_turn
 
     def turn_start_sent(self) -> None:
+        self._billing_boundaries.clear()
+        self._pending_readings.clear()
         self.turns.asked(self.subs)
         self.main_started()
 
     def turn_start_answered(self, turn_id: str) -> str:
         turn = self.turns.answered(turn_id)
+        boundary = self._billing_boundaries.get(self.turns.reported_id)
+        if boundary:
+            # LoopWait already knew the selected ID during buffered replay.
+            # Apply its stale-reading guard only to the selected tail, in
+            # order (a partial reading inherits the last accepted counters).
+            self._totals, start = boundary
+            self._sum_totals()
+            for params, thread in self._pending_readings[start:]:
+                self._on_usage(params, thread, occupancy=False, late=True)
+        self._billing_boundaries.clear()
+        self._pending_readings.clear()
         if not turn.ended:
             self.main_started()
         elif not turn.closed and self.subs.main_running:

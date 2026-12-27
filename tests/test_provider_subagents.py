@@ -565,6 +565,42 @@ def test_final_interrupt_main_accounting(reader):
         assert _input_tokens(reader, attempt) == 24
 
 
+@pytest.mark.parametrize("order", ["overlap", "buffered", "continuation", "live"])
+@pytest.mark.parametrize("total", [17, 29])
+def test_main_sibling_billing(order, total):
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    worker.turn_start_sent()
+    server = Server("timeout")
+    server.events.clear()
+    initial = [turn("turn/started", "root", "first"), _main_reading("first", 24)]
+    start = turn("turn/started", "root", "auto")
+    end = turn("turn/completed", "root", "first", status="completed")
+    reading = _main_reading("auto", total)
+    if order == "buffered":
+        initial.extend([end, start, reading])
+    elif order == "continuation":
+        initial.append(turn("turn/started", "child", "kid"))
+        server.events.extend([end, start, reading,
+                              turn("turn/completed", "child", "kid", status="completed")])
+    elif order == "live":
+        server.events.extend([start, reading, end])
+    else:
+        server.events.extend([start, end, reading])
+    server.events.append(turn("turn/completed", "root", "auto", status="completed"))
+    for event in initial:
+        worker.on_event(event)
+    worker.turn_start_answered("first")
+    for event in server.events:
+        worker.on_event(event)
+    events = list(providers._CodexAppProcess(server, initial, "root", "first").stdout)
+    expected = total if order in ("live", "continuation") else max(24, total)
+    assert events[-1]["usage"]["input_tokens"] == expected
+    assert worker.outcome.input_tokens == expected
+
+
 def test_worker_overlap_bills_live_turn_without_changing_context():
     worker = _named_reader("worker")
 

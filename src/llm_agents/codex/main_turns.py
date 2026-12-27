@@ -170,7 +170,9 @@ class MainTurns:
         return self._activity.ended_named(turn_id)
 
     def usage_late(self, name: str, *, resuming: bool, done: bool) -> bool:
-        """Overlapping turns can both reset billing. Only the latest owns context."""
+        """Overlapping turns can reset billing until the selected verdict."""
+        if self.reported and self.reported.ended:
+            return True
         name = name or self.active
         turn = self._turns.get(name)
         # A replayed message can create a record before any live start.
