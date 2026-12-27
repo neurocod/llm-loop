@@ -239,9 +239,17 @@ class ReportSnapshots:
         try:
             # Ctrl+C can land after the rename but before its return. Check
             # the intended destination before allocating another copy.
-            if dispute.target is not None and _read_snapshot(dispute.target)[1] == data:
-                event["path"] = str(dispute.target)
-                return event
+            if dispute.target is not None:
+                try:
+                    observed = _read_snapshot(dispute.target)
+                except OSError as exc:
+                    # The rename may have succeeded. Keep the lead without
+                    # claiming a verified copy or publishing a duplicate.
+                    event.update(unverified_path=str(dispute.target), error=type(exc).__name__)
+                    return event
+                if observed[1] == data:
+                    event["path"] = str(dispute.target)
+                    return event
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix="report.disputed.",
                                              suffix=".tmp", delete=False) as copy:
                 staged = Path(copy.name)
@@ -252,7 +260,12 @@ class ReportSnapshots:
             if target.exists():
                 raise FileExistsError(target)
             dispute.target = target
-            staged.rename(target)
+            try:
+                staged.rename(target)
+            except OSError:
+                # A failed rename leaves no copy of ours to verify.
+                dispute.target = None
+                raise
             event["path"] = str(target)
         except BaseException as exc:
             if staged is not None:

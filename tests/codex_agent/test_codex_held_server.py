@@ -2207,6 +2207,51 @@ def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_
     _assert_dispute(report, b"same")
 
 
+@pytest.mark.parametrize("renamed", [False, True])
+def test_disputed_copy_locked_target(tmp_path, monkeypatch, renamed):
+    dispute = report_snapshots.DisputeCopy((tmp_path / "report.md", b"candidate"))
+    archive = report_snapshots.ReportSnapshots.archive_dispute
+    rename, read = type(tmp_path).rename, type(tmp_path).read_bytes
+    targets, blocked = [], []
+
+    def move(path, target):
+        targets.append(target)
+        if len(targets) == 1:
+            if renamed:
+                rename(path, target)
+                raise KeyboardInterrupt
+            target.write_bytes(b"other writer")
+            raise PermissionError
+        return rename(path, target)
+
+    def locked(path):
+        if path == targets[0]:
+            blocked.append(path)
+            raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(type(tmp_path), "rename", move)
+    monkeypatch.setattr(type(tmp_path), "read_bytes", locked)
+    if renamed:
+        with pytest.raises(KeyboardInterrupt):
+            archive(dispute)
+    else:
+        assert archive(dispute)["error"] == "PermissionError"
+
+    event = archive(dispute)
+    first = targets[0]
+    assert not list(tmp_path.glob("report.disputed.*.tmp"))
+    if renamed:
+        assert targets == blocked == [first]
+        assert read(first) == b"candidate"
+        assert event["unverified_path"] == str(first) and event["error"] == "PermissionError"
+        assert "path" not in event
+    else:
+        assert not blocked and read(first) == b"other writer"
+        assert len(targets) == 2 and targets[1] != first
+        assert event["path"] == str(targets[1]) and read(targets[1]) == b"candidate"
+
+
 @pytest.mark.parametrize("stage", [
     "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
     "retry-denied", "retry-partial", "retry-log", "retry-before",
