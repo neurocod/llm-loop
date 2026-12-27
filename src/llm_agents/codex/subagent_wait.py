@@ -144,9 +144,9 @@ class SubAgentWait:
     # the file for a requested replacement can also taint that answer.
     snapshot_error: str = ""
     report_error: str = ""
-    # A failed refresh may have left the only copy of a child's report
-    # on disk. Even a failed wrapper's draft is indistinguishable from
-    # that file. Publish the checkpoint but leave the entry untouched.
+    # A failed refresh or automatic continuation can leave the only copy
+    # of a child's report on disk. Publish the checkpoint but leave the
+    # entry untouched: a draft at the same path is indistinguishable.
     preserve_file: bool = False
     final_report: Optional[Path] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -255,7 +255,7 @@ class SubAgentWait:
             # A failed replacement does not invalidate the kept answer.
             selected = self.selected_report()
             if (selected is not None and self.preserve_file
-                    and self.report_error == "KeyboardInterrupt"):
+                    and self.report_error in ("", "KeyboardInterrupt")):
                 # A silent wrapper left the path vacant. After shutdown we
                 # can restore it without displacing a possible child report.
                 try:
@@ -677,6 +677,12 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
     running, but the settling drain keeps the restored answer."""
     reason = _extra_main_turn(server, attempt, timeout, wait)
     if reason:
+        # Unlike an explicit wrapper request, an automatic turn never
+        # cleared the path. A child can finish before it wakes the main
+        # thread, or while an overlapping main turn is being drained.
+        if wait.report_restore and (wait.child_only or any(
+                f.state == "finished" and not f.told for f in attempt.subs.fates())):
+            wait.preserve_file = True
         _keep_first_answer(attempt, kept, "the main thread's own continuation",
                            reason)
     return not reason

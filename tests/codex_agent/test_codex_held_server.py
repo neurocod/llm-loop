@@ -1134,9 +1134,46 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
         assert b"### Done\nfirst" in report.read_bytes()
 
 
+@pytest.mark.parametrize("write_report", [True, False])
+def test_automatic_timeout_with_finished_child(
+        tmp_path, monkeypatch, worker_report, held_turn, write_report):
+    record, report = worker_report
+    if write_report:
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                       lambda: report.write_bytes(b"selected report A"))
+    pump = steer.SteeringServer.pump
+
+    def advance(server, deadline, on_event):
+        def receive(message):
+            on_event(message)
+            if (events.completed_item(message) or {}).get("text") == "unfinished":
+                report.write_bytes(b"child report B")
+                on_event(_event(protocol.N_TURN_COMPLETED, {
+                    "threadId": "th-kid", "turn": {"id": "t-kid", "status": "completed"}}))
+
+        if server._main.turns.reported_id == "t1" and server._main.subs.fates():
+            held_turn.clock.skip(deadline - held_turn.clock.monotonic())
+            raise TimeoutError
+        pump(server, deadline, receive)
+
+    monkeypatch.setattr(steer.SteeringServer, "pump", advance)
+    outcome = held_turn("sibling-open", sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed" and outcome.sub_agents.failure
+    store = AgentStore("w")
+    assert store.read_answer().startswith("selected report A" if write_report else "selected answer")
+    assert report.read_bytes() == b"child report B"
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert selection["source"] == ("file" if write_report else "message")
+    assert selection.get("read_error") == (None if write_report else "FileNotFoundError")
+
+
 @pytest.mark.parametrize("scenario", ["sub-agent-mixed", "subrep-late"])
-def test_interrupt_automatic_after_child_report(
-        tmp_path, monkeypatch, worker_report, held_turn, scenario):
+@pytest.mark.parametrize("stop, last", [
+    ("ctrl-c", "child"), ("failed", "child"), ("timeout", "child"),
+    ("failed", "draft"), ("timeout", "draft"),
+])
+def test_automatic_stop_after_child_report(
+        tmp_path, monkeypatch, worker_report, held_turn, scenario, stop, last):
     record, report = worker_report
     peer = scenario == "sub-agent-mixed"
     selected, child = ("t-main", "t-a") if peer else ("t-wrap", "t-late")
@@ -1146,14 +1183,22 @@ def test_interrupt_automatic_after_child_report(
     original = TurnRunner.on_event
 
     def wake(runner, message):
-        if completed(message):
-            report.write_bytes(b"child report B")
-        original(runner, message)
-        if completed(message):
-            # Both notifications arrive in the same pump before it returns
-            # to the idle wait. The automatic turn has written nothing.
+        if not completed(message):
+            return original(runner, message)
+
+        def start():
             original(runner, _event(protocol.N_TURN_STARTED, {
                 "threadId": "th-fake", "turn": {"id": "automatic"}}))
+            if stop != "ctrl-c":
+                report.write_bytes(b"automatic draft")
+
+        # Both notifications reach the idle wait in one pump.
+        if last == "child" and stop != "ctrl-c":
+            start()
+        report.write_bytes(b"child report B")
+        original(runner, message)
+        if last == "draft" or stop == "ctrl-c":
+            start()
 
     pump = steer.SteeringServer.pump
 
@@ -1161,19 +1206,39 @@ def test_interrupt_automatic_after_child_report(
         runner = server._main
         if runner.active_turn == "automatic":
             assert not runner.done and bool(runner.subs.open_threads()) == peer
-            raise KeyboardInterrupt
+            if stop == "ctrl-c":
+                raise KeyboardInterrupt
+            if stop == "timeout":
+                held_turn.clock.skip(deadline - held_turn.clock.monotonic())
+                raise TimeoutError
+            return on_event(_event(protocol.N_TURN_COMPLETED, {
+                "threadId": "th-fake", "turn": {"id": "automatic", "status": "failed"}}))
         pump(server, deadline, on_event)
 
     monkeypatch.setattr(TurnRunner, "on_event", wake)
     monkeypatch.setattr(steer.SteeringServer, "pump", interrupt)
-    with pytest.raises(KeyboardInterrupt):
-        wire.run_fake_turn(tmp_path, monkeypatch, scenario,
-                           sandbox=record.sandbox, role=record.role)
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                                  sandbox=record.sandbox, role=record.role)
+
+    if stop == "ctrl-c":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        outcome = run()
+        assert outcome.status == "completed" and outcome.sub_agents.failure
     store = AgentStore("w")
-    assert store.read_answer().startswith("selected report A")
-    assert report.read_bytes() == b"child report B"
-    selection = next(m for m in store.events() if m.get("_meta") == events.REPORT_META)
-    assert selection["source"] == "file" and selection["read_error"] == "KeyboardInterrupt"
+    answer = store.read_answer()
+    assert answer.startswith("selected report A")
+    assert "automatic draft" not in answer and "child report B" not in answer
+    assert report.read_bytes() == (b"child report B" if last == "child" else b"automatic draft")
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert selection["source"] == "file" and selection["status"] == "completed"
+    if stop == "ctrl-c":
+        assert selection["read_error"] == "KeyboardInterrupt"
+    else:
+        assert "read_error" not in selection
     assert len(wire.turn_starts(tmp_path)) == (1 if peer else 2)
 
 
