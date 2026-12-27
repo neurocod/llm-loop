@@ -4317,6 +4317,67 @@ def test_empty_base_read_error(tmp_path, monkeypatch, worker_report, kind):
     assert not report.exists()
 
 
+@pytest.mark.parametrize("base,boundary", [
+    (base, boundary) for base in ("message", "missing", "file")
+    for boundary in ("before_text", "after_text", "after_join")
+] + [("file", "after_report_source")])
+def test_interrupt_expect_join(tmp_path, monkeypatch, worker_report, base, boundary):
+    record, report = worker_report
+    first = "## Findings\n1. one thing"
+    second = "## Coverage\nall of them"
+    scenario, options = "partial", {}
+    if base != "message":
+        options = dict(sandbox=record.sandbox, role=record.role)
+    if base == "file":
+        scenario = "report-fallback"
+        first = "## Report\n### Done\nEdited café."
+        second = "## Report\n### Not done / open questions\nnone"
+
+    join = turn._join_expect
+    captured = []
+    stop = KeyboardInterrupt(boundary)
+
+    def interrupt(previous, runner):
+        monkeypatch.setattr(turn, "_join_expect", join)
+        captured.append(runner)
+        if boundary == "before_text":
+            raise stop
+        if boundary != "after_join":
+            assign = turn.TurnOutcome.__setattr__
+
+            def split(outcome, name, value):
+                assign(outcome, name, value)
+                if boundary == "after_" + name:
+                    raise stop
+
+            with monkeypatch.context() as patch:
+                patch.setattr(turn.TurnOutcome, "__setattr__", split)
+                join(previous, runner)
+            pytest.fail(f"missed {boundary}")
+        join(previous, runner)
+        raise stop
+
+    monkeypatch.setattr(turn, "_join_expect", interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.run_fake_turn(tmp_path, monkeypatch, scenario, expect=second.splitlines()[-1], **options)
+    assert caught.value is stop
+    runner, = captured
+    outcome = runner.outcome
+    store = AgentStore("w")
+    assert outcome.message_text == second
+    assert outcome.text == store.read_answer() == first + "\n\n" + second
+    assert not report.exists()
+    if base == "message":
+        assert not outcome.report_source
+    else:
+        selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+        assert selection["source"] == outcome.report_source == ("file" if base == "file" else "message")
+        assert selection["read_error"] == outcome.report_read_error == "FileNotFoundError"
+        assert selection["differs"] == outcome.report_differs == (True if base == "file" else None)
+        assert outcome.report_note == ("follow-up answered in the message" if base == "file" else "")
+        assert runner.report.confirmed_report == (report, first.encode() if base == "file" else None)
+
+
 @pytest.mark.parametrize("kind", ["expect", "gate", "joined", "silent", "absent"])
 def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, kind):
     record, report = worker_report

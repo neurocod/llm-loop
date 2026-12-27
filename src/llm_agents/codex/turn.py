@@ -1098,8 +1098,9 @@ def _carry_over(base: TurnRunner, runner: TurnRunner) -> None:
 
 def _keep_report_source(base: TurnRunner, runner: TurnRunner) -> None:
     runner.report.confirmed_report = base.report.confirmed_report
-    runner.outcome.report_source = base.outcome.report_source
     runner.outcome.report_differs = base.outcome.report_differs
+    # Set this last. Once it says "file", interrupt recovery skips _join_expect.
+    runner.outcome.report_source = base.outcome.report_source
 
 
 def _keep_answer(base: TurnRunner, runner: TurnRunner) -> None:
@@ -1371,10 +1372,11 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
 def _join_expect(base: TurnRunner, runner: TurnRunner) -> None:
     done, followed = base.outcome, runner.outcome
     if followed.report_source != "file":
-        followed.text = join_answers(done.text, followed.text)
+        # Ctrl+C can replay this join after text already contains both answers.
+        followed.text = join_answers(done.text, followed.message_text)
         if done.report_source == "file" and followed.message_text:
-            _keep_report_source(base, runner)
             followed.report_note = "follow-up answered in the message"
+            _keep_report_source(base, runner)
 
 
 def _completed(outcome: TurnOutcome) -> bool:
