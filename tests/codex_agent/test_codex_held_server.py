@@ -688,10 +688,12 @@ def test_held_child_before_draft(held_turn, worker_report, held_draft, stop):
 
 @pytest.mark.parametrize("mode", [
     "redrop-failed", "redrop-success", "redrop-rehold-failed", "redrop-rehold-success",
-    "redrop-unchanged-failed", "redrop-early-failed", "redrop-rehold-unchanged-failed"])
+    "redrop-unchanged-failed", "child-first-redrop-unchanged-failed",
+    "redrop-early-failed", "redrop-rehold-unchanged-failed"])
 def test_held_redrop(held_turn, worker_report, held_draft, write_on_start, mode):
     record, report = worker_report
-    arrivals = [KID_ENDED]
+    arrivals = [_turn_event(protocol.N_TURN_COMPLETED, "t-self")
+                if mode.startswith("child-first") else KID_ENDED]
     expected = held_draft
     if "unchanged" not in mode:
         expected = b"new partial"
@@ -704,7 +706,13 @@ def test_held_redrop(held_turn, worker_report, held_draft, write_on_start, mode)
         expected = b"child file"
     outcome = held_turn("held-draft-" + mode, arrives=lambda m: arrivals[-1](m),
                         sandbox=record.sandbox, role=record.role)
-    _check_report(outcome, report, expected, retries=2)
+    if mode == "redrop-unchanged-failed":
+        assert outcome.status == "completed" and outcome.service_retries == 2
+        assert report.read_bytes() == b"draft"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+    else:
+        _check_report(outcome, report, expected, retries=2)
 
 
 def test_held_network_timeout(held_turn, worker_report, held_draft, write_on_start):
@@ -900,12 +908,87 @@ def test_drop_with_sibling(held_turn, worker_report, write_on_start, order, hold
     assert outcome.status == "completed" and outcome.service_retries == 2
     assert "draft" not in outcome.text
     assert AgentStore("w").read_answer() == outcome.text
-    if order == "ra":
+    if order == "ra" or hold:
         assert outcome.text.startswith("partial report")
         assert report.read_bytes() == b"draft"
         assert outcome.report_read_error == "AmbiguousReportWriter"
     else:
         _check_report(outcome, report, b"partial", retries=2)
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("order", ["bBrR", "sSaArR"])
+def test_unchanged_after_locked_start(
+        held_turn, worker_report, write_on_start, monkeypatch, reply, order):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-s", b"confirmed")
+    read = type(report).read_bytes
+    failures = []
+
+    def locked(path):
+        if path == report and len(failures) < 2:
+            failures.append(path)
+            raise PermissionError
+        return read(path)
+
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-" + order[0]),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
+                        arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
+    assert len(failures) == 2
+    _check_report(outcome, report, b"confirmed" if order.startswith("s") else b"partial")
+    assert not outcome.report_read_error
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("replace", [False, True])
+@pytest.mark.parametrize("kind, order", [
+    ("failed", "rR"), ("failed", "aAkrR"), ("failed", "rkR"), ("error", "rKR"),
+    ("pair-error", "rR"), ("pair-error", "aAKrR"),
+])
+def test_failed_child_writer(held_turn, worker_report, write_on_start, reply, replace, kind, order):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                   lambda: report.write_bytes(b"unconfirmed"))
+    pair = kind.startswith("pair")
+    overlap = order in ("rkR", "rKR")
+    if replace:
+        if overlap:
+            held_turn.when(KID_ENDED, lambda: report.write_bytes(b"final"))
+        else:
+            write_on_start("t-main2", b"final")
+    last = _turn_event(protocol.N_TURN_COMPLETED, "t-peer") if pair else KID_ENDED
+    sequence = "p" + order if reply == "before" else order + "p"
+    outcome = held_turn(f"held-writers-{kind}-{sequence}", arrives=last if order == "rR" else None,
+                        sandbox=record.sandbox, role=record.role)
+    if not replace and (pair or overlap):
+        assert report.read_bytes() == b"unconfirmed"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+    else:
+        _check_report(outcome, report, b"final" if replace else b"partial")
+        assert not outcome.report_read_error
+    assert "unconfirmed" not in AgentStore("w").read_answer()
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("order", ["aAkrR", "pause", "inside"])
+def test_shared_writer_before_child_end(held_turn, worker_report, write_on_start, reply, order):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-a", b"disputed")
+    prefix = "held-writers-"
+    if order != "aAkrR":
+        prefix += order + "-"
+        order = "rR"
+    sequence = "p" + order if reply == "before" else order + "p"
+    outcome = held_turn(prefix + sequence, arrives=KID_ENDED if order == "rR" else None,
+                        sandbox=record.sandbox, role=record.role)
+    assert report.read_bytes() == b"disputed"
+    assert outcome.report_read_error == "AmbiguousReportWriter"
+    assert "disputed" not in AgentStore("w").read_answer()
 
 
 @pytest.mark.parametrize("position", [0, 1, 11, None])
@@ -1181,7 +1264,8 @@ def test_child_refresh_error_before_unfinished_turn(
 
 @pytest.mark.parametrize("prior", ["absent", "partial", "success"])
 @pytest.mark.parametrize("stop", [
-    "failed", "unfinished", "silent", "success", "updated", "replacement"])
+    "failed", "unfinished", "silent", "success", "updated", "replacement",
+    "shared-failed", "shared-silent"])
 def test_worker_report_after_held_draft(held_turn, worker_report, write_on_start, prior, stop):
     record, report = worker_report
 
@@ -1194,14 +1278,24 @@ def test_worker_report_after_held_draft(held_turn, worker_report, write_on_start
         write_on_start("t-silent", b"updated file")
     if stop == "replacement":
         write_on_start("t-main2", b"resend file")
-    # For a known unfinished draft the child must have ended before the
+    # For a known draft the child must have ended before the
     # automatic writer started. Otherwise either could own the shared file.
-    prefix = "child-first-" if stop == "unfinished" else ""
+    prefix = "child-first-" if stop in ("unfinished", "failed", "silent") else ""
     scenario = "held-draft-" + prefix + ("prior-" if prior == "success" else "") + stop
-    arrived = _turn_event(protocol.N_TURN_STARTED, "t-self") if prefix else KID_ENDED
+    arrived = KID_ENDED
+    if prefix:
+        arrived = (_turn_event(protocol.N_TURN_STARTED, "t-self") if stop == "unfinished"
+                   else _turn_event(protocol.N_TURN_COMPLETED, "t-silent" if stop == "silent" else "t-self"))
     outcome = held_turn(scenario, arrives=arrived, sandbox=record.sandbox, role=record.role)
     assert outcome.status == "completed" and outcome.service_retries == 1
     original = {"partial": b"partial file", "success": b"prior file"}.get(prior)
+    if stop.startswith("shared-"):
+        assert report.read_bytes() == b"automatic file"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.report_source == "message"
+        assert outcome.text.startswith("successful message" if prior == "success" else "partial report")
+        assert AgentStore("w").read_answer() == outcome.text
+        return
     expected = {"success": b"automatic file", "updated": b"updated file",
                 "replacement": b"resend file"}.get(stop, original)
     if expected is None:

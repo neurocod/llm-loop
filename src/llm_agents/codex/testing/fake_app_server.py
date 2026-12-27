@@ -541,6 +541,14 @@ def replay_child_work():
         "total": {"inputTokens": 100}}})
 
 
+def writer_child_done(error=False):
+    child_done("th-kid", "t-kid", "the kid's result",
+               status="failed" if "-failed-" in SCENARIO else "completed",
+               error="child failed" if error else None)
+    if "-pair-" in SCENARIO:
+        child_done("th-peer", "t-peer", "peer finished")
+
+
 def held_child_turn():
     """The service drops the main turn while a child runs ("held-*"). The turns
     asked for are counted on disk, so a resend is told from the first turn
@@ -568,12 +576,21 @@ def held_child_turn():
         if SCENARIO == "held-ended-first":
             child_done("th-a", "t-a", "A's result")
         if SCENARIO.startswith("held-writers-") or SCENARIO == "held-locked-rehold":
+            if "-pair-" in SCENARIO:
+                spawn("th-fake", "th-peer", "/root/peer", "t-peer")
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
-            if (SCENARIO.startswith("held-writers-")
+            if "-pause-" in SCENARIO or "-inside-" in SCENARIO:
+                root_turn("t-a")
+                if "-inside-" in SCENARIO:
+                    writer_child_done(True)
+                    root_done("t-a")
+                else:
+                    fail("automatic failed", "other", turn_id="t-a")
+                    writer_child_done()
+            elif (SCENARIO.startswith("held-writers-")
                     and not set("kKh").intersection(SCENARIO.split("-")[-1])):
-                child_done("th-kid", "t-kid", "the kid's result",
-                           error="child failed" if "-error-" in SCENARIO else None)
+                writer_child_done("-error-" in SCENARIO)
             return
         if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
                 or SCENARIO in ("held-self-fail-file", "held-self-late-fail-file",
@@ -667,8 +684,7 @@ def held_child_turn():
             elif event == "h":
                 sys.exit(1)
             elif event in ("k", "K"):
-                child_done("th-kid", "t-kid", "the kid's result",
-                           error="child failed" if event == "K" else None)
+                writer_child_done(event == "K")
             elif event.islower():
                 root_turn(name)
             elif event in ("R", "S"):

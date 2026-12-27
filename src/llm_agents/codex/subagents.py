@@ -807,7 +807,7 @@ class SubAgentTracker:
         # A checkpoint can outlive an overlapping main turn. Count only
         # newly accepted completions, never replays or interrupt requests.
         self.last_child_completion = 0
-        self.last_child_completion_error = ""
+        self.last_child_verdict = (0, False)
         self._answered: dict[int, int] = {}
         self._answer_from: dict[int, int] = {}
         self._request_starts: set[str] = set()
@@ -1672,9 +1672,11 @@ class SubAgentTracker:
         if result is child.last:
             result.close_pending()
         result.cut = result.cut and result.status != "completed"
-        if result.status == "completed" and not self._inherited_completion(result):
-            self.last_child_completion = self._event_order
-            self.last_child_completion_error = result.error
+        if not self._inherited_completion(result):
+            completed = result.status == "completed"
+            self.last_child_verdict = (self._event_order, completed and not result.error)
+            if completed:
+                self.last_child_completion = self._event_order
 
     def _inherited_completion(self, result: _Result) -> bool:
         # A follow-up can hear an earlier verdict on a fresh roster.

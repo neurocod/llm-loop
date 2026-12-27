@@ -338,15 +338,24 @@ class _HeldReport:
         self.boundary = current
         return current
 
-    def child_completed(self, wait: SubAgentWait, awaiting_reply: bool, success: bool) -> None:
+    def child_completed(self, wait: SubAgentWait, awaiting_reply: bool, success: bool,
+                        siblings: bool) -> None:
+        if self.selected:
+            return
         if self.active:
             self.child_finished = True
-        elif not self.selected:
-            # A child can be the only writer between two main turns.
-            current = self.observe()
-            self.pending.append((None, "", current, self.owners, False, success))
-            if not awaiting_reply:
-                self.settled(wait, None)
+            if success:
+                return
+        previous = self.boundary
+        current = self.observe()
+        # A failed child sharing the path cannot identify the writer.
+        # Freeze the disputed bytes until a distinct replacement arrives.
+        if (not success and (siblings or self.active) and current is not previous
+                and not current.error):
+            self.boundary = current = _HeldBytes(current.snapshot, "AmbiguousReportWriter")
+        self.pending.append((None, "", current, self.owners, False, success))
+        if not awaiting_reply:
+            self.settled(wait, None)
 
     def started(self, wait: SubAgentWait, name: str, automatic: bool) -> None:
         if automatic:
@@ -366,7 +375,7 @@ class _HeldReport:
         if wait.report_error:
             self.uncertain(wait, wait.report_error, current)
         elif child_finished and current != self.checkpoint:
-            self.uncertain(wait, "AmbiguousReportWriter", current)
+            self.uncertain(wait, wait.snapshot_error or "AmbiguousReportWriter", current)
         elif current != self.checkpoint:
             wait.report_restore = self.checkpoint
             wait.failed_draft = current
@@ -393,6 +402,9 @@ class _HeldReport:
             self.selected = ours and success
             current = observed.snapshot
             if observed.error:
+                if current == self.checkpoint and current != wait.failed_draft:
+                    wait.report_restore = self.checkpoint
+                    continue
                 self.uncertain(wait, observed.error, current)
                 continue
             assert current is not None
@@ -658,20 +670,28 @@ class TurnRunner(MainAttempt):
             self._on_rate_limits(params)
             return
         if child:
-            child_completion = self.subs.last_child_completion
+            child_completion = self.subs.last_child_verdict
             self._on_sub_agent(message, item)
             held = self._held_checkpoint
-            if held is not None and self.subs.last_child_completion > child_completion:
-                success = not self.subs.last_child_completion_error
+            if held is not None and self.subs.last_child_verdict != child_completion:
+                _, success = self.subs.last_child_verdict
+                siblings = bool(self.subs.open_threads())
                 if self._held_answer is None:
-                    held.child_completed(self.servers.wait, self._pending_usage is not None, success)
+                    held.child_completed(self.servers.wait, self._pending_usage is not None,
+                                         success, siblings)
                 elif held.first is None:
                     if success:
                         self.checkpoint_hold(held.checkpoint[0])
                     else:
+                        held.child_finished = siblings
                         held.paused_verdict(self.servers.wait, False)
                 elif not self.turns.ended(held.first):
                     held.child_finished = True
+                    if not success:
+                        wait = self.servers.wait
+                        current = held.read(wait, held.checkpoint[0])
+                        if current is not None:
+                            held.failed(wait, current, True)
             return
         if method == N_THREAD_STARTED:
             # The first one is ours: a sub-agent's thread can only start
@@ -708,6 +728,11 @@ class TurnRunner(MainAttempt):
         if turn.ended:
             pending = self._pending_usage
             held = self._held_checkpoint
+            if (held is not None and (turn.status != "completed" or turn.error)
+                    and self.subs.open_threads()):
+                # An open child may already have written its report before
+                # the automatic turn fails. Its verdict can arrive later.
+                held.child_finished = True
             if held is not None and self._held_answer is None:
                 held.ended(self.servers.wait, turn, turn_id, pending is not None, reported)
             if pending is not None and turn_id:
