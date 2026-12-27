@@ -267,14 +267,29 @@ class SubAgentWait:
                 self.reports.dispute_wrapper(wrapper.saved, error)
                 wrapper.account.reply = wrapper.reply
                 archive = candidate
-        # Even Ctrl+C inside the archive or log must find the saved
-        # answer. Otherwise interrupt recovery reads the live draft.
-        self.reports.publish(attempt)
-        if wrapper and wrapper.archived is None and archive and report_text(archive[1]):
-            # Shutdown recovery may only see the queue after Ctrl+C.
+
+        def queue_dispute() -> None:
+            if not wrapper or wrapper.archived is not None or not archive or not report_text(archive[1]):
+                return
+            # Ctrl+C can leave the append committed but the marker unset.
+            # Equal bytes from another wrapper still need their own copy.
+            for dispute in self.pending_disputes:
+                if dispute.candidate is archive:
+                    wrapper.archived = dispute
+                    return
             dispute = DisputeCopy(archive)
             self.pending_disputes.append(dispute)
             wrapper.archived = dispute
+
+        try:
+            # Even Ctrl+C inside the archive or log must find the saved
+            # answer. Otherwise interrupt recovery reads the live draft.
+            self.reports.publish(attempt)
+            queue_dispute()
+        except KeyboardInterrupt:
+            # After successful shutdown the outer retry only sees the queue.
+            queue_dispute()
+            raise
         self.retry_dispute()
         self.reports.restore_report(stopped=stopped)
         if stopped:

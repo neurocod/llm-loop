@@ -2779,7 +2779,7 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
     "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
     "retry-denied", "retry-partial", "retry-log", "retry-before",
     "rename", "renamed", "collision", "interrupt-cleanup", "log-error", "log-masked", "log-bug",
-    "marked",
+    "marked", "before-append", "retry-appended",
 ])
 def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage, caplog):
     record, report = worker_report
@@ -2828,7 +2828,7 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
 
     if retry:
         close = protocol.AppServer.close
-        errors = [KeyboardInterrupt, OSError]
+        errors = [OSError] if failure == "appended" else [KeyboardInterrupt, OSError]
 
         def fail_close(server):
             if errors:
@@ -2895,6 +2895,16 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
             message["params"]["turn"]["status"] = "failed"
             if retry:
                 report.write_bytes(b"later draft")
+            if failure in ("before-append", "appended"):
+                class Queue(list):
+                    def append(self, dispute):
+                        if not stopped and failure == "before-append":
+                            interrupt()
+                        super().append(dispute)
+                        if not stopped:
+                            interrupt()
+
+                runner.servers.wait.pending_disputes = Queue()
             if log_failure:
                 wait = runner.servers.wait
                 log = wait.log
@@ -2945,7 +2955,8 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     assert disputed.read_bytes() == b"rejected"
     entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
     leftovers = list(report.parent.glob("report.disputed.*.tmp"))
-    assert len(copies) == (1 if log_failure or stage in ("renamed", "marked") else 2)
+    one_copy = log_failure or failure in ("renamed", "marked", "before-append", "appended")
+    assert len(copies) == (1 if one_copy else 2)
     if log_failure:
         assert logs == [str(disputed)] * 2
     if copy_error:
