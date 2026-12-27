@@ -1088,6 +1088,7 @@ def test_reused_readable_draft(
     expected = [b"draft"] * draft_reads + [b"other", b"draft"]
     assert reads[:len(expected)] == expected
     if change in ("disputed", "locked-start"):
+        assert outcome.status == "completed" and outcome.service_retries == 1
         assert report.read_bytes() == b"draft"
         assert outcome.report_read_error == (
             "PermissionError" if change == "locked-start" else "AmbiguousReportWriter")
