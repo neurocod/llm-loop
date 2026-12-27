@@ -226,13 +226,7 @@ class LoopWait(MainAttempt):
 
     def _observe_unselected(self, message, name, item, linked, continuing):
         method = message.get("method")
-        if self.turns.ended(name):
-            return None
         announced = self.turns.announced(name)
-        # NetworkWait keys recovery by thread. Only the turn we are
-        # following can report a retry or progress on that thread.
-        if announced and name == self.stream.turn_id:
-            self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         if method == wire.APP_TURN_STARTED and name:
             self.early_messages.pop(name, None)
         if method == wire.APP_TURN_COMPLETED and name:
@@ -279,22 +273,28 @@ class LoopWait(MainAttempt):
         if method == wire.APP_ERROR and not params.get("willRetry"):
             self.turns.heard(method, params, name)
         linked = self.subs.identity_record(message)
+        if self.turns.ended(name):
+            return None
         # Track every main start even when the stream stays on the requested
         # turn. Only the continuing reader can follow another turn's output.
         starting = method == wire.APP_TURN_STARTED and name
-        if starting and not self.turns.started(name):
+        previous = self.turns.reported_id
+        if starting and (self.turns.announced(name) or not self.turns.started(name)):
             return None
+        if name and name == self.turns.network_owner:
+            self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         # Steering follows the running turn. Only the selected turn can
         # supply the answer, even while we wait out an older sibling.
         target = self.turns.reported_id or ""
         if not wire.codex_app_in_turn(message, target):
             return self._observe_unselected(message, name, item, linked, continuing)
         if continuing and starting:
+            if previous != name:
+                self._discard_draft()
             self.stream.follow_turn(name)
             self.main_started()
             for early in self.early_messages.pop(name, []):
                 self.on_event(early)
-        self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
         self._record_work(message, item, linked)
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
@@ -320,7 +320,7 @@ class LoopWait(MainAttempt):
             elif continuing and not heard.named and self.turns.active:
                 # Another continuation may supersede this failure while
                 # we drain. Keep its verdict, but never inherit its text.
-                self.restore_answer((self.terminal, self.terminal_kind, *self.last_success))
+                self._discard_draft()
                 self.resume_main()
         return event
 
@@ -335,6 +335,13 @@ class LoopWait(MainAttempt):
 
     def restore_answer(self, kept):
         self.terminal, self.terminal_kind, self.text, count = kept
+        self._discard_draft_after(count)
+
+    def _discard_draft(self):
+        self.text, count = self.last_success
+        self._discard_draft_after(count)
+
+    def _discard_draft_after(self, count):
         self.events[count:] = [event for event in self.events[count:]
                                if not (isinstance(event, dict) and
                                        wire.codex_item_type(wire.codex_item(event))

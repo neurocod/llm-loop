@@ -519,19 +519,111 @@ def test_third_continuation_preserves_answer_and_credit(late_child, third_first,
     assert events[-1]["type"] == "turn.completed"
 
 
+@pytest.mark.parametrize("answer", ["silent", "early", "live"])
+@pytest.mark.parametrize("older_first", [True, False])
+@pytest.mark.parametrize("older_status", ["completed", "failed"])
+def test_superseded_draft(answer, older_first, older_status):
+    server = Server("completed")
+    child, initial, verdict, late, end = server.events
+    older = turn("turn/completed", "root", "older", status=older_status)
+    newer = turn("turn/started", "root", "newer")
+    pending = [turn("turn/started", "root", "older"),
+               message("root", "older", "unfinished"), late, end]
+    if answer == "early":
+        pending.append(message("root", "newer", "replacement"))
+    pending.extend([newer, newer])
+    if answer == "live":
+        pending.append(message("root", "newer", "replacement"))
+    if older_first:
+        pending.append(older)
+    pending.append(turn("turn/completed", "root", "newer", status="completed"))
+    if not older_first:
+        pending.extend([turn("turn/started", "root", "third"),
+                        message("root", "third", "failed draft"),
+                        turn("turn/completed", "root", "third", status="failed"), older])
+    server.events = deque(pending)
+    proc = providers._CodexAppProcess(server, [child, initial, verdict], "root", "first")
+    events = list(proc.stdout)
+    assert not server.calls and not server.events
+    assert proc.stdout._wait.message() == (
+        "initial answer" if answer == "silent" else "replacement")
+    assert "unfinished" not in str([e.get("item", {}).get("text", "").split("\n")[0]
+                                    for e in events])
+    assert "failed draft" not in str(events)
+    assert sum(e.get("item", {}).get("text") == "replacement" for e in events) == (
+        0 if answer == "silent" else 1)
+
+
+@pytest.mark.parametrize("phase", ["initial", "follow", "live"])
+@pytest.mark.parametrize("replay", ["completion", "item", "retry"])
+def test_network_during_sibling_drain(monkeypatch, phase, replay):
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    server = Server("completed")
+    child, initial, verdict, late, end = server.events
+    selected = {"initial": "first", "follow": "follow-up", "live": "newer"}[phase]
+    done = turn("turn/completed", "root", selected, status="completed")
+    start = turn("turn/started", "root", "older")
+    retry = network_retry("older")
+    repeated = {"completion": dict(done), "item": message("root", selected, "stale"),
+                "retry": network_retry(selected)}[replay]
+    tail = [repeated, turn("turn/completed", "root", "older", status="completed")]
+    prefix = [initial, verdict]
+    if phase == "initial":
+        prefix.extend([start, retry])
+    elif phase == "follow":
+        prefix.insert(0, child)
+        tail[:0] = [late, end]
+
+        def request(body, on_other, **kwargs):
+            for event in (done, start, retry):
+                on_other(event)
+            return {"turn": {"id": selected}}
+
+        server.request = request
+    else:
+        prefix.insert(0, child)
+        tail[:0] = [start, turn("turn/started", "root", selected), late, end, done, retry]
+    server.events = deque(tail)
+    proc = providers._CodexAppProcess(server, prefix, "root", "first")
+    network = proc.stdout._wait.network
+    take = server.take
+
+    def read(*args):
+        event = take(*args)
+        if event is repeated or event is tail[-1]:
+            assert proc.turn_id == "older" and network.started == 1.0
+            assert network.tries == 1
+            now[0] += 1
+        return event
+
+    server.take = read
+    events = list(proc.stdout)
+    assert not server.events and "stale" not in str(events)
+    assert network.started is None and network.total_s == 2.0
+
+
 def network_retry(name):
     return {"method": "error", "params": {"threadId": "root", "turnId": name,
             "willRetry": True, "error": {"codexErrorInfo": "responseStreamDisconnected",
                                         "message": "Waiting for network"}}}
 
 
+@pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("sibling_first", [True, False])
 @pytest.mark.parametrize("complete", [True, False])
-def test_sibling_network_wait(monkeypatch, sibling_first, complete):
+def test_sibling_network_wait(monkeypatch, reader, sibling_first, complete):
     now = [1.0]
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
     server = Server("completed")
-    wait = providers._CodexAppProcess(server, [], "root", "first").stdout._wait
+    if reader == "worker":
+        from llm_agents.codex.turn import TurnRunner
+        wait = TurnRunner()
+        wait.outcome.thread_id = "root"
+        wait.turn_start_sent()
+        wait.turn_start_answered("first")
+    else:
+        wait = providers._CodexAppProcess(server, [], "root", "first").stdout._wait
     wait.on_event(turn("turn/started", "root", "older"))
     sibling = (turn("turn/completed", "root", "older", status="completed") if complete
                else message("root", "older", "progress"))
@@ -547,6 +639,15 @@ def test_sibling_network_wait(monkeypatch, sibling_first, complete):
     now[0] += 1
     wait.on_event(message("root", "first", "back"))
     assert wait.network.started is None and wait.network.total_s == 2.0
+    if not complete:
+        done = turn("turn/completed", "root", "first", status="completed")
+        wait.on_event(done)
+        wait.on_event(network_retry("older"))
+        wait.on_event(done)
+        wait.on_event(message("root", "first", "stale"))
+        assert wait.network.started == now[0]
+        wait.on_event(turn("turn/completed", "root", "older", status="completed"))
+        assert wait.network.started is None
 
 
 @pytest.mark.parametrize("network", [True, False])

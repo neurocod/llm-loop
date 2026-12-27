@@ -383,16 +383,23 @@ class TurnRunner(MainAttempt):
         if name is None:
             return
         params = message.get("params") or {}
-        if self.network.observe(message, time.monotonic(),
-                                time.strftime("%Y-%m-%d %H:%M:%S"),
-                                self.outcome.thread_id):
+        child = codex_app_from_sub_agent(message, self.outcome.thread_id)
+        owner = self.turns.network_owner
+        # A reconnect can carry a transport id never announced as a turn.
+        # Exclude only known siblings and replays on the main thread.
+        sibling = (owner and name != owner and
+                   (method == N_TURN_STARTED or self.turns.announced(name)))
+        observe_network = child or not name or not (self.turns.ended(name) or sibling)
+        if observe_network and self.network.observe(
+                message, time.monotonic(), time.strftime("%Y-%m-%d %H:%M:%S"),
+                self.outcome.thread_id):
             self.log_network_wait()
         if method == N_RATE_LIMITS:
             # Account-wide, so whichever thread it came from is irrelevant.
             self._on_rate_limits(params)
             return
         item = completed_item(message)
-        if codex_app_from_sub_agent(message, self.outcome.thread_id):
+        if child:
             self._on_sub_agent(message, item)
             return
         self.turns.request_event(name, method, params, item)

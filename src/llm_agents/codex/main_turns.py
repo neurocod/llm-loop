@@ -117,6 +117,15 @@ class MainTurns:
         return self._reported
 
     @property
+    def network_owner(self) -> Optional[str]:
+        """Retry and recovery share one account per thread. Once the
+        selected turn ends, its active sibling owns that account, even
+        during buffered replay before steering catches up."""
+        if self.reported and self.reported.ended:
+            return self.active
+        return self._reported
+
+    @property
     def reported(self) -> Optional[MainTurn]:
         return None if self._reported is None else self._turns.get(self._reported)
 
