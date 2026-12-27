@@ -93,7 +93,7 @@ class ReportSnapshots:
     # before accepting a successor's file. Never replace a live writer's entry.
     failed_draft: Optional[Snapshot] = None
     draft_error: str = ""
-    # The wrapper already selected the checkpoint. Its first resume must
+    # The wrapper already froze a checkpoint or candidate. Its first resume must
     # not snapshot a late child's write in progress as the wrapper's answer.
     silent_wrapper: bool = False
     # Snapshot errors expire on a confirmed read. A failed attempt to clear
@@ -203,6 +203,26 @@ class ReportSnapshots:
         # is not a read error. A failed refresh still belongs in the log.
         if attempt.saved_report is None or self.preserve_file:
             attempt.report_error = self.report_error or self.snapshot_error
+
+    def dispute_wrapper(self, saved: Snapshot, candidate: Optional[Snapshot],
+                        log: Callable[[dict], None]) -> None:
+        # The live entry may already contain a third version. Keep the
+        # candidate separately without ever replacing a writer's path.
+        self.report_restore = saved
+        self.preserve_file = True
+        self.snapshot_error = ""
+        self.report_error = "AmbiguousReportWriter"
+        if candidate is None or candidate[1] is None:
+            return
+        path, data = candidate
+        try:
+            with tempfile.NamedTemporaryFile(dir=path.parent, prefix="report.disputed.",
+                                             suffix=".md", delete=False) as copy:
+                copy.write(data)
+        except OSError as exc:
+            log({"_meta": "report_disputed", "error": type(exc).__name__})
+        else:
+            log({"_meta": "report_disputed", "path": copy.name})
 
     def restore_report(self, *, stopped: bool) -> None:
         """Restore only after shutdown. A timed-out writer may still be live."""

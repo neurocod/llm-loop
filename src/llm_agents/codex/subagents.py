@@ -1900,6 +1900,17 @@ class SubAgentTracker:
 
     # --- questions
 
+    def writer_boundary(self) -> int:
+        return self._event_order
+
+    def unconfirmed_writer_since(self, boundary: int) -> bool:
+        # A child can start and fail entirely inside the request. Its
+        # result may already be marked as told or hidden by a successor.
+        return bool(self.open_writers()) or any(
+            result.ended_at > boundary and (result.status != "completed" or result.error)
+            and not self._inherited_completion(result)
+            for child in self._children.values() for result in child.results)
+
     def open_writers(self) -> frozenset[ChildWriter]:
         """An opening keeps its identity when its missing turn id arrives."""
         writers: set[ChildWriter] = set()

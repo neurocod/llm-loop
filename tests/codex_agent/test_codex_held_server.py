@@ -2026,7 +2026,7 @@ def test_snapshot_error_before_continuation(tmp_path, monkeypatch, worker_report
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "interrupted"])
-@pytest.mark.parametrize("wrapper", [True, False])
+@pytest.mark.parametrize("wrapper", [True, False, "child"])
 def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held_turn,
                                       status, wrapper):
     record, report = worker_report
@@ -2041,17 +2041,74 @@ def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held
 
     monkeypatch.setattr(TurnRunner, "on_event", finish)
     if wrapper:
-        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+        # Either writer can leave exactly these bytes before the same
+        # wrapper verdict. The next child write destroys the only copy.
+        writer = "t-late" if wrapper == "child" else "t-wrap"
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, writer),
                        lambda: report.write_bytes(b"wrapper report"))
     scenario = "subrep-late" if wrapper else "subrep-silent"
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario,
                                  sandbox=record.sandbox, role=record.role)
-    expected = "wrapper report" if wrapper else "## Report\n### Done\nfirst"
+    assert len(wire.turn_starts(tmp_path)) == 2
+    assert AgentStore("w").read_answer() == outcome.text
+    assert outcome.report_source == "file"
+    if wrapper and status != "completed":
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.text.startswith("## Report\n### Done\nfirst")
+        assert "waiting for the last report" in outcome.text
+        assert report.read_bytes() == b"partial"
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert disputed.read_bytes() == b"wrapper report"
+        return
+    expected = "## Report\n### Done\nfirst"
     if status == "completed":
         expected = "final report"
     assert outcome.text.startswith(expected)
     assert report.read_bytes().startswith(expected.encode())
-    assert len(wire.turn_starts(tmp_path)) == 2
+    assert not outcome.report_read_error
+
+
+@pytest.mark.parametrize("locked", [False, True])
+@pytest.mark.parametrize("writer", ["child", "wrapper", "both"])
+def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_turn, locked, writer):
+    record, report = worker_report
+    original, unlink = TurnRunner.on_event, type(report).unlink
+    blocked = []
+
+    def deny(path, **kwargs):
+        if path == report and path.exists():
+            blocked.append(path)
+            raise PermissionError
+        return unlink(path, **kwargs)
+
+    if locked:
+        monkeypatch.setattr(type(report), "unlink", deny)
+
+    def deliver(runner, message):
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            return
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-wrap")(message):
+            original(runner, _event(protocol.N_TURN_COMPLETED, {
+                "threadId": "th-late", "turn": {"id": "t-late", "status": "failed"}}))
+        original(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    if writer != "child":
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+                       lambda: report.write_bytes(b"same"))
+    if writer != "wrapper":
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-late"),
+                       lambda: report.write_bytes(b"same"))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                 sandbox=record.sandbox, role=record.role)
+    assert bool(blocked) == locked
+    assert outcome.report_source == "file" and outcome.report_read_error == "AmbiguousReportWriter"
+    assert outcome.text.startswith("## Report\n### Done\nfirst")
+    assert "waiting for the last report" in outcome.text
+    store = AgentStore("w")
+    assert store.read_answer() == outcome.text and report.read_bytes() == b"same"
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert selection["read_error"] == "AmbiguousReportWriter"
 
 
 def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
@@ -2074,20 +2131,24 @@ def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
 
 
 @pytest.mark.parametrize("status", ["completed", "failed", "cut"])
-def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_turn, status):
+@pytest.mark.parametrize("before", [False, True], ids=["after-stat", "before-stat"])
+def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_turn, status, before):
     record, report = worker_report
     writers = []
     stat, replace = type(report).stat, type(report).replace
     live = []
+
+    def start():
+        writers.append(report.open("wb"))
+        writers[-1].write(b"late ")
+        writers[-1].flush()
 
     def race(path, **kwargs):
         try:
             return stat(path, **kwargs)
         except FileNotFoundError:
             if path == report and live and not writers:
-                writers.append(report.open("wb"))
-                writers[-1].write(b"late ")
-                writers[-1].flush()
+                start()
             raise
 
     def check(path, target):
@@ -2113,10 +2174,18 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
     monkeypatch.setattr(type(report), "stat", race)
     monkeypatch.setattr(type(report), "replace", check)
     held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-wrap"),
-                   lambda: live.append(True))
+                   start if before else lambda: live.append(True))
     held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"), finish)
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
                                  sandbox=record.sandbox, role=record.role)
+    assert outcome.text == AgentStore("w").read_answer()
+    assert outcome.report_source == "file"
+    if before and status != "completed":
+        assert (outcome.report_read_error, report.read_bytes(), outcome.text.splitlines()[0]) == (
+            "AmbiguousReportWriter", b"late report", "## Report")
+        assert "### Done\nfirst" in outcome.text and "waiting for the last report" in outcome.text
+        return
+    assert not outcome.report_read_error
     if status == "completed":
         assert outcome.text.startswith("late report") and report.read_bytes() == b"late report"
     else:

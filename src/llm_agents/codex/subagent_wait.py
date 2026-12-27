@@ -34,7 +34,7 @@ from .events import (
     SUB_AGENTS_WAITING,
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
-from .report_snapshots import AttemptReport, ReportSnapshots
+from .report_snapshots import AttemptReport, ReportSnapshots, Snapshot
 from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -119,6 +119,15 @@ class HeldAttempt(Attempt, Protocol):
 
 
 @dataclass
+class _WrapperCandidate:
+    boundary: int
+    saved: Snapshot
+    candidate: Optional[Snapshot]
+    account: SubAgentAccount
+    reply: str
+
+
+@dataclass
 class SubAgentWait:
     """The waits for sub-agents (`await_main_and_sub_agents`,
     `hold_sub_agents`), one at a time, and their `SUB_AGENTS_META` lines."""
@@ -130,6 +139,7 @@ class SubAgentWait:
     # them is the main thread's work, not a wait (0 while still waiting).
     stopped: float = 0.0
     reports: ReportSnapshots = field(default_factory=ReportSnapshots)
+    wrapper: Optional[_WrapperCandidate] = None
     child_only: bool = False
     overlap_checkpoint: Optional[int] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -167,6 +177,9 @@ class SubAgentWait:
     def select_report(self, subs: SubAgentTracker, report: Optional[Path], *,
                       overlapping: bool, frozen: bool) -> None:
         reports = self.reports
+        if not reports.silent_wrapper:
+            # A subsequent main success supersedes the wrapper verdict.
+            self.wrapper = None
         # A new success supersedes the previous answer. If the failed
         # draft was unreadable, its bytes cannot identify a replacement.
         self.child_only = not overlapping
@@ -207,9 +220,14 @@ class SubAgentWait:
         if (checkpoint is not None and (interrupted or failed)
                 and subs.last_child_completion > checkpoint):
             self.reports.preserve_automatic_report(interrupted=interrupted)
+        wrapper = self.wrapper
+        if wrapper and subs.unconfirmed_writer_since(wrapper.boundary):
+            self.reports.dispute_wrapper(wrapper.saved, wrapper.candidate, self.log)
+            wrapper.account.reply = wrapper.reply
         self.reports.publish(attempt)
         self.reports.restore_report(stopped=stopped)
         if stopped:
+            self.wrapper = None
             self.overlap_checkpoint = None
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
@@ -493,14 +511,29 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     kept = attempt.answer()
     message_before = attempt.message()
     saved = wait.prepare_wrapper(attempt.subs, kind, report)
+    boundary = attempt.subs.writer_boundary()
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
     if not reason:
-        if wait.reports.accept_wrapper(report, saved) and attempt.message() != message_before:
-            attempt.sub_agents.reply = attempt.message()
+        reply = attempt.message() if attempt.message() != message_before else ""
+        reports = wait.reports
+        if reports.accept_wrapper(report, saved):
+            attempt.sub_agents.reply = reply
+        elif (report is not None and saved is not None
+              and attempt.subs.unconfirmed_writer_since(boundary)):
+            # Presence at stat cannot distinguish a wrapper replacement
+            # from an open child's partial write. Keep both until settlement.
+            wait.wrapper = _WrapperCandidate(boundary, (report, saved), None,
+                                             attempt.sub_agents, reply)
+            candidate = reports.capture(report)
+            wait.wrapper.candidate = candidate.snapshot
+            reports.report_restore = candidate.snapshot
+            reports.report_error = ""
+            reports.snapshot_error = candidate.error
+            reports.silent_wrapper = True
         return True
     _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
     return False
