@@ -2395,11 +2395,15 @@ def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failu
     assert (f"Previously failed: {second}" in saved) == rerun
 
 
-@pytest.mark.parametrize("boundary", ["result", "start", "attach"])
+@pytest.mark.parametrize("boundary", [
+    "result", "start", "attach", "green-result", "green-attach", "attached",
+    "follow-up", "completed", "skip", "rerun-result",
+])
 def test_interrupt_between_gates(tmp_path, monkeypatch, worker_report, boundary):
     record, report = worker_report
     first, second = wire.GATES[:2]
-    runner = wire.GateRunner({first: [1], second: [0]})
+    green = boundary in ("green-result", "green-attach", "attached")
+    runner = wire.GateRunner({first: [int(not green)], second: [0]})
     interrupt = KeyboardInterrupt()
     event_log = AgentStore.event_log
 
@@ -2407,19 +2411,44 @@ def test_interrupt_between_gates(tmp_path, monkeypatch, worker_report, boundary)
     def interrupted(store, **kwargs):
         with event_log(store, **kwargs) as append:
             def write(message):
+                if boundary == "follow-up" and message.get("_meta") == events.FOLLOWUP_META:
+                    raise interrupt
                 if message.get("_meta") == events.GATE_META:
-                    if boundary == "result" and message.get("exit") == 1:
+                    if boundary == "skip" and message["command"] == second and message.get("skipped"):
+                        raise interrupt
+                    if boundary in ("result", "green-result", "rerun-result") and (
+                            "exit" in message and len(runner.calls) == (3 if boundary == "rerun-result" else 1)):
                         raise interrupt
                     if boundary == "start" and message["command"] == second:
                         raise interrupt
                 append(message)
             yield write
 
+    attach = turn._attach_gates
+
     def stop(*args):
+        if boundary == "attached":
+            attach(*args)
         raise interrupt
 
-    if boundary == "attach":
+    if boundary in ("attach", "green-attach", "attached"):
         monkeypatch.setattr(turn, "_attach_gates", stop)
+    if boundary == "skip":
+        run = turn.gates_module.run_gates
+
+        def exhausted(commands, project, budget, *args, **kwargs):
+            return run(commands, project, 0, *args, **kwargs)
+
+        monkeypatch.setattr(turn.gates_module, "run_gates", exhausted)
+    if boundary == "completed":
+        deliver = TurnRunner.on_event
+
+        def after_completion(attempt, message):
+            deliver(attempt, message)
+            if attempt.follow_up_kind == events.FOLLOWUP_GATES and attempt.done:
+                raise interrupt
+
+        monkeypatch.setattr(TurnRunner, "on_event", after_completion)
     monkeypatch.setattr(AgentStore, "event_log", interrupted)
     with pytest.raises(KeyboardInterrupt) as caught:
         wire.gated_turn(tmp_path, monkeypatch, "report-partial", runner,
@@ -2429,14 +2458,32 @@ def test_interrupt_between_gates(tmp_path, monkeypatch, worker_report, boundary)
     original = report.read_text(encoding="utf-8")
     assert original.startswith("## Report\n### Done\nEdited café.")
     assert saved.startswith(original)
-    assert saved.count("Gates not finished") == 1
-    assert f"Failed this pass: {first}" in saved
-    if boundary == "attach":
+    if boundary == "attached":
+        assert saved.count("## Wrapper gates (2/2 green)") == 1
+        assert "interrupted" not in saved and "Gates not finished" not in saved
+        return
+    if boundary in ("follow-up", "completed"):
+        assert ("### Not done" in original) == (boundary == "completed")
+        assert "Gates not rerun" in saved
         assert f"Previously failed: {first}" in saved
+        return
+    if boundary == "skip":
+        assert not runner.calls
+        assert f"Skipped this pass: {first}, {second}" in saved
         assert "No result:" not in saved
+        return
+    status = "Passed" if green else "Failed"
+    assert f"{status} this pass: {first}" in saved
+    if boundary in ("attach", "green-attach"):
+        assert "Gates not finished" not in saved and "No result:" not in saved
+        assert "Gate results not attached" in saved
+        passed = f"{first}, {second}" if green else second
+        assert f"Passed this pass: {passed}" in saved
     else:
+        assert saved.count("Gates not finished") == 1
         assert f"No result: {second}" in saved
-        assert len(runner.calls) == 1
+        assert len(runner.calls) == (3 if boundary == "rerun-result" else 1)
+    assert (f"Previously failed: {first}" in saved) == (boundary in ("attach", "rerun-result"))
 
 
 def test_interrupt_expect_before_gate_rerun(tmp_path, monkeypatch, worker_report):

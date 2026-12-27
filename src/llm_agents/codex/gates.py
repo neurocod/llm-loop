@@ -75,6 +75,7 @@ class GateRun:
     exit_code: Optional[int]
     output: str
     duration_s: float = 0.0
+    skipped: bool = False
 
     @property
     def passed(self) -> bool:
@@ -223,7 +224,8 @@ def run_gate(command: str, cwd: Path, timeout: float) -> GateRun:
 
 def run_gates(commands: list[str], project: Path, budget: float,
               runner: GateRunner,
-              log: Callable[[dict], None]) -> list[GateRun]:
+              log: Callable[[dict], None], *,
+              results: Optional[list[GateRun]] = None) -> list[GateRun]:
     """Run every gate, even after a red one: the follow-up names all failures
     at once, so the worker is not sent back once per gate.
 
@@ -231,7 +233,10 @@ def run_gates(commands: list[str], project: Path, budget: float,
     left; a gate reached with none left is reported as not run. Per-gate
     timeouts made one `spawn` last up to `(2N + 2)` turn timeouts, a bound the
     caller's `--timeout` no longer described (review 2026-09-30)."""
-    results = []
+    # A caller recovering from Ctrl+C needs the verdict even when writing
+    # its log entry is what got interrupted.
+    if results is None:
+        results = []
     deadline = time.monotonic() + budget
     for command in commands:
         cwd = gate_cwd(command, project)
@@ -239,11 +244,11 @@ def run_gates(commands: list[str], project: Path, budget: float,
         if remaining <= 0:
             result = GateRun(command, str(cwd), None,
                              f"[wrapper] not run: the gate budget of "
-                             f"{budget:g}s was spent")
+                             f"{budget:g}s was spent", skipped=True)
+            results.append(result)
             log({"_meta": GATE_META, "command": command, "cwd": str(cwd),
                  "exit": None, "duration_s": 0.0, "skipped": True,
                  "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-            results.append(result)
             continue
         # A line before each gate as well as after: a gate may run for the
         # turn's whole timeout, and `status` judges a silent log (`events.
@@ -251,10 +256,10 @@ def run_gates(commands: list[str], project: Path, budget: float,
         log({"_meta": GATE_META, "command": command, "cwd": str(cwd),
              "running": True, "at": time.strftime("%Y-%m-%d %H:%M:%S")})
         result = runner(command, cwd, remaining)
+        results.append(result)
         log({"_meta": GATE_META, "command": command, "cwd": result.cwd,
              "exit": result.exit_code, "duration_s": round(result.duration_s, 1),
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
-        results.append(result)
     return results
 
 
