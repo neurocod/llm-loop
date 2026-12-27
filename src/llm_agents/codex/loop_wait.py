@@ -8,7 +8,7 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .events import CompletedWork, completed_item, event_turn_id
+from .events import CompletedWork, completed_item, event_turn_id, is_work_item
 from .main_turns import MainTurns
 from .steer import start_reply_id
 from .service import NetworkWait
@@ -225,7 +225,7 @@ class LoopWait(MainAttempt):
             self.events.append(event)
 
     def _record_work(self, message, item, linked, name, *, late=False):
-        if item and item.get("type") in (wire.APP_COMMAND_EXECUTION, wire.APP_FILE_CHANGE):
+        if item and is_work_item(item):
             if self._main_work.replay(message, item, main=self.stream.thread_id):
                 return False
         elif name and item and item.get("type") != "agentMessage":

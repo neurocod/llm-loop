@@ -259,6 +259,17 @@ class TurnOutcome:
     steer_left: list[str] = field(default_factory=list)
 
 
+@dataclass
+class _PendingUsage:
+    """Until turn/start replies, both an early reset without a start
+    and the verdict that closes billing are provisional."""
+
+    totals: dict[str, tuple[int, int, int]]
+    readings: list[tuple[str, dict, str, bool]] = field(default_factory=list)
+    billing_boundaries: dict[str, int] = field(default_factory=dict)
+    context_boundary: int = 0
+
+
 class TurnRunner(MainAttempt):
     """Collects one turn's events into a TurnOutcome.
 
@@ -319,12 +330,7 @@ class TurnRunner(MainAttempt):
         # dropped 433k from the follow-up of review-a).
         self._totals: dict[str, tuple[int, int, int]] = (
             dict(earlier._totals) if earlier is not None else {})
-        # Until turn/start replies, both an early reset without a start
-        # and the verdict that closes billing are provisional.
-        self._pending_totals = {}
-        self._billing_boundaries = {}
-        self._pending_readings = []
-        self._context_boundary = 0
+        self._pending_usage: Optional[_PendingUsage] = None
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
         # resend takes them over (`_next_attempt`): what the dropped turn did
         # not account for is still owed.
@@ -453,8 +459,8 @@ class TurnRunner(MainAttempt):
             # belongs to the active turn.
             late = self.turns.usage_late(name, resuming=self.follows, done=self.done)
             thread = codex_app_event_thread(message)
-            if self.turns.awaiting_reply:
-                self._pending_readings.append((name, params, thread, late))
+            if self._pending_usage is not None:
+                self._pending_usage.readings.append((name, params, thread, late))
             self._on_usage(params, thread, late=late)
         elif method in (N_ERROR, N_TURN_COMPLETED):
             self._on_answer(method, params, name)
@@ -468,8 +474,9 @@ class TurnRunner(MainAttempt):
         if turn is None:
             return
         if turn.ended:
-            if self.turns.awaiting_reply and turn_id:
-                self._billing_boundaries[turn_id] = len(self._pending_readings)
+            pending = self._pending_usage
+            if pending is not None and turn_id:
+                pending.billing_boundaries[turn_id] = len(pending.readings)
             # While turn/start is pending even an announced completion may
             # be automatic. Keep the request open until the reply selects
             # its verdict, preserving the boundary for each candidate.
@@ -521,37 +528,34 @@ class TurnRunner(MainAttempt):
         return self.outcome.thread_id, self.active_turn
 
     def turn_start_sent(self) -> None:
-        self._context_boundary = 0
-        self._pending_totals = self._totals.copy()
-        self._billing_boundaries.clear()
-        self._pending_readings.clear()
+        self._pending_usage = _PendingUsage(self._totals.copy())
         self.turns.asked(self.subs)
         self.main_started()
 
     def turn_start_answered(self, turn_id: str) -> str:
-        # A worker reply can reuse a retired ID. It activates the new
-        # turn from here on, without adopting the old turn's readings.
+        # A worker reply can reuse a retired ID only from this point on.
+        # A pre-reply verdict is indistinguishable from the old turn's
+        # completion, so we ignore it and never replay that ID's readings.
         reused = self.turns.retired(turn_id)
         turn = self.turns.answered(turn_id)
         selected = self.turns.reported_id
-        if selected and self._pending_readings and not reused:
+        pending = self._pending_usage
+        self._pending_usage = None
+        if selected and pending is not None and pending.readings and not reused:
             # Match LoopWait's buffered replay. The named turn can reset
             # even before its announcement. After its verdict all readings
             # inherit counters from the last accepted snapshot.
-            end = self._billing_boundaries.get(selected, len(self._pending_readings))
-            self._totals = self._pending_totals
+            end = pending.billing_boundaries.get(selected, len(pending.readings))
+            self._totals = pending.totals
             self._sum_totals()
-            for index, (name, params, thread, late) in enumerate(self._pending_readings):
+            for index, (name, params, thread, late) in enumerate(pending.readings):
                 guarded = index >= end or (late and name != selected)
                 self._on_usage(params, thread, occupancy=False, late=guarded)
             # A named reply also admits a pre-announcement context. Keep
             # the last such reading only if no newer live context won.
-            pending = self._pending_readings[self._context_boundary:end]
-            for name, params, _, late in reversed(pending):
+            for name, params, _, late in reversed(pending.readings[pending.context_boundary:end]):
                 if late and name == selected and self._record_context(params, selected):
                     break
-        self._billing_boundaries.clear()
-        self._pending_readings.clear()
         if not turn.ended:
             self.main_started()
         elif not turn.closed and self.subs.main_running:
@@ -664,7 +668,8 @@ class TurnRunner(MainAttempt):
             self._totals[thread] = counts
             self._sum_totals()
         if occupancy and self._record_context(params, self.turns.context_turn):
-            self._context_boundary = len(self._pending_readings)
+            if self._pending_usage is not None:
+                self._pending_usage.context_boundary = len(self._pending_usage.readings)
 
     def _record_context(self, params: dict, owner: Optional[str]) -> bool:
         if not update_context(self.outcome, params, owner):

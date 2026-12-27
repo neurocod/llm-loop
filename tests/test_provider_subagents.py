@@ -498,50 +498,34 @@ def _main_work(name, key, kind="commandExecution"):
 @pytest.mark.parametrize("before_reply", [True, False])
 @pytest.mark.parametrize("kind", ["work", "usage"])
 def test_previous_turn_after_send(before_reply, kind):
-    server = Server("completed")
-    worker = _named_reader("worker")
     initial = [_main_work("first", "seen"), _main_reading("first", 24)]
-    server.events.extendleft(reversed(initial))
-    for event in server.events:
-        worker.on_event(event)
     late = [_main_work("first", "seen"), _main_work("first", "fresh"),
             _main_work("first", "fresh"), _main_work("first", "edit", "fileChange"),
             _main_work("first", "edit", "fileChange")] if kind == "work" else [
                 _main_reading("first", 29), _main_reading("first", 17)]
     late.append(message("root", "first", "stale answer"))
 
-    def request(body, on_other, on_poll):
-        worker.turn_start_sent()
-        for event in [turn("turn/started", "root", "follow-up"),
-                      _main_work("follow-up", "seen"), _main_reading("follow-up", 25),
-                      *(late if before_reply else [])]:
-            worker.on_event(event)
-            on_other(event)
-        worker.turn_start_answered("follow-up")
-        tail = [*([] if before_reply else late), message("root", "follow-up", "answer"),
-                turn("turn/completed", "root", "follow-up", status="completed")]
-        server.events.extend(tail)
-        for event in tail:
-            worker.on_event(event)
-        return {"turn": {"id": "follow-up"}}
-
-    server.request = request
-    proc = providers._CodexAppProcess(server, [], "root", "first")
-    events = list(proc.stdout)
-    assert proc.stdout._wait.message() == worker.message() == "answer"
+    before = [turn("turn/started", "root", "follow-up"),
+              _main_work("follow-up", "seen"), _main_reading("follow-up", 25)]
+    after = [message("root", "follow-up", "answer"),
+             turn("turn/completed", "root", "follow-up", status="completed")]
+    if before_reply:
+        before.extend(late)
+    else:
+        after = late + after
+    out, events = _compare_follow_up(initial, before, after)
     assert "stale answer" not in str(events)
-    assert events[-1]["type"] == "turn.completed"
     if kind == "work":
         items = [e["item"] for e in events if "item" in e]
         assert [i["command"] for i in items if i["type"] == "command_execution"] == [
             "seen", "seen", "fresh"]
-        assert worker.outcome.commands == 3
-        assert sum(i["type"] == "file_change" for i in items) == worker.outcome.file_changes == 1
+        assert out.commands == 3
+        assert sum(i["type"] == "file_change" for i in items) == out.file_changes == 1
     else:
-        assert events[-1]["usage"]["input_tokens"] == worker.outcome.input_tokens == 29
+        assert events[-1]["usage"]["input_tokens"] == out.input_tokens == 29
         assert [e["tokenUsage"]["last"]["totalTokens"] for e in events
                 if "tokenUsage" in e] == [24, 25]
-        assert worker.outcome.context_tokens == 25
+        assert out.context_tokens == 25
 
 
 @pytest.mark.parametrize("address_first", [True, False])
@@ -585,8 +569,10 @@ def _compare_follow_up(initial, before, after, records=None):
         return {"turn": {"id": "follow-up"}}
 
     server.request = request
-    events = list(providers._CodexAppProcess(server, [], "root", "first").stdout)
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
     assert worker.done and worker.outcome.status == "completed"
+    assert proc.stdout._wait.message() == worker.message() == "answer"
     assert events[-1]["type"] == "turn.completed"
     assert [e["item"]["text"].splitlines()[0] for e in events
             if e.get("item", {}).get("type") == "agent_message"][-1] == worker.message() == "answer"
@@ -608,7 +594,8 @@ def test_retired_follow_up_billing():
     server.request = request
     proc = providers._CodexAppProcess(server, [], "root", "first")
     events = list(proc.stdout)
-    assert proc.stdout._wait.sub_agents.failure
+    failure = proc.stdout._wait.sub_agents.failure
+    assert failure and "did not identify a new turn" in failure.message
     worker.turn_start_sent()
     worker.on_event(stale)
     worker.turn_start_answered("first")

@@ -16,7 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional, Protocol
 
-from llm_loop.wire import (codex_app_event_thread, codex_app_event_turn, codex_app_from_sub_agent,
+from llm_loop.wire import (APP_COMMAND_EXECUTION, APP_FILE_CHANGE,
+                           codex_app_event_thread, codex_app_event_turn, codex_app_from_sub_agent,
                            codex_app_learn_main_thread, codex_app_turn_payload, codex_app_verdict)
 
 from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED, N_TURN_STARTED
@@ -197,7 +198,7 @@ class CompletedWork:
         return item is not None and self.replay(message, item, child=child, main=main)
 
     def replay(self, message: dict, item: dict, *, child: bool = False, main: str = "") -> bool:
-        if item.get("type") not in ("commandExecution", "fileChange"):
+        if not is_work_item(item):
             return False
         name = logged_turn_id(message)
         item_id = item.get("id")
@@ -225,6 +226,11 @@ class CompletedWork:
         return False
 
 
+def is_work_item(item: dict) -> bool:
+    """Identify replay candidates without inspecting the changes payload."""
+    return item.get("type") in (APP_COMMAND_EXECUTION, APP_FILE_CHANGE)
+
+
 def item_work(item: dict) -> tuple[int, int]:
     """How much work one completed item stands for: (commands, file changes).
 
@@ -236,9 +242,9 @@ def item_work(item: dict) -> tuple[int, int]:
     way for `RUNNING … (3 edits)` and `3 cmd, 5 edits` to disagree.
     """
     kind = item.get("type")
-    if kind == "commandExecution":
+    if kind == APP_COMMAND_EXECUTION:
         return 1, 0
-    if kind == "fileChange":
+    if kind == APP_FILE_CHANGE:
         # A fileChange with an empty (or missing) `changes` list is still one
         # edit: the server sends that shape, and counting zero would show a
         # turn that rewrote files as one that touched nothing.
