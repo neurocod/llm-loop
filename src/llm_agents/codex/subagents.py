@@ -211,6 +211,11 @@ class _Messages:
 ChildKey = Union[str, tuple[str]]
 
 
+def _error_text(error: object) -> str:
+    detail = error.get("message") if isinstance(error, dict) else error
+    return str(detail or "")
+
+
 def activity_turn(item: dict) -> str:
     """The child's turn, distinct from the parent turn carrying this item."""
     if item.get("type") == "subAgentActivity" and item.get("kind") == "completed":
@@ -594,8 +599,7 @@ class _Result:
         if pending is None or pending[0] >= self.ended_at:
             return
         error = pending[1]
-        detail = error.get("message") if isinstance(error, dict) else error
-        self.error = self.error or str(detail or "")
+        self.error = self.error or _error_text(error)
         self.error_kind = self.error_kind or error_kind(error)
         if not self.explicit_status:
             self.status = "failed"
@@ -1195,6 +1199,42 @@ class SubAgentTracker:
             result.written_off_at = 0
             child.displaced[result.turn_id] = result
 
+    def _join_preview(self, known: _Child, child: _Child, turn_id: str, candidate: _Preview) -> None:
+        """Bind the earlier start to its preview or preserve the cut in history."""
+        preview = candidate.result
+        if child.running:
+            # A start first seen during the drain has no interrupt
+            # of its own. Its late verdict can still resolve the cut
+            # on the thread that was written off before the link.
+            if (preview.opened and preview.written_off
+                    and not preview.turn_id
+                    and child.opened_at < preview.written_off_at):
+                # Keep both opening boundaries on the same report.
+                # A still earlier link can move the preview again.
+                bound = _Result(known, child.opened, turn_id, _Messages(), cut=True,
+                                late=preview.late, main_turn=preview.main_turn,
+                                order=preview.order, cut_after=preview.cut_after, borrowed_cut=True)
+                self._replay_early(child, turn_id, bound)
+                child.results.append(bound)
+                child.running = False
+                child.observed = bound
+            else:
+                known.ended.add(child.turn_id)
+        # A start inside the restart prompt is a replacement.
+        inside = child.opened_in and child.opened_in[0] in preview.quoted_in
+        if child.last and (candidate.attached_to is not None or not inside):
+            self._detach_preview(known, candidate)
+            child.last.provisional = preview
+            if child.last.status:
+                child.last.apply_errors(known)
+        elif candidate.attached_to is None:
+            preview.preview_until = child.opened
+        else:
+            # A superseded live turn has no verdict to carry
+            # the earlier cut. Keep it in its own history slot.
+            self._detach_preview(known, candidate)
+            self._restore_history(known, preview, child.opened)
+
     def _join(self, known: _Child, child: _Child, turn_id: str) -> None:
         """Only the thread address was missing. Keep the original result
         objects: an in-flight prompt may already refer to them."""
@@ -1260,41 +1300,10 @@ class SubAgentTracker:
                 self._reclaim_drain(known, child.last, known.spawn_drain)
             known.openings.update(child.openings)
             candidate = _find_preview(known, child.opened, verdict_only=False)
-            if child.running:
-                # A start first seen during the drain has no interrupt
-                # of its own. Its late verdict can still resolve the cut
-                # on the thread that was written off before the link.
-                if (candidate and candidate.result.opened and candidate.result.written_off
-                        and not candidate.result.turn_id
-                        and child.opened_at < candidate.result.written_off_at):
-                    # Keep both opening boundaries on the same report.
-                    # A still earlier link can move the preview again.
-                    preview = candidate.result
-                    bound = _Result(known, child.opened, turn_id, _Messages(), cut=True,
-                                    late=preview.late, main_turn=preview.main_turn,
-                                    order=preview.order, cut_after=preview.cut_after, borrowed_cut=True)
-                    self._replay_early(child, turn_id, bound)
-                    child.results.append(bound)
-                    child.running = False
-                    child.observed = bound
-                else:
-                    known.ended.add(child.turn_id)
             if candidate:
-                preview = candidate.result
-                # A start inside the restart prompt is a replacement.
-                inside = child.opened_in and child.opened_in[0] in preview.quoted_in
-                if child.last and (candidate.attached_to is not None or not inside):
-                    self._detach_preview(known, candidate)
-                    child.last.provisional = preview
-                    if child.last.status:
-                        child.last.apply_errors(known)
-                elif candidate.attached_to is None:
-                    preview.preview_until = child.opened
-                else:
-                    # A superseded live turn has no verdict to carry
-                    # the earlier cut. Keep it in its own history slot.
-                    self._detach_preview(known, candidate)
-                    self._restore_history(known, preview, child.opened)
+                self._join_preview(known, child, turn_id, candidate)
+            elif child.running:
+                known.ended.add(child.turn_id)
         # A name added to an existing live start supplied no new opening.
         if older or known.opened == child.opened:
             known.settled = max(known.settled, child.settled)
@@ -1543,8 +1552,7 @@ class SubAgentTracker:
         result.said.replay(verdict.get("items") or [])
         result.status = str(verdict["status"])
         result.explicit_status = bool(turn.get("status"))
-        detail = error.get("message") if isinstance(error, dict) else error
-        result.error = str(detail or "")
+        result.error = _error_text(error)
         result.error_kind = error_kind(error)
         if result.borrowed_cut or (result.linked_start and result.linked_start.borrowed_drain):
             result.cut = False
