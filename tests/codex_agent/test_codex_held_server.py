@@ -4007,23 +4007,70 @@ def test_locked_unlink(tmp_path, monkeypatch, worker_report, scenario):
         assert bool(outcome.report_note) == (scenario == "report-fallback")
 
 
-@pytest.mark.parametrize("kind", ["expect", "gate", "silent", "absent"])
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("stale", [False, True])
+def test_failed_follow_up_without_confirmed_file(tmp_path, monkeypatch, worker_report,
+                                                interrupted, stale):
+    record, report = worker_report
+    unlink = type(report).unlink
+    deliver = TurnRunner.on_event
+    if stale:
+        report.parent.mkdir(parents=True, exist_ok=True)
+        report.write_bytes(b"old report")
+
+        def locked_once(path, **kwargs):
+            if path == report:
+                monkeypatch.setattr(type(report), "unlink", unlink)
+                raise PermissionError
+            return unlink(path, **kwargs)
+
+        monkeypatch.setattr(type(report), "unlink", locked_once)
+
+    def fail(runner, message):
+        if runner.follows and message.get("method") == protocol.N_TURN_COMPLETED:
+            if interrupted:
+                raise KeyboardInterrupt
+            message["params"]["turn"]["status"] = "failed"
+        deliver(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", fail)
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "report-missing",
+                                  sandbox=record.sandbox, role=record.role, expect="^### Not done")
+
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        outcome = run()
+        assert outcome.report_source == "message" and "first answer is kept" in outcome.error
+        assert outcome.report_read_error == ("PermissionError" if stale else "FileNotFoundError")
+    assert AgentStore("w").read_answer() == "Finished editing."
+    assert not report.exists()
+
+
+@pytest.mark.parametrize("kind", ["expect", "gate", "joined", "silent", "absent"])
 def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, kind):
     record, report = worker_report
     original = TurnRunner.on_event
 
     def interrupt(runner, message):
         original(runner, message)
+        if kind == "joined" and runner.follow_up_kind != events.FOLLOWUP_GATES:
+            return
         if runner.follows and ((kind == "silent" and runner.done) or
                                (kind != "silent" and events.completed_item(message))):
             raise KeyboardInterrupt
 
     monkeypatch.setattr(TurnRunner, "on_event", interrupt)
     with pytest.raises(KeyboardInterrupt):
-        if kind == "gate":
-            wire.gated_turn(tmp_path, monkeypatch, "report-partial",
+        if kind in ("gate", "joined"):
+            scenario = "report-fallback-then-fail" if kind == "joined" else "report-partial"
+            wire.gated_turn(tmp_path, monkeypatch, scenario,
                             wire.GateRunner({wire.GATES[0]: [1]}),
-                            commands=wire.GATES[:1], record=record)
+                            commands=wire.GATES[:1], record=record,
+                            expect="^### Not done" if kind == "joined" else "")
         else:
             scenario = {"silent": "report-silent", "absent": "report-missing"}
             wire.run_fake_turn(tmp_path, monkeypatch, scenario.get(kind, "report-partial"),
@@ -4034,8 +4081,11 @@ def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, ki
         assert not report.exists()
         return
     answer = "## Report\n### Done\nEdited café."
-    if kind == "gate":
-        assert store.read_answer().startswith(answer + "\n\n## Wrapper gates (0/1 green)")
+    if kind in ("gate", "joined"):
+        kept = answer
+        if kind == "joined":
+            kept += "\n\n## Report\n### Not done / open questions\nnone"
+        assert store.read_answer().startswith(kept + "\n\n## Wrapper gates (0/1 green)")
         assert "gate follow-up interrupted" in store.read_answer()
         assert "- FAIL" in store.read_answer() and wire.GATES[0] in store.read_answer()
     else:

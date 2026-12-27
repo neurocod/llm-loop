@@ -961,7 +961,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                             runner.unfinished_gates = ""
                     base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
-                    _join_expect(base.outcome, outcome)
+                    _join_expect(base, runner)
             if _completed(outcome) or runner.follow_up_kind:
                 try:
                     outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
@@ -1231,6 +1231,8 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
         return
     data, outcome.report_read_error = runner.report.read(report)
     text = report_text(data)
+    if runner.report.saved_report is not None:
+        runner.report.confirmed_report = (report, data if text else None)
     if text:
         outcome.report_differs = text.strip() != outcome.message_text.strip()
         outcome.text = text
@@ -1339,7 +1341,7 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         followed.follow_ups += 1
         if not ok:
             return
-        _join_expect(done, followed)
+        _join_expect(attempts[-2], attempts[-1])
         attempts[-1].follow_up_kind = ""
         done = followed
     verdict = expect_verdict(expect, done.text, completed=_completed(done))
@@ -1347,10 +1349,12 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         done.expect_met = verdict
 
 
-def _join_expect(done: TurnOutcome, followed: TurnOutcome) -> None:
+def _join_expect(base: TurnRunner, runner: TurnRunner) -> None:
+    done, followed = base.outcome, runner.outcome
     if followed.report_source != "file":
         followed.text = join_answers(done.text, followed.text)
         if done.report_source == "file" and followed.message_text:
+            runner.report.confirmed_report = base.report.confirmed_report
             followed.report_source = "file"
             followed.report_differs = done.report_differs
             followed.report_note = "follow-up answered in the message"

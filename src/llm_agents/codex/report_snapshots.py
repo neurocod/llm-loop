@@ -74,10 +74,13 @@ class AttemptReport:
     original: OriginalReport = OriginalReport()
     saved_report: Optional[Snapshot] = None
     report_error: str = ""
+    # The read cache may contain a rejected original. Restore only the
+    # selected file or its absence, including across a message-only reply.
+    confirmed_report: Optional[Snapshot] = None
 
     def restore(self) -> None:
-        if self.saved_report is not None:
-            _restore_report(*self.saved_report)
+        if self.confirmed_report is not None:
+            _restore_report(*self.confirmed_report)
 
     def read(self, report: Path) -> tuple[Optional[bytes], str]:
         # Publication must survive a failed restore (e.g. a locked file).

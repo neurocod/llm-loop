@@ -624,12 +624,14 @@ def test_worker_followup_without_a_file_keeps_one_answer(
                              "report-failed" if failed else "report-fallback",
                              sandbox=record.sandbox, role=record.role,
                              expect="^### Not done")
-    assert outcome.follow_ups == 1 and not report.exists()
+    assert outcome.follow_ups == 1
     if failed:
+        assert report.read_text(encoding="utf-8") == "## Report\n### Done\nEdited café."
         assert outcome.status == "failed" and "first answer is kept" in outcome.error
         assert outcome.report_source == "file"
         assert outcome.text == "## Report\n### Done\nEdited café."
     else:
+        assert not report.exists()
         assert outcome.status == "completed" and not outcome.error
         assert outcome.report_source == "file"
         assert outcome.text == ("## Report\n### Done\nEdited café.\n\n"

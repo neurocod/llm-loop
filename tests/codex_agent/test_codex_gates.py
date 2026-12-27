@@ -289,6 +289,10 @@ def test_a_failed_gate_follow_up_keeps_the_expect_note(
     assert "gate follow-up failed" in outcome.error
     assert outcome.report_source == "file" and outcome.follow_ups == 1
     assert outcome.report_note == "follow-up answered in the message"
+    assert report.read_text(encoding="utf-8") == "## Report\n### Done\nEdited café."
+    assert outcome.text.startswith("## Report\n### Done\nEdited café.\n\n"
+                                   "## Report\n### Not done / open questions\nnone")
+    assert AgentStore("w").read_answer() == outcome.text
     cli.print_outcome("w", outcome, quiet=False)
     assert outcome.report_note in capsys.readouterr().out.splitlines()[0]
 
