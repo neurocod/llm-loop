@@ -946,9 +946,9 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             if not runner.gates_attached and runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
             if _completed(outcome) and not runner.report.selection_complete and report is not None:
-                # Ctrl+C can precede _carry_over on a completed silent follow-up.
-                # Inherit before selection so only a vacant path is restored.
-                if runner.follow_up_kind and not outcome.text:
+                # Ctrl+C can split _keep_answer after text but before provenance.
+                # Only message_text belongs exclusively to this attempt.
+                if runner.follow_up_kind and not outcome.message_text:
                     _keep_answer(attempts[-2], runner)
                 _read_report(runner, report)
             if runner.follow_up_kind:
@@ -957,7 +957,9 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     # Attachment already kept the base text and added the
                     # gate block. The failed writer can still own the file.
                     if not runner.gates_attached:
-                        _keep_answer(base, runner)
+                        # Even an empty selection has its own read diagnostic.
+                        if not runner.report.selection_complete:
+                            _keep_answer(base, runner)
                         if runner.follow_up_kind == FOLLOWUP_GATES:
                             _attach_gates(outcome, base.outcome.gates, 0)
                             outcome.gate_note = "gate follow-up interrupted"

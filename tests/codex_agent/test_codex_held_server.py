@@ -4093,36 +4093,57 @@ def test_silent_follow_up_before_failure(tmp_path, monkeypatch, worker_report,
 
 
 @pytest.mark.parametrize("linked", [False, True])
-def test_interrupt_missing_report_restore(tmp_path, monkeypatch, linked):
+@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize("transient", [False, True])
+def test_interrupt_missing_report_restore(tmp_path, monkeypatch, caplog, linked, interrupted, transient):
     report = tmp_path / "report.md"
     attempt = report_snapshots.AttemptReport(confirmed_report=(report, b"complete"))
     link = os.link
     unlink = type(report).unlink
+    removals = []
 
     def interrupt(source, target):
         assert not report.exists()
         if linked:
             link(source, target)
-        raise KeyboardInterrupt("link interrupted")
+        if interrupted:
+            raise KeyboardInterrupt("link interrupted")
+        if not linked:
+            report.write_bytes(b"late")
+            link(source, target)
 
     def fail_cleanup(path, **kwargs):
-        unlink(path, **kwargs)
+        removals.append(path)
+        if transient and len(removals) == 2:
+            return unlink(path, **kwargs)
         raise PermissionError("cleanup denied")
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "link", interrupt)
         patch.setattr(type(report), "unlink", fail_cleanup)
-        with pytest.raises(KeyboardInterrupt, match="link interrupted"):
+        if interrupted:
+            with pytest.raises(KeyboardInterrupt, match="link interrupted"):
+                attempt.restore(only_if_missing=True)
+        else:
             attempt.restore(only_if_missing=True)
+    staged = removals[0]
+    assert removals == [staged, staged]
+    if transient:
+        assert not staged.exists() and "Cannot remove" not in caplog.text
+    else:
+        assert staged.exists() and f"Cannot remove {staged}: cleanup denied" in caplog.text
+    assert "Cannot restore" not in caplog.text
     if linked:
         assert report.read_bytes() == b"complete"
+    elif not interrupted:
+        assert report.read_bytes() == b"late"
     else:
         assert not report.exists()
 
 
 @pytest.mark.parametrize("kind", [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES])
 @pytest.mark.parametrize("replacement", ["missing", "late", "new", "blank", "denied", "no-link"])
-@pytest.mark.parametrize("interrupted", [False, "before-carry", "read"])
+@pytest.mark.parametrize("interrupted", [False, "before-carry", "mid-carry", "read"])
 def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, caplog,
                                kind, replacement, interrupted):
     record, report = worker_report
@@ -4144,6 +4165,13 @@ def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, caplog,
     def stop_before_carry(base, runner):
         assert runner is follow[0]
         raise KeyboardInterrupt("before-carry")
+
+    keep_source = turn._keep_report_source
+
+    def stop_mid_carry(base, runner):
+        assert runner.outcome.text == base.outcome.text
+        monkeypatch.setattr(turn, "_keep_report_source", keep_source)
+        raise KeyboardInterrupt("mid-carry")
 
     def deny_link(source, target):
         assert target == report and not report.exists()
@@ -4174,6 +4202,8 @@ def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, caplog,
     monkeypatch.setattr(report_snapshots, "_read_snapshot", observe)
     if interrupted == "before-carry":
         monkeypatch.setattr(turn, "_carry_over", stop_before_carry)
+    if interrupted == "mid-carry":
+        monkeypatch.setattr(turn, "_keep_report_source", stop_mid_carry)
     if replacement == "no-link":
         monkeypatch.setattr(report_snapshots.os, "link", deny_link)
 
@@ -4210,6 +4240,53 @@ def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, caplog,
         assert report.read_bytes() == b"late writer"
     else:
         assert report.read_bytes() == (data if data is not None else expected.encode())
+
+
+@pytest.mark.parametrize("kind", [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES])
+def test_empty_base_read_error(tmp_path, monkeypatch, worker_report, kind):
+    record, report = worker_report
+    deliver = TurnRunner.on_event
+    read = report_snapshots.AttemptReport.read
+    follow = []
+
+    def deny(path):
+        raise PermissionError
+
+    def silence(runner, message):
+        if not runner.follow_up_kind:
+            item = events.completed_item(message)
+            if item and item.get("type") == "agentMessage":
+                item["text"] = ""
+            if message.get("method") == protocol.N_TURN_COMPLETED:
+                report.unlink()
+        elif message.get("method") == protocol.N_TURN_COMPLETED:
+            follow.append(runner)
+            monkeypatch.setattr(report_snapshots, "_read_snapshot", deny)
+        deliver(runner, message)
+
+    def stop_once(attempt, path):
+        result = read(attempt, path)
+        if follow:
+            monkeypatch.setattr(report_snapshots.AttemptReport, "read", read)
+            raise KeyboardInterrupt("empty base")
+        return result
+
+    monkeypatch.setattr(TurnRunner, "on_event", silence)
+    monkeypatch.setattr(report_snapshots.AttemptReport, "read", stop_once)
+    with pytest.raises(KeyboardInterrupt, match="empty base"):
+        if kind == events.FOLLOWUP_GATES:
+            wire.gated_turn(tmp_path, monkeypatch, "report-silent",
+                            wire.GateRunner({wire.GATES[0]: [1]}),
+                            commands=wire.GATES[:1], record=record)
+        else:
+            wire.run_fake_turn(tmp_path, monkeypatch, "report-silent",
+                               sandbox=record.sandbox, role=record.role, expect="^### Not done")
+    runner, = follow
+    store = AgentStore("w")
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert runner.outcome.report_read_error == selection["read_error"] == "PermissionError"
+    assert (store.read_answer() or "") == runner.outcome.text
+    assert not report.exists()
 
 
 @pytest.mark.parametrize("kind", ["expect", "gate", "joined", "silent", "absent"])

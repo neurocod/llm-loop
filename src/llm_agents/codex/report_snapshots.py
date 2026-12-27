@@ -374,6 +374,18 @@ class ReportSnapshots:
         return False
 
 
+def _remove_staged_report(staged: Path) -> None:
+    # Retry a transient lock. Cleanup neither invalidates a published link
+    # nor supersedes a pending Ctrl+C.
+    for attempt in range(2):
+        try:
+            staged.unlink(missing_ok=True)
+            return
+        except OSError as cleanup:
+            if attempt:
+                logging.getLogger(__name__).warning("Cannot remove %s: %s", staged, cleanup)
+
+
 def _restore_report(report: Optional[Path], data: Optional[bytes], *,
                     only_if_missing: bool = False) -> None:
     if report is None:
@@ -396,16 +408,12 @@ def _restore_report(report: Optional[Path], data: Optional[bytes], *,
                         os.link(staged, report)
                     except FileExistsError:
                         pass
-                    staged.unlink()
                 else:
                     staged.replace(report)
-            except BaseException:
-                try:
-                    staged.unlink(missing_ok=True)
-                except OSError as cleanup:
-                    # Never let cleanup turn Ctrl+C into a swallowed OSError.
-                    logging.getLogger(__name__).warning("Cannot remove %s: %s", staged, cleanup)
-                raise
+                    staged = None
+            finally:
+                if staged is not None:
+                    _remove_staged_report(staged)
     except OSError as exc:
         if only_if_missing:
             logging.getLogger(__name__).warning("Cannot restore missing report %s: %s", report, exc)
