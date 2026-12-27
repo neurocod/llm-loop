@@ -211,6 +211,9 @@ class _Messages:
 # A rootTurnId can identify a child without giving an interrupt address.
 # Keep these keys disjoint even if a real thread id equals a turn id.
 ChildKey = Union[str, tuple[str]]
+# Start numbers are tracker-wide, even across a late thread link.
+# Before the first start only the spawning thread identifies the child.
+ChildWriter = Union[ChildKey, int]
 
 
 def _error_text(error: object) -> str:
@@ -807,7 +810,7 @@ class SubAgentTracker:
         # A checkpoint can outlive an overlapping main turn. Count only
         # newly accepted completions, never replays or interrupt requests.
         self.last_child_completion = 0
-        self.last_child_verdict = (0, False)
+        self.last_child_verdict = (0, False, frozenset())
         self._answered: dict[int, int] = {}
         self._answer_from: dict[int, int] = {}
         self._request_starts: set[str] = set()
@@ -1674,7 +1677,14 @@ class SubAgentTracker:
         result.cut = result.cut and result.status != "completed"
         if not self._inherited_completion(result):
             completed = result.status == "completed"
-            self.last_child_verdict = (self._event_order, completed and not result.error)
+            openings: set[ChildWriter] = {result.opened or thread}
+            # A spawn may have been observed before its first turn/started.
+            # A later turn on the same thread cannot claim that interval.
+            if (result.opened and child.results[0] is result
+                    and result.opened == min(child.openings, default=0)):
+                openings.add(thread)
+            self.last_child_verdict = (self._event_order, completed and not result.error,
+                                       frozenset(openings))
             if completed:
                 self.last_child_completion = self._event_order
 
@@ -1889,6 +1899,11 @@ class SubAgentTracker:
         return max(0.0, deadline - now) if deadline is not None else 0.0
 
     # --- questions
+
+    def open_writers(self) -> frozenset[ChildWriter]:
+        """An opening keeps its identity when its missing turn id arrives."""
+        return frozenset(child.opened or thread for thread, child in self._children.items()
+                         if child.running)
 
     def open_threads(self, *, late_only: bool = False) -> dict[ChildKey, str]:
         """thread -> open turn id ("" before its `turn/started`)."""

@@ -637,11 +637,12 @@ def test_silent_resend_after_held_draft(tmp_path, held_turn, stop):
         assert answer.startswith("partial report") and "discard me" not in answer
 
 
-def test_held_server_without_automatic_turn_keeps_child_file(held_turn, worker_report):
+@pytest.mark.parametrize("scenario", ["held-die", "held-die-failed"])
+def test_held_server_without_automatic_turn_keeps_child_file(held_turn, worker_report, scenario):
     record, report = worker_report
     ended = _turn_event(protocol.N_TURN_COMPLETED, "t-a")
     held_turn.when(ended, lambda: report.write_bytes(b"child file"))
-    held_turn("held-die", arrives=ended, sandbox=record.sandbox, role=record.role)
+    held_turn(scenario, arrives=ended, sandbox=record.sandbox, role=record.role)
     assert report.read_bytes() == b"child file"
 
 
@@ -942,7 +943,8 @@ def test_known_draft_before_failed_child(held_turn, worker_report, write_on_star
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
-@pytest.mark.parametrize("order", ["aAKrR", "raKAR", "raXZAR", "rR"])
+@pytest.mark.parametrize("order", ["aAKrR", "raKAR", "unnamed-raKAR", "unnamed-raTKAR",
+                                   "raXZAR", "rakYAR", "rR"])
 def test_child_at_observation(held_turn, worker_report, write_on_start, reply, order):
     record, report = worker_report
     write_on_start("t-main1", b"partial")
@@ -956,10 +958,11 @@ def test_child_at_observation(held_turn, worker_report, write_on_start, reply, o
         held_turn.when(KID_ENDED, lambda: report.write_bytes(b"observed"))
     else:
         write_on_start("t-main2", b"observed")
-    sequence = _reply_order(order, reply)
-    outcome = held_turn("held-writers-" + sequence, arrives=None if "K" in order else KID_ENDED,
+    prefix, sep, steps = order.rpartition("-")
+    scenario = "held-writers-" + prefix + sep + _reply_order(steps, reply)
+    outcome = held_turn(scenario, arrives=None if "k" in steps.lower() else KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
-    if order in ("raKAR", "rR"):
+    if steps in ("raKAR", "raTKAR", "rR"):
         assert report.read_bytes() == b"observed"
         assert outcome.status == "completed" and outcome.report_source == "message"
         assert outcome.report_read_error == "AmbiguousReportWriter"
@@ -972,7 +975,7 @@ def test_child_at_observation(held_turn, worker_report, write_on_start, reply, o
 
 @pytest.mark.parametrize("reply", ["before", "after"])
 @pytest.mark.parametrize("boundary", [protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED])
-@pytest.mark.parametrize("order", ["bBrR", "sSaArR"])
+@pytest.mark.parametrize("order", ["bBrR", "sSaArR", "aAbBrR"])
 def test_unchanged_after_locked_start(
         held_turn, worker_report, write_on_start, monkeypatch, reply, order, boundary):
     record, report = worker_report
@@ -981,6 +984,9 @@ def test_unchanged_after_locked_start(
     failures, locked = _deny_reads(report, 2)
 
     target = "a" if boundary == protocol.N_TURN_STARTED and order.startswith("s") else order[0]
+    if order == "aAbBrR":
+        write_on_start("t-a", b"draft")
+        target = "b"
     held_turn.when(_turn_event(boundary, "t-" + target),
                    lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
     outcome = held_turn("held-writers-" + _reply_order(order, reply),
@@ -988,6 +994,31 @@ def test_unchanged_after_locked_start(
     assert len(failures) == 2
     _check_report(outcome, report, b"confirmed" if order.startswith("s") else b"partial")
     assert not outcome.report_read_error
+
+
+@pytest.mark.parametrize("scenario", [
+    "held-draft-child-inside-failed", "held-writers-aAkrRp", "held-draft-failed-die"])
+def test_locked_hold_then_deleted(held_turn, worker_report, write_on_start, monkeypatch, scenario):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    failures, locked = _deny_reads(report, 2)
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-main1"),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    paused = scenario.startswith("held-draft-")
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self" if paused else "t-a"),
+                   report.unlink)
+    arrives = KID_ENDED if paused else None
+    if scenario.endswith("-die"):
+        arrives = _turn_event(protocol.N_TURN_COMPLETED, "t-self")
+        held_turn.when(arrives, lambda: report.write_bytes(b"child file"))
+    outcome = held_turn(scenario, arrives=arrives,
+                        sandbox=record.sandbox, role=record.role)
+    assert len(failures) == 2
+    if scenario.endswith("-die"):
+        assert report.read_bytes() == b"child file"
+        return
+    assert outcome.report_read_error == "PermissionError"
+    assert outcome.report_source == "message" and outcome.text.startswith("partial report")
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])

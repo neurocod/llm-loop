@@ -562,7 +562,7 @@ def held_child_turn():
         root_turn(turn_id)
         if SCENARIO == "held-delayed":
             delayed_work(turn_id, 10)
-        if SCENARIO in ("held-die", "held-ended-first"):
+        if SCENARIO in ("held-die", "held-die-failed", "held-ended-first"):
             spawn("th-fake", "th-a", "/root/a", "t-a")
             if SCENARIO == "held-die":
                 replay_child_work()
@@ -571,7 +571,8 @@ def held_child_turn():
             spawn("th-fake", "th-b", "/root/b", "t-b")
             child_edit("th-b", "b.py")
         else:
-            spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+            spawn("th-fake", "th-kid", "/root/kid",
+                  "" if "-unnamed-" in SCENARIO else "t-kid")
             child_edit("th-kid", "kid.py")
         if SCENARIO == "held-ended-first":
             child_done("th-a", "t-a", "A's result")
@@ -626,6 +627,8 @@ def held_child_turn():
                     fail("automatic failed", "other", turn_id="t-next")
             elif not SCENARIO.endswith("-unfinished"):
                 fail("automatic failed", "other", turn_id="t-self")
+                if SCENARIO == "held-draft-failed-die":
+                    sys.exit(1)
                 if SCENARIO.endswith(("-silent", "-updated")):
                     root_turn("t-silent")
                     root_done("t-silent")
@@ -634,8 +637,9 @@ def held_child_turn():
             if SCENARIO.endswith("-unfinished"):
                 sys.exit(1)
             return
-        if SCENARIO == "held-die":
-            child_done("th-a", "t-a", "A's result")
+        if SCENARIO in ("held-die", "held-die-failed"):
+            child_done("th-a", "t-a", "A's result",
+                       status="failed" if SCENARIO.endswith("-failed") else "completed")
             sys.exit(1)
         if (SCENARIO in ("held-done", "held-twice", "held-new-child", "held-again")
                 or SCENARIO.startswith("held-self-")):
@@ -696,6 +700,11 @@ def held_child_turn():
                 sys.exit(1)
             elif event in ("k", "K"):
                 writer_child_done(event == "K")
+            elif event == "T":
+                child_turn("th-kid", "t-kid")
+            elif event == "Y":
+                child_turn("th-kid", "t-next")
+                child_done("th-kid", "t-next", status="failed")
             elif event == "X":
                 spawn("th-fake", "th-new", "/root/new", "t-new")
             elif event == "Z":

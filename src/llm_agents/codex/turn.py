@@ -37,7 +37,7 @@ from .subagent_wait import (
 )
 from .main_turns import MainTurn, MainTurns
 from .subagent_report import SubAgentAccount, TurnFailure
-from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
+from .subagents import SUB_AGENT_INTERRUPT_S, ChildWriter, SubAgentTracker
 from .steer import (
     SteerInbox, SteeringServer, carried_input, mark_carried, mark_not_carried,
     mark_sending, turn_id_of,
@@ -285,12 +285,15 @@ class _HeldReport:
     after any number of these verdicts.
     """
 
-    checkpoint: tuple[Path, Optional[bytes]]
+    report: Path
+    # No checkpoint differs from confirmed absence (report, None).
+    checkpoint: Optional[tuple[Path, Optional[bytes]]]
+    known_draft: Optional[tuple[Path, Optional[bytes]]] = None
     first: Optional[str] = None
     boundary: Optional[_HeldBytes] = None
     active: set[str] = field(default_factory=set)
     owners: frozenset[str] = frozenset()
-    possible_children: frozenset[str] = frozenset()
+    possible_children: frozenset[ChildWriter] = frozenset()
     child_finished: bool = False
     pending: list[tuple[Optional[MainTurn], str, _HeldBytes, frozenset[str], bool, bool]] = field(
         default_factory=list)
@@ -326,7 +329,7 @@ class _HeldReport:
         wait.report_error = "" if current else error
 
     def observe(self, subs: SubAgentTracker) -> _HeldBytes:
-        current = self.capture(self.checkpoint[0])
+        current = self.capture(self.report)
         if self.boundary is not None:
             if self.boundary.snapshot is None:
                 # Across any number of missed boundaries the first readable
@@ -338,12 +341,12 @@ class _HeldReport:
         self.owners = frozenset(self.active)
         # A child open when these bytes first appeared can still fail
         # after another start observes them. Later children cannot own them.
-        self.possible_children = frozenset(subs.open_threads().values())
+        self.possible_children = subs.open_writers()
         self.boundary = current
         return current
 
     def child_completed(self, wait: SubAgentWait, awaiting_reply: bool, success: bool,
-                        subs: SubAgentTracker, name: str) -> None:
+                        subs: SubAgentTracker, openings: frozenset[ChildWriter]) -> None:
         if self.selected:
             return
         if self.active:
@@ -357,7 +360,7 @@ class _HeldReport:
         # A failed child sharing the path cannot identify the writer.
         # Freeze the disputed bytes until a distinct replacement arrives.
         if (not success and (self.possible_children or self.active)
-                and (current is not previous or name in self.possible_children)
+                and (current is not previous or openings & self.possible_children)
                 and not current.error):
             self.boundary = current = _HeldBytes(current.snapshot, "AmbiguousReportWriter")
         self.pending.append((None, "", current, self.owners, False, success))
@@ -384,7 +387,8 @@ class _HeldReport:
         if current == wait.failed_draft:
             return
         if current == self.checkpoint:
-            self.confirm_bytes(wait, current)
+            # A failed child alone must not arm rollback during the pause.
+            self.clear_uncertainty(wait)
         elif wait.report_error:
             self.uncertain(wait, wait.report_error, current)
         elif child_finished:
@@ -414,16 +418,26 @@ class _HeldReport:
             ours = not idle_child and candidate is requested
             self.selected = ours and success
             current = observed.snapshot
-            if current is not None and current == wait.failed_draft:
+            if current is None:
+                # Keep a known draft across missed reads, never a disputed
+                # observation. Only the next readable verdict can match it.
+                if not wait.snapshot_error:
+                    self.known_draft = wait.failed_draft
+                self.uncertain(wait, observed.error)
+                continue
+            if current == self.known_draft:
+                self.clear_uncertainty(wait)
+                wait.failed_draft = current
+            self.known_draft = None
+            if current == wait.failed_draft:
                 wait.report_restore = self.checkpoint
                 continue
             if current == self.checkpoint:
-                self.confirm_bytes(wait, self.checkpoint)
+                self.confirm_bytes(wait, current)
                 continue
             if observed.error:
                 self.uncertain(wait, observed.error, current)
                 continue
-            assert current is not None
             if idle_child and owners:
                 continue  # No change since the previous main verdict.
             elif len(owners) > 1 or (not owners and not idle_child):
@@ -440,7 +454,10 @@ class _HeldReport:
 
     def confirm_bytes(self, wait: SubAgentWait, current: tuple[Path, Optional[bytes]]) -> None:
         self.checkpoint = wait.report_restore = current
-        wait.failed_draft = None
+        self.clear_uncertainty(wait)
+
+    def clear_uncertainty(self, wait: SubAgentWait) -> None:
+        self.known_draft = wait.failed_draft = None
         wait.report_error = ""
         wait.snapshot_error = ""
         wait.preserve_file = False
@@ -466,11 +483,11 @@ class _HeldReport:
 
     def paused_verdict(self, wait: SubAgentWait, success: bool) -> None:
         if success:
-            if self.confirm(wait, self.checkpoint[0]):
+            if self.confirm(wait, self.report):
                 assert wait.report_restore is not None
                 self.checkpoint = wait.report_restore
         else:
-            current = self.read(wait, self.checkpoint[0])
+            current = self.read(wait, self.report)
             if current is not None:
                 self.failed(wait, current, self.child_finished)
         self.first = None
@@ -480,7 +497,7 @@ class _HeldReport:
         # A failed candidate is a draft whichever turn the reply would
         # have named. Preserve any subsequent write, including on Ctrl+C.
         self.settled(wait, None)
-        current = self.read(wait, self.checkpoint[0])
+        current = self.read(wait, self.report)
         if current and current != self.checkpoint and current != wait.failed_draft:
             self.uncertain(wait, "AmbiguousReportWriter", current)
 
@@ -641,13 +658,12 @@ class TurnRunner(MainAttempt):
         if not _HeldReport.confirm(wait, report):
             # Even without a publishable checkpoint a later failed writer
             # must update the quarantined bytes before another resend.
-            baseline = wait.report_restore or wait.failed_draft or (report, None)
-            self._held_checkpoint = _HeldReport(baseline)
+            self._held_checkpoint = _HeldReport(report, wait.report_restore)
             return
         # Keep a known draft quarantined. Otherwise only an automatic start
         # should arm rollback, even on the second hold of the same server.
         assert wait.report_restore is not None
-        self._held_checkpoint = _HeldReport(wait.report_restore)
+        self._held_checkpoint = _HeldReport(report, wait.report_restore)
         if not wait.failed_draft:
             wait.report_restore = None
 
@@ -689,13 +705,13 @@ class TurnRunner(MainAttempt):
             self._on_sub_agent(message, item)
             held = self._held_checkpoint
             if held is not None and self.subs.last_child_verdict != child_completion:
-                _, success = self.subs.last_child_verdict
+                _, success, openings = self.subs.last_child_verdict
                 if self._held_answer is None:
                     held.child_completed(self.servers.wait, self._pending_usage is not None,
-                                         success, self.subs, name)
+                                         success, self.subs, openings)
                 elif held.first is None:
                     if success:
-                        self.checkpoint_hold(held.checkpoint[0])
+                        self.checkpoint_hold(held.report)
                     else:
                         held.child_finished = bool(self.subs.open_threads())
                         held.paused_verdict(self.servers.wait, False)
@@ -703,7 +719,7 @@ class TurnRunner(MainAttempt):
                     held.child_finished = True
                     if not success:
                         wait = self.servers.wait
-                        current = held.read(wait, held.checkpoint[0])
+                        current = held.read(wait, held.report)
                         if current is not None:
                             held.failed(wait, current, True)
             return
@@ -1397,14 +1413,14 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     ended.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended, resend_subs=ended.subs)
+    wait = ended.servers.wait
     if ended.servers.session is not None:
-        if ended.servers.wait.report_restore is not None:
-            runner._held_checkpoint = _HeldReport(ended.servers.wait.report_restore)
+        if wait.report_restore is not None:
+            runner._held_checkpoint = _HeldReport(wait.report_restore[0], wait.report_restore)
         else:
             runner._held_checkpoint = ended._held_checkpoint
     # The old server is closed or the held main thread is idle. Only
     # bytes written after this point can resolve an earlier uncertainty.
-    wait = ended.servers.wait
     error = wait.report_error if ended.servers.session else ended.report_error
     if error:
         report = sandbox.report_path(ended.servers.record)
