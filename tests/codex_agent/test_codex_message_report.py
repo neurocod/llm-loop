@@ -190,6 +190,11 @@ def test_repeated_resume_discards_retired_turn_errors(tmp_path, monkeypatch, wor
         assert "no such thread" in outcome.error and not outcome.error_kind
     store = AgentStore("w")
     assert outcome.service_retries == events.last_turn_trace(store.events_path).retries == 1
+    boundaries = [e["method"] for e in store.events()
+                  if e.get("method") in (protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED)
+                  and e["params"].get("threadId") == "th-fake"
+                  and e["params"]["turn"]["id"] == "t-old"]
+    assert boundaries == [protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED] * 2
     assert [e["reason"] for e in store.events()
             if e.get("_meta") == events.RETRY_META and e.get("waiting")] == ["serverOverloaded"]
     assert len(wire.turn_starts(tmp_path)) == 1
