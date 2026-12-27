@@ -68,7 +68,13 @@ def note(method, params=None):
     global main_turn_id
     if method == "turn/started" and params.get("threadId") == "th-fake":
         main_turn_id = params["turn"]["id"]
-    out({"jsonrpc": "2.0", "method": method, "params": params or {}})
+    msg = {"jsonrpc": "2.0", "method": method, "params": params or {}}
+    if SCENARIO == "sub-agent-live" and method == "turn/completed":
+        # Advance the reader's clock on delivery. A server sleep can elapse
+        # before the reader begins waiting. The follow-up is main work.
+        elapsed = {"t-main": 0, "t-kid": 200, "t-wrap2": 1200}
+        msg["emittedAtMs"] = NETWORK_TIMES[0] + elapsed[params["turn"]["id"]]
+    out(msg)
 
 
 def item(payload):
@@ -456,7 +462,8 @@ def live_child_turn():
         sys.exit(1)
     if SCENARIO in STUCK_SCENARIOS:
         return
-    time.sleep(0.2)
+    if SCENARIO != "sub-agent-live":
+        time.sleep(0.2)
     if SCENARIO == "sub-agent-idle-grand":
         # The child spawns a grandchild while the main thread is idle, then
         # finishes; the grandchild finishes later still.

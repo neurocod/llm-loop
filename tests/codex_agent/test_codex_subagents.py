@@ -19,7 +19,7 @@ from llm_loop import appserver
 from codex_wire_support import (
     _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines,
 )
-from codex_wire_support import servers  # noqa: F401
+from codex_wire_support import network_clock, network_clock_base, servers  # noqa: F401
 
 
 def test_a_sub_agent_finishing_first_neither_ends_the_turn_nor_answers_it(
@@ -111,7 +111,7 @@ def test_a_resend_that_delivers_a_result_corrects_the_line_that_called_it_unread
 
 
 def test_a_child_outliving_the_main_answer_is_waited_for_and_its_result_sent(
-        tmp_path, monkeypatch, capsys):
+        tmp_path, monkeypatch, capsys, network_clock):
     """rev-a (line 708): the main thread answered after a 10 s `wait_agent`
     with two children running, and closing the server killed them. Now the
     server stays open (user decision 2026-10-24) and, once the child is
@@ -134,7 +134,7 @@ def test_a_child_outliving_the_main_answer_is_waited_for_and_its_result_sent(
     assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
     assert outcome.sub_agents.cut == [] and outcome.sub_agents.note == ""
     assert outcome.sub_agents.turn == subagents.DONE_TURN
-    assert 0.1 < outcome.sub_agents.wait_s < 20
+    assert outcome.sub_agents.wait_s == pytest.approx(0.2)
     assert ("- /root/kid: finished after a main turn had ended; its result was "
             "passed to the main thread; touched kid.py.") in outcome.text
     assert AgentStore("w").read_answer() == outcome.text
