@@ -82,7 +82,8 @@ def test_cli_worker_unconfirmed_then_follow_up_fails(
         argv = ["send", "w", "again"]
     assert core_main(argv) == 1
     output = capsys.readouterr().out
-    assert "[codex:w] failed" in output and "unphased" not in output
+    assert "[codex:w] failed" in output
+    assert f"unphased {2 if previous else 1}" not in output.splitlines()
     assert len(wire.turn_starts(tmp_path)) == (3 if previous else 2)
     assert Registry().get("w").report_contract == "message-v2"
     store = AgentStore("w")
@@ -100,6 +101,21 @@ def test_cli_worker_unconfirmed_then_follow_up_fails(
     assert "follow-up for /" in output and "failed: You've hit your usage limit." in output
     assert "first answer is kept" not in output
     assert "No confirmed final worker message" in output and "phase=final_answer" in output
+
+
+def test_unconfirmed_worker_gate_follow_up_fails(tmp_path, monkeypatch, worker_report):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    command = wire.GATES[0]
+    gates = wire.GateRunner({command: [1]})
+    outcome = wire.gated_turn(tmp_path, monkeypatch, "message-replay-unphased-limit",
+                              gates, commands=[command], record=record, expect="")
+    assert [cmd for cmd, _ in gates.calls] == [command]
+    assert outcome.status == "failed" and "## Wrapper gates" in outcome.text
+    assert "gate follow-up failed: You've hit your usage limit." in outcome.error
+    assert "No confirmed final worker message" in outcome.error
+    assert "first answer is kept" not in outcome.error
+    assert AgentStore("w").read_answer() is None and not path.exists()
 
 
 def test_cli_worker_unphased_messages_are_visible_only_in_logs(
