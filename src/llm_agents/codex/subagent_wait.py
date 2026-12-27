@@ -162,6 +162,10 @@ class SubAgentWait:
                                          for thread in running), default=0.0), 1),
                       **fields)
 
+    def begin_child_wait(self, subs: SubAgentTracker) -> None:
+        if self.started is None and subs.open_threads(late_only=True):
+            self.begin(subs)
+
     def account_time(self, account: SubAgentAccount) -> None:
         """Close the current wait and add it to `account`."""
         if self.started is not None:
@@ -250,9 +254,8 @@ def _pump_main(server: Server, attempt: Attempt, deadline: float,
         # A completed answer already delivered before teardown wins the race
         # with the ceiling, even if another thread is still reconnecting.
         if not attempt.done:
-            if (not attempt.subs.main_running and wait.started is None
-                    and attempt.subs.open_threads(late_only=True)):
-                wait.begin(attempt.subs)
+            if not attempt.subs.main_running:
+                wait.begin_child_wait(attempt.subs)
             attempt.network.deadline(deadline, baseline_s, time.monotonic())
 
 

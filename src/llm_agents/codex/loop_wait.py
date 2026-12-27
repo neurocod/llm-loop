@@ -135,7 +135,7 @@ class LoopWait(MainAttempt):
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("codex app-server event deadline expired")
                 if not self.subs.main_running and self.main_verdict() is None:
-                    self.begin_child_wait()
+                    self.wait.begin_child_wait(self.subs)
                 due = self.subs.next_due()
                 if due is not None and time.monotonic() >= due:
                     enforce_deadlines(self, self, self.wait)
@@ -155,7 +155,7 @@ class LoopWait(MainAttempt):
         if isinstance(message, dict):
             on_event(message)
             if not self.done and not self.subs.main_running and not self.settling:
-                self.begin_child_wait()
+                self.wait.begin_child_wait(self.subs)
         elif message is not None:
             self.events.append(message)
 
@@ -422,14 +422,10 @@ class LoopWait(MainAttempt):
         except (TimeoutError, RuntimeError, OSError, ValueError):
             pass  # Child settling and answer restoration still have to run.
 
-    def begin_child_wait(self):
-        if self.wait.started is None and self.subs.open_threads(late_only=True):
-            self.wait.begin(self.subs)
-
     def resume_main(self):
         if not self.turns.active:
             return False
-        self.begin_child_wait()
+        self.wait.begin_child_wait(self.subs)
         self.stream.follow_turn(self.turns.active)
         # Only a selected start can open a generation that might read
         # child results. Draining siblings leaves the verdict boundary intact.
@@ -451,7 +447,7 @@ class LoopWait(MainAttempt):
             # The finite reply buffer belongs to the stream even when no
             # child remains to keep the shared idle pump running.
             if self.main_verdict() is None:
-                self.begin_child_wait()
+                self.wait.begin_child_wait(self.subs)
             if self.turns.awaiting_reply:
                 self.pump(None, self.on_event)
             await_main_and_sub_agents(

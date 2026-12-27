@@ -626,12 +626,9 @@ def _run_worker_stream(monkeypatch, server, initial):
     return runner
 
 
-@pytest.mark.parametrize("reader", ["worker", "loop"])
-@pytest.mark.parametrize("phase", [
-    "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt",
-    "failed-chain", "network", "child-network", "nested-child", "anonymous-child",
-    "threadless", "nested-threadless", "child-replay", "near-end", "late-child"])
-def test_sibling_wait_boundary(monkeypatch, reader, phase):
+def _sibling_stream(monkeypatch, phase):
+    from types import SimpleNamespace
+
     from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
 
     now = [0.0]
@@ -745,16 +742,28 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
             now[0] = deadline
             raise TimeoutError(what)
         now[0] = at
-        event = take(deadline, what)
-        return event
+        return take(deadline, what)
 
     server.take = read
-    expected = int(drain or (reader == "worker" and phase == "interrupt"))
+    return server, initial, SimpleNamespace(
+        sentinel=sentinel, cuts=cuts, drain=drain, timeout=timeout,
+        finish=end if timeout else end - 1 if phase == "near-end" else 0,
+        reconnect=reconnect, child_credit=credit if child_retry else 0)
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+@pytest.mark.parametrize("phase", [
+    "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt",
+    "failed-chain", "network", "child-network", "nested-child", "anonymous-child",
+    "threadless", "nested-threadless", "child-replay", "near-end", "late-child"])
+def test_sibling_wait_boundary(monkeypatch, reader, phase):
+    server, initial, stream = _sibling_stream(monkeypatch, phase)
+    expected = int(stream.drain or (reader == "worker" and phase == "interrupt"))
     if reader == "worker":
         attempt = _run_worker_stream(monkeypatch, server, initial)
         out = attempt.outcome
         commands, edits, tokens = out.commands, out.file_changes, out.input_tokens
-        assert out.context_tokens == (17 if drain else 24)
+        assert out.context_tokens == (17 if stream.drain else 24)
     else:
         proc = providers._CodexAppProcess(server, initial, "root", "first")
         events = list(proc.stdout)
@@ -770,18 +779,18 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
         commands, edits = items.count("command_execution"), items.count("file_change")
         tokens = (_input_tokens(reader, attempt) if phase == "interrupt"
                   else events[-1]["usage"]["input_tokens"])
-    assert list(server.events) == ([] if phase == "interrupt" else [sentinel])
+    assert list(server.events) == ([] if phase == "interrupt" else [stream.sentinel])
     assert len(server.calls) == int(phase in ("interrupt", "late-child"))
     if phase == "late-child":
-        assert cuts == [(100 + subagents.SUB_AGENT_GRACE_S,
-                         {"threadId": "child", "turnId": "child-turn"})]
-    assert now[0] == (end if timeout else end - 1 if phase == "near-end" else 0)
-    if reconnect:
-        assert attempt.network.child_s == (150 if child_retry else 0)
+        assert stream.cuts == [(100 + subagents.SUB_AGENT_GRACE_S,
+                                {"threadId": "child", "turnId": "child-turn"})]
+    assert time.monotonic() == stream.finish
+    if stream.reconnect:
+        assert attempt.network.child_s == stream.child_credit
         assert not attempt.network.pending
     assert attempt.message() == ("recovered" if phase == "failed-chain" else "initial answer")
     assert bool(attempt.main_verdict()) == (phase == "interrupt")
-    assert bool(attempt.sub_agents.failure) == timeout
+    assert bool(attempt.sub_agents.failure) == stream.timeout
     assert (commands, edits, tokens) == (
         expected + (phase == "failed-chain"), expected, 35 if expected else 24)
 

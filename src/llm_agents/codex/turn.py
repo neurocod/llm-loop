@@ -525,8 +525,7 @@ class TurnRunner(MainAttempt):
                     wait.report_restore = previous  # unchanged failed draft
         if not self.turns.active:
             return False
-        if wait.started is None and self.subs.open_threads(late_only=True):
-            wait.begin(self.subs)
+        wait.begin_child_wait(self.subs)
         self.done = False
         return True
 
