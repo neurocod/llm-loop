@@ -1004,6 +1004,29 @@ def test_worker_pre_reply_error_diagnostic():
     assert worker.outcome.status == "completed"
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+def test_follow_up_request_propagates_failure(cancel):
+    from llm_agents.codex.loop_wait import WaitStopped
+
+    server = Server("completed")
+    wait = _spawn_reader("loop", server)
+    stopped = WaitStopped("cancelled")
+
+    def request(*args, **kwargs):
+        if cancel:
+            raise stopped
+        return {"turn": {}}
+
+    server.request = request
+    with pytest.raises(WaitStopped if cancel else RuntimeError) as caught:
+        wait.request("turn/start", {"threadId": "root"}, on_event=wait.on_event)
+    if cancel:
+        assert caught.value is stopped
+    else:
+        assert type(caught.value) is RuntimeError
+        assert "did not identify a new turn" in str(caught.value)
+
+
 @pytest.mark.parametrize("stage", ["cancel_before_start", "cancel_after_start", "rejected"])
 def test_rejected_follow_up_drain_keeps_output_unselected(stage):
     server = Server("completed")
