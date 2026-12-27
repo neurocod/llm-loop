@@ -136,6 +136,8 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
 
 @pytest.mark.parametrize("scenario", ["message-replay-live-only", "message-replay-mixed",
                                       "message-replay-unfinished", "message-replay-live-accepted",
+                                      "message-replay-old-loose", "message-replay-old-limit",
+                                      "message-replay-resume-empty", "message-replay-old-unnamed",
                                       "message-replay-failed", "message-replay-limit"])
 def test_only_live_resume_errors_trigger_retry(tmp_path, monkeypatch, worker_report, scenario):
     record, path = worker_report
@@ -154,14 +156,14 @@ def test_only_live_resume_errors_trigger_retry(tmp_path, monkeypatch, worker_rep
                    for e in trace)
     retries = [e["reason"] for e in trace
                if e.get("_meta") == events.RETRY_META and e.get("waiting")]
-    if scenario in ("message-replay-limit", "message-replay-live-accepted"):
+    if scenario in ("message-replay-limit", "message-replay-live-accepted", "message-replay-old-limit"):
         accepted = scenario == "message-replay-live-accepted"
         assert outcome.status == "failed" and outcome.error == ("turn limit" if accepted else "live limit")
         assert outcome.error_kind == "usageLimitExceeded" and not retries
         assert [s["params"]["input"][0]["text"] for s in wire.turn_starts(tmp_path)] == (
             ["start", "again"] if accepted else ["start"])
         assert path.read_bytes() == b"first"
-    elif scenario == "message-replay-failed":
+    elif scenario in ("message-replay-failed", "message-replay-old-loose", "message-replay-old-unnamed"):
         assert outcome.status == "failed" and "no such thread" in outcome.error
         assert not outcome.error_kind and not outcome.service_retries and not retries
         assert path.read_bytes() == b"first"
@@ -188,11 +190,23 @@ def test_successful_opener_cannot_mask_start_refusal(tmp_path, monkeypatch, work
     assert events.last_turn_trace(AgentStore("w").events_path).status == "failed"
 
 
-def test_replay_does_not_close_the_live_status(tmp_path, monkeypatch, worker_report):
+def test_closed_after_valid_opener_does_not_reuse_overload(tmp_path, monkeypatch, worker_report):
     record, _ = worker_report
-    wire.install_fake_server(monkeypatch, tmp_path, "message-replay")
+    wire.install_fake_server(monkeypatch, tmp_path, "message-replay-name-closed")
+    outcome = turn.run_turn(record=record, prompt="start", resume=False,
+                            sleep=lambda _: None, reachable=lambda: True)
+    assert outcome.status == "failed" and "closed" in outcome.error
+    assert not outcome.error_kind and not outcome.service_retries
+    assert not wire.turn_starts(tmp_path)
+
+
+@pytest.mark.parametrize("scenario", ["message-replay", "message-replay-unfinished"])
+def test_replay_does_not_close_the_live_status(tmp_path, monkeypatch, worker_report, scenario):
+    record, _ = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
     record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
-    turn.run_turn(record=record, prompt="again", resume=True)
+    turn.run_turn(record=record, prompt="again", resume=True,
+                  sleep=lambda _: None, reachable=lambda: True)
     log = list(AgentStore("w").events())
     start = max(i for i, e in enumerate(log) if e.get("_meta") == events.TURN_META)
     partial = AgentStore("partial")
@@ -211,6 +225,7 @@ def test_replay_does_not_close_the_live_status(tmp_path, monkeypatch, worker_rep
 
 @pytest.mark.parametrize("scenario, retries, expected", [
     ("message-replay-start-drop", 1, ["task B"]),
+    ("message-replay-start-empty", 1, ["task B"]),
     ("message-drop", 1, ["task B", turn.SERVICE_RETRY_PROMPT]),
     ("message-replay-drop-open", 2, ["task B", turn.SERVICE_RETRY_PROMPT]),
 ])

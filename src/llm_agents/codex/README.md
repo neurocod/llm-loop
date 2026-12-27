@@ -122,10 +122,11 @@ the gates with their commands, and the task's limits.
 "stream disconnected before completion: Unable to verify model access" after
 five server reconnects is an OpenAI failure (on 2026-09-13 it took down three
 workers within ninety seconds); the thread and the edits in the tree are
-intact, so the wrapper resends the turn ON THE SAME thread, asking it to carry
-on — `turn.MAX_SERVICE_RETRIES` times, with a pause
-(`turn.SERVICE_RETRY_PAUSES_S`) and an API reachability check before each
-attempt; what counts as a service failure is `service.is_service_failure`.
+intact. The wrapper retries on the same thread with the pending input if
+opening the thread failed. Once the task may have reached the agent, the
+wrapper asks it to continue. Each of up to `turn.MAX_SERVICE_RETRIES` attempts
+starts with a pause (`turn.SERVICE_RETRY_PAUSES_S`) and an API reachability
+check. See `service.is_service_failure` for the retry criteria.
 Sub-agents still running at the drop keep their server for the resend, and its
 text carries what became of every child no completed turn accounts for
 (`turn._retry_service_drops`).

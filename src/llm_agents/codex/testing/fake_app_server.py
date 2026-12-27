@@ -298,7 +298,7 @@ def root_done(turn_id):
     child_done("th-fake", turn_id)
 
 
-def opener_overload():
+def opener_overload(*, disconnect=True):
     marker = os.path.join(WORK, "opener-error")
     if os.path.exists(marker):
         return
@@ -306,9 +306,9 @@ def opener_overload():
         handle.write("1")
     note("error", {"threadId": "th-fake", "willRetry": False,
                    "error": {"message": "live overload", "codexErrorInfo": "serverOverloaded"}})
-    if SCENARIO not in ("message-replay-start-refused", "message-replay-live-refused",
-                        "message-replay-live-accepted"):
+    if disconnect:
         sys.exit(1)
+    return True
 
 
 def refuse_start(request_id):
@@ -1336,7 +1336,7 @@ def run_turn():
                 if SCENARIO == "network-child-only":
                     # Main-thread progress does not recover the child's stream.
                     note("item/started", {"threadId": "th-fake"})
-                if SCENARIO in ("network-stale", "network-ceiling-across-retries"):
+                if SCENARIO in ("network-stale", "network-stale-opener", "network-ceiling-across-retries"):
                     # Staleness alone leaves work time; only the second tick
                     # exhausts the 100 s work budget plus credited silence.
                     out({"method": "thread/tokenUsage/updated", "params": {},
@@ -1532,27 +1532,41 @@ def main():
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"userAgent": "fake-app-server"}})
         elif method in ("thread/start", "thread/resume"):
+            if method == "thread/resume" and SCENARIO == "network-stale-opener":
+                opener_overload()
             if SCENARIO.startswith("message-replay") and method == "thread/resume":
-                if SCENARIO in ("message-replay-failed", "message-replay-mixed"):
+                if SCENARIO in ("message-replay-old-loose", "message-replay-old-limit",
+                                "message-replay-old-unnamed"):
+                    old_id = "" if SCENARIO == "message-replay-old-unnamed" else "t-old"
+                    root_turn(old_id)
+                    note("error", {"threadId": "th-fake", "willRetry": False,
+                                   "error": {"message": "old overload",
+                                             "codexErrorInfo": "serverOverloaded"}})
+                    note("turn/completed", {"threadId": "th-fake", "turn": {
+                        "id": old_id, "status": "failed"}})
+                elif SCENARIO in ("message-replay-failed", "message-replay-mixed"):
                     root_turn("t-old")
                     fail("old disconnect", "responseStreamDisconnected", turn_id="t-old")
                 elif SCENARIO == "message-replay-unfinished":
                     root_turn("t-old")
-                elif SCENARIO not in ("message-replay-live-only", "message-replay-start-drop"):
+                elif SCENARIO not in ("message-replay-live-only", "message-replay-start-drop",
+                                      "message-replay-start-empty"):
                     root_turn("t1")
                     says_in("t1", "first")
                     root_done("t1")
-                if SCENARIO == "message-replay-limit":
+                if SCENARIO in ("message-replay-limit", "message-replay-old-limit"):
                     note("error", {"threadId": "th-fake", "willRetry": False,
                                    "error": {"message": "live limit",
                                              "codexErrorInfo": "usageLimitExceeded"}})
                     refuse_start(request_id)
                     continue
                 if SCENARIO in ("message-replay-live-only", "message-replay-mixed",
-                                "message-replay-unfinished", "message-replay-drop-open",
-                                "message-replay-live-refused", "message-replay-live-accepted"):
+                                "message-replay-unfinished", "message-replay-drop-open"):
                     opener_overload()
-                if SCENARIO in ("message-replay-resume-refused", "message-replay-failed"):
+                if SCENARIO in ("message-replay-live-refused", "message-replay-live-accepted"):
+                    opener_overload(disconnect=False)
+                if SCENARIO in ("message-replay-resume-refused", "message-replay-failed",
+                                "message-replay-old-loose", "message-replay-old-unnamed"):
                     refuse_start(request_id)
                     continue
             if SCENARIO == "held-die" and method == "thread/resume":
@@ -1566,11 +1580,18 @@ def main():
                      "method": "item/tool/requestUserInput", "params": {}})
             note("thread/started", {"thread": {"id": "th-fake"}})
             if method == "thread/start" and SCENARIO in (
-                    "message-replay-start-drop", "message-replay-start-refused"):
-                opener_overload()
+                    "message-replay-start-drop", "message-replay-start-refused", "message-replay-name-closed"):
+                opener_overload(disconnect=SCENARIO == "message-replay-start-drop")
+            if ((method == "thread/start" and SCENARIO == "message-replay-start-empty") or
+                    (method == "thread/resume" and SCENARIO == "message-replay-resume-empty")):
+                if opener_overload(disconnect=False):
+                    out({"jsonrpc": "2.0", "id": request_id, "result": {"thread": {}}})
+                    continue
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"thread": {"id": "th-fake"}}})
         elif method == "thread/name/set":
+            if SCENARIO == "message-replay-name-closed":
+                sys.exit(1)
             out({"jsonrpc": "2.0", "id": request_id, "result": {}})
             if SCENARIO == "deaf":
                 time.sleep(60)  # alive, and reads nothing more

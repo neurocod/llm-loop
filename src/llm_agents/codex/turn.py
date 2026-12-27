@@ -305,7 +305,7 @@ class TurnRunner(MainAttempt):
         self.outcome = TurnOutcome()
         self.start_requested = False
         self._last_success = ""
-        self._resume_errors: Optional[MainTurnErrors] = None
+        self._resume_errors: Optional[dict[Optional[str], MainTurnErrors]] = None
         self._saved_turn: Optional[MainTurn] = None
         self._saved_answer: Optional[tuple] = None
         self.report = AttemptReport()
@@ -510,12 +510,19 @@ class TurnRunner(MainAttempt):
     @contextmanager
     def resuming(self):
         # Track replayed turns for accounting and ID retirement, but never
-        # publish them. An unfinished replay can leave an old turn active.
-        # During resume, attribute untagged main errors to the opener.
-        self._resume_errors = MainTurnErrors()
+        # publish them. An untagged error during a replay is provisional
+        # until that turn completes. If the opener dies first, it can be
+        # the only evidence of a live service failure.
+        self._resume_errors = {}
         try:
             yield
         finally:
+            if self._resume_errors:
+                # An error outside any replay is stronger evidence than
+                # one under an unfinished turn.
+                error = self._resume_errors.get(None) or next(iter(self._resume_errors.values()))
+                self.outcome.error = error.error
+                self.outcome.error_kind = error.error_kind
             self._resume_errors = None
             self.turns.finish_replay()
             self.done = False
@@ -525,9 +532,9 @@ class TurnRunner(MainAttempt):
         if method == N_ERROR and params.get("willRetry"):
             return
         if self._resume_errors is not None and method == N_ERROR and not turn_id:
-            self._resume_errors.record_error(params)
-            self.outcome.error = self._resume_errors.error
-            self.outcome.error_kind = self._resume_errors.error_kind
+            # None means outside a turn. Older servers can announce a turn with ID "".
+            owner = self.turns.context_turn
+            self._resume_errors.setdefault(owner, MainTurnErrors()).record_error(params)
             return
         identified = self.export is not None and identifies_turn(params, self.outcome.thread_id, turn_id)
         if self.export and method not in (N_ERROR, N_TURN_COMPLETED) and (
@@ -539,6 +546,8 @@ class TurnRunner(MainAttempt):
             return
         reported = self.turns.reported
         if turn.ended:
+            if self._resume_errors is not None:
+                self._resume_errors.pop(turn_id, None)
             turn.identified_verdict = identified
             pending = self._pending_usage
             held = self._held_checkpoint
@@ -1149,10 +1158,10 @@ def _service_drop(outcome: TurnOutcome) -> str:
     buy a second full-length one. And the SERVER must have named the reason —
     which a purely local failure (the app-server process dying, an OSError)
     never does, so it is refused for want of a kind rather than by a rule of its
-    own. A local death that FOLLOWS a service error keeps that error's kind and
-    is retried, deliberately: the stream had already broken for the reason this
-    exists for. The exception is a timeout while the CLI explicitly waits for
-    network: `network_wait_timeout` permits the same reachability check and
+    own. A local death during the same operation retains the service error's
+    kind. A validated thread reply ends that operation, so a later disconnect
+    cannot revive an opener error. The exception is a timeout while the CLI
+    explicitly waits for network: `network_wait_timeout` permits the same reachability check and
     resend. Exhausting the caller-wide network allowance is terminal.
     """
     if outcome.status == "timeout" and outcome.network_wait_timeout:
@@ -1226,6 +1235,9 @@ def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
                          sleep: Callable[[float], None],
                          reachable: Callable[[], bool]) -> None:
     """Resend a turn the service dropped, up to `MAX_SERVICE_RETRIES` times.
+
+    Keep the pending input across opener failures. Once turn/start may have
+    delivered the task, ask the agent to continue instead of starting over.
 
     The failure this exists for: on 2026-09-13 OpenAI dropped three workers'
     turns inside a minute ("stream disconnected before completion: Unable to
@@ -1897,15 +1909,14 @@ def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
                                     sandbox.thread_params(record),
                                     timeout=THREAD_OPEN_TIMEOUT_S,
                                     on_event=runner.on_event)
-        # A loose error only explains a failed opener. A later refusal or
-        # timeout of turn/start must stand on its own on either path.
-        runner.outcome.error = runner.outcome.error_kind = ""
     finally:
         log({"_meta": OPENER_META, "phase": OPENER_DONE,
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     thread_id = str((thread.get("thread") or {}).get("id") or "")
     if not thread_id:
-        raise RuntimeError(f"{M_THREAD_START} returned no thread id")
+        method = M_THREAD_RESUME if resume_thread else M_THREAD_START
+        raise RuntimeError(f"{method} returned no thread id")
+    runner.outcome.error = runner.outcome.error_kind = ""
     runner.outcome.thread_id = thread_id
     if on_thread is not None:
         on_thread(thread_id)

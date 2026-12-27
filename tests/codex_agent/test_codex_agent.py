@@ -167,18 +167,19 @@ def test_network_wait_ceiling_is_terminal(tmp_path, monkeypatch, network_clock):
 
 
 @pytest.mark.parametrize("network_clock_base", DRIFT_BASES)
+@pytest.mark.parametrize("scenario, retries", [("network-stale", 1), ("network-stale-opener", 2)])
 def test_network_wait_timeout_resends_same_thread(
-        tmp_path, monkeypatch, network_clock):
+        tmp_path, monkeypatch, network_clock, scenario, retries):
     checks, pauses = [], []
     outcome = wire.run_fake_turn(
-        tmp_path, monkeypatch, "network-stale", timeout=100,
+        tmp_path, monkeypatch, scenario, timeout=100,
         reachable=lambda: checks.append(True) or True, sleep=pauses.append)
     assert outcome.status == "completed" and not outcome.error
-    assert outcome.service_retries == 1
+    assert outcome.service_retries == retries
     assert outcome.network_wait_s == 366
-    assert checks == [True] and pauses == [turn.SERVICE_RETRY_PAUSES_S[0]]
+    assert checks == [True] * retries and pauses == list(turn.SERVICE_RETRY_PAUSES_S[:retries])
     resumed = [m for m in wire.received(tmp_path) if m.get("method") == "thread/resume"]
-    assert len(resumed) == 1 and resumed[0]["params"]["threadId"] == "th-fake"
+    assert [m["params"]["threadId"] for m in resumed] == ["th-fake"] * retries
     starts = wire.turn_starts(tmp_path)
     assert len(starts) == 2 and starts[1]["params"]["threadId"] == "th-fake"
     prompt = starts[1]["params"]["input"][0]["text"]
