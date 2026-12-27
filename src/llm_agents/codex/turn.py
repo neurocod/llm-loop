@@ -1239,7 +1239,7 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
     outcome = runner.outcome
     if outcome.message_text or not outcome.report_source:
         outcome.report_source = "message"
-    if report is None or outcome.status != "completed" or outcome.error:
+    if report is None or not _completed(outcome):
         return
     data, outcome.report_read_error = runner.report.read(report)
     text = report_text(data)
@@ -1299,7 +1299,7 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     followed.follow_ups = done.follow_ups
     followed.expect = done.expect
     _carry_over(attempts[-2], follow_up)
-    if followed.status != "completed" or followed.error:
+    if not _completed(followed):
         _keep_answer(attempts[-2], follow_up)
         # Restore the same answer on disk before gate reruns or publication.
         attempts[-2].report.restore()
@@ -1450,7 +1450,7 @@ def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
         done.gate_note = ("gates not run: no host policy, and this call passed "
                           "none (spawn --gates-from-prompt)")
         return
-    if done.status != "completed" or done.error:
+    if not _completed(done):
         done.gate_note = "gates not run: the turn did not complete"
         return
     project = Path(record.cwd or host_root())

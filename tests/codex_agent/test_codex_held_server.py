@@ -4171,6 +4171,15 @@ def test_interrupt_missing_report_restore(tmp_path, monkeypatch, caplog, linked,
         assert not report.exists()
 
 
+def _run_silent_follow_up(tmp_path, monkeypatch, record, kind, *, gate_results):
+    if kind == events.FOLLOWUP_GATES:
+        return wire.gated_turn(tmp_path, monkeypatch, "report-silent",
+                               wire.GateRunner({wire.GATES[0]: gate_results}),
+                               commands=wire.GATES[:1], record=record)
+    return wire.run_fake_turn(tmp_path, monkeypatch, "report-silent",
+                              sandbox=record.sandbox, role=record.role, expect="^### Not done")
+
+
 @pytest.mark.parametrize("kind", [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES])
 @pytest.mark.parametrize("replacement", ["missing", "late", "new", "blank", "denied", "no-link"])
 @pytest.mark.parametrize("interrupted", [False, "before-carry", "mid-carry", "read"])
@@ -4238,12 +4247,7 @@ def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, caplog,
         monkeypatch.setattr(report_snapshots.os, "link", deny_link)
 
     def run():
-        if kind == events.FOLLOWUP_GATES:
-            return wire.gated_turn(tmp_path, monkeypatch, "report-silent",
-                                   wire.GateRunner({wire.GATES[0]: [1, 0]}),
-                                   commands=wire.GATES[:1], record=record)
-        return wire.run_fake_turn(tmp_path, monkeypatch, "report-silent",
-                                  sandbox=record.sandbox, role=record.role, expect="^### Not done")
+        return _run_silent_follow_up(tmp_path, monkeypatch, record, kind, gate_results=[1, 0])
 
     if interrupted:
         with pytest.raises(KeyboardInterrupt, match=interrupted):
@@ -4304,13 +4308,7 @@ def test_empty_base_read_error(tmp_path, monkeypatch, worker_report, kind):
     monkeypatch.setattr(TurnRunner, "on_event", silence)
     monkeypatch.setattr(report_snapshots.AttemptReport, "read", stop_once)
     with pytest.raises(KeyboardInterrupt, match="empty base"):
-        if kind == events.FOLLOWUP_GATES:
-            wire.gated_turn(tmp_path, monkeypatch, "report-silent",
-                            wire.GateRunner({wire.GATES[0]: [1]}),
-                            commands=wire.GATES[:1], record=record)
-        else:
-            wire.run_fake_turn(tmp_path, monkeypatch, "report-silent",
-                               sandbox=record.sandbox, role=record.role, expect="^### Not done")
+        _run_silent_follow_up(tmp_path, monkeypatch, record, kind, gate_results=[1])
     runner, = follow
     store = AgentStore("w")
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
