@@ -236,7 +236,8 @@ class ContextUsage(Protocol):
 
 
 def update_context(target: ContextUsage, params: dict, started: Optional[str]) -> bool:
-    if started is None or (params.get("turnId") and params["turnId"] != started):
+    turn_id = event_turn_id(params)
+    if started is None or turn_id is None or (turn_id and turn_id != started):
         return False
     usage = params.get("tokenUsage")
     if not isinstance(usage, dict):

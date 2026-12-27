@@ -2052,6 +2052,52 @@ def test_invalid_items_before_dispatch():
     assert seen == [valid]
 
 
+@pytest.mark.parametrize("method", ["item/started", "item/completed"])
+def test_steer_read_turn_ids(tmp_path, method):
+    from llm_agents.codex import steer
+
+    records = []
+    steering = steer.SteeringServer(None, None, None, records.append, fresh=False)
+    note = steer.SteerNote(tmp_path / "note", "client", "check", "first")
+    note.path.touch()
+    steering._sent[note.id] = note
+    item = {"type": "userMessage", "clientId": note.id}
+    steering._consumed({"method": method, "params": {
+        "item": item, "turnId": "first", "turn": {"id": "other"}}})
+    assert note.path.exists() and not records
+    steering._consumed({"method": method, "params": {"item": item}})
+    assert not note.path.exists()
+    assert [(r["phase"], r["turn"]) for r in records] == [(codex_events.STEER_CONSUMED, "first")]
+
+
+@pytest.mark.parametrize("ids, accepted", [
+    ({"turnId": "first", "turn": {"id": "other"}}, False),
+    ({"turn": {"id": "other"}}, False),
+    ({"turn": {"id": "first"}}, True),
+    ({}, True),
+])
+def test_context_turn_ids(tmp_path, ids, accepted):
+    import json
+
+    from llm_agents.codex.turn import TurnRunner, TurnOutcome
+
+    runner = TurnRunner()
+    runner.outcome.thread_id = "root"
+    records = [{"_meta": codex_events.TURN_META}]
+    runner.event_log = records.append
+    params = {"threadId": "root", **ids,
+              "tokenUsage": {"last": {"totalTokens": 80}, "modelContextWindow": 100}}
+    for event in (turn("turn/started", "root", "first"),
+                  {"method": "thread/tokenUsage/updated", "params": params}):
+        records.append(event)
+        runner.on_event(event)
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    trace = codex_events.last_turn_trace(path)
+    assert trace.context_tokens == runner.outcome.context_tokens == (80 if accepted else 0)
+    assert codex_events.update_context(TurnOutcome(), params, "first") is accepted
+
+
 def test_trace_early_child_command(tmp_path):
     import json
 
