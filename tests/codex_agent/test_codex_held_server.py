@@ -4092,6 +4092,70 @@ def test_silent_follow_up_before_failure(tmp_path, monkeypatch, worker_report,
     assert report.read_text(encoding="utf-8") == expected
 
 
+@pytest.mark.parametrize("kind", [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES])
+@pytest.mark.parametrize("replacement", ["missing", "late", "new", "blank"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, kind, replacement, interrupted):
+    record, report = worker_report
+    deliver = TurnRunner.on_event
+    read = report_snapshots.AttemptReport.read
+    follow = []
+    stopped = False
+    data = {"new": b"new report", "blank": b" \n"}.get(replacement)
+
+    def finish(runner, message):
+        if runner.follow_up_kind and message.get("method") == protocol.N_TURN_COMPLETED:
+            assert runner.follow_up_kind == kind
+            follow.append(runner)
+            if data is not None:
+                report.write_bytes(data)
+        deliver(runner, message)
+
+    def stop_once(attempt, path):
+        nonlocal stopped
+        result = read(attempt, path)
+        if not stopped and follow and attempt is follow[0].report:
+            if replacement == "late":
+                report.write_bytes(b"late writer")
+            if interrupted:
+                stopped = True
+                raise KeyboardInterrupt
+        return result
+
+    monkeypatch.setattr(TurnRunner, "on_event", finish)
+    monkeypatch.setattr(report_snapshots.AttemptReport, "read", stop_once)
+
+    def run():
+        if kind == events.FOLLOWUP_GATES:
+            return wire.gated_turn(tmp_path, monkeypatch, "report-silent",
+                                   wire.GateRunner({wire.GATES[0]: [1, 0]}),
+                                   commands=wire.GATES[:1], record=record)
+        return wire.run_fake_turn(tmp_path, monkeypatch, "report-silent",
+                                  sandbox=record.sandbox, role=record.role, expect="^### Not done")
+
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        assert stopped
+        outcome = follow[0].outcome
+    else:
+        outcome = run()
+    assert len(follow) == 1
+    expected = "new report" if replacement == "new" else "## Report\n### Done\nEdited café."
+    assert outcome.status == "completed" and outcome.report_source == "file"
+    assert outcome.report_read_error == ("FileNotFoundError" if data is None else "")
+    assert outcome.text == AgentStore("w").read_answer()
+    if kind == events.FOLLOWUP_GATES:
+        heading = "Gates not rerun" if interrupted else "## Wrapper gates"
+        assert outcome.text.startswith(expected + "\n\n" + heading)
+    else:
+        assert outcome.text == expected
+    if replacement == "late":
+        assert report.read_bytes() == b"late writer"
+    else:
+        assert report.read_bytes() == (data if data is not None else expected.encode())
+
+
 @pytest.mark.parametrize("kind", ["expect", "gate", "joined", "silent", "absent"])
 def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, kind):
     record, report = worker_report

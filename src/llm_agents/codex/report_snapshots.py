@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import tempfile
 import warnings
 from dataclasses import dataclass
@@ -77,10 +78,11 @@ class AttemptReport:
     # The read cache may contain a rejected original. Restore only the
     # selected file or its absence, including across a message-only reply.
     confirmed_report: Optional[Snapshot] = None
+    selection_complete: bool = False
 
-    def restore(self) -> None:
+    def restore(self, *, only_if_missing: bool = False) -> None:
         if self.confirmed_report is not None:
-            _restore_report(*self.confirmed_report)
+            _restore_report(*self.confirmed_report, only_if_missing=only_if_missing)
 
     def read(self, report: Path) -> tuple[Optional[bytes], str]:
         # Publication must survive a failed restore (e.g. a locked file).
@@ -369,12 +371,14 @@ class ReportSnapshots:
         return False
 
 
-def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
+def _restore_report(report: Optional[Path], data: Optional[bytes], *,
+                    only_if_missing: bool = False) -> None:
     if report is None:
         return
     try:
         if data is None:
-            report.unlink(missing_ok=True)
+            if not only_if_missing:
+                report.unlink(missing_ok=True)
         else:
             # A later turn may have replaced the scratch entry with a
             # link. Never truncate another file through it.
@@ -383,7 +387,12 @@ def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
             try:
                 with target:
                     target.write(data)
-                staged.replace(report)
+                if only_if_missing:
+                    # A writer may have created the entry since the missing snapshot.
+                    os.link(staged, report)
+                    staged.unlink()
+                else:
+                    staged.replace(report)
             except BaseException:
                 staged.unlink(missing_ok=True)
                 raise

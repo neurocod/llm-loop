@@ -945,7 +945,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             outcome = runner.outcome
             if not runner.gates_attached and runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
-            if _completed(outcome) and not outcome.report_source and report is not None:
+            if _completed(outcome) and not runner.report.selection_complete and report is not None:
                 _read_report(runner, report)
             if runner.follow_up_kind:
                 base = attempts[-2]
@@ -1254,6 +1254,10 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
     elif outcome.report_source != "file" and runner.report.saved_report is not None:
         # A silent follow-up keeps its inherited file until it selects a replacement.
         runner.report.confirmed_report = (report, None)
+    elif outcome.report_source == "file" and runner.report.saved_report == (report, None):
+        runner.report.restore(only_if_missing=True)
+    # A silent follow-up can inherit both text and source before its own read.
+    runner.report.selection_complete = True
 
 
 def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
