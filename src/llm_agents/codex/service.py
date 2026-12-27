@@ -21,6 +21,8 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
 
+from llm_loop.wire import codex_app_event_thread, codex_app_from_sub_agent
+
 from ..answer_contract import reports_usage_limit
 
 # The closed set of `codexErrorInfo` values, read from the schema bundle
@@ -262,11 +264,16 @@ class NetworkWait:
                 main_thread: str = "") -> bool:
         """Fold a run's event; return whether the visible state changed."""
         self.main_thread = main_thread or self.main_thread
+        thread = codex_app_event_thread(message)
+        if not thread and codex_app_from_sub_agent(message, self.main_thread):
+            # rootTurnId identifies a child but cannot tell us which
+            # thread reconnected. Never charge or clear the main wait.
+            return False
+        thread = thread or self.main_thread
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
         self._accrue(now)
         method = str(message.get("method") or "")
-        thread = str((message.get("params") or {}).get("threadId") or main_thread)
         if method == "error" and is_network_wait(message.get("params") or {}):
             if self.started is not None and self._stale(now):
                 self.stop(now)

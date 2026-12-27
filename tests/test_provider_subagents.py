@@ -609,7 +609,8 @@ def _run_worker_stream(monkeypatch, server, initial):
 @pytest.mark.parametrize("reader", ["worker", "loop"])
 @pytest.mark.parametrize("phase", [
     "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt",
-    "failed-chain", "network", "child-network", "near-end", "late-child"])
+    "failed-chain", "network", "child-network", "nested-child", "anonymous-child",
+    "near-end", "late-child"])
 def test_sibling_wait_boundary(monkeypatch, reader, phase):
     from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
 
@@ -630,10 +631,12 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
     start = _main_work("auto", "cmd")
     start["method"] = "item/started"
     work = _main_work("auto", "cmd")
-    reconnect = phase in ("network", "child-network")
+    child_retry = phase in ("child-network", "nested-child")
+    reconnect = child_retry or phase in ("network", "anonymous-child")
     timeout = reconnect or phase in ("timeout", "chain", "late-child")
     drain = timeout or phase in ("live", "buffered", "failed-chain", "near-end")
-    end = DEFAULT_TURN_TIMEOUT_S + (100 if reconnect else 0)
+    credit = 150 if child_retry else 100 if reconnect else 0
+    end = DEFAULT_TURN_TIMEOUT_S + credit
     cuts = []
     if phase == "late-child":
         server.events.append(child)
@@ -654,16 +657,20 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
             _main_work("older", "edit", "fileChange")])
         if reconnect:
             thread, name = "root", "older"
-            if phase == "child-network":
+            if child_retry:
                 server.events.append(child)
                 thread, name = "child", "child-turn"
+            identity = {"thread": {"id": thread}} if phase == "nested-child" else {"threadId": thread}
             server.events.append({"method": "error", "params": {
-                "threadId": thread, "turnId": name, "willRetry": True,
+                **identity, "turnId": name, "willRetry": True,
                 "error": {"message": "waiting for network",
                           "codexErrorInfo": "responseStreamDisconnected"}}})
+        if phase == "anonymous-child":
+            server.events.append({"method": "turn/completed", "params": {"turn": {
+                "id": "anonymous", "rootTurnId": "first", "status": "completed"}}})
         if reconnect or phase in ("chain", "near-end"):
             server.events.append(turn("turn/started", "root", "brief"))
-            if phase == "child-network":
+            if child_retry:
                 server.events.append(turn("turn/completed", "child", "child-turn", status="completed"))
             server.events.append(turn("turn/completed", "root", "brief", status="completed"))
         if phase == "failed-chain":
@@ -690,7 +697,11 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
         pending = server.events[0]
         name = pending["params"].get("turn", {}).get("id")
         at = now[0]
-        if name == "brief" and phase != "failed-chain":
+        if name == "anonymous":
+            at = 40
+        if name == "child-turn" and child_retry and pending["method"] == "turn/completed":
+            at = 150
+        if name == "brief" and phase != "failed-chain" and pending["method"] == "turn/started":
             at = 100 if reconnect else end / 2
         if phase == "near-end" and name == "older" and pending["method"] == "turn/completed":
             at = end - 1
@@ -733,7 +744,7 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
                          {"threadId": "child", "turnId": "child-turn"})]
     assert now[0] == (end if timeout else end - 1 if phase == "near-end" else 0)
     if reconnect:
-        assert attempt.network.child_s == (100 if phase == "child-network" else 0)
+        assert attempt.network.child_s == (150 if child_retry else 0)
         assert not attempt.network.pending
     assert attempt.message() == ("recovered" if phase == "failed-chain" else "initial answer")
     assert bool(attempt.main_verdict()) == (phase == "interrupt")
