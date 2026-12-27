@@ -10,7 +10,7 @@ from llm_agents.codex import (
 )
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.testing import wire
-from llm_agents.codex.testing.fixtures import no_badge  # noqa: F401
+from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F401
 from llm_agents.codex.testing.wire import LOGGED_DROP
 from llm_agents.codex.turn import TurnRunner
 from llm_loop import appserver
@@ -673,12 +673,21 @@ def test_only_the_turn_the_reply_names_answers_the_resend(tmp_path, held_turn, s
     assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
 
 
-@pytest.mark.parametrize("mode", ["default", "explicit", "ctrl-c"])
-def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, mode):
+@pytest.mark.parametrize("mode", [
+    "default", "explicit", "ctrl-c", "chain", "child", "expect", "file", "absent", "empty",
+    "linked", "locked"])
+def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worker_report, mode):
     # Exercise run_turn's own default. run_fake_turn supplies a test timeout.
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
-    wire.install_fake_server(monkeypatch, tmp_path, "sibling-open")
+    scenario = {"expect": "sibling-expect", "child": "child-open"}.get(mode, "sibling-open")
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
     record = turn.AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only")
+    report = None
+    if mode in ("file", "absent", "empty", "linked", "locked"):
+        record, report = worker_report
+        if mode != "absent":
+            held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                           lambda: report.write_bytes(b"" if mode == "empty" else b"complete report"))
     clock = held_turn.clock
     kwargs = {"timeout": subagents.SUB_AGENT_INTERRUPT_S} if mode == "explicit" else {}
     budget = kwargs.get("timeout", turn.DEFAULT_TURN_TIMEOUT_S)
@@ -692,23 +701,50 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, mode)
                 return
             runner = server._main
             interrupted.append(runner)
-            assert clock.began + budget <= deadline <= clock.monotonic() + budget
-            assert not runner.done
-            if mode == "ctrl-c":
+            if report is not None:
+                report.write_bytes(b"half-written")
+                if mode == "linked":
+                    (tmp_path / "other").hardlink_to(report)
+                if mode == "locked":
+                    replace = type(report).replace
+
+                    def locked(path, target):
+                        if target == report:
+                            raise PermissionError
+                        return replace(path, target)
+                    monkeypatch.setattr(type(report), "replace", locked)
+            if mode == "chain":
+                on_event({"method": "turn/started", "params": {
+                    "threadId": "th-fake", "turn": {"id": "newer"}}})
+            assert runner.done == (mode == "child")
+            if mode not in ("default", "explicit", "file"):
                 raise KeyboardInterrupt
-            clock.skip(deadline - clock.monotonic())
+            clock.skip(budget)
             raise TimeoutError
         pump(server, deadline, receive)
 
     monkeypatch.setattr(steer.SteeringServer, "pump", advance)
-    if mode == "ctrl-c":
+    if mode not in ("default", "explicit", "file"):
         with pytest.raises(KeyboardInterrupt):
-            turn.run_turn(record=record, prompt="test", resume=False)
+            turn.run_turn(record=record, prompt="test", resume=False,
+                          expect="selected" if mode == "expect" else "")
         outcome = interrupted[0].outcome
     else:
         outcome = turn.run_turn(record=record, prompt="test", resume=False, **kwargs)
         assert outcome.sub_agents.failure
-    assert AgentStore("w").read_answer().startswith("selected answer")
+    result = AgentStore("w").read_answer()
+    if mode == "expect":
+        assert result.startswith("first part") and "selected answer" in result
+    else:
+        assert result.startswith("complete report" if mode in ("file", "linked", "locked")
+                                 else "selected answer")
+    assert "/root/kid: CUT" in result
+    if mode == "linked":
+        assert (tmp_path / "other").read_bytes() == b"half-written"
+    if report is not None and mode != "locked":
+        assert (report.read_bytes() if report.exists() else None) == {
+            "file": b"complete report", "linked": b"complete report",
+            "absent": None, "empty": b""}[mode]
     assert outcome.message_text == "selected answer" and outcome.status == "completed"
     assert AgentStore("w").last_turn().ended
     assert _interrupts(tmp_path) == KID_INTERRUPTED

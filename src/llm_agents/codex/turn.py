@@ -301,6 +301,10 @@ class TurnRunner(MainAttempt):
         inherited likewise."""
         self.outcome = TurnOutcome()
         self._last_success = ""
+        self._saved_turn: Optional[MainTurn] = None
+        self._saved_answer: Optional[tuple] = None
+        self.saved_report: Optional[tuple[Path, Optional[bytes]]] = None
+        self.expect_base: Optional[TurnOutcome] = None
         self._held_answer = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
@@ -492,7 +496,15 @@ class TurnRunner(MainAttempt):
             return
         self._report()
 
-    def resume_main(self, wait: SubAgentWait) -> bool:
+    def resume_main(self, wait: SubAgentWait, report: Optional[Path]) -> bool:
+        # Only a new selected success can replace the checkpoint. The
+        # completion of an older sibling reports the same verdict again.
+        if self.turns.reported is not self._saved_turn:
+            self._saved_turn = self.turns.reported
+            self._saved_answer = self.answer()
+            wait.report_restore = None
+            if report is not None and (self.turns.active or self.subs.open_threads()):
+                wait.save_report(report)
         if not self.turns.active:
             return False
         if wait.started is None and self.subs.open_threads(late_only=True):
@@ -831,7 +843,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 # Ctrl+C anywhere from the drop to the resend) came first.
                 attempts[-1].servers.end(attempts[-1])
             if report is not None:
-                _read_report(attempts[-1].outcome, report)
+                _read_report(attempts[-1], report)
             _follow_up_on_missing(
                 record=record, attempts=attempts, expect=expect,
                 timeout=timeout, effort=effort, on_thread=on_thread, log=log,
@@ -844,16 +856,18 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 run_gate=run_gate or gates_module.run_gate)
         except KeyboardInterrupt as interrupt:
             runner = attempts[-1]
-            # Ctrl+C during a sibling drain still stops the worker. Its
-            # selected turn is complete, so keep result in sync with the
-            # closing log entry even though normal publication is skipped.
-            if not runner.done and runner.active_turn and _completed(runner.outcome):
-                _read_report(runner.outcome, report)
-                if runner.outcome.text:
-                    try:
-                        store.write_answer(runner.outcome.text)
-                    except OSError as exc:
-                        raise interrupt from exc
+            outcome = runner.outcome
+            if runner._saved_answer is not None and not _completed(outcome):
+                runner.restore_answer(runner._saved_answer)
+            if _completed(outcome):
+                if not outcome.report_source and report is not None:
+                    _read_report(runner, report)
+                if runner.expect_base is not None:
+                    _join_expect(runner.expect_base, outcome)
+                try:
+                    _publish(attempts, record.name, store)
+                except OSError as exc:
+                    raise interrupt from exc
             raise
         finally:
             if attempts[-1].outcome.report_source:
@@ -880,16 +894,21 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     outcome.log_path = str(store.events_path)
     outcome.steer_left = [note.path.name for note in
                           SteerInbox(record.name).pending()]
+    _publish(attempts, record.name, store)
+    return outcome
+
+
+def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> None:
+    outcome = attempts[-1].outcome
     outcome.sub_agents = SubAgentAccount.fold(
         [runner.outcome.sub_agents for runner in attempts])
-    outcome.text = outcome.sub_agents.under_answer(outcome.text, record.name)
+    outcome.text = outcome.sub_agents.under_answer(outcome.text, name)
     if outcome.text:
         # Only a turn that SAID something replaces the stored answer. Writing
         # `text or ""` erased a good report whenever the next message hit a
         # usage limit or a timeout, and `result` then printed nothing at all —
         # indistinguishable from an agent that never answered.
         store.write_answer(outcome.text)
-    return outcome
 
 
 def _service_drop(outcome: TurnOutcome) -> str:
@@ -1078,19 +1097,27 @@ def _clear_report(report: Path, log: Callable[[dict], None]) -> None:
              "error": type(exc).__name__})
 
 
-def _read_report(outcome: TurnOutcome, report: Optional[Path]) -> None:
+def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
     """Select the answer once after the service-attempt chain, before expect.
 
     A follow-up is another completed wire turn and gets its own read; neither
     persistence nor logging reopens the file. Failed attempts keep their
     message, because a partial write is not a completed report.
     """
+    outcome = runner.outcome
     if outcome.message_text or not outcome.report_source:
         outcome.report_source = "message"
     if report is None or outcome.status != "completed" or outcome.error:
         return
     try:
-        data = report.read_bytes()
+        # Publication must survive a failed restore (e.g. a locked file).
+        if runner.saved_report and runner.saved_report[0] == report:
+            data = runner.saved_report[1]
+            if data is None:
+                outcome.report_read_error = "FileNotFoundError"
+                return
+        else:
+            data = report.read_bytes()
     except OSError as exc:
         outcome.report_read_error = type(exc).__name__
         return
@@ -1132,6 +1159,8 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     if report is not None:
         _clear_report(report, log)
     attempts.append(TurnRunner(attempts[-1]))
+    if kind == FOLLOWUP_EXPECT:
+        attempts[-1].expect_base = done
     try:
         _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
                          on_thread, log, attempts[-1])
@@ -1149,7 +1178,7 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
         followed.error = follow_up_failed(what, followed.error or followed.status)
         return False
     if report is not None:
-        _read_report(followed, report)
+        _read_report(attempts[-1], report)
     return True
 
 
@@ -1188,7 +1217,6 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         if not done.thread_id:
             break
         sent += 1
-        first_text = done.text
         prompt = (EXPECT_FOLLOWUP_PROMPT.format(pattern=expect) if report is None
                   else REPORT_FOLLOWUP_PROMPT.format(pattern=expect, report=report))
         ok = _send_follow_up(
@@ -1201,16 +1229,21 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         followed.follow_ups += 1
         if not ok:
             return
-        if report is None or followed.report_source == "message":
-            followed.text = join_answers(first_text, followed.text)
-            if done.report_source == "file" and followed.message_text:
-                followed.report_source = "file"
-                followed.report_differs = done.report_differs
-                followed.report_note = "follow-up answered in the message"
+        _join_expect(done, followed)
+        attempts[-1].expect_base = None
         done = followed
     verdict = expect_verdict(expect, done.text, completed=_completed(done))
     if verdict is not None:
         done.expect_met = verdict
+
+
+def _join_expect(done: TurnOutcome, followed: TurnOutcome) -> None:
+    if followed.report_source != "file":
+        followed.text = join_answers(done.text, followed.text)
+        if done.report_source == "file" and followed.message_text:
+            followed.report_source = "file"
+            followed.report_differs = done.report_differs
+            followed.report_note = "follow-up answered in the message"
 
 
 def _completed(outcome: TurnOutcome) -> bool:
@@ -1372,6 +1405,7 @@ class _Servers:
             try:
                 self._close(server, interrupt)
             finally:
+                runner.saved_report = self.wait.report_restore
                 self.wait.restore_report(stopped=self.session is None)
                 if self.session is None:
                     runner.outcome.declined_edits.extend(
@@ -1489,9 +1523,10 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
                 mark_not_carried(carried, exc, log)
                 raise
             mark_carried(carried, turn_id_of(started), log)
+            report = sandbox.report_path(record)
             await_main_and_sub_agents(steering, runner, turn_params, timeout,
-                                      sandbox.report_path(record), wait,
-                                      resume_main=lambda: runner.resume_main(wait))
+                                      report, wait,
+                                      resume_main=lambda: runner.resume_main(wait, report))
             held = bool(hold and runner.done and _service_drop(runner.outcome)
                         and hold_sub_agents(runner, wait))
         except TimeoutError as exc:

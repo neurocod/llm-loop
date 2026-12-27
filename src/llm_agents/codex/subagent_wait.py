@@ -21,6 +21,7 @@ The bounds are read at call time from `subagents` (`SUB_AGENT_GRACE_S`,
 
 from __future__ import annotations
 
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -127,8 +128,8 @@ class SubAgentWait:
     # When the waiting stopped being for the children: the turn sent about
     # them is the main thread's work, not a wait (0 while still waiting).
     stopped: float = 0.0
-    # The worker report to put back once the server is stopped
-    # (`_sub_agent_turn`), as (path, bytes or None for "absent").
+    # The selected worker report before a continuation or child turn,
+    # as (path, bytes or None for "absent").
     report_restore: Optional[tuple[Path, Optional[bytes]]] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
@@ -157,9 +158,18 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
+    def save_report(self, report: Path) -> None:
+        try:
+            data = report.read_bytes()
+        except FileNotFoundError:
+            data = None
+        except OSError:
+            return  # An unreadable file is not ours to unlink as absent.
+        self.report_restore = report, data
+
     def restore_report(self, *, stopped: bool) -> None:
-        """Put back the report a failed turn about the children was asked to
-        replace. Only once the server is stopped is that final: a turn that
+        """Put back the selected report.
+        Only once the server is stopped is that final: a turn that
         timed out may still have been writing it until then."""
         if self.report_restore is not None:
             _restore_report(*self.report_restore)
@@ -401,21 +411,21 @@ def _pump_idle_main(server: Server, attempt: Attempt,
     return True
 
 
-def _set_report_aside(report: Optional[Path]) -> Optional[bytes]:
+def _set_report_aside(report: Optional[Path], wait: SubAgentWait) -> Optional[bytes]:
     """Read and remove the worker's report before a turn that is asked for a
     new one, as `turn._send_follow_up` clears it: an unchanged file must not
     pass for the new answer. The bytes come back for `_restore_report`."""
     if report is None:
         return None
-    try:
-        data: Optional[bytes] = report.read_bytes()
-    except OSError:
-        data = None
+    if wait.report_restore is None:
+        wait.save_report(report)
+    if wait.report_restore is None:
+        return None
     try:
         report.unlink(missing_ok=True)
     except OSError:
         pass
-    return data
+    return wait.report_restore[1]
 
 
 def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
@@ -425,7 +435,17 @@ def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
         if data is None:
             report.unlink(missing_ok=True)
         else:
-            report.write_bytes(data)
+            # A later turn may have replaced the scratch entry with a
+            # link. Never truncate another file through it.
+            target = tempfile.NamedTemporaryFile(dir=report.parent, delete=False)
+            staged = Path(target.name)
+            try:
+                with target:
+                    target.write(data)
+                staged.replace(report)
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                raise
     except OSError:
         pass
 
@@ -449,20 +469,19 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     (`sub_agents.reply`, `turn._read_report`)."""
     kept = attempt.answer()
     message_before = attempt.message()
-    saved = _set_report_aside(report)
+    saved = _set_report_aside(report, wait)
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
     if not reason:
+        wait.report_restore = None
         if report is not None and saved is not None and not report.exists():
             _restore_report(report, saved)
             if attempt.message() != message_before:
                 attempt.sub_agents.reply = attempt.message()
         return True
-    if report is not None:
-        wait.report_restore = (report, saved)
     _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
     return False
 

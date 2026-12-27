@@ -848,12 +848,24 @@ def on_steer(request_id, params):
 
 
 def run_turn():
-    if SCENARIO == "sibling-open":
-        accept("t1")
-        root_turn("t1")
-        says_in("t1", "selected answer")
-        root_turn("t-self")
-        root_done("t1")
+    if SCENARIO in ("sibling-open", "sibling-expect", "child-open"):
+        if SCENARIO == "sibling-expect" and attempt_number() == 1:
+            root_turn("t1")
+            says_in("t1", "first part")
+            root_done("t1")
+            return
+        selected = "t2" if SCENARIO == "sibling-expect" else "t1"
+        accept(selected)
+        root_turn(selected)
+        says_in(selected, "selected answer")
+        if SCENARIO != "child-open":
+            root_turn("t-self")
+        else:
+            spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+        root_done(selected)
+        if SCENARIO == "child-open":
+            child_says("th-kid", "unfinished")
+            return
         spawn("th-fake", "th-kid", "/root/kid", "t-kid")
         says_in("t-self", "unfinished")
         return
