@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import warnings
@@ -94,7 +95,9 @@ class AttemptReport:
             try:
                 self.saved_report = _read_snapshot(report)
             except OSError as exc:
-                return None, type(exc).__name__
+                # Interrupt recovery must not retry against a later writer.
+                self.report_error = type(exc).__name__
+                return None, self.report_error
         data = self.saved_report[1]
         if data is None:
             return None, self.report_error or "FileNotFoundError"
@@ -389,12 +392,20 @@ def _restore_report(report: Optional[Path], data: Optional[bytes], *,
                     target.write(data)
                 if only_if_missing:
                     # A writer may have created the entry since the missing snapshot.
-                    os.link(staged, report)
+                    try:
+                        os.link(staged, report)
+                    except FileExistsError:
+                        pass
                     staged.unlink()
                 else:
                     staged.replace(report)
             except BaseException:
-                staged.unlink(missing_ok=True)
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError as cleanup:
+                    # Never let cleanup turn Ctrl+C into a swallowed OSError.
+                    logging.getLogger(__name__).warning("Cannot remove %s: %s", staged, cleanup)
                 raise
-    except OSError:
-        pass
+    except OSError as exc:
+        if only_if_missing:
+            logging.getLogger(__name__).warning("Cannot restore missing report %s: %s", report, exc)

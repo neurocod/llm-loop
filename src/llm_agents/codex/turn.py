@@ -946,6 +946,10 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             if not runner.gates_attached and runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
             if _completed(outcome) and not runner.report.selection_complete and report is not None:
+                # Ctrl+C can precede _carry_over on a completed silent follow-up.
+                # Inherit before selection so only a vacant path is restored.
+                if runner.follow_up_kind and not outcome.text:
+                    _keep_answer(attempts[-2], runner)
                 _read_report(runner, report)
             if runner.follow_up_kind:
                 base = attempts[-2]
@@ -959,7 +963,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                             outcome.gate_note = "gate follow-up interrupted"
                             outcome.text += "\n" + outcome.gate_note + "\n"
                             runner.unfinished_gates = ""
-                    base.report.restore()
+                    if not _completed(outcome):
+                        base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
                     _join_expect(base, runner)
             if _completed(outcome) or runner.follow_up_kind:

@@ -4092,16 +4092,63 @@ def test_silent_follow_up_before_failure(tmp_path, monkeypatch, worker_report,
     assert report.read_text(encoding="utf-8") == expected
 
 
+@pytest.mark.parametrize("linked", [False, True])
+def test_interrupt_missing_report_restore(tmp_path, monkeypatch, linked):
+    report = tmp_path / "report.md"
+    attempt = report_snapshots.AttemptReport(confirmed_report=(report, b"complete"))
+    link = os.link
+    unlink = type(report).unlink
+
+    def interrupt(source, target):
+        assert not report.exists()
+        if linked:
+            link(source, target)
+        raise KeyboardInterrupt("link interrupted")
+
+    def fail_cleanup(path, **kwargs):
+        unlink(path, **kwargs)
+        raise PermissionError("cleanup denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", interrupt)
+        patch.setattr(type(report), "unlink", fail_cleanup)
+        with pytest.raises(KeyboardInterrupt, match="link interrupted"):
+            attempt.restore(only_if_missing=True)
+    if linked:
+        assert report.read_bytes() == b"complete"
+    else:
+        assert not report.exists()
+
+
 @pytest.mark.parametrize("kind", [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES])
-@pytest.mark.parametrize("replacement", ["missing", "late", "new", "blank"])
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, kind, replacement, interrupted):
+@pytest.mark.parametrize("replacement", ["missing", "late", "new", "blank", "denied", "no-link"])
+@pytest.mark.parametrize("interrupted", [False, "before-carry", "read"])
+def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, caplog,
+                               kind, replacement, interrupted):
     record, report = worker_report
     deliver = TurnRunner.on_event
     read = report_snapshots.AttemptReport.read
     follow = []
     stopped = False
     data = {"new": b"new report", "blank": b" \n"}.get(replacement)
+    snapshot = report_snapshots._read_snapshot
+    reads = []
+
+    def observe(path):
+        if follow and path == report:
+            reads.append(path)
+            if replacement == "denied" and len(reads) == 1:
+                raise PermissionError
+        return snapshot(path)
+
+    def stop_before_carry(base, runner):
+        assert runner is follow[0]
+        raise KeyboardInterrupt("before-carry")
+
+    def deny_link(source, target):
+        assert target == report and not report.exists()
+        assert source.read_bytes() == "## Report\n### Done\nEdited café.".encode()
+        raise OSError("unsupported link")
 
     def finish(runner, message):
         if runner.follow_up_kind and message.get("method") == protocol.N_TURN_COMPLETED:
@@ -4115,15 +4162,20 @@ def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, kind, repla
         nonlocal stopped
         result = read(attempt, path)
         if not stopped and follow and attempt is follow[0].report:
-            if replacement == "late":
+            if replacement in ("late", "denied"):
                 report.write_bytes(b"late writer")
-            if interrupted:
+            if interrupted == "read":
                 stopped = True
-                raise KeyboardInterrupt
+                raise KeyboardInterrupt("read")
         return result
 
     monkeypatch.setattr(TurnRunner, "on_event", finish)
     monkeypatch.setattr(report_snapshots.AttemptReport, "read", stop_once)
+    monkeypatch.setattr(report_snapshots, "_read_snapshot", observe)
+    if interrupted == "before-carry":
+        monkeypatch.setattr(turn, "_carry_over", stop_before_carry)
+    if replacement == "no-link":
+        monkeypatch.setattr(report_snapshots.os, "link", deny_link)
 
     def run():
         if kind == events.FOLLOWUP_GATES:
@@ -4134,23 +4186,27 @@ def test_silent_follow_up_read(tmp_path, monkeypatch, worker_report, kind, repla
                                   sandbox=record.sandbox, role=record.role, expect="^### Not done")
 
     if interrupted:
-        with pytest.raises(KeyboardInterrupt):
+        with pytest.raises(KeyboardInterrupt, match=interrupted):
             run()
-        assert stopped
         outcome = follow[0].outcome
     else:
         outcome = run()
     assert len(follow) == 1
     expected = "new report" if replacement == "new" else "## Report\n### Done\nEdited café."
     assert outcome.status == "completed" and outcome.report_source == "file"
-    assert outcome.report_read_error == ("FileNotFoundError" if data is None else "")
+    assert reads == [report]
+    error = "PermissionError" if replacement == "denied" else "FileNotFoundError"
+    assert outcome.report_read_error == (error if data is None else "")
     assert outcome.text == AgentStore("w").read_answer()
     if kind == events.FOLLOWUP_GATES:
         heading = "Gates not rerun" if interrupted else "## Wrapper gates"
         assert outcome.text.startswith(expected + "\n\n" + heading)
     else:
         assert outcome.text == expected
-    if replacement == "late":
+    if replacement == "no-link":
+        assert not report.exists()
+        assert "unsupported link" in caplog.text
+    elif replacement in ("late", "denied"):
         assert report.read_bytes() == b"late writer"
     else:
         assert report.read_bytes() == (data if data is not None else expected.encode())
