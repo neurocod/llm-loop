@@ -67,7 +67,9 @@ def test_cli_worker_confirmed_then_follow_up_fails(tmp_path, monkeypatch, capsys
     assert capsys.readouterr().out == "first" and path.read_bytes() == b"first"
 
 
-def _assert_unphased_hidden(output, report, events_path):
+def _assert_unphased_hidden(output, report, events_path, *, gate_cwd=None):
+    if gate_cwd is not None:
+        output = output.replace(f"(cwd {gate_cwd})", "(cwd <path>)")
     for path in (events_path, report, report.parent):
         output = output.replace(str(path), "<path>")
     assert "unphased" not in output, "unphased worker message leaked"
@@ -77,10 +79,10 @@ def test_unphased_check_ignores_only_worker_paths(tmp_path):
     root = tmp_path / "unphased 1"
     report = root / "scratch" / "report.md"
     log = root / "w" / "events.jsonl"
-    output = f"scratch directory {report.parent}\nreport {report}\nlog {log}"
-    _assert_unphased_hidden(output, report, log)
+    output = f"scratch directory {report.parent}\nreport {report}\nlog {log}\ngate (cwd {root})"
+    _assert_unphased_hidden(output, report, log, gate_cwd=root)
     with pytest.raises(AssertionError, match="unphased"):
-        _assert_unphased_hidden(f"{output} error: unphased 1 (preview)", report, log)
+        _assert_unphased_hidden(f"{output} error: unphased 1 (preview)", report, log, gate_cwd=root)
 
 
 @pytest.mark.parametrize("previous", [False, True])
@@ -122,13 +124,18 @@ def test_cli_worker_unconfirmed_then_follow_up_fails(
 def test_unconfirmed_worker_gate_follow_up_fails(tmp_path, monkeypatch, worker_report):
     record, path = worker_report
     record.report_contract = MESSAGE_REPORT
+    project = tmp_path / "unphased 1"
+    project.mkdir()
+    record.cwd = str(project)
     command = wire.GATES[0]
     gates = wire.GateRunner({command: [1]})
     outcome = wire.gated_turn(tmp_path, monkeypatch, "message-replay-unphased-limit",
                               gates, commands=[command], record=record, expect="")
     assert [cmd for cmd, _ in gates.calls] == [command]
     assert outcome.status == "failed" and "## Wrapper gates" in outcome.text
-    assert "unphased" not in outcome.text
+    _, cwd = gates.calls[0]
+    assert f"(cwd {cwd})" in outcome.text
+    _assert_unphased_hidden(outcome.text, path, AgentStore("w").events_path, gate_cwd=cwd)
     _assert_unphased_hidden(outcome.error, path, AgentStore("w").events_path)
     assert "gate follow-up failed: You've hit your usage limit." in outcome.error
     assert "No confirmed final worker message" in outcome.error
