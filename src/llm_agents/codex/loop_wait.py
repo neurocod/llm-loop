@@ -266,10 +266,14 @@ class LoopWait(MainAttempt):
         if method == wire.APP_TOKEN_USAGE_UPDATED:
             selected = self.turns.reported
             self.stream.observe_usage(message, late=bool(selected and selected.ended))
+            if name and wire.codex_app_token_usage(message):
+                self._accounted_turns.add(name)
             return None
         if agent_message:
             item = None
         if item and self._record_work(message, item, linked, name):
+            if name:
+                self._accounted_turns.add(name)
             return wire.codex_app_event(message, self.stream.aggregate_usage())
         return None
 

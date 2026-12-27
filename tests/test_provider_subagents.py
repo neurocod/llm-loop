@@ -544,6 +544,29 @@ def test_previous_turn_after_send(before_reply, kind):
         assert worker.outcome.context_tokens == 25
 
 
+@pytest.mark.parametrize("proof", ["work", "usage"])
+def test_unannounced_turn_tail(proof):
+    server = Server("completed")
+    worker = _named_reader("worker")
+    for event in server.events:
+        worker.on_event(event)
+    worker.turn_start_sent()
+    first = _main_work("auto", "a") if proof == "work" else _main_reading("auto", 30)
+    tail = [first, turn("turn/completed", "root", "auto", status="completed"),
+            _main_work("auto", "b"), _main_reading("auto", 35)]
+    server.follow_up[:0] = tail
+    for event in tail:
+        worker.on_event(event)
+    worker.turn_start_answered("follow-up")
+    events = list(providers._CodexAppProcess(server, [], "root", "first").stdout)
+    commands = [e["item"]["command"] for e in events
+                if e.get("item", {}).get("type") == "command_execution"]
+    assert commands == (["a", "b"] if proof == "work" else ["b"])
+    assert worker.outcome.commands == len(commands)
+    assert events[-1]["usage"]["input_tokens"] == worker.outcome.input_tokens == 35
+    assert not any("tokenUsage" in e for e in events)
+
+
 @pytest.mark.parametrize("reader", ["worker", "loop"])
 def test_final_interrupt_main_accounting(reader):
     attempt = _named_reader(reader)
