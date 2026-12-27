@@ -765,7 +765,7 @@ class SubAgentTracker:
         # A follow-up inherits the bill but starts with a fresh child roster.
         # Keep resolved verdicts, including those delivered without an ID.
         self._ended_children: set[tuple[str, str]] = set()
-        self._bound_report_verdicts: set[tuple[str, str]] = set()
+        self._bound_report_verdicts: dict[str, str] = {}
         self._child_work = earlier._child_work if earlier else CompletedWork()
         self.usage: dict[ChildKey, dict] = dict(earlier.usage) if earlier else {}
         # Share pending readings with the turn identities across attempts.
@@ -779,6 +779,12 @@ class SubAgentTracker:
                 # Match _Child.past: a cut can be written off without a verdict.
                 past = child.ended.union(child.displaced, (r.turn_id for r in child.results))
                 self._ended_children.update((child.thread, name) for name in past if name)
+                # Usage can identify a verdict without joining its roster
+                # entry. Snapshot that address before the next turn starts.
+                if not child.thread:
+                    for name in past:
+                        if thread := self._child_work.threads.get(name):
+                            self._bound_report_verdicts.setdefault(name, thread)
                 if child.last:
                     self._ended_children.add((child.thread, ""))
         # An item or parent record can identify a thread before turn/started
@@ -1075,10 +1081,6 @@ class SubAgentTracker:
 
     def _note_thread(self, thread: str, name: str) -> None:
         if self._child_work.note_thread(thread, name):
-            # Another thread can later reuse this ID and make the lookup
-            # ambiguous. Keep the first binding for report recovery alone.
-            if ("", name) in self._ended_children:
-                self._bound_report_verdicts.add((thread, name))
             self.usage.pop((name,), None)
             # Each snapshot must respect the bill at binding. _apply_usage
             # replaces dictionaries, so live resets never move this floor.
@@ -1558,6 +1560,10 @@ class SubAgentTracker:
                 self._linked_threads[turn_id] = thread
                 self._turn_key(thread, turn_id)
                 child = self._child(thread)
+                # A completed activity can identify the old verdict even
+                # after another child has started with the same ID.
+                if ("", turn_id) in self._ended_children and not child.opened:
+                    self._bound_report_verdicts.setdefault(turn_id, thread)
                 if child.path == "?":
                     child.path = str(item.get("agentPath") or "?")
             return
@@ -1661,9 +1667,15 @@ class SubAgentTracker:
         thread = result.child.thread or self._child_work.threads.get(name, "")
         if not name:
             return not result.opened and (thread, "") in self._ended_children
-        return ((thread, name) in self._ended_children or
-                (thread, name) in self._bound_report_verdicts or
-                (self._child_work.threads.get(name) != "" and ("", name) in self._ended_children))
+        if thread and (thread, name) in self._ended_children:
+            return True
+        # An explicit start cannot identify an anonymous predecessor.
+        # Preserve a possible new report when ownership is ambiguous.
+        if result.opened or ("", name) not in self._ended_children:
+            return False
+        if owner := self._bound_report_verdicts.get(name):
+            return owner == thread
+        return self._child_work.threads.get(name) != ""
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event

@@ -1162,13 +1162,17 @@ def test_inherited_report_completion(first, second, name, fresh):
 
 
 @pytest.mark.parametrize("write_report", [True, False])
-@pytest.mark.parametrize("stop, completion", [
-    (stop, completion) for stop in ("timeout", "ctrl-c", "failed")
-    for completion in ("before", "drain", "interrupted", "previous", "inherited", "fresh",
-                       "collision-replay", "collision-fresh")
-] + [("ctrl-c", "unreadable")])
+@pytest.mark.parametrize("stop, completion, binding", [
+    (stop, completion, None) for stop in ("timeout", "ctrl-c", "failed")
+    for completion in ("before", "drain", "interrupted", "previous", "inherited", "fresh")
+] + [
+    (stop, completion, binding) for stop in ("timeout", "ctrl-c", "failed")
+    for completion in ("collision-replay", "collision-fresh")
+    for binding in ("early", "late", "usage-before", "usage-after", "unknown")
+    if binding != "unknown" or completion == "collision-fresh"
+] + [("ctrl-c", "unreadable", None)])
 def test_automatic_stop_with_overlapping_child(
-        tmp_path, monkeypatch, worker_report, held_turn, write_report, stop, completion):
+        tmp_path, monkeypatch, worker_report, held_turn, write_report, stop, completion, binding):
     record, report = worker_report
     if write_report:
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
@@ -1176,7 +1180,7 @@ def test_automatic_stop_with_overlapping_child(
     pump = steer.SteeringServer.pump
     pending = False
     drained = False
-    collision = completion in ("collision-replay", "collision-fresh")
+    collision = binding is not None
     inherited = collision or completion in ("inherited", "fresh")
     keep_child = completion in ("before", "drain", "unreadable", "fresh", "collision-fresh")
     if completion == "unreadable":
@@ -1194,6 +1198,11 @@ def test_automatic_stop_with_overlapping_child(
             "threadId": thread, "turn": {"id": name, "status": "completed"}}))
 
     def advance(server, deadline, on_event):
+        def usage():
+            on_event(_event(protocol.N_TOKEN_USAGE, {
+                "threadId": "th-first", "turnId": "t-kid",
+                "tokenUsage": {"total": {"totalTokens": 42}}}))
+
         def receive(message):
             nonlocal pending
             on_event(message)
@@ -1201,13 +1210,17 @@ def test_automatic_stop_with_overlapping_child(
                 # The expect follow-up inherits this verdict. Replaying it
                 # after the next checkpoint cannot confirm a fresh write.
                 if collision:
+                    if binding == "usage-before":
+                        usage()
                     on_event(_event(protocol.N_TURN_COMPLETED, {
                         "turn": {"id": "t-kid", "status": "completed", "rootTurnId": "t1"}}))
+                    if binding == "usage-after":
+                        usage()
                 else:
                     finish(on_event, "earlier" if completion == "fresh" else "t-kid")
-            if collision and _turn_event(protocol.N_TURN_STARTED, "t2")(message):
-                # Bind the anonymous verdict before sibling-expect starts
-                # th-kid with the same turn ID on a different thread.
+            # Identify the old verdict on either side of th-kid's explicit start.
+            if ((binding == "early" and _turn_event(protocol.N_TURN_STARTED, "t2")(message))
+                    or (binding == "late" and _turn_event(protocol.N_TURN_STARTED, "t-kid")(message))):
                 on_event(_event(protocol.N_ITEM_COMPLETED, {
                     "threadId": "th-fake", "turnId": "t2", "item": {
                         "type": "subAgentActivity", "kind": "completed",
