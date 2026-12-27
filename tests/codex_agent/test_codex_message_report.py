@@ -165,7 +165,7 @@ def test_store_failure_keeps_previous_export(tmp_path, monkeypatch, worker_repor
     assert report["read_error"] == "AnswerNotStored" and "turnId" not in report
 
 
-@pytest.mark.parametrize("error", [RuntimeError, OSError])
+@pytest.mark.parametrize("error", [RuntimeError, OSError, KeyboardInterrupt])
 @pytest.mark.parametrize("locked", [False, True])
 def test_gate_exception_after_confirmation(tmp_path, monkeypatch, worker_report, locked, error):
     record, path = worker_report
@@ -173,8 +173,13 @@ def test_gate_exception_after_confirmation(tmp_path, monkeypatch, worker_report,
     store = AgentStore("w")
     store.write_answer("previous")
     failure = error("gate crashed")
+    first, second, third = wire.GATES
+    run = wire.GateRunner({first: [0]})
 
-    def gate(*args):
+    def gate(command, cwd, timeout):
+        if command == first:
+            return run(command, cwd, timeout)
+        assert command == second
         path.write_bytes(b"disputed")
         raise failure
 
@@ -198,9 +203,69 @@ def test_gate_exception_after_confirmation(tmp_path, monkeypatch, worker_report,
     else:
         assert report["read_error"] == "AmbiguousReportWriter"
         assert report["turnId"] == "t1"
-        assert store.read_answer().startswith("first") and path.read_bytes() == b"first"
-        if error is OSError:
-            assert "Gates not finished" in store.read_answer()
+        saved = store.read_answer()
+        assert saved.startswith("first") and path.read_bytes() == b"first"
+        assert f"Gates not finished: {second}: gate crashed" in saved
+        assert f"Passed this pass: {first}\n" in saved
+        assert f"No result: {second}, {third}\n" in saved
+
+
+@pytest.mark.parametrize("kind,error", [
+    ("expect", KeyboardInterrupt), ("gates", RuntimeError), ("gates", KeyboardInterrupt),
+])
+def test_failure_during_follow_up(tmp_path, monkeypatch, worker_report, kind, error):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    stop = error("after confirmation")
+    assign = turn.TurnRunner.__setattr__
+    deliver = turn.TurnRunner.on_event
+
+    def silent_first(runner, message):
+        if (events.completed_item(message) or {}).get("text") != "first":
+            deliver(runner, message)
+
+    def interrupt(runner, name, value):
+        assign(runner, name, value)
+        if name == "confirmed" and value and value.turn_id == "t2":
+            raise stop
+
+    end_server = turn._Servers.end
+
+    def fail_shutdown(servers, runner):
+        end_server(servers, runner)
+        if runner.confirmed and runner.confirmed.turn_id == "t2":
+            raise stop
+
+    if error is KeyboardInterrupt:
+        monkeypatch.setattr(turn.TurnRunner, "__setattr__", interrupt)
+    else:
+        monkeypatch.setattr(turn._Servers, "end", fail_shutdown)
+    first, second = wire.GATES[:2]
+    gates = wire.GateRunner({first: [0], second: [1]})
+    with pytest.raises(error) as caught:
+        if kind == "expect":
+            monkeypatch.setattr(turn.TurnRunner, "on_event", silent_first)
+            wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement",
+                               sandbox=record.sandbox, role=record.role,
+                               report_contract=MESSAGE_REPORT, expect="complete")
+        else:
+            wire.gated_turn(tmp_path, monkeypatch, "message-replacement", gates,
+                            commands=[first, second], record=record)
+    assert caught.value is stop
+    store = AgentStore("w")
+    saved = store.read_answer()
+    assert saved and saved.startswith("complete café")
+    assert path.read_bytes() == "complete café".encode()
+    selection, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and selection["turnId"] == "t2"
+    if kind == "gates":
+        assert [command for command, _ in gates.calls] == [first, second]
+        assert "Gates not rerun" in saved
+        if error is RuntimeError:
+            assert "Gates not rerun: after confirmation" in saved
+        assert f"Previously passed: {first}\n" in saved
+        assert f"Previously failed: {second}\n" in saved
+        assert "this pass" not in saved and "No result" not in saved
 
 
 def test_failed_expect_restores_author(tmp_path, monkeypatch, worker_report):

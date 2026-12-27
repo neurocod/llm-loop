@@ -382,6 +382,12 @@ class TurnRunner(MainAttempt):
     def message(self) -> str:
         return self.outcome.message_text
 
+    def recover_confirmed_text(self) -> None:
+        # Ctrl+C can precede a resend reply or split confirmation from the
+        # update of _last_success. Keep any attached gates on a matching answer.
+        if self.confirmed and (not self.outcome.text or self.message() != self.confirmed.text):
+            self.outcome.text = self.outcome.message_text = self.confirmed.text
+
     def on_sub_agent_event(self, message: dict) -> None:
         """Handle children and late accounting in the interrupt drain after
         the attempt's verdict is final, where a late main `turn/completed`
@@ -902,7 +908,9 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         runner = attempts[-1]
         try:
             return gate_runner(command, cwd, timeout)
-        except (OSError, KeyboardInterrupt) as failure:
+        except (Exception, KeyboardInterrupt) as failure:
+            if not runner.export and not isinstance(failure, (OSError, KeyboardInterrupt)):
+                raise
             reason = str(failure) or type(failure).__name__
             runner.unfinished_gates = _gate_failure_note(
                 attempts, record.gates, reason=f"{command}: {reason}")
@@ -982,6 +990,10 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 _read_report(runner, report)
             if runner.follow_up_kind:
                 base = attempts[-2]
+                if _completed(outcome) and runner.confirmed is not base.confirmed:
+                    # Recover a new final before treating an empty follow-up
+                    # as silence and restoring the base's author.
+                    runner.recover_confirmed_text()
                 if not _completed(outcome) or not outcome.text:
                     # Attachment already kept the base text and added the
                     # gate block. The failed writer can still own the file.
@@ -1085,14 +1097,11 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     # here would count earlier children twice and append another block.
     account = SubAgentAccount.fold([runner.outcome.sub_agents for runner in attempts])
     last = attempts[-1]
-    text = last.outcome.text
     if last.export and not last.confirmed:
         # Gate output alone must not replace a previous call's answer.
-        return account, text
-    if last.confirmed and (not text or last.outcome.message_text != last.confirmed.text):
-        # Ctrl+C can precede a resend reply or split confirmation from the
-        # update of _last_success. The held drain can then restore older text.
-        text = last.outcome.text = last.outcome.message_text = last.confirmed.text
+        return account, last.outcome.text
+    last.recover_confirmed_text()
+    text = last.outcome.text
     # Interrupt recovery may have just restored a failed follow-up's base.
     if text:
         text += last.unfinished_gates
@@ -1566,12 +1575,16 @@ def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
         outcome = attempts[-1].outcome
         before_attach = outcome.text
         _attach_gates(outcome, results, follow_ups)
-    except KeyboardInterrupt:
+    except (Exception, KeyboardInterrupt) as failure:
         runner = attempts[-1]
+        if not runner.export and not isinstance(failure, KeyboardInterrupt):
+            raise
         runner.gates_attached = before_attach is not None and runner.outcome.text != before_attach
         if not runner.gates_attached and not runner.unfinished_gates:
+            reason = ("KeyboardInterrupt" if isinstance(failure, KeyboardInterrupt)
+                      else str(failure) or type(failure).__name__)
             runner.unfinished_gates = _gate_failure_note(
-                attempts, commands, between_passes=between_passes)
+                attempts, commands, between_passes=between_passes, reason=reason)
         raise
 
 
