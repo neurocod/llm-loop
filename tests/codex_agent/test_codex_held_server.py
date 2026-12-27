@@ -2345,7 +2345,8 @@ def test_terminal_log_failure(tmp_path, monkeypatch, worker_report, held_turn,
     live = capsys.readouterr().out
     outcome, = outcomes
     assert seen[-2:] == [events.REPORT_META, events.END_META]
-    assert errors
+    expected = {"flush": {"flush", "close"}, "close": {"close"}}
+    assert set(errors) == expected.get(failure, {"write"})
     for operation in set(errors):
         diagnostic = f"broken {operation}"
         assert diagnostic in caplog.text and "events.jsonl" in caplog.text
