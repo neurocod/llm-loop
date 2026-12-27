@@ -564,27 +564,89 @@ def test_main_work_address(address_first, phase):
     assert len(loop.events) == worker.outcome.commands == 1
 
 
-@pytest.mark.parametrize("proof", ["work", "usage"])
-def test_unannounced_turn_tail(proof):
+def _compare_follow_up(initial, before, after):
     server = Server("completed")
+    server.events.extendleft(reversed(initial))
     worker = _named_reader("worker")
     for event in server.events:
         worker.on_event(event)
-    worker.turn_start_sent()
-    first = _main_work("auto", "a") if proof == "work" else _main_reading("auto", 30)
-    tail = [first, turn("turn/completed", "root", "auto", status="completed"),
-            _main_work("auto", "b"), _main_reading("auto", 35)]
-    server.follow_up[:0] = tail
-    for event in tail:
-        worker.on_event(event)
-    worker.turn_start_answered("follow-up")
+
+    def request(body, on_other, on_poll):
+        worker.turn_start_sent()
+        for event in before:
+            worker.on_event(event)
+            on_other(event)
+        worker.turn_start_answered("follow-up")
+        for event in after:
+            worker.on_event(event)
+            server.events.append(event)
+        return {"turn": {"id": "follow-up"}}
+
+    server.request = request
     events = list(providers._CodexAppProcess(server, [], "root", "first").stdout)
+    assert worker.done and worker.outcome.status == "completed"
+    assert events[-1]["type"] == "turn.completed"
+    assert [e["item"]["text"].splitlines()[0] for e in events
+            if e.get("item", {}).get("type") == "agent_message"][-1] == worker.message() == "answer"
+    return worker.outcome, events
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_follow_up_billing_boundary(early):
+    def reading(name, total, cached, output):
+        event = _main_reading(name, total)
+        event["params"]["tokenUsage"]["total"].update(
+            cachedInputTokens=cached, outputTokens=output)
+        return event
+
+    start = turn("turn/started", "root", "follow-up")
+    reset = reading("follow-up", 17, 6, 3)
+    partial = _main_reading("tail", 19)
+    partial["params"]["tokenUsage"]["total"] = {"outputTokens": 9}
+    before = [
+        turn("turn/started", "root", "auto"),
+        turn("turn/completed", "root", "auto", status="completed"),
+        *([reset, start] if early else [start, reset]),
+        message("root", "follow-up", "answer"),
+        turn("turn/completed", "root", "follow-up", status="completed"),
+        turn("turn/started", "root", "tail"),
+        reading("tail", 12, 8, 7), partial,
+        turn("turn/completed", "root", "tail", status="completed"),
+    ]
+    out, events = _compare_follow_up([reading("first", 24, 8, 4)], before, [])
+    usage = events[-1]["usage"]
+    assert (usage["input_tokens"], usage["cached_input_tokens"], usage["output_tokens"]) == (
+        out.input_tokens, out.cached_input_tokens, out.output_tokens) == (17, 6, 9)
+    assert out.context_tokens == 19
+
+
+@pytest.mark.parametrize("proof", ["work", "usage", "start"])
+@pytest.mark.parametrize("before_reply", [True, False])
+@pytest.mark.parametrize("prior", [10, 100])
+def test_unannounced_turn_tail(proof, before_reply, prior):
+    first = _main_work("auto", "a" if proof == "work" else "b")
+    if proof == "usage":
+        first = _main_reading("auto", 20)
+    elif proof == "start":
+        first["method"] = "item/started"
+    before = [turn("turn/started", "root", "follow-up"), first,
+              turn("turn/completed", "root", "auto", status="completed")]
+    late = [_main_work("auto", "b"), _main_reading("auto", 35)]
+    after = [message("root", "follow-up", "answer"),
+             turn("turn/completed", "root", "follow-up", status="completed")]
+    if before_reply:
+        before.extend(late + after)
+        after = []
+    else:
+        after[:0] = late
+    out, events = _compare_follow_up([_main_reading("first", prior)], before, after)
     commands = [e["item"]["command"] for e in events
                 if e.get("item", {}).get("type") == "command_execution"]
     assert commands == (["a", "b"] if proof == "work" else ["b"])
-    assert worker.outcome.commands == len(commands)
-    assert events[-1]["usage"]["input_tokens"] == worker.outcome.input_tokens == 35
-    assert not any("tokenUsage" in e for e in events)
+    assert out.commands == len(commands)
+    assert events[-1]["usage"]["input_tokens"] == out.input_tokens == max(35, prior)
+    assert [e["tokenUsage"]["last"]["totalTokens"] for e in events
+            if "tokenUsage" in e] == [prior]
 
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])

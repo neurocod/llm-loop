@@ -264,11 +264,16 @@ class LoopWait(MainAttempt):
         # An automatic continuation cannot acknowledge the prompt. Keep
         # its usage, work and spawn records without publishing its answer.
         if method == wire.APP_TOKEN_USAGE_UPDATED:
-            selected = self.turns.reported
-            self.stream.observe_usage(message, late=bool(selected and selected.ended))
+            late = self.turns.usage_late(name, resuming=False, done=self.done)
+            self.stream.observe_usage(message, late=late)
             if name and wire.codex_app_token_usage(message):
                 self._accounted_turns.add(name)
             return None
+        if name and method == wire.APP_ITEM_STARTED:
+            started = message["params"].get("item")
+            kind = started.get("type") if isinstance(started, dict) else None
+            if kind and kind != wire.APP_AGENT_MESSAGE:
+                self._accounted_turns.add(name)
         if agent_message:
             item = None
         if item and self._record_work(message, item, linked, name):
