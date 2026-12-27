@@ -195,6 +195,7 @@ class NetworkWait:
     # A replay can outlive the wait. An empty binding means that multiple
     # children used this turn ID, even if only one is still reconnecting.
     child_threads: dict[str, str] = field(default_factory=dict)
+    superseded: set[tuple[str, str]] = field(default_factory=set)
     main_thread: str = ""
     child_s: float = 0.0
     credited_at: Optional[float] = None
@@ -265,7 +266,7 @@ class NetworkWait:
         self.credited_at = None
 
     def observe(self, message: dict, now: float, stamp: str,
-                main_thread: str = "") -> bool:
+                main_thread: str = "", owner: Optional[str] = None) -> bool:
         """Fold a run's event; return whether the visible state changed."""
         self.main_thread = main_thread or self.main_thread
         thread = codex_app_event_thread(message)
@@ -278,18 +279,28 @@ class NetworkWait:
                     return False
             elif turn and self.child_threads.setdefault(turn, thread) != thread:
                 self.child_threads[turn] = ""
+            if (thread, turn) in self.superseded:
+                return False
         elif not thread and turn:
             # A bare ID cannot prove child origin, even if a child used it.
-            # With concurrent waits, require a match before assuming main.
+            # A continuation can take ownership on this very notification.
             if turn in self.child_threads or (
                     len(self.pending) > 1 and self.main_thread in self.pending
-                    and self.pending_turns.get(self.main_thread) != turn):
+                    and (owner or self.pending_turns.get(self.main_thread)) != turn):
                 return False
         thread = thread or self.main_thread
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
         self._accrue(now)
         method = str(message.get("method") or "")
+        progress = method == "error" or method.startswith(("item/", "turn/"))
+        if child and turn and progress:
+            # Both a replacement retry and live progress can arrive before
+            # the old verdict. Neither that verdict nor a replayed retry
+            # may change the replacement wait. IDs can recur on other threads.
+            previous = self.pending_turns.get(thread)
+            if previous and previous != turn:
+                self.superseded.add((thread, previous))
         if method == "error" and is_network_wait(message.get("params") or {}):
             if self.started is not None and self._stale(now):
                 self.stop(now)
@@ -301,13 +312,7 @@ class NetworkWait:
             self.pending_turns[thread] = turn
             self.tries += 1
             return True
-        if thread in self.pending and (
-                method == "error" or method.startswith(("item/", "turn/"))):
-            # A retry can replace a child's turn before its old verdict arrives.
-            # Main turns instead transfer the wait to the current network owner.
-            pending_turn = self.pending_turns.get(thread)
-            if child and turn and pending_turn and turn != pending_turn:
-                return False
+        if thread in self.pending and progress:
             del self.pending[thread]
             self.pending_turns.pop(thread, None)
             if not self.pending:

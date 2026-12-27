@@ -324,7 +324,7 @@ class LoopWait(MainAttempt):
         if starting:
             self._accounted_turns.add(name)
         if name and name == self.turns.network_owner:
-            self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
+            self.network.observe(message, time.monotonic(), "", self.stream.thread_id, name)
         # Steering follows the running turn. Only the selected turn can
         # supply the answer, even while we wait out an older sibling.
         target = self.turns.reported_id or ""

@@ -483,7 +483,7 @@ class TurnRunner(MainAttempt):
         observe_network = child or not name or not (self.turns.ended(name) or sibling)
         if observe_network and self.network.observe(
                 message, time.monotonic(), time.strftime("%Y-%m-%d %H:%M:%S"),
-                self.outcome.thread_id):
+                self.outcome.thread_id, owner):
             self.log_network_wait()
         if method == N_RATE_LIMITS:
             # Account-wide, so whichever thread it came from is irrelevant.
@@ -1366,6 +1366,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)
+    runner.network.superseded = ended.network.superseded.copy()
     runner.report.original = ended.report.original
     runner.subs.begin_resend(held=ended.servers.session is not None)
     attempts.append(runner)

@@ -610,8 +610,12 @@ def test_network_child_identity_survives_held_resend():
     for thread in ("one", "two"):
         first.network.observe(turn("turn/started", thread, "shared"), 0, "", "root")
     first.network.observe(turn("turn/completed", "one", "shared"), 1, "")
+    first.network.observe(network_retry("old", "two"), 2, "")
+    first.network.observe(network_retry("shared", "two"), 2, "")
     worker._next_attempt(attempts, "continue")
     resumed = attempts[-1].network
+    assert not resumed.observe(network_retry("old", "two"), 4, "", "root")
+    assert not resumed.pending
     retry = {"method": "error", "params": {
         "turnId": "shared", "threadId": "two", "willRetry": True,
         "error": {"message": "waiting for network",
@@ -1794,6 +1798,84 @@ def test_network_late_child_completion(monkeypatch, reader):
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not network.pending
     assert network.total_s == network.child_s == 30
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("replay", [False, True])
+def test_network_child_retry_replacement(monkeypatch, reader, replay):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    network = wait.network
+    wait.on_event(network_retry("T1", "A"))
+    now = 10.0
+    wait.on_event(network_retry("T2", "A"))
+    if replay:
+        now = 20.0
+        wait.on_event(network_retry("T1", "A"))
+        assert network.pending_turns == {"A": "T2"}
+    now = 30.0
+    wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    assert not network.pending
+    assert network.tries == 2 and network.last == 10
+    now = 40.0
+    assert network.seconds(now) == network.child_s == 30
+    # Supersession on A does not disqualify an explicit binding on B.
+    wait.on_event(network_retry("T1", "B"))
+    assert network.pending_turns == {"B": "T1"}
+    now = 50.0
+    wait.on_event(turn("turn/completed", "B", "T1", status="completed"))
+    assert network.seconds(400) == network.child_s == 40
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("method", ["turn/started", "item/started", "turn/completed", "error"])
+def test_network_child_progress_without_old_completion(monkeypatch, reader, method):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(network_retry("T1", "A"))
+    now = 10.0
+    if method.startswith("turn/"):
+        status = "completed" if method == "turn/completed" else "inProgress"
+        wait.on_event(turn(method, "A", "T2", status=status))
+    else:
+        fields = ({"error": {"message": "failed"}} if method == "error" else
+                  {"item": {"type": "commandExecution", "id": "work"}})
+        wait.on_event({"method": method, "params": {"threadId": "A", "turnId": "T2", **fields}})
+    assert not wait.network.pending
+    now = 20.0
+    if method == "turn/started":
+        wait.on_event(message("A", "T2", "answer"))
+        wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    wait.on_event(network_retry("T1", "A"))
+    assert wait.network.seconds(400) == wait.network.child_s == 10
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("shared", [False, True])
+def test_network_bare_owner_transition(monkeypatch, reader, shared):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/completed", "root", "first", status="completed"))
+    wait.on_event(turn("turn/started", "root", "older"))
+    wait.on_event(network_retry("older"))
+    child = "newer" if shared else "child"
+    wait.on_event(network_retry(child, "A"))
+    now = 10.0
+    start = turn("turn/started", "root", "newer")
+    del start["params"]["threadId"]
+    wait.on_event(start)
+    assert wait.turns.network_owner == "newer"
+    if shared:
+        assert wait.network.pending_turns == {"root": "older", "A": child}
+        wait.on_event(message("root", "newer", "answer"))
+    assert wait.network.pending_turns == {"A": child}
+    now = 20.0
+    wait.on_event(turn("turn/completed", "A", child, status="completed"))
+    assert wait.network.total_s == 20 and wait.network.child_s == 10
+    assert wait.network.deadline(100, 0, 120) == 120
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
