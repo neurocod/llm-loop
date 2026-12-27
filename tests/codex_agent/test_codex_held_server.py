@@ -2371,7 +2371,7 @@ def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode, capsys):
 @pytest.mark.parametrize("rerun", [False, True])
 @pytest.mark.parametrize("failure", [PermissionError, KeyboardInterrupt])
 def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failure):
-    record, _ = worker_report
+    record, report = worker_report
     first, second = wire.GATES[:2]
     runner = wire.GateRunner({first: [0, 1] if rerun else [1], second: [1]})
     error = failure("runner stopped")
@@ -2386,9 +2386,81 @@ def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failu
                         commands=[first, second], record=record)
     assert caught.value is error
     saved = AgentStore("w").read_answer()
+    original = report.read_text(encoding="utf-8")
+    assert original.startswith("## Report\n### Done\nEdited café.")
+    assert ("### Not done" in original) == rerun
+    assert saved.startswith(original)
     assert f"Gates not finished: {second}" in saved
     assert f"Failed this pass: {first}" in saved
     assert (f"Previously failed: {second}" in saved) == rerun
+
+
+@pytest.mark.parametrize("boundary", ["result", "start", "attach"])
+def test_interrupt_between_gates(tmp_path, monkeypatch, worker_report, boundary):
+    record, report = worker_report
+    first, second = wire.GATES[:2]
+    runner = wire.GateRunner({first: [1], second: [0]})
+    interrupt = KeyboardInterrupt()
+    event_log = AgentStore.event_log
+
+    @contextmanager
+    def interrupted(store, **kwargs):
+        with event_log(store, **kwargs) as append:
+            def write(message):
+                if message.get("_meta") == events.GATE_META:
+                    if boundary == "result" and message.get("exit") == 1:
+                        raise interrupt
+                    if boundary == "start" and message["command"] == second:
+                        raise interrupt
+                append(message)
+            yield write
+
+    def stop(*args):
+        raise interrupt
+
+    if boundary == "attach":
+        monkeypatch.setattr(turn, "_attach_gates", stop)
+    monkeypatch.setattr(AgentStore, "event_log", interrupted)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "report-partial", runner,
+                        commands=[first, second], record=record)
+    assert caught.value is interrupt
+    saved = AgentStore("w").read_answer()
+    original = report.read_text(encoding="utf-8")
+    assert original.startswith("## Report\n### Done\nEdited café.")
+    assert saved.startswith(original)
+    assert saved.count("Gates not finished") == 1
+    assert f"Failed this pass: {first}" in saved
+    if boundary == "attach":
+        assert f"Previously failed: {first}" in saved
+        assert "No result:" not in saved
+    else:
+        assert f"No result: {second}" in saved
+        assert len(runner.calls) == 1
+
+
+def test_interrupt_expect_before_gate_rerun(tmp_path, monkeypatch, worker_report):
+    record, report = worker_report
+    original = TurnRunner.on_event
+    interrupt = KeyboardInterrupt()
+    runner = wire.GateRunner({wire.GATES[0]: [1]})
+
+    def stop(attempt, message):
+        original(attempt, message)
+        if attempt.follow_up_kind == events.FOLLOWUP_EXPECT and events.completed_item(message):
+            raise interrupt
+
+    monkeypatch.setattr(TurnRunner, "on_event", stop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "report-gate-regress", runner,
+                        commands=wire.GATES[:1], record=record, expect="^### Not done")
+    assert caught.value is interrupt
+    assert len(runner.calls) == 1
+    assert report.read_text(encoding="utf-8") == "fixed"
+    saved = AgentStore("w").read_answer()
+    assert saved.startswith("fixed")
+    assert "Gates not rerun" in saved
+    assert f"Previously failed: {wire.GATES[0]}" in saved
 
 
 @pytest.mark.parametrize("rerun", [False, True, "failed-expect"])
