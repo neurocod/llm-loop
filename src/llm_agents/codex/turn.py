@@ -1504,6 +1504,7 @@ def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
     # Bracketed for `status` (`events.OPENER_META`): the done line is in
     # the `finally`, so a failed open does not leave the grace standing.
     log({"_meta": OPENER_META, "phase": OPENER_THREAD_OPEN,
+         "threadId": resume_thread,
          "grace_s": THREAD_OPEN_GRACE_S,
          "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     try:

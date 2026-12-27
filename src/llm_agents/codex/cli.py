@@ -17,7 +17,7 @@ from typing import Iterable, Optional
 
 from llm_loop.appserver import WRITE_TIMEOUT_S
 from llm_loop.wire import (
-    codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
+    codex_app_event_thread, codex_app_from_sub_agent,
     codex_app_parse_event_turn, codex_app_turn_payload,
 )
 from .. import host_policy
@@ -30,7 +30,7 @@ from .events import (
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
     CompletedWork, TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
-    TURN_REQUEST_META, activity_turn, item_work, logged_turn_id, text_of,
+    activity_turn, item_work, logged_main_thread, logged_turn_id, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
@@ -611,9 +611,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
             if reason:
                 lines.append(f"--- ignored {message['method']}: {reason}")
                 continue
-        main = codex_app_learn_main_thread(message, main)
-        if meta == TURN_REQUEST_META:
-            main = str(message.get("threadId") or main)
+        main = logged_main_thread(message, main)
         child = codex_app_from_sub_agent(message, main)
         note = capacity_retry_note(message)
         if note and not child:

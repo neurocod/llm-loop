@@ -4005,6 +4005,83 @@ def test_main_work_address_in_logs(tmp_path, monkeypatch, capsys, known, address
     assert _cli(capsys, "logs", "w", "--tail", "0").count("~ ") == 2
 
 
+@pytest.mark.parametrize("address_first", [True, False])
+def test_resume_opener_before_reply(tmp_path, monkeypatch, capsys, address_first):
+    record = _agent_w(tmp_path, monkeypatch, "main")
+    store = AgentStore("w")
+    runner = TurnRunner()
+    records = [{"_meta": events.TURN_META, "resume": True}]
+
+    class Stub:
+        def notify(self, method, params):
+            assert method == protocol.M_INITIALIZED
+
+        def request(self, method, params, timeout=0, on_event=None):
+            if method == protocol.M_INITIALIZE:
+                return {}
+            assert method == protocol.M_THREAD_RESUME
+            assert params["threadId"] == "main"
+            for item in ({"type": "commandExecution", "id": "c", "command": "check"},
+                         {"type": "fileChange", "id": "f", "changes": [{"path": "a"}]}):
+                for addressed in (address_first, not address_first):
+                    work = {"turnId": "old", "item": item}
+                    if addressed:
+                        work["threadId"] = "main"
+                    _record_event(records, on_event, "item/completed", work)
+            store.append_events(records)
+            records.clear()
+            trace = store.last_turn()
+            assert runner.outcome.commands == trace.commands == 1
+            assert runner.outcome.file_changes == trace.file_changes == 1
+            # Older servers can replay a child's start without rootTurnId.
+            child = {"threadId": "child", "turn": {"id": "other"}}
+            _record_event(records, on_event, "turn/started", child)
+            edit = {"threadId": "child", "turnId": "other", "item": {
+                "type": "fileChange", "id": "f", "changes": [{"path": "b"}]}}
+            for _ in range(2):
+                _record_event(records, on_event, "item/completed", edit)
+            _record_event(records, on_event, "turn/completed", child)
+            store.append_events(records)
+            records.clear()
+            assert not runner.done and not store.last_turn().ended
+            assert "1 cmd, 2 edits" in _cli(capsys, "status", "w")
+            return {"thread": {"id": "main"}}
+
+    turn._open_thread(record, Stub(), "main", None, records.append, runner)
+    store.append_events([*records, {"_meta": events.TURN_REQUEST_META, "threadId": "main"}])
+    trace = store.last_turn()
+    assert runner.outcome.commands == trace.commands == 1
+    assert runner.outcome.file_changes == trace.file_changes == 2
+    printed = _cli(capsys, "logs", "w", "--tail", "0")
+    assert printed.count("$ check") == 1
+    assert printed.count("~ ") == 2
+    assert printed.count("[sub-agent] ~ ? b") == 1
+
+
+def test_legacy_resume_opener_keeps_known_thread_on_resend(tmp_path, monkeypatch, capsys):
+    _agent_w(tmp_path, monkeypatch, "main")
+    store = AgentStore("w")
+    work = {"turnId": "old", "item": {
+        "type": "commandExecution", "id": "c", "command": "build"}}
+    store.append_events([
+        {"_meta": events.TURN_META},
+        {"_meta": events.TURN_REQUEST_META, "threadId": "main"},
+        _event("item/completed", dict(work, threadId="main")),
+        {"_meta": events.RETRY_META, "reachable": True},
+        {"_meta": events.OPENER_META, "phase": events.OPENER_THREAD_OPEN},
+        _event("item/completed", work),
+        _event("turn/started", {"threadId": "child", "turn": {"id": "other"}}),
+        _event("item/completed", {"threadId": "child", "turnId": "other",
+                                  "item": {"type": "commandExecution", "command": "check"}}),
+        _event("turn/completed", {"threadId": "child", "turn": {"id": "other"}}),
+    ])
+    trace = store.last_turn()
+    assert not trace.ended and trace.commands == 2
+    printed = _cli(capsys, "logs", "w", "--tail", "0")
+    assert printed.count("$ build") == 1
+    assert "[sub-agent] $ check" in printed
+
+
 def test_worker_work_replays_in_summary_status_and_logs(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     store = AgentStore("w")

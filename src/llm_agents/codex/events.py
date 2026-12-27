@@ -123,6 +123,16 @@ def event_turn_id(params: object) -> Optional[str]:
     return codex_app_event_turn(params)
 
 
+def logged_main_thread(message: dict, main: str) -> str:
+    """A resume can replay work and unmarked child starts before its reply.
+    Older openers lack the ID. Keep any thread learnt before a resend."""
+    meta = message.get("_meta")
+    if meta == TURN_REQUEST_META or (
+            meta == OPENER_META and message.get("phase") == OPENER_THREAD_OPEN):
+        return str(message.get("threadId") or main)
+    return codex_app_learn_main_thread(message, main)
+
+
 def logged_turn_id(message: dict) -> Optional[str]:
     """Reject unusable notifications only in derived views. Keep iter_log
     lossless so the original record remains available for diagnosis."""
@@ -662,7 +672,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             continue
         if message.get("method") and logged_turn_id(message) is None:
             continue
-        main = codex_app_learn_main_thread(message, main)
+        main = logged_main_thread(message, main)
         if trace is None:
             continue
         method = message.get("method")
@@ -671,7 +681,6 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             errors.pop("", None)
             trace.ended = False
             trace.status = ""
-            main = str(message.get("threadId") or main)
         elif meta == TURN_REPLY_META and isinstance(message.get("turnId"), str):
             # An accepted reply can name no turn. Use only the announcement
             # the worker selected at that instant, never a later notification.

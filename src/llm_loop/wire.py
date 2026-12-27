@@ -724,9 +724,8 @@ def codex_app_learn_main_thread(message: dict, main: str) -> str:
     """``main`` once known; until then the thread of the first
     ``thread/started`` or ``turn/started`` that is not a sub-agent's.
 
-    For readers of a LOG of notifications: it holds no responses, so a resumed
-    thread names itself only there — and the main turn always starts before
-    any sub-agent's, so the first unmarked start is the main thread's."""
+    This is a fallback for notification logs. On resume an unmarked child
+    start can arrive first, so pass the requested thread as soon as known."""
     if main or message.get("method") not in (APP_THREAD_STARTED,
                                              APP_TURN_STARTED):
         return main
