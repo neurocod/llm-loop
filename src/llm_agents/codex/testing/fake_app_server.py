@@ -1117,7 +1117,15 @@ def run_turn():
         if attempt == 2 and SCENARIO == "message-replay-live-accepted":
             fail("turn limit", "usageLimitExceeded")
             return
-        if SCENARIO == "message-unphased":
+        if SCENARIO == "message-replay-previous-limit" and attempt == 1:
+            says_in(selected, "previous report\n### Not done / open questions\nnone")
+        elif attempt == {"message-replay-unphased-limit": 2,
+                         "message-replay-confirmed-limit": 2,
+                         "message-replay-previous-limit": 3}.get(SCENARIO):
+            fail("You've hit your usage limit.", "usageLimitExceeded")
+            return
+        elif SCENARIO in ("message-unphased", "message-replay-unphased-limit",
+                          "message-replay-previous-limit"):
             note("item/completed", {"threadId": "th-fake", "turnId": selected, "item": {
                 "type": "agentMessage", "text": f"unphased {attempt}\n### Not done / open questions\nnone"}})
         elif SCENARIO == "message-replay-cli":

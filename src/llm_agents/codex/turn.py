@@ -1089,12 +1089,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 if last.stored:
                     proof = {"threadId": last.stored.thread_id, "turnId": last.stored.turn_id}
                 elif not last.confirmed and _completed(outcome):
-                    outcome.error = (
-                        "No confirmed final worker message. Expected a fresh turn ID from "
-                        "turn/start, a non-empty agentMessage with phase=final_answer "
-                        "and a turn/completed identifying the same thread and turn. "
-                        f"See logs {record.name} --tail 0 for message previews "
-                        f"and {store.events_path} for raw events.")
+                    outcome.error = _unconfirmed_message(store)
                 try:
                     if last.servers.session is not None:
                         outcome.report_read_error = "ReportWriterStillRunning"
@@ -1135,6 +1130,15 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     outcome.steer_left = [note.path.name for note in
                           SteerInbox(record.name).pending()]
     return outcome
+
+
+def _unconfirmed_message(store: AgentStore) -> str:
+    return (
+        "No confirmed final worker message. Expected a fresh turn ID from "
+        "turn/start, a non-empty agentMessage with phase=final_answer "
+        "and a turn/completed identifying the same thread and turn. "
+        f"See logs {store.name} --tail 0 for message previews "
+        f"and {store.events_path} for raw events.")
 
 
 def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[SubAgentAccount, str]:
@@ -1416,8 +1420,8 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     follow-up is asked for a replacement file, so the old one is cleared
     first and an unchanged report cannot pass as the new answer. The new
     outcome inherits `done`'s `--expect` count and pattern; the caller counts
-    its own kind. False when the follow-up did not complete: the first answer
-    is kept and the error names `what` was lost."""
+    its own kind. False when the follow-up did not complete: keep any first
+    answer and name the failed request in the error."""
     log({"_meta": FOLLOWUP_META, "kind": kind, "name": record.name, **meta,
          "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     follow_up = TurnRunner(attempts[-1])
@@ -1440,7 +1444,13 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
         # Restore the same answer on disk before gate reruns or publication.
         attempts[-2].report.restore()
         followed.expect_met = done.expect_met
-        followed.error = follow_up_failed(what, followed.error or followed.status)
+        reason = followed.error or followed.status
+        if follow_up.export and not follow_up.confirmed:
+            # A stored answer from an earlier call says nothing about this one.
+            hint = _unconfirmed_message(AgentStore(record.name))
+            followed.error = f"{what} failed: {reason}\n{hint}"
+        else:
+            followed.error = follow_up_failed(what, reason)
         return False
     if report is not None:
         _read_report(attempts[-1], report)

@@ -56,6 +56,52 @@ def test_cli_worker_publishes_once_per_confirmed_turn(
     assert len(copies) == 2 and [copies[e["path"]] for e in archives] == exports
 
 
+def test_cli_worker_confirmed_then_follow_up_fails(tmp_path, monkeypatch, capsys, worker_report):
+    _, path = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, "message-replay-confirmed-limit")
+    assert core_main(["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker"]) == 1
+    output = capsys.readouterr().out
+    assert "[codex:w] failed" in output and "first answer is kept" in output
+    assert "No confirmed final worker message" not in output
+    assert core_main(["result", "w"]) == 0
+    assert capsys.readouterr().out == "first" and path.read_bytes() == b"first"
+
+
+@pytest.mark.parametrize("previous", [False, True])
+def test_cli_worker_unconfirmed_then_follow_up_fails(
+        tmp_path, monkeypatch, capsys, worker_report, previous):
+    _, path = worker_report
+    scenario = "message-replay-previous-limit" if previous else "message-replay-unphased-limit"
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    argv = ["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker"]
+    if previous:
+        assert core_main(argv) == 0
+        capsys.readouterr()
+        original = path.read_bytes()
+        assert original.startswith(b"previous report")
+        argv = ["send", "w", "again"]
+    assert core_main(argv) == 1
+    output = capsys.readouterr().out
+    assert "[codex:w] failed" in output and "unphased" not in output
+    assert len(wire.turn_starts(tmp_path)) == (3 if previous else 2)
+    assert Registry().get("w").report_contract == "message-v2"
+    store = AgentStore("w")
+    assert events.last_turn_trace(store.events_path).status == "failed"
+    report = [e for e in store.events() if e.get("_meta") == events.REPORT_META][-1]
+    assert report["status"] == "failed" and "turnId" not in report and "threadId" not in report
+    if previous:
+        assert core_main(["result", "w"]) == 0
+        assert capsys.readouterr().out == store.read_answer() == original.decode()
+        assert path.read_bytes() == original
+    else:
+        with pytest.raises(SystemExit, match="no recorded answer"):
+            core_main(["result", "w"])
+        assert store.read_answer() is None and not path.exists()
+    assert "follow-up for /" in output and "failed: You've hit your usage limit." in output
+    assert "first answer is kept" not in output
+    assert "No confirmed final worker message" in output and "phase=final_answer" in output
+
+
 def test_cli_worker_unphased_messages_are_visible_only_in_logs(
         tmp_path, monkeypatch, capsys, worker_report):
     _, path = worker_report
