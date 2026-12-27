@@ -137,10 +137,13 @@ class SubAgentWait:
     failed_draft: Optional[tuple[Path, Optional[bytes]]] = None
     draft_error: str = ""
     child_only: bool = False
-    # Snapshot errors expire on a new answer. A failed attempt to clear
+    # Snapshot errors expire on a confirmed read. A failed attempt to clear
     # the file for a requested replacement can also taint that answer.
     snapshot_error: str = ""
     report_error: str = ""
+    # A failed refresh may have left the only copy of a child's report
+    # on disk. The checkpoint is still publishable if the wrapper fails.
+    preserve_file: bool = False
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
     unread: frozenset[str] = frozenset()
@@ -172,6 +175,11 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
+    def selected_report(self) -> Optional[tuple[Path, Optional[bytes]]]:
+        # Keep the previous snapshot during a failed read, but never
+        # publish it as the file of a newly selected answer.
+        return None if self.snapshot_error else self.report_restore
+
     def save_report(self, report: Path) -> str:
         """Replace the checkpoint only on a confirmed read or absence."""
         try:
@@ -183,9 +191,9 @@ class SubAgentWait:
         if self.draft_error:
             return self.draft_error
         if self.failed_draft == (report, data):
-            return ""
-        self.failed_draft = None
+            return self.snapshot_error or ("" if self.report_restore else "UnchangedDraft")
         self.report_restore = report, data
+        self.failed_draft = None
         return ""
 
     def discard_draft(self) -> None:
@@ -214,8 +222,10 @@ class SubAgentWait:
         """Restore only after shutdown. A timed-out writer may still be live."""
         if stopped:
             # A failed replacement does not invalidate the kept answer.
-            if self.report_restore is not None:
-                _restore_report(*self.report_restore)
+            selected = self.selected_report()
+            if selected is not None and not self.preserve_file:
+                _restore_report(*selected)
+            self.preserve_file = False
             self.report_restore = None
             self.failed_draft = None
             self.draft_error = ""
@@ -483,11 +493,13 @@ def _set_report_aside(report: Optional[Path], wait: SubAgentWait,
         wait.report_error = wait.snapshot_error
         return None
     if refresh or wait.report_restore is None:
+        wait.preserve_file = True
         wait.report_error = wait.save_report(report)
         if wait.report_error and wait.report_restore:
             wait.report_error = wait.save_report(report)
         if wait.report_error:
             return None  # Keep the previous snapshot for failure recovery.
+        wait.preserve_file = False
         wait.snapshot_error = ""
     assert wait.report_restore is not None
     try:

@@ -771,19 +771,23 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worke
 
 @pytest.mark.parametrize("before, after", [(b"complete", None), (None, None),
                                            (b"complete", b"replacement")])
-@pytest.mark.parametrize("interrupt", [True, False, "locked"])
-@pytest.mark.parametrize("read_error", [None, "snapshot", "draft", "success"])
+@pytest.mark.parametrize("read_error, interrupt, sequence", [
+    (stage, stop, "single") for stage in (None, "snapshot", "draft", "success")
+    for stop in (True, False, "locked")
+] + [("success", True, "during-read"), ("success", False, "again"),
+     ("success", False, "child"), ("success", True, "again")])
 def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
-                             before, after, interrupt, read_error):
+                             before, after, interrupt, read_error, sequence):
     record, report = worker_report
     read = type(report).read_bytes
     denied = []
-
     stage = "snapshot"
 
     def transient(path):
-        if path == report and read_error == stage and not denied:
+        if path == report and read_error == stage and len(denied) < (2 if sequence == "again" else 1):
             denied.append(path)
+            if sequence == "during-read":
+                raise KeyboardInterrupt
             raise PermissionError
         return read(path)
 
@@ -835,11 +839,25 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
                 on_event(_event(protocol.N_ITEM_COMPLETED, {
                     "threadId": "th-fake", "turnId": "last",
                     "item": {"type": "agentMessage", "text": "new answer"}}))
-            if not interrupt:
+            if sequence == "child":
+                deliver(protocol.N_TURN_COMPLETED, "t-self", status="completed")
+            elif not interrupt:
                 deliver(protocol.N_TURN_COMPLETED, "t-kid", "th-kid", status="completed")
             deliver(protocol.N_TURN_COMPLETED, "last", status="completed")
 
-        if server._main.turns.reported_id == "last" and server._main.turns.active:
+        selected = server._main.turns.reported_id
+        if selected == "last" and sequence == "child":
+            deliver(protocol.N_TURN_COMPLETED, "t-kid", "th-kid", status="completed")
+            return
+        if selected == "last" and sequence == "again":
+            deliver(protocol.N_TURN_STARTED, "next")
+            deliver(protocol.N_TURN_COMPLETED, "next", status="completed")
+            return
+        if selected == "next":
+            deliver(protocol.N_TURN_STARTED, "final")
+            deliver(protocol.N_TURN_COMPLETED, "final", status="completed")
+            return
+        if selected in ("last", "final") and server._main.turns.active:
             if interrupt:
                 raise KeyboardInterrupt
             deliver(protocol.N_TURN_COMPLETED, "t-self", status="completed")
@@ -847,6 +865,24 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
         pump(server, deadline, receive)
 
     monkeypatch.setattr(steer.SteeringServer, "pump", inject)
+    if sequence == "child":
+        extra = subagent_wait._extra_main_turn
+
+        def reject_wrapper(server, attempt, timeout, wait, start=None):
+            if start is not None:
+                return subagent_wait.TurnFailure("request rejected")
+            return extra(server, attempt, timeout, wait)
+
+        monkeypatch.setattr(subagent_wait, "_extra_main_turn", reject_wrapper)
+
+    published = []
+    publish = turn._publish
+
+    def capture(attempts, *args):
+        published.append(attempts[-1].outcome)
+        publish(attempts, *args)
+
+    monkeypatch.setattr(turn, "_publish", capture)
 
     def run():
         return wire.run_fake_turn(tmp_path, monkeypatch, "sibling-open",
@@ -858,13 +894,15 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
     else:
         outcome = run()
         assert outcome.status == "completed"
-    if read_error:
+    if sequence == "again":
+        assert len(denied) == 2
+    if read_error and not (sequence in ("again", "child") and after):
         assert denied
         assert AgentStore("w").read_answer().startswith("new answer")
         assert report.read_bytes() == (after or b"partial")
-        if not interrupt:
-            assert outcome.report_read_error == "PermissionError"
-            assert outcome.report_source == "message"
+        assert published[-1].report_read_error == (
+            "KeyboardInterrupt" if sequence == "during-read" else "PermissionError")
+        assert published[-1].report_source == "message"
         return
     expected = after or before
     assert AgentStore("w").read_answer().startswith(
@@ -913,8 +951,8 @@ def test_unreadable_report_cannot_replace_child_reply(
     assert report.exists()
 
 
-@pytest.mark.parametrize("mode", ["once", "both", "unlink", "expect"])
-def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report, mode):
+@pytest.mark.parametrize("mode", ["once", "both", "unlink", "expect", "child"])
+def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report, held_turn, mode):
     record, report = worker_report
     read = type(report).read_bytes
     reads = []
@@ -943,11 +981,21 @@ def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report, m
         monkeypatch.setattr(type(report), "unlink", locked)
     if mode == "expect":
         monkeypatch.setattr(type(report), "replace", locked_replace)
-    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-fail",
+    scenario = "subrep-fail"
+    if mode == "child":
+        scenario = "sub-agent-done-fail"
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main"),
+                       lambda: report.write_bytes(b"### Done\nfirst"))
+        held_turn.when(KID_ENDED, lambda: report.write_bytes(b"child report"))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario,
                                  expect="merged the kid" if mode == "expect" else "",
                                  sandbox=record.sandbox, role=record.role)
     assert len(reads) >= 2
     assert "### Done\nfirst" in outcome.text
+    if mode in ("both", "child"):
+        assert outcome.report_read_error == "PermissionError"
+        assert read(report).endswith(b"child report" if mode == "child" else b"partial")
+        return
     if mode == "expect":
         assert outcome.expect_met and "partial" not in outcome.text
         assert b"partial" in report.read_bytes()

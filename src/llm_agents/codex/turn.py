@@ -514,15 +514,19 @@ class TurnRunner(MainAttempt):
             self._saved_answer = self.answer()
             # A new success supersedes the previous answer. If the failed
             # draft was unreadable, its bytes cannot identify a replacement.
-            wait.snapshot_error = wait.draft_error or wait.report_error
-            previous = wait.report_restore
-            wait.report_restore = None
             wait.child_only = not self.turns.active
-            if report is not None and not wait.snapshot_error and (
-                    wait.failed_draft or self.turns.active or self.subs.open_threads()):
-                wait.snapshot_error = wait.save_report(report)
-                if not wait.snapshot_error and wait.failed_draft:
-                    wait.report_restore = previous  # unchanged failed draft
+            if wait.draft_error or wait.report_error:
+                wait.snapshot_error = wait.draft_error or wait.report_error
+            elif report is not None and (
+                    wait.failed_draft or wait.snapshot_error
+                    or self.turns.active or self.subs.open_threads()):
+                try:
+                    wait.snapshot_error = wait.save_report(report)
+                except KeyboardInterrupt:
+                    wait.snapshot_error = "KeyboardInterrupt"
+                    raise
+            else:
+                wait.report_restore = None
         if not self.turns.active:
             return False
         wait.begin_child_wait(self.subs)
@@ -1156,9 +1160,10 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
     try:
         # Publication must survive a failed restore (e.g. a locked file).
         if runner.saved_report and runner.saved_report[0] == report:
+            outcome.report_read_error = runner.report_error
             data = runner.saved_report[1]
             if data is None:
-                outcome.report_read_error = "FileNotFoundError"
+                outcome.report_read_error = runner.report_error or "FileNotFoundError"
                 return
         else:
             if runner.report_error:
@@ -1465,7 +1470,7 @@ class _Servers:
             try:
                 self._close(server, interrupt)
             finally:
-                runner.saved_report = self.wait.report_restore
+                runner.saved_report = self.wait.selected_report()
                 runner.report_error = self.wait.report_error or self.wait.snapshot_error
                 self.wait.restore_report(stopped=self.session is None)
                 if self.session is None:
