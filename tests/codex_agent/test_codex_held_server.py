@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -2253,6 +2254,85 @@ def test_disputed_copy_locked_target(tmp_path, monkeypatch, renamed):
         assert not blocked and read(first) == b"other writer"
         assert len(targets) == 2 and targets[1] != first
         assert event["path"] == str(targets[1]) and read(targets[1]) == b"candidate"
+
+
+def _break_log_after_completion(monkeypatch, meta, *, persistent, interrupt=None):
+    event_log = AgentStore.event_log
+    original = TurnRunner.on_event
+    completed, failures = [], []
+
+    def deliver(runner, message):
+        original(runner, message)
+        if runner.done and not completed:
+            completed.append(runner.outcome)
+            if interrupt:
+                raise interrupt
+
+    @contextmanager
+    def broken(store, **kwargs):
+        with event_log(store, **kwargs) as append:
+            def write(message):
+                if (completed and message.get("_meta") == meta) or (failures and persistent):
+                    failures.append(message)
+                    raise OSError("late log failure")
+                append(message)
+            yield write
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    monkeypatch.setattr(AgentStore, "event_log", broken)
+    return failures
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_network_stop_log_failure(tmp_path, monkeypatch, network_clock, caplog, interrupted):
+    interrupt = KeyboardInterrupt() if interrupted else None
+    failures = _break_log_after_completion(monkeypatch, events.NETWORK_WAIT_META,
+                                           persistent=interrupted, interrupt=interrupt)
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "network-complete", timeout=100)
+
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            run()
+        assert caught.value is interrupt
+    else:
+        outcome = run()
+        assert outcome.network_wait_s == 253.868 and outcome.status == "completed"
+        assert "late log failure" in outcome.error
+    assert failures[0]["_meta"] == events.NETWORK_WAIT_META
+    assert "late log failure" in caplog.text
+    assert AgentStore("w").read_answer() == "network recovered"
+
+
+@pytest.mark.parametrize("mode", ["green", "red", "persistent", "runner-error"])
+def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode):
+    record, _ = worker_report
+    failures = _break_log_after_completion(monkeypatch, events.GATE_META,
+                                           persistent=mode == "persistent")
+    command = wire.GATES[0]
+    runner = wire.GateRunner({command: [int(mode != "green")]})
+
+    def gate(*args):
+        if mode == "runner-error":
+            raise PermissionError("gate runner denied")
+        return runner(*args)
+
+    def run():
+        return wire.gated_turn(tmp_path, monkeypatch, "report-file", gate,
+                               commands=[command], record=record)
+
+    if mode == "runner-error":
+        with pytest.raises(PermissionError, match="gate runner denied"):
+            run()
+        return
+    outcome = run()
+    assert failures[0]["running"] and failures[1]["exit"] == int(mode != "green")
+    assert len(runner.calls) == (2 if mode == "red" else 1)
+    assert "late log failure" in outcome.error
+    assert outcome.gates[0].passed == (mode == "green")
+    assert outcome.report_source == "file" and "### Done" in outcome.text
+    assert AgentStore("w").read_answer() == outcome.text
 
 
 @pytest.mark.parametrize("failure", ["write", "flush", "close", "end", "failed", "answer"])

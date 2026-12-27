@@ -47,7 +47,7 @@ from .steer import (
 )
 from .beacon import announce
 from .events import (
-    CONTEXT_META, END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, OPENER_DONE,
+    CONTEXT_META, END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, OPENER_DONE,
     OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
     CompletedWork, event_turn_id, update_context,
 )
@@ -854,10 +854,16 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             log_errors.append(note)
             logging.getLogger(__name__).error(note)
 
-    def final_log(message: dict) -> None:
+    def log(message: dict) -> None:
         try:
-            log(message)
+            append(message)
         except OSError as error:
+            # These diagnostics can run after an answer is confirmed, even
+            # while unwinding Ctrl+C. Keep the transport's own failure path.
+            meta = message.get("_meta")
+            if not (meta in (REPORT_META, END_META, GATE_META, FOLLOWUP_META)
+                    or (meta == NETWORK_WAIT_META and not message["active"])):
+                raise
             log_failure(error)
 
     # The on-screen counter is told here rather than in `cli`, so a turn started
@@ -866,7 +872,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     # for. The label names the checkout too: one badge serves every clone.
     with _contained(record) as (live, job), \
             announce(f"{record.name}@{host_root().name}") as counter, \
-            store.event_log(on_close_error=log_failure) as log:
+            store.event_log(on_close_error=log_failure) as append:
         # `owned`: this turn ran under the lock, so once the lock is free an
         # unended trace is a killed process (`cli._turn_liveness`).
         log({"_meta": TURN_META, "name": record.name, "resume": resume,
@@ -876,7 +882,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         # (`_retry_service_drops` appends), and the last entry is always the
         # one that was running — including when an exception escapes.
         attempts = [TurnRunner(week_used=counter.report_week_used,
-                               servers=_Servers(record, log, job, live.add_process))]
+                               servers=_Servers(record, append, job, live.add_process))]
         report = sandbox.report_path(record)
         try:
             # Clear only at the caller-turn boundary, before any attempt: a
@@ -939,12 +945,12 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         finally:
             if attempts[-1].outcome.report_source:
                 outcome = attempts[-1].outcome
-                final_log({"_meta": REPORT_META, "name": record.name,
-                           "path": str(report) if report is not None else None,
-                           "source": outcome.report_source, "status": outcome.status,
-                           "differs": outcome.report_differs,
-                           **({"read_error": outcome.report_read_error}
-                              if outcome.report_read_error else {})})
+                log({"_meta": REPORT_META, "name": record.name,
+                     "path": str(report) if report is not None else None,
+                     "source": outcome.report_source, "status": outcome.status,
+                     "differs": outcome.report_differs,
+                     **({"read_error": outcome.report_read_error}
+                        if outcome.report_read_error else {})})
             # The closing line is what tells a turn in progress from one that
             # is over (`events.last_turn_trace`): without it `status` showed a
             # running worker as "0 turns · last -" for its whole first turn,
@@ -952,9 +958,9 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # on EVERY exit, including the operator-typo SystemExit that
             # `sandbox.prepare_workspace` raises for a missing workspace, so
             # an aborted turn does not read as one still running.
-            final_log({"_meta": END_META, "name": record.name,
-                       "status": attempts[-1].outcome.status or "aborted",
-                       "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            log({"_meta": END_META, "name": record.name,
+                 "status": attempts[-1].outcome.status or "aborted",
+                 "at": time.strftime("%Y-%m-%d %H:%M:%S")})
 
     outcome = attempts[-1].outcome
     if log_errors:
