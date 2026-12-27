@@ -501,6 +501,12 @@ def test_worker_overlap_bills_live_turn_without_changing_context():
     assert (out.input_tokens, out.context_tokens) == (130, 70)
 
 
+def _input_tokens(reader, attempt):
+    if reader == "worker":
+        return attempt.outcome.input_tokens
+    return attempt.stream.aggregate_usage()["input_tokens"]
+
+
 @pytest.mark.parametrize("reader", ["worker", "loop"])
 @pytest.mark.parametrize("verdict,reading", [
     ("kid", "kid"), ("", "kid"), ("kid", ""), ("cut", "kid")])
@@ -514,8 +520,7 @@ def test_child_usage_after_verdict(reader, verdict, reading):
         if name:
             params["turnId"] = name
         attempt.on_event({"method": "thread/tokenUsage/updated", "params": params})
-        return (attempt.outcome.input_tokens if reader == "worker"
-                else attempt.stream.aggregate_usage()["input_tokens"])
+        return _input_tokens(reader, attempt)
 
     attempt.on_event(turn("turn/started", "child", "kid" if verdict else ""))
     if not verdict:
@@ -564,8 +569,7 @@ def test_anonymous_child_usage(reader, thread):
             event["params"]["threadId"] = thread
         event["params"]["tokenUsage"] = {"total": {"inputTokens": total}}
         attempt.on_event(event)
-        return (attempt.outcome.input_tokens if reader == "worker"
-                else attempt.stream.aggregate_usage()["input_tokens"])
+        return _input_tokens(reader, attempt)
 
     attempt.on_event(anonymous("turn/started", "kid"))
     assert report(100) == 100
@@ -595,8 +599,7 @@ def test_child_address_usage(reader, before, after, retry):
             event["params"]["threadId"] = thread
         event["params"]["tokenUsage"] = {"total": {"inputTokens": total}}
         attempt.on_event(event)
-        return (attempt.outcome.input_tokens if reader == "worker"
-                else attempt.stream.aggregate_usage()["input_tokens"])
+        return _input_tokens(reader, attempt)
 
     attempt.on_event(anonymous("turn/started", "kid"))
     assert report(before, 100) == 100
@@ -632,8 +635,7 @@ def test_child_address_previous_turn(reader):
     event["params"]["threadId"] = "child"
     event["params"]["tokenUsage"] = {"total": {"inputTokens": 60}}
     attempt.on_event(event)
-    assert (attempt.outcome.input_tokens if reader == "worker"
-            else attempt.stream.aggregate_usage()["input_tokens"]) == 100
+    assert _input_tokens(reader, attempt) == 100
 
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
