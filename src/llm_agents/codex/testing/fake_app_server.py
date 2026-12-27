@@ -1517,10 +1517,29 @@ def main():
                  "result": {"userAgent": "fake-app-server"}})
         elif method in ("thread/start", "thread/resume"):
             if SCENARIO.startswith("message-replay") and method == "thread/resume":
-                root_turn("t1")
-                says_in("t1", "first")
-                root_done("t1")
-                if SCENARIO == "message-replay-resume-refused":
+                if SCENARIO in ("message-replay-failed", "message-replay-mixed"):
+                    root_turn("t-old")
+                    fail("old disconnect", "responseStreamDisconnected", turn_id="t-old")
+                elif SCENARIO != "message-replay-live-only":
+                    root_turn("t1")
+                    says_in("t1", "first")
+                    root_done("t1")
+                if SCENARIO == "message-replay-limit":
+                    note("error", {"threadId": "th-fake", "willRetry": False,
+                                   "error": {"message": "live limit",
+                                             "codexErrorInfo": "usageLimitExceeded"}})
+                    refuse_start(request_id)
+                    continue
+                if SCENARIO in ("message-replay-live-only", "message-replay-mixed"):
+                    marker = os.path.join(WORK, "resume-failed")
+                    if not os.path.exists(marker):
+                        with open(marker, "w") as handle:
+                            handle.write("1")
+                        note("error", {"threadId": "th-fake", "willRetry": False,
+                                       "error": {"message": "live overload",
+                                                 "codexErrorInfo": "serverOverloaded"}})
+                        sys.exit(1)
+                if SCENARIO in ("message-replay-resume-refused", "message-replay-failed"):
                     refuse_start(request_id)
                     continue
             if SCENARIO == "held-die" and method == "thread/resume":

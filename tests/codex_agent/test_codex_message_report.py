@@ -134,12 +134,58 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
         assert path.read_bytes() == store.read_answer().encode() == b"first"
 
 
-@pytest.mark.parametrize("refused", [False, True])
+@pytest.mark.parametrize("scenario", ["message-replay-live-only", "message-replay-mixed",
+                                      "message-replay-failed", "message-replay-limit"])
+def test_only_live_resume_errors_trigger_retry(tmp_path, monkeypatch, worker_report, scenario):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
+    outcome = turn.run_turn(record=record, prompt="again", resume=True,
+                            sleep=lambda _: None, reachable=lambda: True)
+    trace = list(AgentStore("w").events())
+    if scenario in ("message-replay-failed", "message-replay-mixed"):
+        assert any(e.get("method") == protocol.N_TURN_COMPLETED
+                   and e["params"]["turn"].get("error", {}).get("message") == "old disconnect"
+                   for e in trace)
+    retries = [e["reason"] for e in trace
+               if e.get("_meta") == events.RETRY_META and e.get("waiting")]
+    if scenario == "message-replay-limit":
+        assert outcome.status == "failed" and outcome.error == "live limit"
+        assert outcome.error_kind == "usageLimitExceeded" and not retries
+    elif scenario == "message-replay-failed":
+        assert outcome.status == "failed" and "no such thread" in outcome.error
+        assert not outcome.error_kind and not outcome.service_retries and not retries
+        assert path.read_bytes() == b"first"
+    else:
+        assert retries == ["serverOverloaded"] and outcome.service_retries == 1
+        assert outcome.status == "completed" and not outcome.error
+        assert path.read_bytes() == "complete café".encode()
+
+
+@pytest.mark.parametrize("worker", [False, True])
+@pytest.mark.parametrize("scenario", ["message-replay-silent", "message-replay-refused"])
+def test_replayed_chat_cannot_replace_saved_answer(
+        tmp_path, monkeypatch, worker_report, worker, scenario):
+    record, _ = worker_report
+    if not worker:
+        record.role = ""
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
+    store = AgentStore("w")
+    store.write_answer("full report")
+    outcome = turn.run_turn(record=record, prompt="again", resume=True)
+    assert not outcome.text and not outcome.message_text
+    assert store.read_answer() == "full report"
+
+
+@pytest.mark.parametrize("scenario", ["message-replay", "message-replay-refused",
+                                      "message-replay-resume-refused"])
 def test_send_counts_only_the_new_completion_after_replay(
-        tmp_path, monkeypatch, worker_report, capsys, refused):
+        tmp_path, monkeypatch, worker_report, capsys, scenario):
     record, _ = worker_report
     record.report_contract = MESSAGE_REPORT
-    scenario = "message-replay-refused" if refused else "message-replay"
+    refused = scenario.endswith("refused")
     wire.install_fake_server(monkeypatch, tmp_path, scenario)
     record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
     record.turns = 1

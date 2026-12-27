@@ -49,7 +49,7 @@ from .beacon import announce
 from .events import (
     CONTEXT_META, END_META, FOLLOWUP_EXPECT, FOLLOWUP_GATES, FOLLOWUP_META, GATE_META, OPENER_DONE,
     OPENER_META, OPENER_THREAD_OPEN, REPORT_META, RETRY_META, TURN_META, NETWORK_WAIT_META, completed_item, item_work,
-    CompletedWork, event_turn_id, update_context,
+    CompletedWork, MainTurnErrors, event_turn_id, update_context,
 )
 from .paths import host_root
 from .protocol import (
@@ -304,6 +304,7 @@ class TurnRunner(MainAttempt):
         inherited likewise."""
         self.outcome = TurnOutcome()
         self._last_success = ""
+        self._resume_errors: Optional[MainTurnErrors] = None
         self._saved_turn: Optional[MainTurn] = None
         self._saved_answer: Optional[tuple] = None
         self.report = AttemptReport()
@@ -505,9 +506,26 @@ class TurnRunner(MainAttempt):
         elif method in (N_ERROR, N_TURN_COMPLETED):
             self._on_answer(method, params, name)
 
+    @contextmanager
+    def resuming(self):
+        # Track replayed turns for accounting and ID retirement, but never
+        # publish them. Only loose errors outside a turn describe the opener.
+        self._resume_errors = MainTurnErrors()
+        try:
+            yield
+        finally:
+            self._resume_errors = None
+            self.done = False
+
     def _on_answer(self, method: str, params: dict, turn_id: str) -> None:
         # A retryable error is already being handled by the server.
         if method == N_ERROR and params.get("willRetry"):
+            return
+        if (self._resume_errors is not None and method == N_ERROR
+                and not turn_id and not self.turns.active):
+            self._resume_errors.record_error(params)
+            self.outcome.error = self._resume_errors.error
+            self.outcome.error_kind = self._resume_errors.error_kind
             return
         identified = self.export is not None and identifies_turn(params, self.outcome.thread_id, turn_id)
         if self.export and method not in (N_ERROR, N_TURN_COMPLETED) and (
@@ -582,6 +600,8 @@ class TurnRunner(MainAttempt):
         """Make the outcome that of the turn the attempt reports, and of no
         other. One that says nothing keeps the answer before it (a silent
         continuation, a silent turn about the children)."""
+        if self._resume_errors is not None:
+            return
         turn = self.turns.reported
         if turn is None:
             # A completion while awaiting the start reply need not be ours.
@@ -1860,22 +1880,17 @@ def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
             # A child replay can precede both thread/started and the reply.
             # Route it against the inherited child work and usage immediately.
             runner.outcome.thread_id = resume_thread
-            thread = server.request(
-                M_THREAD_RESUME,
-                {"threadId": resume_thread, **sandbox.thread_params(record)},
-                timeout=THREAD_OPEN_TIMEOUT_S, on_event=runner.on_event)
+            with runner.resuming():
+                thread = server.request(
+                    M_THREAD_RESUME,
+                    {"threadId": resume_thread, **sandbox.thread_params(record)},
+                    timeout=THREAD_OPEN_TIMEOUT_S, on_event=runner.on_event)
         else:
             thread = server.request(M_THREAD_START,
                                     sandbox.thread_params(record),
                                     timeout=THREAD_OPEN_TIMEOUT_S,
                                     on_event=runner.on_event)
     finally:
-        if resume_thread:
-            # Replay can settle an older main turn before the resume reply.
-            # Its verdict belongs to neither a refused resume nor the next
-            # turn/start. Keep the accounting and child observations.
-            runner.outcome.status = runner.outcome.error = runner.outcome.error_kind = ""
-            runner.done = False
         log({"_meta": OPENER_META, "phase": OPENER_DONE,
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     thread_id = str((thread.get("thread") or {}).get("id") or "")
