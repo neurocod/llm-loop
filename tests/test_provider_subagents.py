@@ -1553,6 +1553,106 @@ def test_borrowed_timeout(reader_name, sent, successor, split_first, status, ear
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("scenario", ["late_b", "early_b", "timeout_c", "direct", "preview"])
+def test_withdrawn_owner(reader_name, scenario):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a"))
+    subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "b"))
+    if scenario == "preview":
+        subs.write_off(0)
+    direct = scenario == "direct"
+    reader.on_event(turn("turn/started", "kid", "b") if direct else link_record("b"))
+    reader.on_event(message("kid", "" if direct else "b", "answer B"))
+    subs.write_off(0)
+    c = "c" if direct or scenario == "preview" else ""
+    reader.on_event(turn("turn/started", "kid", c))
+    reader.on_event(link_record())
+    if not direct:
+        reader.on_event({"method": "error", "params": {
+            "threadId": "kid", "turnId": "b", "error": "only B"}})
+    if scenario == "timeout_c":
+        subs.interrupt_open(0)
+        subs.write_off(0)
+        assert subs.fates()[-1].answer == ""
+    reader.on_event(message("kid", "", "answer C"))
+    if scenario == "late_b":
+        reader.on_event(turn("turn/completed", "kid", ""))
+    reader.on_event(anonymous("turn/completed", "b"))
+    if scenario != "late_b":
+        if scenario != "timeout_c":
+            assert subs.open_threads() == {"kid": c}
+        reader.on_event(turn("turn/completed", "kid", c, status="completed"))
+    assert [(f.thread_id, f.answer, f.status, f.error) for f in subs.fates()] == [
+        ("kid", "", "completed", ""),
+        ("kid", "answer B", "completed" if direct else "failed", "" if direct else "only B"),
+        ("kid", "answer C", "completed", "")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("stage", ["live", "expired", "next_window", "linked_first"])
+def test_split_clock(reader_name, stage):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    subs.open_window(1)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a"))
+    if stage != "linked_first":
+        assert subs.interrupt_overdue(1, 2) == {"kid": ""}
+    subs.begin_resend(held=True)
+    subs.main_started()
+    reader.on_event(anonymous("turn/started", "b"))
+    reader.on_event(link_record("b"))
+    if stage == "linked_first":
+        assert subs.interrupt_overdue(1, 2) == {"kid": "b"}
+    if stage != "live":
+        subs.write_off(2)
+    if stage == "next_window":
+        subs.main_completed()
+        subs.open_window(9)
+        subs.begin_resend(held=True)
+        subs.main_started()
+    reader.on_event(link_record())
+    assert subs.interrupt_overdue(3, 4) == {}
+    if stage != "next_window":
+        assert subs.open_threads(late_only=True) == {}
+        assert subs.next_due() is None
+        subs.main_completed()
+        subs.open_window(9)
+    assert subs.next_due() == 9
+    assert subs.interrupt_overdue(9, 10) == {"kid": "b"}
+    subs.write_off(10)
+    assert not subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_split_clock_preserves_own_drain(reader_name):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    subs.open_window(1)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a"))
+    subs.interrupt_overdue(1, 3)
+    subs.begin_resend(held=True)
+    subs.open_window(2)
+    reader.on_event(anonymous("turn/started", "b"))
+    subs.interrupt_overdue(2, 5)
+    reader.on_event(link_record("b"))
+    subs.write_off(3)
+    reader.on_event(link_record())
+    assert subs.next_due() == 5
+    assert subs.pending_interrupts() == {"kid": "b"}
+    subs.write_off(5)
+    assert not subs.open_threads()
+    assert subs.fates()[-1].state == "cut"
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("independent", [False, True])
 def test_opening_owner_independent_cut(reader_name, independent):
     reader = _spawn_reader(reader_name)

@@ -283,6 +283,9 @@ class _Child:
     # A tagged spawn or displaced start can own a prefix before there
     # is a result to display it. Keep the claim even across replacement.
     claims: dict[str, int] = field(default_factory=dict)
+    # A withdrawn timeout still has an address for late events. Keep
+    # its stream out of the candidates for a nameless successor.
+    displaced: dict[str, "_Result"] = field(default_factory=dict)
     spawn_drain: Optional[_SpawnDrain] = None
     running: bool = False
     # Completed or superseded without a pending cut: a repeated completion says
@@ -329,6 +332,13 @@ class _Child:
         self.cut_by = cut_by
         self.cut_after = ends
         self.cut_candidates = frozenset(self.early) if not self.opened else frozenset()
+
+    def linked_clock(self) -> Optional[_LinkedStart]:
+        if self.running:
+            return self.linked_start
+        if self.observed and self.observed.written_off:
+            return self.observed.linked_start
+        return None
 
     def reports(self) -> Iterator[_Report]:
         intervals = self.interval_messages()
@@ -408,7 +418,7 @@ class _Child:
         if self.owner or self.early:
             return self.message_owner()
         names = [name for name, (order, _) in self.errors.items()
-                 if isinstance(name, str) and order > self.opened_at]
+                 if isinstance(name, str) and name not in self.displaced and order > self.opened_at]
         return names[0] if len(names) == 1 else ""
 
     def early_messages(self, turn_id: str, *, consume: bool) -> _Messages:
@@ -419,7 +429,8 @@ class _Child:
         return said
 
     def past(self, turn_id: str) -> bool:
-        return turn_id in self.ended or any(r.turn_id == turn_id for r in self.results)
+        return (turn_id in self.ended or turn_id in self.displaced
+                or any(r.turn_id == turn_id for r in self.results))
 
     @property
     def last(self) -> Optional["_Result"]:
@@ -450,13 +461,26 @@ class _Quote:
     restart_boundary: Optional[int]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _LinkedStart:
     """A second address for a live opening, until an earlier start intervenes."""
     order: int
     at: int
     cut_after: Optional[int]
     borrowed_drain: bool = False
+    opened_in: Optional[tuple[int, int]] = None
+    late_since: Optional[int] = None
+    deadline: Optional[float] = None
+    own_cut_by: Optional[float] = None
+    own_cut_after: int = 0
+    expired: bool = False
+
+    @classmethod
+    def capture(cls, source: _Child, cut_after: Optional[int]) -> _LinkedStart:
+        return cls(source.opened, source.opened_at, cut_after,
+                   cut_after is not None and source.cut_by is None,
+                   source.opened_in, source.late_since, source.deadline,
+                   source.cut_by, source.cut_after, bool(source.last and source.last.written_off))
 
 
 @dataclass(frozen=True)
@@ -846,9 +870,8 @@ class SubAgentTracker:
         if new_start:
             child.linked_start = None
         elif source and not child.owner and child.opened < source.opened:
-            child.linked_start = _LinkedStart(
-                source.opened, source.opened_at, child.cut_after if child.cut_by is not None else None,
-                child.cut_by is not None and source.cut_by is None)
+            child.linked_start = _LinkedStart.capture(
+                source, child.cut_after if child.cut_by is not None else None)
         tentative = not turn_id and bool(child.owner)
         if (new_start or tentative) and not (source or spawn or pending):
             self._starts += 1
@@ -1103,9 +1126,13 @@ class SubAgentTracker:
         if parent.written_off and parent.borrowed_cut:
             # This start had no timeout of its own. The earlier start
             # takes the cut, and the displaced turn stays superseded.
-            known.ended.add(parent.turn_id)
-            known.results.remove(parent)
             self._inherit_delivery(parent, candidate.result)
+            if parent.written_off_at:
+                # Linked before its successor, so it already owned a stream.
+                self._undo_timeout(known, parent)
+            else:
+                known.ended.add(parent.turn_id)
+                known.results.remove(parent)
         else:
             self._restore_verdict(parent)
 
@@ -1123,15 +1150,18 @@ class SubAgentTracker:
             if not start or not later.opened < child.opened < start.order:
                 continue
             original = later.opened
-            if known.opened == later.opened:
+            current = known.opened == later.opened
+            if current:
                 known.opened, known.opened_at = start.order, start.at
+                known.opened_in = start.opened_in
+                known.late_since, known.deadline = start.late_since, start.deadline
             known.openings[start.order] = start.at
             if child.running and (child.cut_by is not None or start.cut_after is not None):
                 earlier = self._end(child)
                 if child.cut_by is None:
                     earlier.cut = earlier.borrowed_cut = True
             if child.last:
-                child.last.linked_start = _LinkedStart(child.opened, child.opened_at, start.cut_after)
+                child.last.linked_start = _LinkedStart.capture(child, start.cut_after)
                 child.last.opened = original
                 child.last.provisional, later.provisional = later.provisional, None
                 if child.last.status:
@@ -1139,29 +1169,31 @@ class SubAgentTracker:
             later.opened = start.order
             later.linked_start = None
             if isinstance(later, _Result):
-                if later.written_off and start.borrowed_drain:
+                later.late = start.late_since is not None
+                if later.written_off and (start.borrowed_drain or (
+                        current and start.own_cut_by is not None and not start.expired)):
                     self._undo_timeout(known, later)
                 else:
                     self._restore_verdict(later)
-            elif start.borrowed_drain:
-                known.cut_by = None
+            if current and (start.borrowed_drain or start.own_cut_by is not None):
+                known.cut_by, known.cut_after = start.own_cut_by, start.own_cut_after
             break
 
     def _undo_timeout(self, child: _Child, result: _Result) -> None:
         """Withdraw an inherited timeout without reopening over a successor."""
         self._carried.pop(result, None)
         child.results.remove(result)
-        if result.said.live:
-            child.early.setdefault(result.turn_id, []).extend(result.said.live)
         if child.observed is result:
             child.observed = None
         if child.opened == result.opened:
+            if result.said.live:
+                child.early.setdefault(result.turn_id, []).extend(result.said.live)
             child.running = True
             child.cut_by = None
         else:
-            # A successor already owns the live stream. A late verdict
-            # can still recover the displaced turn's untagged output.
-            child.claims[result.turn_id] = child.openings[result.opened]
+            result.cut = False
+            result.written_off_at = 0
+            child.displaced[result.turn_id] = result
 
     def _join(self, known: _Child, child: _Child, turn_id: str) -> None:
         """Only the thread address was missing. Keep the original result
@@ -1474,7 +1506,12 @@ class SubAgentTracker:
         turn_id = str(turn.get("id") or "")
         if turn_id and turn_id in child.ended:
             return
-        result = self._written_off(child, turn_id)
+        result = child.displaced.pop(turn_id, None)
+        if result is not None:
+            child.results.append(result)
+            self._order_history(child)
+        else:
+            result = self._written_off(child, turn_id)
         if result and not result.opened and not result.turn_id:
             preview = result
             self._ends += 1
@@ -1522,7 +1559,7 @@ class SubAgentTracker:
         declares it, "" when it does not): a message is its current turn's
         answer or that of one written off (`_Result`); every edit counts."""
         child = self._child(thread)
-        written_off = self._written_off(child, turn_id)
+        written_off = child.displaced.get(turn_id) or self._written_off(child, turn_id)
         if item.get("type") == "agentMessage":
             self._event_order += 1
             if written_off is not None and written_off.turn_id and (turn_id or child.pending_start):
@@ -1606,6 +1643,14 @@ class SubAgentTracker:
 
     def _stamp(self) -> None:
         for child in self._children.values():
+            # Keep the second opening's first window even while the
+            # earlier deadline controls the visible child.
+            clock = child.linked_clock()
+            if clock and clock.deadline is None:
+                if not self.main_running and clock.late_since is None:
+                    clock.late_since = self._main_turns
+                if clock.late_since is not None:
+                    clock.deadline = self.window
             pending = child.pending_start
             if (pending and pending.deadline is None and self.window is not None
                     and (not self.main_running or pending.generation < self._main_turns)):
@@ -1634,6 +1679,16 @@ class SubAgentTracker:
                     and child.deadline is not None and now >= child.deadline):
                 deadline = self._drains.setdefault(
                     (child.deadline, child.late_since), cut_by)
+                # The earlier clock can expire after the addresses merged.
+                # Only a deadline already due on the second stream (or an
+                # actual dispatch) independently interrupts that turn.
+                if clock := child.linked_start:
+                    clock.cut_after = self._ends
+                    clock.borrowed_drain = clock.deadline is None or now < clock.deadline
+                    if not clock.borrowed_drain:
+                        clock.own_cut_by = self._drains.setdefault(
+                            (clock.deadline, clock.late_since), cut_by)
+                        clock.own_cut_after = self._ends
                 child.begin_drain(deadline, self._ends)
                 overdue[thread] = child.turn_id
         return overdue
@@ -1662,7 +1717,7 @@ class SubAgentTracker:
         # Dispatch makes the interrupt this turn's own. Keep that fact
         # with the opening when a successor resets interrupt_sent.
         if child.linked_start and child.linked_start.borrowed_drain:
-            child.linked_start = replace(child.linked_start, borrowed_drain=False)
+            child.linked_start.borrowed_drain = False
         if child.spawn_drain and child.opened == child.spawn_drain.opening:
             child.spawn_drain.sent = True
 
@@ -1673,6 +1728,9 @@ class SubAgentTracker:
             drain = child.spawn_drain
             if drain and drain.successor_cut_by is not None and now >= drain.successor_cut_by:
                 drain.successor_expired = True
+            clock = child.linked_clock()
+            if clock and clock.own_cut_by is not None and now >= clock.own_cut_by:
+                clock.expired = True
             if child.running and child.cut_by is not None and now >= child.cut_by:
                 self._end(child)
 
