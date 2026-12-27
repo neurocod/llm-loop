@@ -126,12 +126,17 @@ class _WrapperCandidate:
     candidate: Optional[Snapshot]
     account: SubAgentAccount
     reply: str
+    silent: bool = False
 
     def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> bool:
         # An interrupted or unreadable comparison never establishes a
         # baseline, even if a later child reports success.
         final = reports.selected_report()
-        if self.candidate is None or not final or not report_text(final[1]):
+        if not final or not report_text(final[1]):
+            return True
+        if self.silent:
+            return False
+        if self.candidate is None:
             return True
         if not subs.unconfirmed_writer_since(self.boundary):
             return False
@@ -239,14 +244,15 @@ class SubAgentWait:
             self.reports.preserve_automatic_report(interrupted=interrupted)
         disputed = self.wrapper if self.wrapper and self.wrapper.disputed(subs, self.reports) else None
         if disputed:
-            error = (self.reports.report_error or self.reports.snapshot_error
-                     if disputed.candidate is None else "")
+            error = self.reports.snapshot_error or self.reports.report_error
+            if not error and (disputed.silent or not subs.unconfirmed_writer_since(disputed.boundary)):
+                error = "EmptyReport"
             self.reports.dispute_wrapper(disputed.saved, error)
             disputed.account.reply = disputed.reply
         # Even Ctrl+C inside the archive or log must find the saved
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
-        if disputed:
+        if disputed and self.reports.report_error != "EmptyReport":
             self.reports.archive_dispute(disputed.candidate, self.log)
         self.reports.restore_report(stopped=stopped)
         if stopped:
@@ -549,9 +555,9 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
                                              (report, saved), None, attempt.sub_agents, reply)
         if reports.accept_wrapper(report, saved):
             attempt.sub_agents.reply = reply
-            wait.wrapper = None
-        elif wait.wrapper and report is not None and (
-                reports.report_error or attempt.subs.unconfirmed_writer_since(boundary)):
+            if wait.wrapper:
+                wait.wrapper.silent = True
+        elif wait.wrapper and report is not None:
             # Presence at stat cannot distinguish a wrapper replacement
             # from an open child's partial write. Keep both until settlement.
             reports.silent_wrapper = True

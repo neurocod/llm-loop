@@ -2855,7 +2855,28 @@ def test_closed_report_after_rejected_draft(tmp_path, monkeypatch, worker_report
     assert outcome.text.startswith(expected.decode()) and read(report) == expected
 
 
-@pytest.mark.parametrize("persistent", [False, True, "interrupt", "before"])
+@pytest.mark.parametrize("writer", ["wrapper", "late"])
+@pytest.mark.parametrize("data", [b"", b" \t\n", b"\xef\xbb\xbf", b"\xff\xfe", " \n".encode("utf-16")])
+def test_blank_wrapper_replacement(tmp_path, monkeypatch, worker_report, held_turn, writer, data):
+    record, report = worker_report
+    if writer == "wrapper":
+        scenario = "subrep-silent"
+        event = _turn_event(protocol.N_TURN_STARTED, "t-wrap2")
+        reply = "merged the kid's result"
+    else:
+        scenario = "subrep-late"
+        event = _turn_event(protocol.N_TURN_COMPLETED, "t-late")
+        reply = "waiting for the last report"
+    held_turn.when(event, lambda: report.write_bytes(data))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                                 sandbox=record.sandbox, role=record.role)
+    assert report.read_bytes() == data
+    assert outcome.report_source == "file" and outcome.report_read_error == "EmptyReport"
+    assert outcome.text.startswith("## Report\n### Done\nfirst") and reply in outcome.text
+    assert AgentStore("w").read_answer() == outcome.text
+
+
+@pytest.mark.parametrize("persistent", [False, True, "candidate", "interrupt", "before"])
 def test_final_refresh_error(tmp_path, monkeypatch, worker_report, held_turn, persistent):
     record, report = worker_report
     read = type(report).read_bytes
@@ -2893,11 +2914,19 @@ def test_final_refresh_error(tmp_path, monkeypatch, worker_report, held_turn, pe
         selection = next(m for m in store.events() if m.get("_meta") == events.REPORT_META)
         assert selection["source"] == "file" and selection["read_error"] == "KeyboardInterrupt"
         return
+    if persistent == "candidate":
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+                       lambda: report.write_bytes(b"wrapper report"))
     outcome = run()
     assert failures and read(report) == b"final report"
     if persistent:
         assert outcome.report_read_error == "PermissionError"
-        assert outcome.report_source == "message"
+        assert outcome.report_source == "file" and outcome.text.startswith("## Report\n### Done\nfirst")
+        assert "waiting for the last report" in outcome.text
+        store = AgentStore("w")
+        assert store.read_answer() == outcome.text
+        selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+        assert selection["read_error"] == "PermissionError"
     else:
         assert outcome.text.startswith("final report")
 
