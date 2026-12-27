@@ -582,9 +582,9 @@ def held_child_turn():
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
             if "-overlap-" in SCENARIO:
-                # Only B's verdict varies. writer_child_done would apply
-                # the scenario's "-failed-" token to the child as well.
-                child_done("th-kid", "t-kid", "the kid's result")
+                # Only the explicit double failure also rejects the child.
+                child_done("th-kid", "t-kid", "the kid's result",
+                           status="failed" if "-both-failed-" in SCENARIO else "completed")
                 root_turn("t-a")
                 says_in("t-a", "older answer")
                 root_turn("t-b")

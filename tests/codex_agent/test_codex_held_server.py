@@ -831,10 +831,13 @@ def _reply_order(order, reply):
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
-@pytest.mark.parametrize("stop", ["failed", "unfinished", "success", "reverse"])
+@pytest.mark.parametrize("stop, child_status", [
+    ("failed", "completed"), ("both-failed", "failed"), ("unfinished", "completed"),
+    ("success", "completed"), ("reverse", "completed"),
+])
 @pytest.mark.parametrize("file", [False, True])
 def test_held_automatic_selection(
-        held_turn, worker_report, write_on_start, stop, reply, file):
+        held_turn, worker_report, write_on_start, stop, child_status, reply, file):
     record, report = worker_report
     if file:
         write_on_start("t-main1", b"partial file")
@@ -845,7 +848,7 @@ def test_held_automatic_selection(
                         sandbox=record.sandbox, role=record.role)
     assert len(held_turn.servers) == (2 if stop == "unfinished" else 1)
     assert [m["params"]["turn"]["status"] for m in AgentStore("w").events()
-            if KID_ENDED(m)] == ["completed"]
+            if KID_ENDED(m)] == [child_status]
     # B superseded A at start. A cannot supply a fallback or replace B
     # by finishing last, even though its verdict is successful.
     selected = stop in ("success", "reverse")
