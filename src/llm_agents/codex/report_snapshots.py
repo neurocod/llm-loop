@@ -204,14 +204,16 @@ class ReportSnapshots:
         if attempt.saved_report is None or self.preserve_file:
             attempt.report_error = self.report_error or self.snapshot_error
 
-    def dispute_wrapper(self, saved: Snapshot, candidate: Optional[Snapshot],
-                        log: Callable[[dict], None]) -> None:
-        # The live entry may already contain a third version. Keep the
-        # candidate separately without ever replacing a writer's path.
+    def dispute_wrapper(self, saved: Snapshot) -> None:
         self.report_restore = saved
         self.preserve_file = True
         self.snapshot_error = ""
         self.report_error = "AmbiguousReportWriter"
+
+    @staticmethod
+    def archive_dispute(candidate: Optional[Snapshot], log: Callable[[dict], None]) -> None:
+        # The live entry may already contain a third version. Keep the
+        # candidate separately without ever replacing a writer's path.
         if candidate is None or candidate[1] is None:
             return
         path, data = candidate
@@ -281,8 +283,13 @@ class ReportSnapshots:
             current = None
             try:
                 if self.report_error:
-                    current = report.read_bytes()
-                    missing = current == saved or self.failed_draft == (report, current)
+                    observed = self.capture(report)
+                    if observed.snapshot is None:
+                        self.report_error = observed.error
+                        return False
+                    current = observed.snapshot[1]
+                    missing = (current is None or current == saved
+                               or self.failed_draft == observed.snapshot)
                 else:
                     report.stat()
                     missing = False

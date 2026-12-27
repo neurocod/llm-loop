@@ -7,7 +7,7 @@ import time
 import pytest
 
 from llm_agents.codex import (
-    events, paths, protocol, service, steer, subagent_wait, subagents, turn,
+    events, paths, protocol, report_snapshots, service, steer, subagent_wait, subagents, turn,
 )
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.testing import wire
@@ -2118,6 +2118,125 @@ def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_
     assert store.read_answer() == outcome.text and report.read_bytes() == b"same"
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
     assert selection["read_error"] == "AmbiguousReportWriter"
+    disputed, = report.parent.glob("report.disputed.*.md")
+    assert disputed.read_bytes() == b"same"
+    archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
+    assert archived["path"] == str(disputed)
+
+
+@pytest.mark.parametrize("stage", ["create", "write", "log", "denied"])
+def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage):
+    record, report = worker_report
+    original, read = TurnRunner.on_event, type(report).read_bytes
+    create = report_snapshots.tempfile.NamedTemporaryFile
+    stopped, rereads = [], []
+
+    def interrupt(*args):
+        stopped.append(stage)
+        if stage == "denied":
+            raise PermissionError
+        raise KeyboardInterrupt
+
+    def capture(path):
+        if path == report and stopped:
+            rereads.append(path)
+        return read(path)
+
+    def archive(**kwargs):
+        if kwargs.get("prefix") != "report.disputed.":
+            return create(**kwargs)
+        if stage in ("create", "denied"):
+            interrupt()
+        stream = create(**kwargs)
+        if stage == "write":
+            stream.write = interrupt
+        return stream
+
+    def deliver(runner, message):
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            message["params"]["turn"]["status"] = "failed"
+            if stage == "log":
+                wait = runner.servers.wait
+                log = wait.log
+                wait.log = lambda m: interrupt() if m.get("_meta") == "report_disputed" else log(m)
+        original(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    monkeypatch.setattr(type(report), "read_bytes", capture)
+    monkeypatch.setattr(report_snapshots.tempfile, "NamedTemporaryFile", archive)
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-late"),
+                   lambda: report.write_bytes(b"rejected"))
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                  sandbox=record.sandbox, role=record.role)
+
+    store = AgentStore("w")
+    if stage == "denied":
+        assert run().text == store.read_answer()
+        archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
+        assert archived["error"] == "PermissionError"
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    assert stopped == [stage] and not rereads
+    assert read(report) == b"rejected"
+    assert store.read_answer().startswith("## Report\n### Done\nfirst")
+    assert "waiting for the last report" in store.read_answer()
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert selection["source"] == "file" and selection["read_error"] == "AmbiguousReportWriter"
+
+
+def test_locked_wrapper_comparison_retry(tmp_path, monkeypatch, worker_report, held_turn):
+    record, report = worker_report
+    unlink = type(report).unlink
+    blocked, deny = _deny_reads(report, 1)
+
+    def locked(path, **kwargs):
+        if path == report and path.exists():
+            raise PermissionError
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(type(report), "unlink", locked)
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-wrap"),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", deny))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                 sandbox=record.sandbox, role=record.role)
+    assert len(blocked) == 1 and not outcome.report_read_error
+    assert outcome.report_source == "file" and outcome.text.startswith("## Report\n### Done\nfirst")
+    assert "waiting for the last report" in outcome.text
+    assert AgentStore("w").read_answer() == outcome.text
+    assert b"### Done\nfirst" in report.read_bytes()
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_successful_child_after_failed_writer(tmp_path, monkeypatch, worker_report, held_turn, replace):
+    record, report = worker_report
+    original = TurnRunner.on_event
+
+    def deliver(runner, message):
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-wrap")(message):
+            original(runner, _event(protocol.N_TURN_STARTED, {
+                "threadId": "th-other", "turn": {"id": "t-other"}}))
+            report.write_bytes(b"rejected")
+            original(runner, _event(protocol.N_TURN_COMPLETED, {
+                "threadId": "th-other", "turn": {"id": "t-other", "status": "failed"}}))
+        if replace and _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            report.write_bytes(b"final report")
+        original(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                 sandbox=record.sandbox, role=record.role)
+    assert AgentStore("w").read_answer() == outcome.text
+    assert outcome.report_source == "file"
+    if replace:
+        assert not outcome.report_read_error and outcome.text.startswith("final report")
+        assert report.read_bytes() == b"final report"
+    else:
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.text.startswith("## Report\n### Done\nfirst")
+        assert report.read_bytes() == b"rejected"
 
 
 def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
