@@ -275,6 +275,7 @@ class TurnRunner(MainAttempt):
     """
 
     def __init__(self, earlier: Optional["TurnRunner"] = None, *,
+                 resend_subs: Optional[SubAgentTracker] = None,
                  week_used: Optional[Callable[..., None]] = None,
                  servers: Optional["_Servers"] = None) -> None:
         """`earlier`: the attempt this one follows within the same caller
@@ -321,7 +322,8 @@ class TurnRunner(MainAttempt):
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
         # resend takes them over (`_next_attempt`): what the dropped turn did
         # not account for is still owed.
-        self.subs = SubAgentTracker(earlier.subs if earlier else None)
+        self.subs = (resend_subs if resend_subs is not None
+                     else SubAgentTracker(earlier.subs if earlier else None))
         self._sum_totals()
         # A held server did not take this resend's `turn/start`: the attempt
         # never began, and the next one follows at once on a fresh server.
@@ -985,8 +987,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     # A turn that timed out never said that it ended.
     ended.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
-    runner = TurnRunner(ended)
-    runner.subs = ended.subs
+    runner = TurnRunner(ended, resend_subs=ended.subs)
     runner.subs.begin_resend(held=ended.servers.session is not None)
     attempts.append(runner)
     ended.sub_agents.late = []
