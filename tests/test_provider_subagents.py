@@ -3517,7 +3517,8 @@ def test_child_tool_before_start(reader_name, method, kind, scenario):
 @pytest.mark.parametrize("kind", ["commandExecution", "fileChange", "mcpToolCall",
                                   "agentMessage", "reasoning"])
 @pytest.mark.parametrize("scenario", ["finish", "drain", "drain_before_message", "verdict_only"])
-def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
+@pytest.mark.parametrize("dispatch", ["before_replay", "after_replay"])
+def test_child_tool_after_anonymous_turn(reader_name, kind, scenario, dispatch):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
     tool = {"method": "item/started", "params": {
@@ -3534,10 +3535,14 @@ def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
             subs.interrupt_open(0)
             assert not subs.pending_interrupts()
     reader.on_event(tool)
-    expected = [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
-    assert _tool_interrupts(reader) == (expected if scenario.startswith("drain") else [])
+    expected = []
+    if scenario.startswith("drain"):
+        expected = [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
+    if dispatch == "before_replay":
+        assert _tool_interrupts(reader) == expected
+        expected = []
     reader.on_event(tool)
-    assert _tool_interrupts(reader) == []
+    assert _tool_interrupts(reader) == expected
     if scenario == "verdict_only":
         assert subs.open_threads() == {"kid": ""}
         assert [(f.thread_id, f.answer) for f in subs.fates()] == [("kid", "")]
