@@ -442,9 +442,10 @@ class _HeldReport:
             # publish this failed draft directly from the live path.
             self.uncertain(wait, wait.snapshot_error or "AmbiguousReportWriter", current)
         else:
-            # The previous dispute belongs to different bytes. This draft
-            # has a single failed writer and can retire on a readable change.
-            self.clear_uncertainty(wait)
+            # A dispute belongs to the previous bytes. A missed read can
+            # hide a child's report, so a failed writer cannot resolve it.
+            if wait.snapshot_error == "AmbiguousReportWriter":
+                self.clear_uncertainty(wait)
             wait.report_restore = self.checkpoint
             wait.failed_draft = current
 

@@ -1367,6 +1367,9 @@ def test_idle_child_recovery(
         _check_report(outcome, report, b"final")
         assert not outcome.report_read_error
     else:
+        if mode == "repeated":
+            assert report.read_bytes() == b"l"
+            assert outcome.status == "completed" and outcome.service_retries == 1
         assert outcome.report_read_error == "PermissionError"
         assert outcome.report_source == "message" and outcome.text.startswith("partial report")
     assert "draft" not in AgentStore("w").read_answer()
