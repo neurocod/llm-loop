@@ -190,6 +190,47 @@ def test_direct_verdict(reader_name, early, fields, loose, expected, tmp_path):
     assert trace.ended and trace.status == status
 
 
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("errors, fields, expected", [
+    ([{"codexErrorInfo": "serverOverloaded"}], {}, ("serverOverloaded", "serverOverloaded")),
+    ([{"message": None}], {"status": "failed"}, ("failed", "")),
+    ([{}], {}, ("failed", "")),
+    ([{"message": ""}], {}, ("failed", "")),
+    ([{"codexErrorInfo": "serverOverloaded"}], {"status": "completed"}, None),
+    ([{}], {"status": "completed"}, None),
+    ([{"codexErrorInfo": "serverOverloaded"}, {"message": "lost"}],
+     {"status": "completed"}, ("lost", "serverOverloaded")),
+    ([{"message": "lost"}, {}], {"status": "completed"}, ("lost", "")),
+    ([{}], {"error": {"codexErrorInfo": "other"}}, ("other", "other")),
+    ([{"codexErrorInfo": "serverOverloaded"}],
+     {"status": "failed", "error": {"message": "denied"}}, ("denied", "serverOverloaded")),
+])
+def test_main_error_without_message(reader_name, errors, fields, expected, tmp_path):
+    import json
+
+    reader = _spawn_reader(reader_name)
+    notifications = [turn("turn/started", "root", "next")]
+    notifications.extend({"method": "error", "params": {
+        "threadId": "root", "turnId": "next", "error": error}} for error in errors)
+    notifications.append(turn("turn/completed", "root", "next", **fields))
+    for event in notifications:
+        reader.on_event(event)
+    assert reader.done
+    failure = reader.main_verdict()
+    assert ((failure.message, failure.kind) if failure else None) == expected
+    status = "failed" if expected else "completed"
+    if reader_name == "worker":
+        assert reader.outcome.status == status
+        assert reader.outcome.error_kind == (expected[1] if expected else "")
+    else:
+        assert reader.terminal_kind == (expected[1] if expected else "")
+    log = tmp_path / "events.jsonl"
+    records = [{"_meta": codex_events.TURN_META}, *notifications]
+    log.write_text("".join(json.dumps(record) + "\n" for record in records), encoding="utf-8")
+    trace = codex_events.last_turn_trace(log)
+    assert trace.ended and trace.status == status
+
+
 @pytest.mark.parametrize("early", [False, True])
 def test_reply_only_trace_after_auto(tmp_path, early):
     import json

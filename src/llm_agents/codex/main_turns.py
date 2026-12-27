@@ -14,35 +14,28 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from llm_loop.wire import codex_app_verdict
-
-from .events import MainTurnActivity
+from .events import MainTurnActivity, MainTurnErrors
 from .subagents import SubAgentTracker, select_answer
 from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 
 
 @dataclass
-class MainTurn:
+class MainTurn(MainTurnErrors):
     """What one main turn has said so far."""
     generation: Optional[tuple[int, int]] = None  # child accounting at this verdict
     closed: bool = False  # already applied the main lifecycle transition
     named: bool = False      # the reply to our `turn/start` named it
     ended: bool = False
     status: str = ""
-    error: str = ""
-    error_kind: str = ""
     text: str = ""
     _finals: tuple[str, ...] = ()
 
     def hear(self, method: str, params: dict) -> None:
         if method == N_ERROR:
-            error = params.get("error") or params
-            detail = error.get("message") if isinstance(error, dict) else error
-            self.error = self.error or str(detail)
-            self.error_kind = self.error_kind or error_kind(error)
+            self.record_error(params)
         elif method == N_TURN_COMPLETED:
-            self._on_verdict(codex_app_verdict(params, prior_error=bool(self.error)))
+            self._on_verdict(self.verdict(params))
         else:
             self._on_message(params["item"])
 
@@ -50,6 +43,7 @@ class MainTurn:
         self.ended = True
         self.status = str(turn["status"])
         if self.status == "completed":
+            self.error_kind = ""
             return
         error = turn.get("error") or {}
         detail = error.get("message") if isinstance(error, dict) else error
@@ -57,11 +51,11 @@ class MainTurn:
         # all, and the loose `error` notification that preceded it is then the
         # only thing that named the reason — overwriting it with the word
         # "failed" threw away both the message and (with it) the retry.
-        self.error = str(detail or self.error or self.status)
         # The verdict's own kind wins over the one a loose `error` notification
         # left: they agree on a service drop (measured 2026-09-13), and when
         # they do not, the turn's is the reason the turn ended.
         self.error_kind = error_kind(error) or self.error_kind
+        self.error = str(detail or self.error or self.error_kind or self.status)
 
     def _on_message(self, item: dict) -> None:
         self.text, self._finals = select_answer(item, self.text, self._finals)

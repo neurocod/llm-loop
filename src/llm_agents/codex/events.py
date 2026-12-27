@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Optional, Protocol
 
 from llm_loop.wire import (codex_app_event_turn, codex_app_from_sub_agent,
-                           codex_app_learn_main_thread, codex_app_verdict)
+                           codex_app_learn_main_thread, codex_app_turn_payload, codex_app_verdict)
 
 from .protocol import N_ERROR, N_ITEM_COMPLETED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
@@ -413,6 +413,29 @@ def ends_with_turn_close(path: Path) -> bool:
     return isinstance(message, dict) and message.get("_meta") == END_META
 
 
+@dataclass
+class MainTurnErrors:
+    """Loose errors have the same weight live and in the event log."""
+    error: str = ""
+    error_kind: str = ""
+    _saw_error: bool = False
+
+    def record_error(self, params: dict) -> None:
+        error = params.get("error") or params
+        detail = error.get("message") if isinstance(error, dict) else error
+        self._saw_error = True
+        self.error = self.error or str(detail or "")
+        self.error_kind = self.error_kind or error_kind(error)
+
+    def verdict(self, params: dict) -> dict:
+        # Even a silent error rules out implicit success. Only a diagnostic
+        # with text can contradict an explicit success from the server.
+        prior = self._saw_error
+        if prior and not self.error and codex_app_turn_payload(params).get("status"):
+            prior = False
+        return codex_app_verdict(params, prior_error=prior)
+
+
 class MainTurnActivity:
     """Select the result independently of the current steer target.
 
@@ -546,7 +569,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
     trace: Optional[TurnTrace] = None
     main = ""  # this turn's main thread (`codex_app_learn_main_thread`)
     active = MainTurnActivity()
-    errors: set[str] = set()
+    errors: dict[str, MainTurnErrors] = {}
     cut: dict[str, str] = {}  # thread -> path, by the last line that names it
     # From the last opening line, not from the top: everything before it
     # belongs to turns this function would only overwrite (`_TAIL_CHUNK_BYTES`).
@@ -569,7 +592,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         method = message.get("method")
         if meta == TURN_REQUEST_META:
             active.asked()
-            errors.discard("")
+            errors.pop("", None)
             trace.ended = False
             trace.status = ""
             main = str(message.get("threadId") or main)
@@ -599,9 +622,9 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             if not codex_app_from_sub_agent(message, main) and not active.ended_named(name):
                 if method == N_ERROR:
                     trace.capacity_retry = capacity_retry_note(message)
-                    if not (message.get("params") or {}).get("willRetry"):
-                        if not active.ended(name):
-                            errors.add(name)
+                    params = message.get("params") or {}
+                    if not params.get("willRetry") and not active.ended(name):
+                        errors.setdefault(name, MainTurnErrors()).record_error(params)
                 elif str(method).startswith(("item/", "turn/")):
                     trace.capacity_retry = ""
         if meta == NETWORK_WAIT_META:
@@ -685,12 +708,11 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             name = logged_turn_id(message) or active.current
             if active.ended_named(name):
                 continue
-            turn = codex_app_verdict(message.get("params") or {}, prior_error=name in errors)
+            turn = errors.pop(name, MainTurnErrors()).verdict(message.get("params") or {})
             status = str(turn["status"])
             active.completed(name, status)
             trace.status = "" if trace.sub_agent_phase else active.verdict(status)
             trace.ended = bool(trace.status)
-            errors.discard(name)
             continue
         item = completed_item(message)
         if item is None:
