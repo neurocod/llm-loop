@@ -152,10 +152,6 @@ class MainTurns:
         already. A reply that names none ("", an old server) means the last one
         announced, or the next."""
         named = bool(turn_id)
-        # asked() discarded previous verdicts. A turn that finished
-        # during this RPC still has its record and can take the reply.
-        if self.awaiting_reply and self.ended(turn_id) and turn_id not in self._turns:
-            raise RuntimeError("turn/start reply did not identify a new turn")
         turn_id = turn_id or self._activity.last_announced()
         turn = self._turns.setdefault(turn_id, MainTurn())
         turn.named = named
@@ -168,6 +164,11 @@ class MainTurns:
 
     def announced(self, turn_id: str) -> bool:
         return self._activity.announced(turn_id)
+
+    def retired(self, turn_id: str) -> bool:
+        # asked() dropped previous verdicts. A turn that finished during
+        # this RPC still has its record and can own pre-reply readings.
+        return self.ended(turn_id) and turn_id not in self._turns
 
     def ended(self, turn_id: str) -> bool:
         """A replay of this named turn can no longer start or finish work."""

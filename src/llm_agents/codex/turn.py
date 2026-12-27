@@ -529,9 +529,12 @@ class TurnRunner(MainAttempt):
         self.main_started()
 
     def turn_start_answered(self, turn_id: str) -> str:
+        # A worker reply can reuse a retired ID. It activates the new
+        # turn from here on, without adopting the old turn's readings.
+        reused = self.turns.retired(turn_id)
         turn = self.turns.answered(turn_id)
         selected = self.turns.reported_id
-        if selected and self._pending_readings:
+        if selected and self._pending_readings and not reused:
             # Match LoopWait's buffered replay. The named turn can reset
             # even before its announcement. After its verdict all readings
             # inherit counters from the last accepted snapshot.

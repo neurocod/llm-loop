@@ -611,10 +611,13 @@ def test_retired_follow_up_billing():
     assert proc.stdout._wait.sub_agents.failure
     worker.turn_start_sent()
     worker.on_event(stale)
-    with pytest.raises(RuntimeError, match="new turn"):
-        worker.turn_start_answered("first")
-    assert worker.turns.ended("first")
+    worker.turn_start_answered("first")
     assert events[-1]["usage"]["input_tokens"] == worker.outcome.input_tokens == 100
+    assert worker.outcome.context_tokens == 100
+    # The worker allows explicit reuse from the reply onwards.
+    assert worker.active_turn == "first"
+    worker.on_event(_main_reading("first", 30))
+    assert worker.outcome.input_tokens == worker.outcome.context_tokens == 30
 
 
 @pytest.mark.parametrize("verdict_first", [True, False])
