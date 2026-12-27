@@ -1406,6 +1406,193 @@ def test_write_off_diagnostic(reader_name, order, status):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("links", ["ab", "ba"])
+@pytest.mark.parametrize("cancel", ["before", "between", "after"])
+@pytest.mark.parametrize("status", ["", "completed", "failed"])
+@pytest.mark.parametrize("own", [False, True])
+@pytest.mark.parametrize("write_off", [False, True])
+def test_opening_owner(reader_name, links, cancel, status, own, write_off):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid",
+                     "error": {"message": "first", "codexErrorInfo": "serverOverloaded"}}})
+    reader.on_event(anonymous("turn/started", "a"))
+    if cancel == "before":
+        subs.interrupt_open(0)
+    reader.on_event(anonymous_message("a", "A"))
+    reader.on_event(anonymous("turn/completed", "a", status=status))
+    if cancel == "between":
+        subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "b"))
+    reader.on_event(anonymous_message("b", "B"))
+    fields = {"status": "failed", "error": {"message": "second"}} if own else {}
+    reader.on_event(anonymous("turn/completed", "b", **fields))
+    if cancel == "after":
+        subs.interrupt_open(0)
+    if write_off:
+        subs.write_off(0)
+    for name in links:
+        reader.on_event(link_record(name))
+    a, b = subs.fates()
+    assert (a.answer, b.answer) == ("A", "B")
+    cut = cancel == "before" and status != "completed"
+    assert (a.status, a.error, a.error_kind, a.state) == (
+        status or "failed", "first", "serverOverloaded", "cut" if cut else "finished")
+    assert (b.status, b.error, b.error_kind, b.state) == (
+        "failed" if own else "completed", "second" if own else "", "", "finished")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("when", ["before_link", "before_split", "after_split"])
+@pytest.mark.parametrize("write_off", [False, True])
+@pytest.mark.parametrize("late", [False, True])
+def test_live_opening_owner(reader_name, when, write_off, late):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    error = {"method": "error", "params": {"threadId": "kid", "error": "lost"}}
+    if not late:
+        reader.on_event(error)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(message("kid", "", "first"))
+    reader.on_event(anonymous("turn/completed", "a"))
+    if late:
+        reader.on_event(error)
+    subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "b"))
+    if when == "before_link":
+        reader.on_event(anonymous("turn/completed", "b"))
+    if write_off:
+        subs.write_off(0)
+    reader.on_event(link_record("b"))
+    if when == "before_split":
+        reader.on_event(anonymous("turn/completed", "b"))
+    reader.on_event(link_record())
+    if when == "after_split":
+        reader.on_event(anonymous("turn/completed", "b"))
+    a, b = subs.fates()
+    assert (a.status, a.error, a.state, a.answer) == (
+        "completed" if late else "failed", "" if late else "lost", "finished", "first")
+    assert (b.status, b.error, b.state, b.answer) == ("completed", "", "finished", "")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("independent", [False, True])
+def test_opening_owner_independent_cut(reader_name, independent):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "original"}})
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a"))
+    if independent:
+        reader.on_event(anonymous("turn/started", "c"))
+    subs.interrupt_open(0)
+    if not independent:
+        reader.on_event(anonymous("turn/started", "c"))
+    subs.write_off(0)
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(link_record("c"))
+    reader.on_event(anonymous("turn/completed", "c", status="failed", error="own"))
+    reader.on_event(link_record())
+    a, c = subs.fates()
+    assert (a.status, a.error, a.state) == ("failed", "original", "finished")
+    assert (c.status, c.error, c.state) == ("failed", "own", "cut" if independent else "finished")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("links", ["a", "ac", "ca"])
+@pytest.mark.parametrize("status", ["", "completed"])
+def test_drain_answer(reader_name, links, status):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "lost"}})
+    subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(message("kid", "", "partial"))
+    if "c" in links:
+        reader.on_event(anonymous("turn/started", "c"))
+    subs.write_off(0)
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/completed", "kid", "b"))
+    for name in links:
+        reader.on_event(link_record(name))
+    if "c" in links:
+        reader.on_event(anonymous("turn/completed", "c", status="failed", error="foreign"))
+    reader.on_event(anonymous("turn/completed", "a", status=status))
+    a, b = subs.fates()
+    assert (a.status, a.error, a.state, a.answer) == (
+        status or "failed", "lost", "finished" if status else "cut", "partial")
+    assert (b.status, b.error, b.answer) == ("completed", "", "")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("in_flight", [False, True])
+@pytest.mark.parametrize("cut", [False, True])
+def test_transferred_delivery(reader_name, in_flight, cut):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "lost"}})
+    if cut:
+        subs.interrupt_open(0)
+    for name in "ab":
+        reader.on_event(anonymous("turn/started", name))
+        reader.on_event(anonymous_message(name, "answer " + name))
+        reader.on_event(anonymous("turn/completed", name))
+    if not cut:
+        subs.interrupt_open(0)
+    subs.write_off(0)
+    reader.on_event(link_record("b"))
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == (subagents.RESTART_TURN if cut else subagents.DONE_TURN)
+    assert "answer a" in prompt.text and "answer b" in prompt.text
+    subs.main_started()
+    if in_flight:
+        reader.on_event(link_record())
+    subs.main_completed()
+    subs.main_answered()
+    if not in_flight:
+        reader.on_event(link_record())
+    prompt = subs.turn_prompt("", "w")
+    assert prompt.kind == (subagents.RESTART_TURN if cut else subagents.DONE_TURN)
+    assert "answer a" in prompt.text and "answer b" in prompt.text
+    assert prompt.text.count("failed: lost") == (0 if cut else 1)
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    assert subs.turn_prompt("", "w") is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_opening_owner_keeps_delivered_cut(reader_name, in_flight):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "lost"}})
+    subs.interrupt_open(0)
+    for name in "ab":
+        reader.on_event(anonymous("turn/started", name))
+        reader.on_event(anonymous("turn/completed", name))
+    subs.write_off(0)
+    assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
+    subs.main_started()
+    if in_flight:
+        reader.on_event(link_record("b"))
+    subs.main_completed()
+    subs.main_answered()
+    if not in_flight:
+        reader.on_event(link_record("b"))
+    reader.on_event(link_record())
+    assert subs.turn_prompt("", "w") is None
+    b, = subs.fates()
+    assert b.told and b.restarted and b.status == "completed"
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("linked", [False, True])
 def test_restart_after_write_off_diagnostic(reader_name, linked):
     reader = _spawn_reader(reader_name)
