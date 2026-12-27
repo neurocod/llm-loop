@@ -3025,8 +3025,6 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     else:
         with pytest.raises(KeyboardInterrupt):
             run()
-    if stage in ("publish", "decision"):
-        assert store.read_answer().startswith("## Report\n### Done\nfirst")
     assert stopped == [stage] and not rereads
     assert not retry or not errors
     assert read(report) == (b"later draft" if retry else b"rejected")
@@ -3665,6 +3663,31 @@ def test_closed_report_after_rejected_draft(tmp_path, monkeypatch, worker_report
     assert outcome.message_text == "new answer" and not outcome.report_read_error
     expected = replacement or b"wrapper report"
     assert outcome.text.startswith(expected.decode()) and read(report) == expected
+
+
+def test_interrupt_after_empty_report_selection(tmp_path, monkeypatch, worker_report, held_turn):
+    record, report = worker_report
+    select = report_snapshots.ReportSnapshots.dispute_wrapper
+    interrupt = KeyboardInterrupt()
+
+    def select_then_stop(snapshots, saved, error):
+        select(snapshots, saved, error)
+        monkeypatch.setattr(report_snapshots.ReportSnapshots, "dispute_wrapper", select)
+        raise interrupt
+
+    monkeypatch.setattr(report_snapshots.ReportSnapshots, "dispute_wrapper", select_then_stop)
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+                   lambda: report.write_bytes(b" \n"))
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                           sandbox=record.sandbox, role=record.role)
+    assert caught.value is interrupt
+    store = AgentStore("w")
+    answer = store.read_answer()
+    assert answer.startswith("## Report\n### Done\nfirst")
+    assert "waiting for the last report" in answer
+    selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+    assert selection["read_error"] == "EmptyReport"
 
 
 @pytest.mark.parametrize("data", [b" \n", None])
