@@ -308,6 +308,7 @@ class TurnRunner(MainAttempt):
         self._saved_answer: Optional[tuple] = None
         self.report = AttemptReport()
         self.follow_up_kind = ""
+        self.unfinished_gates = ""
         self._held_answer = None
         self._held_checkpoint: Optional[_HeldReport] = None
         # An earlier attempt has results the caller is owed, whatever becomes
@@ -875,23 +876,31 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     def checked_gate(command: str, cwd: Path, timeout: float) -> gates_module.GateRun:
         # Both gate passes start with a confirmed answer. An infrastructure
         # exception has no GateRun to attach and must still reach the caller.
+        runner = attempts[-1]
         try:
-            return gate_runner(command, cwd, timeout)
-        except OSError as failure:
-            outcome = attempts[-1].outcome
-            if outcome.text:
-                # Only the stored answer carries this note. The worker's
-                # report remains the original input to the gate pass.
-                outcome.text += f"\n\nGates not finished: {command}: {failure}\n"
-                failed = [gate.command for attempt in attempts[:-1]
-                          for gate in attempt.outcome.gates if not gate.passed]
-                if failed:
-                    outcome.text += "Previously failed: " + ", ".join(failed) + "\n"
+            result = gate_runner(command, cwd, timeout)
+        except (OSError, KeyboardInterrupt) as failure:
+            reason = str(failure) or type(failure).__name__
+            note = f"\n\nGates not finished: {command}: {reason}\n"
+            failed = [gate.command for gate in runner.outcome.gates if not gate.passed]
+            if failed:
+                note += "Failed this pass: " + ", ".join(failed) + "\n"
+            previous = [gate.command for attempt in attempts[:-1]
+                        for gate in attempt.outcome.gates if not gate.passed]
+            if previous:
+                note += "Previously failed: " + ", ".join(previous) + "\n"
+            runner.unfinished_gates = note
+            if isinstance(failure, KeyboardInterrupt):
+                raise  # The outer handler publishes after recovering the answer.
             try:
                 _publish(attempts, record.name, store)
             except OSError as error:
                 raise failure from error
             raise
+        # Each pass has its own attempt. Keep partial results until run_gates
+        # returns the complete list (including budget skips).
+        runner.outcome.gates.append(result)
+        return result
 
     # The on-screen counter is told here rather than in `cli`, so a turn started
     # programmatically is as visible as one started from the command line — the
@@ -1002,7 +1011,12 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     # Ctrl+C can retry a gate error's write. Folding into the last attempt
     # here would count earlier children twice and append another block.
     account = SubAgentAccount.fold([runner.outcome.sub_agents for runner in attempts])
-    text = account.under_answer(attempts[-1].outcome.text, name)
+    last = attempts[-1]
+    text = last.outcome.text
+    # Interrupt recovery may have just restored a failed follow-up's base.
+    if text:
+        text += last.unfinished_gates
+    text = account.under_answer(text, name)
     if text:
         # Only a turn that SAID something replaces the stored answer. Writing
         # `text or ""` erased a good report whenever the next message hit a

@@ -2369,6 +2369,29 @@ def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode, capsys):
 
 
 @pytest.mark.parametrize("rerun", [False, True])
+@pytest.mark.parametrize("failure", [PermissionError, KeyboardInterrupt])
+def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failure):
+    record, _ = worker_report
+    first, second = wire.GATES[:2]
+    runner = wire.GateRunner({first: [0, 1] if rerun else [1], second: [1]})
+    error = failure("runner stopped")
+
+    def gate(command, cwd, timeout):
+        if command == second and len(runner.calls) == (3 if rerun else 1):
+            raise error
+        return runner(command, cwd, timeout)
+
+    with pytest.raises(failure) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "report-partial", gate,
+                        commands=[first, second], record=record)
+    assert caught.value is error
+    saved = AgentStore("w").read_answer()
+    assert f"Gates not finished: {second}" in saved
+    assert f"Failed this pass: {first}" in saved
+    assert (f"Previously failed: {second}" in saved) == rerun
+
+
+@pytest.mark.parametrize("rerun", [False, True, "failed-expect"])
 def test_gate_error_publish_interrupted(tmp_path, monkeypatch, worker_report, held_turn, rerun):
     record, _ = worker_report
     command = wire.GATES[0]
@@ -2389,14 +2412,30 @@ def test_gate_error_publish_interrupted(tmp_path, monkeypatch, worker_report, he
             raise interrupt
 
     monkeypatch.setattr(AgentStore, "write_answer", interrupt_once)
+    nested = rerun == "failed-expect"
+    if nested:
+        deliver = turn.TurnRunner.on_event
+
+        def fail_expect(attempt, message):
+            if (attempt.follow_up_kind == events.FOLLOWUP_EXPECT
+                    and message.get("method") == protocol.N_TURN_COMPLETED):
+                message["params"]["turn"]["status"] = "failed"
+            deliver(attempt, message)
+
+        monkeypatch.setattr(turn.TurnRunner, "on_event", fail_expect)
     with pytest.raises(KeyboardInterrupt) as caught:
-        wire.gated_turn(tmp_path, monkeypatch, "subrep-silent", gate,
-                        commands=[command], record=record)
+        scenario = "report-gate-regress" if nested else "subrep-silent"
+        wire.gated_turn(tmp_path, monkeypatch, scenario, gate,
+                        commands=[command], record=record, expect="^### Not done" if nested else "")
     assert caught.value is interrupt
     first, retry = writes
     assert first == retry == AgentStore("w").read_answer()
-    assert retry.count("### Sub-agents unfinished") == 1
-    assert retry.count("/root/kid") == 1
+    if nested:
+        assert retry.startswith("fixed")
+        assert f"Previously failed: {command}" in retry
+    else:
+        assert retry.count("### Sub-agents unfinished") == 1
+        assert retry.count("/root/kid") == 1
     assert retry.count("gate runner denied") == 1
 
 
