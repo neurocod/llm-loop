@@ -1196,7 +1196,15 @@ def test_anonymous_report_start_keeps_usage_and_roster_separate():
     current.on_record({"type": "subAgentActivity", "kind": "completed",
                        "agentThreadId": "th-kid", "id": "subagent-completed-t-kid"})
     assert current.open_threads() == {"th-kid": "t-kid"}
+    # The start now belongs to th-kid alone. The same ID on th-first
+    # can still identify the inherited verdict.
+    checkpoint = current.last_child_completion
+    current.on_record({"type": "subAgentActivity", "kind": "completed",
+                       "agentThreadId": "th-first", "id": "subagent-completed-t-kid"})
+    _finish_report_child(current.on_child_message, thread="th-first")
+    assert current.last_child_completion == checkpoint
     _finish_report_child(current.on_child_message)
+    assert current.last_child_completion > checkpoint
     assert not current.open_threads()
     assert current.usage == {"th-kid": {"input_tokens": 42}}
 
@@ -1206,6 +1214,12 @@ def _report_child_history(message, on_event, completion, binding):
         on_event(_event(protocol.N_TOKEN_USAGE, {
             "threadId": thread, "turnId": "t-kid",
             "tokenUsage": {"total": {"inputTokens": 42}}}))
+
+    def activity(thread):
+        on_event(_event(protocol.N_ITEM_COMPLETED, {
+            "threadId": "th-fake", "turnId": "t2", "item": {
+                "type": "subAgentActivity", "kind": "completed",
+                "agentThreadId": thread, "id": "subagent-completed-t-kid"}}))
 
     if ((binding or completion in ("inherited", "fresh"))
             and _turn_event(protocol.N_TURN_STARTED, "t1")(message)):
@@ -1229,14 +1243,13 @@ def _report_child_history(message, on_event, completion, binding):
     child_start = _turn_event(protocol.N_TURN_STARTED, "t-kid")(message)
     if child_start and binding in ("own-usage", "anonymous-usage"):
         usage("th-kid")
-    # Identify the old verdict on either side of th-kid's explicit start.
-    if ((binding in ("early", "other-turn") and followup)
-            or (binding in ("late", "anonymous-activity") and child_start)):
-        thread = "th-kid" if binding == "anonymous-activity" else "th-first"
-        on_event(_event(protocol.N_ITEM_COMPLETED, {
-            "threadId": "th-fake", "turnId": "t2", "item": {
-                "type": "subAgentActivity", "kind": "completed",
-                "agentThreadId": thread, "id": "subagent-completed-t-kid"}}))
+    if binding == "anonymous-activity" and child_start:
+        activity("th-kid")
+        if completion == "collision-replay":
+            activity("th-first")
+    elif ((binding in ("early", "other-turn") and followup)
+          or (binding == "late" and child_start)):
+        activity("th-first")
     if completion == "previous" and _turn_event(protocol.N_TURN_COMPLETED, "t1")(message):
         # Already finished before the checkpoint. Only the sibling
         # writes afterwards, so its draft must be rolled back.
@@ -1267,7 +1280,7 @@ def _run_automatic_stop(tmp_path, monkeypatch, scenario, record, stop, **options
     for binding in ("early", "late", "usage-before", "usage-after", "unknown")
 ] + [
     (stop, "collision-replay", binding) for stop in ("timeout", "ctrl-c", "failed")
-    for binding in ("restart", "other-turn", "usage-followup")
+    for binding in ("restart", "other-turn", "usage-followup", "anonymous-activity")
 ] + [
     (stop, "collision-fresh", binding) for stop in ("timeout", "ctrl-c", "failed")
     for binding in ("own-usage", "anonymous-usage", "anonymous-activity")
