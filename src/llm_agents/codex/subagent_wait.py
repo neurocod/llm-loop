@@ -181,6 +181,11 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
+    def preserve_automatic_report(self, *, interrupted: bool) -> None:
+        self.preserve_file = True
+        if interrupted and not (self.report_error or self.snapshot_error):
+            self.report_error = "KeyboardInterrupt"
+
     def selected_report(self) -> Optional[tuple[Path, Optional[bytes]]]:
         # Keep the previous snapshot during a failed read, but never
         # publish it as the file of a newly selected answer.
@@ -408,8 +413,7 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
         # It clears attempt.done without setting the file aside. Only an
         # explicit wrapper request clears child_only before it starts.
         if report is not None and wait.child_only and wait.started is not None:
-            wait.preserve_file = True
-            wait.report_error = "KeyboardInterrupt"
+            wait.preserve_automatic_report(interrupted=True)
         raise
     finally:
         wait.account_time(account)
@@ -682,7 +686,7 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
     if reason:
         # Overlapping turns are checked after the interrupt drain.
         if wait.report_restore and wait.child_only:
-            wait.preserve_file = True
+            wait.preserve_automatic_report(interrupted=False)
         _keep_first_answer(attempt, kept, "the main thread's own continuation",
                            reason)
     return not reason

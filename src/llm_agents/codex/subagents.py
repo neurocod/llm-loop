@@ -1645,8 +1645,18 @@ class SubAgentTracker:
         if result is child.last:
             result.close_pending()
         result.cut = result.cut and result.status != "completed"
-        if result.status == "completed":
+        if result.status == "completed" and not self._inherited_completion(result):
             self.last_child_completion = self._event_order
+
+    def _inherited_completion(self, result: _Result) -> bool:
+        # A follow-up can hear an earlier verdict on a fresh roster.
+        # It cannot confirm a write since this attempt's checkpoint.
+        name = result.turn_id
+        thread = result.child.thread or self._child_work.threads.get(name, "")
+        if not name:
+            return not result.opened and (thread, "") in self._ended_children
+        return ((thread, name) in self._ended_children or
+                (self._child_work.threads.get(name) != "" and ("", name) in self._ended_children))
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event

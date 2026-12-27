@@ -1489,9 +1489,7 @@ class _Servers:
                 interrupted = isinstance(interrupt, KeyboardInterrupt)
                 if (checkpoint is not None and (interrupted or runner.sub_agents.failure)
                         and runner.subs.last_child_completion > checkpoint):
-                    self.wait.preserve_file = True
-                    if interrupted:
-                        self.wait.report_error = "KeyboardInterrupt"
+                    self.wait.preserve_automatic_report(interrupted=interrupted)
                 runner.saved_report = self.wait.selected_report()
                 # With a valid checkpoint, failure to unlink the old file
                 # is not a read error. A failed refresh still belongs in the log.
