@@ -479,12 +479,14 @@ class MainTurnActivity:
         name = name or self.current
         if name and (self.announced(name) or self.ended(name)):
             return False
-        self._announced[name] = None
         if not name:
             # A server without turn IDs reuses the empty slot on every start.
+            # Move it past any intervening named announcements.
+            self._announced.pop("", None)
             self._ended.pop("", None)
-        if not self.pending and (self._unnamed_reply or not self._requested
-                                 or self.ended(self._requested)):
+        self._announced[name] = None
+        if (not self.pending and self.selected is not None
+                and (self._unnamed_reply or not self._requested or self.ended(self._requested))):
             self.selected = name
         if name:
             self._activate(name)
@@ -580,7 +582,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         # different thread. Only main-thread progress ends a capacity retry.
         if meta in (END_META, RETRY_META, FOLLOWUP_META):
             trace.capacity_retry = ""
-            active = MainTurnActivity()
+            active = MainTurnActivity(active if meta != END_META else None)
             errors.clear()
         elif method == N_TURN_STARTED and not codex_app_from_sub_agent(message, main):
             if active.started(logged_turn_id(message) or ""):
@@ -588,11 +590,12 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                 trace.status = ""
                 trace.capacity_retry = ""
         elif method == N_ERROR or trace.capacity_retry:
-            if not codex_app_from_sub_agent(message, main):
+            # Late work still counts below, but cannot end a live retry.
+            name = logged_turn_id(message) or active.current
+            if not codex_app_from_sub_agent(message, main) and not (name and active.ended(name)):
                 if method == N_ERROR:
                     trace.capacity_retry = capacity_retry_note(message)
                     if not (message.get("params") or {}).get("willRetry"):
-                        name = logged_turn_id(message) or active.current
                         if not active.ended(name):
                             errors.add(name)
                 elif str(method).startswith(("item/", "turn/")):

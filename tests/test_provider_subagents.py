@@ -1004,6 +1004,31 @@ def test_worker_pre_reply_error_diagnostic():
     assert worker.outcome.status == "completed"
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+def test_rejected_follow_up_drain_keeps_output_unselected(cancel):
+    from llm_agents.codex.loop_wait import WaitStopped
+
+    server = Server("completed")
+    wait = _spawn_reader("loop", server)
+
+    def request(*args, **kwargs):
+        if cancel:
+            raise WaitStopped("cancelled")
+        return {"turn": {}}
+
+    server.request = request
+    with pytest.raises(WaitStopped if cancel else RuntimeError):
+        wait.request("turn/start", {"threadId": "root"}, on_event=wait.on_event)
+    wait.on_event(turn("turn/started", "root", "late"))
+    wait.on_event({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": "root", "turnId": "late", "tokenUsage": {
+            "total": {"inputTokens": 17}, "last": {"totalTokens": 11}}}})
+    assert wait.stream.aggregate_usage()["input_tokens"] == 17
+    assert not any("tokenUsage" in event for event in wait.events)
+    assert wait.stream.turn_id == "first"
+    assert wait.turns.reported_id is None
+
+
 def test_retired_start_during_next_request(tmp_path):
     import json
     from llm_agents.codex import steer

@@ -1469,6 +1469,84 @@ def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name)
     assert trace.ended and trace.status == runner.outcome.status == "completed"
 
 
+@pytest.mark.parametrize("boundary", [events.RETRY_META, events.FOLLOWUP_META])
+@pytest.mark.parametrize("reply", ["next", ""])
+def test_attempt_replay_matches_worker(tmp_path, boundary, reply):
+    path = tmp_path / "events.jsonl"
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+
+    def notify(method, name, status=""):
+        row = _event(method, {"turn": {"id": name, "status": status}})
+        records.append(row)
+        runner.on_event(row)
+
+    notify(protocol.N_TURN_STARTED, "old")
+    notify(protocol.N_TURN_COMPLETED, "old", "failed")
+    runner = TurnRunner(earlier=runner)
+    records.append({"_meta": boundary, "reachable": True})
+    runner.turn_start_sent()
+    records.append({"_meta": events.TURN_REQUEST_META})
+    runner.turn_start_answered(reply)
+    records.append({"_meta": events.TURN_REPLY_META, "turnId": reply})
+    notify(protocol.N_TURN_STARTED, "old")
+    if not reply:
+        notify(protocol.N_TURN_COMPLETED, "old", "failed")
+        assert not runner.done and not _trace_from_records(path, records).ended
+    notify(protocol.N_TURN_STARTED, "next")
+    notify(protocol.N_TURN_COMPLETED, "next", "completed")
+    assert runner.done and not runner.active_turn
+    assert _trace_from_records(path, records).status == runner.outcome.status == "completed"
+
+
+@pytest.mark.parametrize("method", ["turn/started", "turn/completed", "item/completed", "error"])
+def test_capacity_retry_ignores_retired_progress(tmp_path, method):
+    path = tmp_path / "events.jsonl"
+    records = [{"_meta": events.TURN_META},
+               _event("turn/completed", {"turnId": "old"}),
+               {"_meta": events.TURN_REQUEST_META},
+               {"_meta": events.TURN_REPLY_META, "turnId": "next"},
+               _event("error", {"turnId": "next", "willRetry": True,
+                                "error": {"codexErrorInfo": "serverOverloaded"}})]
+    note = _trace_from_records(path, records).capacity_retry
+    assert note
+    params = {"turnId": "old"}
+    if method == "item/completed":
+        params["item"] = {"type": "commandExecution"}
+    if method == "error":
+        params["error"] = "old error"
+    records.append(_event(method, params))
+    trace = _trace_from_records(path, records)
+    assert trace.capacity_retry == note
+    assert trace.commands == int(method == "item/completed")
+    records.append(_event("item/started", {"turnId": "next"}))
+    assert not _trace_from_records(path, records).capacity_retry
+
+
+def test_repeated_anonymous_start_before_reply(tmp_path):
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+
+    def notify(method, name, status=""):
+        row = _event(method, {"turn": {"id": name, "status": status}})
+        records.append(row)
+        runner.on_event(row)
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            for name in ("", "B"):
+                notify(protocol.N_TURN_STARTED, name)
+                notify(protocol.N_TURN_COMPLETED, name, "completed")
+            notify(protocol.N_TURN_STARTED, "")
+            return {"turn": {}}
+
+    steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
+    path = tmp_path / "events.jsonl"
+    assert not runner.done and not _trace_from_records(path, records).ended
+    notify(protocol.N_TURN_COMPLETED, "", "failed")
+    assert _trace_from_records(path, records).status == runner.outcome.status == "failed"
+
+
 def test_unnamed_reply_uses_start_order(tmp_path):
     records = [{"_meta": events.TURN_META}]
     runner = TurnRunner()
