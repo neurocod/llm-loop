@@ -599,39 +599,51 @@ def test_network_unknown_child_never_charges_main_or_resolves_ambiguous_wait():
     assert network.pending == {"two": 14}
 
 
-def test_network_child_order_across_held_resend(monkeypatch):
+@pytest.fixture
+def clock(monkeypatch):
+    from types import SimpleNamespace
+
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(time, "monotonic", lambda: clock.now)
+    return clock
+
+
+def _held_worker(*, started):
     from types import SimpleNamespace
 
     from llm_agents.codex import turn as worker
 
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+    servers = SimpleNamespace(session=object(), wait=worker.SubAgentWait(lambda _: None, "worker"))
+    if not started:
+        return worker.TurnRunner(servers=servers)
     first = _named_reader("worker")
-    first.servers = SimpleNamespace(session=object(), wait=worker.SubAgentWait(lambda _: None, "worker"))
+    first.servers = servers
+    return first
+
+
+def test_network_child_order_across_held_resend(clock):
+    from llm_agents.codex import turn as worker
+
+    first = _held_worker(started=True)
     first.on_event(network_retry("T1", "A"))
     attempts = [first]
     worker._next_attempt(attempts, "continue")
     resumed = attempts[-1]
     resumed.outcome.thread_id = "root"
-    now = 10.0
+    clock.now = 10.0
     resumed.on_event(network_retry("T2", "A"))
-    now = 20.0
+    clock.now = 20.0
     resumed.on_event(turn("turn/completed", "A", "T1", status="completed"))
     assert resumed.network.pending_turns == {"A": "T2"}
-    now = 30.0
+    clock.now = 30.0
     resumed.on_event(network_retry("T2", "A"))
     assert resumed.network.pending == {"A": 30}
 
 
-def test_network_recovered_transport_across_held_resend(monkeypatch):
-    from types import SimpleNamespace
-
+def test_network_recovered_transport_across_held_resend(clock):
     from llm_agents.codex import turn as worker
 
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
-    first = _named_reader("worker")
-    first.servers = SimpleNamespace(session=object(), wait=worker.SubAgentWait(lambda _: None, "worker"))
+    first = _held_worker(started=True)
     first.on_event(turn("turn/started", "A", "T1"))
     first.on_event(network_retry("X", "A"))
     first.on_event(message("A", "T1", "answer"))
@@ -639,23 +651,20 @@ def test_network_recovered_transport_across_held_resend(monkeypatch):
     worker._next_attempt(attempts, "continue")
     resumed = attempts[-1]
     resumed.outcome.thread_id = "root"
-    now = 10.0
+    clock.now = 10.0
     resumed.on_event(turn("turn/started", "A", "T2"))
     resumed.on_event(network_retry("T2", "A"))
-    now = 20.0
+    clock.now = 20.0
     resumed.on_event(network_retry("X", "A"))
     assert resumed.network.pending_turns == {"A": "T2"}
     # The resumed account must not retire X in the previous snapshot.
-    assert first.network.observe(network_retry("X", "A"), now, "")
+    assert first.network.observe(network_retry("X", "A"), clock.now, "")
 
 
 def test_network_child_identity_survives_held_resend():
-    from types import SimpleNamespace
-
     from llm_agents.codex import turn as worker
 
-    servers = SimpleNamespace(session=object(), wait=worker.SubAgentWait(lambda _: None, "worker"))
-    first = worker.TurnRunner(servers=servers)
+    first = _held_worker(started=False)
     attempts = [first]
     for thread in ("one", "two"):
         first.network.observe(turn("turn/started", thread, "shared"), 0, "", "root")
@@ -1781,9 +1790,8 @@ def test_superseded_draft(answer, older_first, older_status):
 
 @pytest.mark.parametrize("phase", ["initial", "follow", "live"])
 @pytest.mark.parametrize("replay", ["completion", "item", "retry"])
-def test_network_during_sibling_drain(monkeypatch, phase, replay):
-    now = [1.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+def test_network_during_sibling_drain(clock, phase, replay):
+    clock.now = 1.0
     server = Server("completed")
     child, initial, verdict, late, end = server.events
     selected = {"initial": "first", "follow": "follow-up", "live": "newer"}[phase]
@@ -1819,7 +1827,7 @@ def test_network_during_sibling_drain(monkeypatch, phase, replay):
         if event is repeated or event is tail[-1]:
             assert proc.turn_id == "older" and network.started == 1.0
             assert network.tries == 1
-            now[0] += 1
+            clock.now += 1
         return event
 
     server.take = read
@@ -1835,18 +1843,16 @@ def network_retry(name, thread="root"):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_late_child_completion(monkeypatch, reader):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_late_child_completion(clock, reader):
     wait = _named_reader(reader)
     network = wait.network
     wait.on_event(network_retry("T1", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry("T2", "A"))
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
-    now = 30.0
-    assert network.seconds(now) == 30
+    clock.now = 30.0
+    assert network.seconds(clock.now) == 30
     assert network.pending_turns == {"A": "T2"}
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not network.pending
@@ -1854,16 +1860,14 @@ def test_network_late_child_completion(monkeypatch, reader):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_unseen_verdict_during_announced_child_turn(monkeypatch, reader):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_unseen_verdict_during_announced_child_turn(clock, reader):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T2"))
     wait.on_event(network_retry("T2", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(turn("turn/completed", "A", "unknown", status="completed"))
     assert wait.network.pending_turns == {"A": "T2"}
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert wait.network.child_s == 20
 
@@ -1871,16 +1875,14 @@ def test_network_unseen_verdict_during_announced_child_turn(monkeypatch, reader)
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("prior", ["started", "retry_before_start", "recovered", "completed", "item", "overlap"])
 @pytest.mark.parametrize("late", ["completion", "item", "retry"])
-def test_network_old_child_without_pending_wait(monkeypatch, reader, prior, late):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_old_child_without_pending_wait(clock, reader, prior, late):
     wait = _named_reader(reader)
     network = wait.network
     old_item = message("A", "T1", "previous")
     old_end = turn("turn/completed", "A", "T1", status="completed")
     if prior == "recovered":
         wait.on_event(network_retry("T1", "A"))
-        now = 5.0
+        clock.now = 5.0
         wait.on_event(old_item)
     elif prior in ("started", "retry_before_start"):
         wait.on_event(turn("turn/started", "A", "T1"))
@@ -1894,15 +1896,15 @@ def test_network_old_child_without_pending_wait(monkeypatch, reader, prior, late
     else:
         wait.on_event(old_end if prior == "completed" else old_item)
     assert not network.pending
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry("T2", "A"))
-    now = 20.0
+    clock.now = 20.0
     wait.on_event({"completion": old_end, "item": old_item, "retry": network_retry("T1", "A")}[late])
     assert network.pending_turns == {"A": "T2"}
-    now = 300.0
+    clock.now = 300.0
     wait.on_event(network_retry("T2", "A"))
-    assert network.pending == {"A": now}
-    now = 400.0
+    assert network.pending == {"A": clock.now}
+    clock.now = 400.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not network.pending
     assert network.total_s == network.child_s == (395 if prior == "recovered" else 390)
@@ -1911,41 +1913,37 @@ def test_network_old_child_without_pending_wait(monkeypatch, reader, prior, late
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("recovery", ["completion", "item", "retry"])
 @pytest.mark.parametrize("order", ["start_first", "retry_first"])
-def test_network_announced_child_transport(monkeypatch, reader, recovery, order):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_announced_child_transport(clock, reader, recovery, order):
     wait = _named_reader(reader)
     start = turn("turn/started", "A", "T1")
     if order == "retry_first":
         wait.on_event(network_retry("T1", "A"))
     wait.on_event(start)
     assert not wait.network.pending
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry("transport", "A"))
     assert wait.network.pending == {"A": 10}
-    now = 20.0
+    clock.now = 20.0
     if recovery == "retry":
         wait.on_event(network_retry("T1", "A"))
         assert wait.network.pending_turns == {"A": "T1"}
-        now = 30.0
+        clock.now = 30.0
     if recovery == "item":
         wait.on_event(message("A", "T1", "answer"))
     else:
         wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
     assert not wait.network.pending
-    assert wait.network.seconds(400) == wait.network.child_s == now - 10
+    assert wait.network.seconds(400) == wait.network.child_s == clock.now - 10
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("late", ["item", "completion"])
 @pytest.mark.parametrize("delayed_start", [False, True])
-def test_network_repeated_child_wait(monkeypatch, reader, late, delayed_start):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_repeated_child_wait(clock, reader, late, delayed_start):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T1"))
     wait.on_event(network_retry("X", "A"))
-    now = 10.0
+    clock.now = 10.0
     if late == "item":
         wait.on_event(message("A", "T1", "answer"))
     else:
@@ -1953,13 +1951,13 @@ def test_network_repeated_child_wait(monkeypatch, reader, late, delayed_start):
     assert not wait.network.pending
     if delayed_start:
         wait.on_event(turn("turn/started", "A", "X"))
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(network_retry("X", "A"))
     assert wait.network.pending == {"A": 20}
     if delayed_start:
         wait.on_event(message("A", "T1", "late"))
         assert wait.network.pending == {"A": 20}
-    now = 30.0
+    clock.now = 30.0
     owner = "T1" if late == "item" and not delayed_start else "X"
     wait.on_event(turn("turn/completed", "A", owner, status="completed"))
     assert not wait.network.pending
@@ -1967,21 +1965,19 @@ def test_network_repeated_child_wait(monkeypatch, reader, late, delayed_start):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_delayed_start_after_retry_replacement(monkeypatch, reader):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_delayed_start_after_retry_replacement(clock, reader):
     wait = _named_reader(reader)
     wait.on_event(network_retry("X", "A"))
     wait.on_event(network_retry("Y", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry("X", "A"))
     assert wait.network.pending_turns == {"A": "Y"}
     wait.on_event(turn("turn/started", "A", "X"))
     assert not wait.network.pending
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(network_retry("X", "A"))
     assert wait.network.pending == {"A": 20}
-    now = 30.0
+    clock.now = 30.0
     wait.on_event(turn("turn/completed", "A", "X", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 20
 
@@ -1990,16 +1986,14 @@ def test_network_delayed_start_after_retry_replacement(monkeypatch, reader):
 @pytest.mark.parametrize("retries,order", [
     (retries, "".join(order)) for retries in ("PQR", "SQPR") for order in permutations(retries)
 ])
-def test_network_start_order_after_retries(monkeypatch, reader, retries, order):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_start_order_after_retries(clock, reader, retries, order):
     wait = _named_reader(reader)
     for name in retries:
         wait.on_event(network_retry(name, "A"))
     # Only a turn later in retry order can replace the last confirmed owner.
     owner = ""
     for name in order:
-        now += 10
+        clock.now += 10
         wait.on_event(turn("turn/started", "A", name))
         if not owner or retries.index(name) > retries.index(owner):
             owner = name
@@ -2007,114 +2001,104 @@ def test_network_start_order_after_retries(monkeypatch, reader, retries, order):
         else:
             assert wait.network.pending_turns == {"A": owner}
         wait.on_event(network_retry(owner, "A"))
-        assert wait.network.pending == {"A": now}
-    now += 10
+        assert wait.network.pending == {"A": clock.now}
+    clock.now += 10
     wait.on_event(turn("turn/completed", "A", retries[-1], status="completed"))
-    assert not wait.network.pending and wait.network.child_s == now
+    assert not wait.network.pending and wait.network.child_s == clock.now
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_isolated_before_delayed_start(monkeypatch, reader):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_isolated_before_delayed_start(clock, reader):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T1"))
     wait.on_event(message("A", "W", "old"))
     wait.on_event(network_retry("X", "A"))
     wait.on_event(network_retry("Z", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(turn("turn/started", "A", "X"))
     wait.on_event(network_retry("X", "A"))
-    now = 20.0
+    clock.now = 20.0
     wait.on_event({"method": "item/started", "params": {
         "threadId": "A", "turnId": "W", "item": {"type": "commandExecution", "id": "work"}}})
     assert wait.network.pending_turns == {"A": "X"}
-    now = 30.0
+    clock.now = 30.0
     wait.on_event(turn("turn/completed", "A", "X", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 30
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_successor_after_delayed_start(monkeypatch, reader):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_successor_after_delayed_start(clock, reader):
     wait = _named_reader(reader)
     wait.on_event(network_retry("X", "A"))
     wait.on_event(network_retry("Y", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(turn("turn/started", "A", "X"))
     assert not wait.network.pending
     wait.on_event(turn("turn/started", "A", "Y"))
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(network_retry("Y", "A"))
     assert wait.network.pending_turns == {"A": "Y"}
-    now = 30.0
+    clock.now = 30.0
     wait.on_event(turn("turn/completed", "A", "Y", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 20
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("waiting", [False, True])
-def test_network_successor_after_replayed_start(monkeypatch, reader, waiting):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_successor_after_replayed_start(clock, reader, waiting):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T1"))
     wait.on_event({"method": "item/started", "params": {
         "threadId": "A", "turnId": "T2", "item": {"type": "commandExecution", "id": "work"}}})
     if waiting:
         wait.on_event(network_retry("T2", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(turn("turn/started", "A", "T1"))
     if waiting:
         assert wait.network.pending_turns == {"A": "T2"}
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(turn("turn/started", "A", "T2"))
     assert not wait.network.pending
-    now = 30.0
+    clock.now = 30.0
     wait.on_event(network_retry("T2", "A"))
     assert wait.network.pending_turns == {"A": "T2"}
-    now = 40.0
+    clock.now = 40.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not wait.network.pending and wait.network.child_s == (30 if waiting else 10)
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("shared", [False, True])
-def test_network_threadless_announced_child(monkeypatch, reader, shared):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_threadless_announced_child(clock, reader, shared):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T1"))
     if shared:
         wait.on_event(turn("turn/started", "B", "T1"))
     wait.on_event(network_retry("transport", "A"))
-    now = 10.0
+    clock.now = 10.0
     end = turn("turn/completed", "A", "T1", rootTurnId="first", status="completed")
     del end["params"]["threadId"]
     wait.on_event(end)
     if shared:
         assert wait.network.pending == {"A": 0}
-        now = 20.0
+        clock.now = 20.0
         wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
     assert not wait.network.pending
-    assert wait.network.child_s == now
+    assert wait.network.child_s == clock.now
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_unseen_child_item_completion(monkeypatch, reader):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_unseen_child_item_completion(clock, reader):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T2"))
     wait.on_event(network_retry("T2", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(message("A", "T1", "late"))
     assert wait.network.pending_turns == {"A": "T2"}
-    now = 300.0
+    clock.now = 300.0
     wait.on_event(network_retry("T2", "A"))
     assert wait.network.pending == {"A": 300}
-    now = 400.0
+    clock.now = 400.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 400
 
@@ -2123,9 +2107,7 @@ def test_network_unseen_child_item_completion(monkeypatch, reader):
 @pytest.mark.parametrize("prior", [
     "retry", "active", "transport", "recovered", "replacement", "transport_item",
 ])
-def test_network_child_predecessor_replay(monkeypatch, reader, prior):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_child_predecessor_replay(clock, reader, prior):
     wait = _named_reader(reader)
     if prior != "retry":
         wait.on_event(turn("turn/started", "A", "T1"))
@@ -2140,89 +2122,83 @@ def test_network_child_predecessor_replay(monkeypatch, reader, prior):
         wait.on_event(message("A", "X", "answer"))
     if prior != "replacement":
         wait.on_event(turn("turn/started", "A", "T2"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry("T2", "A"))
-    now = 20.0
+    clock.now = 20.0
     if prior in ("recovered", "replacement", "transport_item"):
         wait.on_event(network_retry("X", "A"))
     else:
         wait.on_event(turn("turn/started", "A", "T1" if prior == "active" else "X"))
     assert wait.network.pending_turns == {"A": "T2"}
-    now = 300.0
+    clock.now = 300.0
     wait.on_event(network_retry("T2", "A"))
-    assert wait.network.pending == {"A": now}
-    now = 400.0
+    assert wait.network.pending == {"A": clock.now}
+    clock.now = 400.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 390
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("method", ["item/started", "item/agentMessage/delta"])
-def test_network_child_live_after_isolated_completion(monkeypatch, reader, method):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_child_live_after_isolated_completion(clock, reader, method):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "A", "T1"))
     wait.on_event(network_retry("T1", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(message("A", "T2", "first"))
     assert wait.network.pending_turns == {"A": "T1"}
-    now = 20.0
+    clock.now = 20.0
     wait.on_event({"method": method, "params": {
         "threadId": "A", "turnId": "T2", "delta": "work",
         "item": {"type": "commandExecution", "id": "work"}}})
     assert not wait.network.pending
-    now = 30.0
+    clock.now = 30.0
     wait.on_event(network_retry("T2", "A"))
-    assert wait.network.pending == {"A": now}
-    now = 40.0
+    assert wait.network.pending == {"A": clock.now}
+    clock.now = 40.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 30
 
 
-def test_network_worker_bare_transport_heartbeat(monkeypatch):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_worker_bare_transport_heartbeat(clock):
     wait = _named_reader("worker")
     wait.on_event(network_retry("transport"))
-    now = 100.0
+    clock.now = 100.0
     wait.on_event(network_retry("T2", "A"))
-    now = 300.0
+    clock.now = 300.0
     heartbeat = network_retry("transport")
     del heartbeat["params"]["threadId"]
     wait.on_event(heartbeat)
     assert wait.network.pending == {"root": 300, "A": 100}
-    now = 400.0
+    clock.now = 400.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
-    now = 500.0
+    clock.now = 500.0
     wait.on_event(message("root", "first", "answer"))
     assert not wait.network.pending and wait.network.total_s == 500
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("replay", [False, True])
-def test_network_child_retry_replacement(monkeypatch, reader, replay):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_child_retry_replacement(clock, reader, replay):
     wait = _named_reader(reader)
     network = wait.network
     wait.on_event(network_retry("T1", "A"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry("T2", "A"))
     if replay:
-        now = 20.0
+        clock.now = 20.0
         wait.on_event(network_retry("T1", "A"))
         assert network.pending_turns == {"A": "T2"}
-    now = 30.0
+    clock.now = 30.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not network.pending
     assert network.tries == 2 and network.last == 10
-    now = 40.0
-    assert network.seconds(now) == network.child_s == 30
+    clock.now = 40.0
+    assert network.seconds(clock.now) == network.child_s == 30
     # Supersession on A does not disqualify an explicit binding on B.
     wait.on_event(network_retry("T1", "B"))
     assert network.pending_turns == {"B": "T1"}
-    now = 50.0
+    clock.now = 50.0
     wait.on_event(turn("turn/completed", "B", "T1", status="completed"))
     assert network.seconds(400) == network.child_s == 40
 
@@ -2232,14 +2208,12 @@ def test_network_child_retry_replacement(monkeypatch, reader, replay):
     (False, "turn/started"), (False, "item/started"), (False, "turn/completed"), (False, "error"),
     (True, "turn/started"), (True, "item/started"), (True, "error"),
 ])
-def test_network_child_progress_without_old_completion(monkeypatch, reader, announced, method):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_child_progress_without_old_completion(clock, reader, announced, method):
     wait = _named_reader(reader)
     if announced:
         wait.on_event(turn("turn/started", "A", "T1"))
     wait.on_event(network_retry("T1", "A"))
-    now = 10.0
+    clock.now = 10.0
     if method.startswith("turn/"):
         status = "completed" if method == "turn/completed" else "inProgress"
         wait.on_event(turn(method, "A", "T2", status=status))
@@ -2248,7 +2222,7 @@ def test_network_child_progress_without_old_completion(monkeypatch, reader, anno
                   {"item": {"type": "commandExecution", "id": "work"}})
         wait.on_event({"method": method, "params": {"threadId": "A", "turnId": "T2", **fields}})
     assert not wait.network.pending
-    now = 20.0
+    clock.now = 20.0
     if method == "turn/started":
         wait.on_event(message("A", "T2", "answer"))
         wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
@@ -2258,16 +2232,14 @@ def test_network_child_progress_without_old_completion(monkeypatch, reader, anno
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("shared", [False, True])
-def test_network_bare_owner_transition(monkeypatch, reader, shared):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_bare_owner_transition(clock, reader, shared):
     wait = _named_reader(reader)
     wait.on_event(turn("turn/completed", "root", "first", status="completed"))
     wait.on_event(turn("turn/started", "root", "older"))
     wait.on_event(network_retry("older"))
     child = "newer" if shared else "child"
     wait.on_event(network_retry(child, "A"))
-    now = 10.0
+    clock.now = 10.0
     start = turn("turn/started", "root", "newer")
     del start["params"]["threadId"]
     wait.on_event(start)
@@ -2276,7 +2248,7 @@ def test_network_bare_owner_transition(monkeypatch, reader, shared):
         assert wait.network.pending_turns == {"root": "older", "A": child}
         wait.on_event(message("root", "newer", "answer"))
     assert wait.network.pending_turns == {"A": child}
-    now = 20.0
+    clock.now = 20.0
     wait.on_event(turn("turn/completed", "A", child, status="completed"))
     assert wait.network.total_s == 20 and wait.network.child_s == 10
     assert wait.network.deadline(100, 0, 120) == 120
@@ -2284,16 +2256,14 @@ def test_network_bare_owner_transition(monkeypatch, reader, shared):
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("case", ["child", "shared", "unknown", "retry"])
-def test_network_bare_turn_id_during_concurrent_waits(monkeypatch, reader, case):
-    now = 0.0
-    monkeypatch.setattr(time, "monotonic", lambda: now)
+def test_network_bare_turn_id_during_concurrent_waits(clock, reader, case):
     wait = _named_reader(reader)
     network = wait.network
     current = "first" if case == "shared" else "T2"
     wait.on_event(network_retry("first"))
-    now = 10.0
+    clock.now = 10.0
     wait.on_event(network_retry(current, "A"))
-    now = 20.0
+    clock.now = 20.0
     if case == "retry":
         retry = network_retry(current)
         del retry["params"]["threadId"]
@@ -2301,8 +2271,8 @@ def test_network_bare_turn_id_during_concurrent_waits(monkeypatch, reader, case)
     else:
         name = "unknown" if case == "unknown" else current
         wait.on_event({"method": "item/started", "params": {"turnId": name}})
-    now = 30.0
-    assert network.seconds(now) == 30
+    clock.now = 30.0
+    assert network.seconds(clock.now) == 30
     assert network.tries == 2
     assert network.pending_turns == {"root": "first", "A": current}
     if case == "shared":
@@ -2310,7 +2280,7 @@ def test_network_bare_turn_id_during_concurrent_waits(monkeypatch, reader, case)
     else:
         wait.on_event({"method": "item/started", "params": {"turnId": "first"}})
     assert network.pending == {"A": 10}
-    now = 40.0
+    clock.now = 40.0
     wait.on_event(turn("turn/completed", "A", current, status="completed"))
     assert not network.pending
     assert network.total_s == 40
@@ -2357,9 +2327,8 @@ def test_replacing_continuation(reader, prior, replacement):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-def test_network_owner_transition(monkeypatch, reader):
-    now = [1.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+def test_network_owner_transition(clock, reader):
+    clock.now = 1.0
     wait = _named_reader(reader)
 
     def target():
@@ -2370,7 +2339,7 @@ def test_network_owner_transition(monkeypatch, reader):
     assert target() == "older"
     wait.on_event(network_retry("older"))
     assert wait.network.started == 1.0
-    now[0] += 1
+    clock.now += 1
     wait.on_event(turn("turn/started", "root", "newer"))
     assert target() == "newer"
     assert wait.network.started is None and wait.network.total_s == 1.0
@@ -2382,7 +2351,7 @@ def test_network_owner_transition(monkeypatch, reader):
         assert target() == "newer" and wait.network.started == 2.0
     wait.on_event(message("root", "older", "ignored"))
     assert wait.network.started == 2.0
-    now[0] += 1
+    clock.now += 1
     wait.on_event(turn("turn/completed", "root", "newer", status="completed"))
     if reader == "loop":
         assert wait.resume_main()
