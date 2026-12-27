@@ -1329,7 +1329,7 @@ def test_idle_child_with_error(held_turn, worker_report, write_on_start, reply, 
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
-@pytest.mark.parametrize("mode", ["locked", "first", "repeated", "start", "pause"])
+@pytest.mark.parametrize("mode", ["locked", "first", "repeated", "overlap", "start", "pause"])
 @pytest.mark.parametrize("replace", [False, True])
 def test_idle_child_recovery(
         held_turn, worker_report, write_on_start, monkeypatch, reply, mode, replace):
@@ -1337,10 +1337,10 @@ def test_idle_child_recovery(
     write_on_start("t-main1", b"partial")
     if replace:
         write_on_start("t-main2", b"final")
-    count = 4 if mode in ("repeated", "pause") else 2
+    count = 4 if mode in ("repeated", "overlap", "pause") else 2
     failures, locked = _deny_reads(report, count)
 
-    if mode in ("repeated", "start"):
+    if mode in ("repeated", "overlap", "start"):
         write_on_start("t-b", b"first")
         write_on_start("t-a", b"draft")
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
@@ -1350,6 +1350,10 @@ def test_idle_child_recovery(
             for name in "cefijl":
                 write_on_start("t-" + name, name.encode())
             order = "bBaAkcCeEfFiIjJlLrR"
+        elif mode == "overlap":
+            write_on_start("t-f", b"x")
+            write_on_start("t-i", b"i")
+            order = "bBaAkefEFiIrR"
     else:
         order = {"first": "krR", "locked": "aAkrR", "pause": "rR"}[mode]
 
@@ -1367,8 +1371,8 @@ def test_idle_child_recovery(
         _check_report(outcome, report, b"final")
         assert not outcome.report_read_error
     else:
-        if mode == "repeated":
-            assert report.read_bytes() == b"l"
+        if mode in ("repeated", "overlap"):
+            assert report.read_bytes() == (b"l" if mode == "repeated" else b"i")
             assert outcome.status == "completed" and outcome.service_retries == 1
         assert outcome.report_read_error == "PermissionError"
         assert outcome.report_source == "message" and outcome.text.startswith("partial report")

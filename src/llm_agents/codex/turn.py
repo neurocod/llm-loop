@@ -325,6 +325,10 @@ class _HeldReport:
         # Without them, wait for a new baseline before trusting any read.
         wait.preserve_file = True
         wait.failed_draft = current
+        # A dispute can retire on the next distinct failed draft. It must
+        # not downgrade a missed read that still protects the live file.
+        if error == "AmbiguousReportWriter" and wait.snapshot_error:
+            error = wait.snapshot_error
         wait.snapshot_error = error
         wait.report_error = "" if current else error
 
