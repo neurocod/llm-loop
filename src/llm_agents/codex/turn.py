@@ -324,6 +324,7 @@ class TurnRunner(MainAttempt):
         self._pending_totals = {}
         self._billing_boundaries = {}
         self._pending_readings = []
+        self._context_boundary = 0
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
         # resend takes them over (`_next_attempt`): what the dropped turn did
         # not account for is still owed.
@@ -520,6 +521,7 @@ class TurnRunner(MainAttempt):
         return self.outcome.thread_id, self.active_turn
 
     def turn_start_sent(self) -> None:
+        self._context_boundary = 0
         self._pending_totals = self._totals.copy()
         self._billing_boundaries.clear()
         self._pending_readings.clear()
@@ -539,6 +541,12 @@ class TurnRunner(MainAttempt):
             for index, (name, params, thread, late) in enumerate(self._pending_readings):
                 guarded = index >= end or (late and name != selected)
                 self._on_usage(params, thread, occupancy=False, late=guarded)
+            # A named reply also admits a pre-announcement context. Keep
+            # the last such reading only if no newer live context won.
+            pending = self._pending_readings[self._context_boundary:end]
+            for name, params, _, late in reversed(pending):
+                if late and name == selected and self._record_context(params, selected):
+                    break
         self._billing_boundaries.clear()
         self._pending_readings.clear()
         if not turn.ended:
@@ -652,10 +660,16 @@ class TurnRunner(MainAttempt):
         if counts is not None:
             self._totals[thread] = counts
             self._sum_totals()
-        if occupancy and update_context(self.outcome, params, self.turns.context_turn):
-            self.outcome.context_invalidated = not self.outcome.context_tokens
-            self.event_log({"_meta": CONTEXT_META, "tokens": self.outcome.context_tokens,
-                            "window": self.outcome.context_window})
+        if occupancy and self._record_context(params, self.turns.context_turn):
+            self._context_boundary = len(self._pending_readings)
+
+    def _record_context(self, params: dict, owner: Optional[str]) -> bool:
+        if not update_context(self.outcome, params, owner):
+            return False
+        self.outcome.context_invalidated = not self.outcome.context_tokens
+        self.event_log({"_meta": CONTEXT_META, "tokens": self.outcome.context_tokens,
+                        "window": self.outcome.context_window})
+        return True
 
     def _sum_totals(self) -> None:
         readings = list(self._totals.values())

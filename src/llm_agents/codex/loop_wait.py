@@ -259,7 +259,8 @@ class LoopWait(MainAttempt):
                 self.early_messages.setdefault(name, []).append(message)
             return None
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
-        if not announced and not (continuing and (pinned or self.turns.awaiting_reply)):
+        if (not announced and name not in self._accounted_turns
+                and not (continuing and (pinned or self.turns.awaiting_reply))):
             return None
         # An automatic continuation cannot acknowledge the prompt. Keep
         # its usage, work and spawn records without publishing its answer.

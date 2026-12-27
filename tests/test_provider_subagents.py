@@ -564,10 +564,12 @@ def test_main_work_address(address_first, phase):
     assert len(loop.events) == worker.outcome.commands == 1
 
 
-def _compare_follow_up(initial, before, after):
+def _compare_follow_up(initial, before, after, records=None):
     server = Server("completed")
     server.events.extendleft(reversed(initial))
     worker = _named_reader("worker")
+    if records is not None:
+        worker.event_log = records.append
     for event in server.events:
         worker.on_event(event)
 
@@ -589,6 +591,71 @@ def _compare_follow_up(initial, before, after):
     assert [e["item"]["text"].splitlines()[0] for e in events
             if e.get("item", {}).get("type") == "agent_message"][-1] == worker.message() == "answer"
     return worker.outcome, events
+
+
+def test_retired_follow_up_billing():
+    server = Server("completed")
+    server.events.appendleft(_main_reading("first", 100))
+    worker = _named_reader("worker")
+    for event in server.events:
+        worker.on_event(event)
+    stale = _main_reading("first", 20)
+
+    def request(body, on_other, on_poll):
+        on_other(stale)
+        return {"turn": {"id": "first"}}
+
+    server.request = request
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    events = list(proc.stdout)
+    assert proc.stdout._wait.sub_agents.failure
+    worker.turn_start_sent()
+    worker.on_event(stale)
+    with pytest.raises(RuntimeError, match="new turn"):
+        worker.turn_start_answered("first")
+    assert worker.turns.ended("first")
+    assert events[-1]["usage"]["input_tokens"] == worker.outcome.input_tokens == 100
+
+
+@pytest.mark.parametrize("verdict_first", [True, False])
+def test_unannounced_tool_during_sibling_drain(verdict_first):
+    start = _main_work("auto", "cmd")
+    start["method"] = "item/started"
+    before = [start, turn("turn/started", "root", "follow-up"),
+              turn("turn/started", "root", "other")]
+    end = turn("turn/completed", "root", "auto", status="completed")
+    work = [_main_work("auto", "cmd"), _main_reading("auto", 35),
+            message("root", "auto", "hidden")]
+    after = [message("root", "follow-up", "answer"),
+             turn("turn/completed", "root", "follow-up", status="completed"),
+             *([end, *work] if verdict_first else [*work, end]),
+             turn("turn/completed", "root", "other", status="completed")]
+    out, events = _compare_follow_up([_main_reading("first", 24)], before, after)
+    assert "hidden" not in str(events)
+    assert sum(e.get("item", {}).get("type") == "command_execution"
+               for e in events) == out.commands == 1
+    assert events[-1]["usage"]["input_tokens"] == out.input_tokens == 35
+
+
+@pytest.mark.parametrize("newer", ["", "follow-up", "other"])
+def test_context_before_announcement(newer):
+    before = [_main_reading("follow-up", 17), turn("turn/started", "root", "follow-up")]
+    if newer == "other":
+        before.append(turn("turn/started", "root", newer))
+    if newer:
+        before.append(_main_reading(newer, 19))
+    before.extend([message("root", "follow-up", "answer"),
+                   turn("turn/completed", "root", "follow-up", status="completed")])
+    if newer == "other":
+        before.append(turn("turn/completed", "root", newer, status="completed"))
+    records = []
+    out, events = _compare_follow_up([_main_reading("first", 24)], before, [], records)
+    assert [e["tokenUsage"]["last"]["totalTokens"] for e in events
+            if "tokenUsage" in e] == ([24, 17, 19] if newer == "follow-up" else [24, 17])
+    expected = 19 if newer else 17
+    assert out.context_tokens == expected
+    assert [e["tokens"] for e in records if e.get("_meta") == codex_events.CONTEXT_META] == [
+        24, expected]
 
 
 @pytest.mark.parametrize("early", [True, False])
