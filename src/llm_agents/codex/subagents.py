@@ -1104,9 +1104,10 @@ class SubAgentTracker:
             self.usage[key] = {**prior, **reading}
 
     def _bind_report_verdict(self, thread: str, name: str) -> None:
-        # A reading or completed activity after this pair's own start
-        # can belong to the new turn. Other turns on the thread do not matter.
+        # Usage can name a new turn before its anonymous start joins the
+        # roster. Until then it cannot prove who owned the old verdict.
         if (thread and name and ("", name) in self._ended_children
+                and ("", name) not in self._report_starts
                 and (thread, name) not in self._report_starts):
             self._bound_report_verdicts.setdefault(name, thread)
 
@@ -1210,6 +1211,9 @@ class SubAgentTracker:
             candidates = [key for key, child in self._children.items() if turn_id in child.errors]
             return candidates[0] if len(candidates) == 1 else anonymous
         if turn_id and anonymous in self._children and self._child_work.threads.get(turn_id) != "":
+            if ("", turn_id) in self._report_starts:
+                self._report_starts.remove(("", turn_id))
+                self._report_starts.add((thread, turn_id))
             child = self._children.pop(anonymous)
             known = self._children.get(thread)
             if known is None:
@@ -1582,7 +1586,7 @@ class SubAgentTracker:
 
     def on_turn_started(self, thread: ChildKey, turn_id: str) -> None:
         child = self._child(thread)
-        if child.thread and ("", turn_id) in self._ended_children:
+        if turn_id and ("", turn_id) in self._ended_children:
             self._report_starts.add((child.thread, turn_id))
         if turn_id and child.past(turn_id):
             return

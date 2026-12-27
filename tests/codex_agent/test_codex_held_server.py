@@ -1182,11 +1182,30 @@ def test_report_binding_survives_usage_only_followup():
     assert current.last_child_completion
 
 
+def test_anonymous_report_start_keeps_usage_and_roster_separate():
+    earlier = subagents.SubAgentTracker()
+    _finish_report_child(earlier.on_child_message, thread="")
+    current = subagents.SubAgentTracker(earlier)
+    current.on_child_message(_event(protocol.N_TURN_STARTED, {
+        "turn": {"id": "t-kid", "rootTurnId": "t2"}}))
+    current.on_child_message(_event(protocol.N_TOKEN_USAGE, {
+        "threadId": "th-kid", "turnId": "t-kid",
+        "tokenUsage": {"total": {"inputTokens": 42}}}))
+    assert current.usage == {"th-kid": {"input_tokens": 42}}
+    assert current.open_threads() == {("t-kid",): "t-kid"}
+    current.on_record({"type": "subAgentActivity", "kind": "completed",
+                       "agentThreadId": "th-kid", "id": "subagent-completed-t-kid"})
+    assert current.open_threads() == {"th-kid": "t-kid"}
+    _finish_report_child(current.on_child_message)
+    assert not current.open_threads()
+    assert current.usage == {"th-kid": {"input_tokens": 42}}
+
+
 def _report_child_history(message, on_event, completion, binding):
     def usage(thread="th-first"):
         on_event(_event(protocol.N_TOKEN_USAGE, {
             "threadId": thread, "turnId": "t-kid",
-            "tokenUsage": {"total": {"totalTokens": 42}}}))
+            "tokenUsage": {"total": {"inputTokens": 42}}}))
 
     if ((binding or completion in ("inherited", "fresh"))
             and _turn_event(protocol.N_TURN_STARTED, "t1")(message)):
@@ -1208,15 +1227,16 @@ def _report_child_history(message, on_event, completion, binding):
         on_event(_event(protocol.N_TURN_STARTED, {
             "threadId": "th-first", "turn": {"id": "t-kid" if binding == "restart" else "t-next"}}))
     child_start = _turn_event(protocol.N_TURN_STARTED, "t-kid")(message)
-    if child_start and binding == "own-usage":
+    if child_start and binding in ("own-usage", "anonymous-usage"):
         usage("th-kid")
     # Identify the old verdict on either side of th-kid's explicit start.
     if ((binding in ("early", "other-turn") and followup)
-            or (binding == "late" and child_start)):
+            or (binding in ("late", "anonymous-activity") and child_start)):
+        thread = "th-kid" if binding == "anonymous-activity" else "th-first"
         on_event(_event(protocol.N_ITEM_COMPLETED, {
             "threadId": "th-fake", "turnId": "t2", "item": {
                 "type": "subAgentActivity", "kind": "completed",
-                "agentThreadId": "th-first", "id": "subagent-completed-t-kid"}}))
+                "agentThreadId": thread, "id": "subagent-completed-t-kid"}}))
     if completion == "previous" and _turn_event(protocol.N_TURN_COMPLETED, "t1")(message):
         # Already finished before the checkpoint. Only the sibling
         # writes afterwards, so its draft must be rolled back.
@@ -1249,7 +1269,8 @@ def _run_automatic_stop(tmp_path, monkeypatch, scenario, record, stop, **options
     (stop, "collision-replay", binding) for stop in ("timeout", "ctrl-c", "failed")
     for binding in ("restart", "other-turn", "usage-followup")
 ] + [
-    (stop, "collision-fresh", "own-usage") for stop in ("timeout", "ctrl-c", "failed")
+    (stop, "collision-fresh", binding) for stop in ("timeout", "ctrl-c", "failed")
+    for binding in ("own-usage", "anonymous-usage", "anonymous-activity")
 ] + [("ctrl-c", "unreadable", None)])
 def test_automatic_stop_with_overlapping_child(
         tmp_path, monkeypatch, worker_report, held_turn, write_report, stop, completion, binding):
@@ -1277,6 +1298,10 @@ def test_automatic_stop_with_overlapping_child(
     def advance(server, deadline, on_event):
         def receive(message):
             nonlocal pending
+            if (binding in ("anonymous-usage", "anonymous-activity")
+                    and _turn_event(protocol.N_TURN_STARTED, "t-kid")(message)):
+                message = _event(protocol.N_TURN_STARTED, {
+                    "turn": {**message["params"]["turn"], "rootTurnId": "t2"}})
             on_event(message)
             _report_child_history(message, on_event, completion, binding)
             if (events.completed_item(message) or {}).get("text") == "unfinished":
