@@ -401,8 +401,8 @@ class _HeldReport:
         if current is None:
             return False
         if self.known_draft is None:
-            # An ordinary failure lives only in wait. Keep disputed bytes
-            # quarantined even if a later successful turn reproduces them.
+            # A snapshot error protects disputed bytes and drafts without
+            # a readable checkpoint, even if a later turn reproduces them.
             if not wait.snapshot_error and current != wait.failed_draft:
                 wait.failed_draft = None
             return False

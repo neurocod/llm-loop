@@ -1036,6 +1036,7 @@ def test_unchanged_after_locked_start(
 @pytest.mark.parametrize("reply", ["before", "after"])
 @pytest.mark.parametrize("change, order, draft_reads", [
     ("start", "aArR", 1),
+    ("locked-start", "aArR", 1),
     ("disputed", "abABrR", 2),
     ("after-dispute", "abABcCrR", 1),
     ("verdict", "aArcCR", 3),
@@ -1061,7 +1062,11 @@ def test_reused_readable_draft(
 
     held_turn.when(_turn_event(protocol.N_TURN_STARTED, writer),
                    lambda: monkeypatch.setattr(type(report), "read_bytes", read))
-    if change in ("start", "disputed", "after-dispute"):
+    if change == "locked-start":
+        failures, locked = _deny_reads(report, 2)
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-main1"),
+                       lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    if change in ("start", "locked-start", "disputed", "after-dispute"):
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
                        lambda: report.write_bytes(b"other"))
         write_on_start("t-main2", b"draft")
@@ -1078,14 +1083,16 @@ def test_reused_readable_draft(
                        lambda: report.write_bytes(b"draft"))
     outcome = held_turn("held-writers-" + _reply_order(order, reply),
                         arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
-    if change == "verdict-after-lock":
+    if change in ("locked-start", "verdict-after-lock"):
         assert len(failures) == 2
     expected = [b"draft"] * draft_reads + [b"other", b"draft"]
     assert reads[:len(expected)] == expected
-    if change == "disputed":
+    if change in ("disputed", "locked-start"):
         assert report.read_bytes() == b"draft"
-        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.report_read_error == (
+            "PermissionError" if change == "locked-start" else "AmbiguousReportWriter")
         assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+        assert AgentStore("w").read_answer() == outcome.text
         return
     _check_report(outcome, report, b"draft")
     assert not outcome.report_read_error
