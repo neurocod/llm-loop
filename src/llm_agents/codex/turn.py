@@ -1096,10 +1096,8 @@ def _keep_report_source(base: TurnRunner, runner: TurnRunner) -> None:
 
 
 def _keep_answer(base: TurnRunner, runner: TurnRunner) -> None:
-    """Make `into` carry `kept`'s answer and everything that says where that
-    answer came from. One list for both callers: a provenance field copied by
-    one and forgotten by the other dropped the `--expect` note ("follow-up
-    answered in the message") from the summary of a failed gate follow-up."""
+    """Copy the answer from `base` to `runner` together with its provenance
+    and the `confirmed_report` snapshot used for recovery."""
     kept, into = base.outcome, runner.outcome
     into.text = kept.text
     _keep_report_source(base, runner)
@@ -1240,6 +1238,7 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
     text = report_text(data)
     if text:
         runner.report.confirmed_report = (report, data)
+        outcome.report_note = ""
         outcome.report_differs = text.strip() != outcome.message_text.strip()
         outcome.text = text
         outcome.report_source = "file"

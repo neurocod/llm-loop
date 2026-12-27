@@ -297,6 +297,23 @@ def test_a_failed_gate_follow_up_keeps_the_expect_note(
     assert outcome.report_note in capsys.readouterr().out.splitlines()[0]
 
 
+def test_silent_gate_replacement_clears_expect_note(tmp_path, monkeypatch, capsys, worker_report):
+    record, report = worker_report
+    runner = wire.GateRunner({GATES[0]: [1, 0]})
+    outcome = wire.gated_turn(tmp_path, monkeypatch, "report-fallback-then-replace",
+                              runner, commands=GATES[:1], record=record, expect=r"^### Not done")
+    assert _follow_up_kinds() == [events.FOLLOWUP_EXPECT, events.FOLLOWUP_GATES]
+    assert outcome.status == "completed" and not outcome.error
+    assert outcome.report_source == "file" and not outcome.message_text
+    replacement = "## Report\n### Done\nReplaced.\n### Not done\nnone"
+    assert report.read_text(encoding="utf-8") == replacement
+    assert outcome.text.startswith(replacement + "\n\n## Wrapper gates (1/1 green")
+    assert AgentStore("w").read_answer() == outcome.text
+    cli.print_outcome("w", outcome, quiet=False)
+    assert "follow-up answered in the message" not in capsys.readouterr().out
+    assert outcome.report_note == ""
+
+
 def test_the_gate_follow_up_report_file_is_held_to_expect(
         tmp_path, monkeypatch, worker_report):
     record, report = worker_report

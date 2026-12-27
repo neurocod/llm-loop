@@ -1152,7 +1152,7 @@ def run_turn():
             write = attempt == 1
         elif SCENARIO in ("report-partial", "report-fallback", "report-failed",
                           "report-silent", "report-file-only", "report-repeat",
-                          "report-fallback-then-fail") and attempt == 1:
+                          "report-fallback-then-fail", "report-fallback-then-replace") and attempt == 1:
             text = "## Report\n### Done\nEdited café."
         elif SCENARIO == "report-repeat":
             write = False
@@ -1161,6 +1161,11 @@ def run_turn():
             message = ""
             write = SCENARIO == "report-file-only"
             text = "## Report\n### Done\nEdited café."
+        elif SCENARIO == "report-fallback-then-replace":
+            write = attempt > 2
+            if write:
+                message = ""
+                text = "## Report\n### Done\nReplaced.\n### Not done\nnone"
         elif SCENARIO in ("report-fallback", "report-failed",
                           "report-fallback-then-fail"):
             write = False
