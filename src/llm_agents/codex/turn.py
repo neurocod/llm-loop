@@ -287,6 +287,7 @@ class TurnRunner(MainAttempt):
         `servers`: where the caller turn's app-server is started and stopped,
         inherited likewise."""
         self.outcome = TurnOutcome()
+        self._last_success = ""
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
@@ -384,11 +385,20 @@ class TurnRunner(MainAttempt):
             return
         params = message.get("params") or {}
         child = codex_app_from_sub_agent(message, self.outcome.thread_id)
+        item = completed_item(message)
+        if not child:
+            self.turns.request_event(name, method, params, item)
+            # A new continuation can take over the network account on
+            # this very start, before it sends any other progress.
+            if method == N_TURN_STARTED:
+                if (name and self.turns.announced(name)) or not self.turns.started(name):
+                    return
+                self.main_started()
+                self._report()
         owner = self.turns.network_owner
         # A reconnect can carry a transport id never announced as a turn.
         # Exclude only known siblings and replays on the main thread.
-        sibling = (owner and name != owner and
-                   (method == N_TURN_STARTED or self.turns.announced(name)))
+        sibling = owner and name != owner and self.turns.announced(name)
         observe_network = child or not name or not (self.turns.ended(name) or sibling)
         if observe_network and self.network.observe(
                 message, time.monotonic(), time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -398,23 +408,14 @@ class TurnRunner(MainAttempt):
             # Account-wide, so whichever thread it came from is irrelevant.
             self._on_rate_limits(params)
             return
-        item = completed_item(message)
         if child:
             self._on_sub_agent(message, item)
             return
-        self.turns.request_event(name, method, params, item)
         if method == N_THREAD_STARTED:
             # The first one is ours: a sub-agent's thread can only start
             # inside our turn, after `thread/start` has named the main one.
             self.outcome.thread_id = (self.outcome.thread_id
                                       or codex_app_event_thread(message))
-        elif method == N_TURN_STARTED:
-            # Ours, or the main thread continuing on its own after its answer
-            # (`subagent_wait.await_main_and_sub_agents`): either way the
-            # turn is not over.
-            if self.turns.started(name):
-                self.main_started()
-                self._report()
         elif item is not None:
             self._on_item(item)
             if item.get("type") == "agentMessage":
@@ -465,8 +466,11 @@ class TurnRunner(MainAttempt):
         self.outcome.status = turn.status
         self.outcome.error = turn.error
         self.outcome.error_kind = turn.error_kind
-        if turn.text:
-            self.outcome.text = self.outcome.message_text = turn.text
+        # A live draft belongs only to its author. A silent successor
+        # inherits the last successful answer, even across several starts.
+        self.outcome.text = self.outcome.message_text = turn.text or self._last_success
+        if turn.ended and _completed(self.outcome):
+            self._last_success = self.outcome.message_text
         self.done = turn.ended
 
     # --- `steer.MainThread`

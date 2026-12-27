@@ -274,6 +274,13 @@ class LoopWait(MainAttempt):
             self.turns.heard(method, params, name)
         linked = self.subs.identity_record(message)
         if self.turns.ended(name):
+            # The verdict seals the answer and network account. Work can
+            # still arrive for the selected turn while we drain children.
+            if name == self.turns.reported_id and (
+                    method == wire.APP_TOKEN_USAGE_UPDATED or
+                    (item and item.get("type") != "agentMessage")):
+                self._record_work(message, item, linked)
+                return wire.codex_app_event(message, self.stream.aggregate_usage())
             return None
         # Track every main start even when the stream stays on the requested
         # turn. Only the continuing reader can follow another turn's output.

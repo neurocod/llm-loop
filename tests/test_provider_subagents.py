@@ -609,21 +609,116 @@ def network_retry(name):
                                         "message": "Waiting for network"}}}
 
 
-@pytest.mark.parametrize("reader", ["loop", "worker"])
-@pytest.mark.parametrize("sibling_first", [True, False])
-@pytest.mark.parametrize("complete", [True, False])
-def test_sibling_network_wait(monkeypatch, reader, sibling_first, complete):
-    now = [1.0]
-    monkeypatch.setattr(time, "monotonic", lambda: now[0])
-    server = Server("completed")
+def _named_reader(reader):
     if reader == "worker":
         from llm_agents.codex.turn import TurnRunner
         wait = TurnRunner()
         wait.outcome.thread_id = "root"
         wait.turn_start_sent()
         wait.turn_start_answered("first")
+        return wait
+    return providers._CodexAppProcess(Server("completed"), [], "root", "first").stdout._wait
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("prior", ["", "initial", "continuation"])
+@pytest.mark.parametrize("replacement", ["", "early", "live"])
+def test_replacing_continuation(reader, prior, replacement):
+    wait = _named_reader(reader)
+    if prior:
+        wait.on_event(message("root", "first", "initial"))
+    wait.on_event(turn("turn/completed", "root", "first", status="completed"))
+    if prior == "continuation":
+        wait.on_event(turn("turn/started", "root", "second"))
+        wait.on_event(message("root", "second", prior))
+        wait.on_event(turn("turn/completed", "root", "second", status="completed"))
+    wait.on_event(turn("turn/started", "root", "older"))
+    wait.on_event(message("root", "older", "unfinished"))
+    if replacement == "early":
+        wait.on_event(message("root", "newer", replacement))
+    wait.on_event(turn("turn/started", "root", "newer"))
+    assert wait.message() == (replacement if replacement == "early" else prior)
+    if replacement == "live":
+        wait.on_event(message("root", "newer", replacement))
+    for name in ("older", "newer"):
+        wait.on_event(turn("turn/completed", "root", name, status="completed"))
+    assert wait.message() == (replacement or prior)
+    assert wait.main_verdict() is None
+    if reader == "worker":
+        assert wait.outcome.text == wait.message()
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_network_owner_transition(monkeypatch, reader):
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    wait = _named_reader(reader)
+
+    def target():
+        return wait.steer_target()[1] if reader == "worker" else wait.stream.turn_id
+
+    wait.on_event(turn("turn/completed", "root", "first", status="completed"))
+    wait.on_event(turn("turn/started", "root", "older"))
+    assert target() == "older"
+    wait.on_event(network_retry("older"))
+    assert wait.network.started == 1.0
+    now[0] += 1
+    wait.on_event(turn("turn/started", "root", "newer"))
+    assert target() == "newer"
+    assert wait.network.started is None and wait.network.total_s == 1.0
+    wait.on_event(network_retry("older"))
+    assert wait.network.started is None
+    wait.on_event(network_retry("newer"))
+    for name in ("newer", "older"):
+        wait.on_event(turn("turn/started", "root", name))
+        assert target() == "newer" and wait.network.started == 2.0
+    wait.on_event(message("root", "older", "ignored"))
+    assert wait.network.started == 2.0
+    now[0] += 1
+    wait.on_event(turn("turn/completed", "root", "newer", status="completed"))
+    if reader == "loop":
+        assert wait.resume_main()
+    assert target() == "older"
+    assert wait.network.started is None and wait.network.total_s == 2.0
+    wait.on_event(network_retry("older"))
+    wait.on_event(message("root", "newer", "stale"))
+    wait.on_event({"method": "item/completed", "params": {
+        "threadId": "root", "turnId": "newer",
+        "item": {"type": "commandExecution", "command": "late", "exitCode": 0}}})
+    assert wait.network.started == 3.0
+    wait.on_event(turn("turn/completed", "root", "older", status="completed"))
+    assert wait.network.started is None and not wait.message()
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_late_selected_work(reader):
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "child", "child-turn"))
+    wait.on_event(turn("turn/completed", "root", "first", status="completed"))
+    wait.on_event({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": "root", "turnId": "first", "tokenUsage": {"total": {"inputTokens": 9}}}})
+    for item in ({"type": "commandExecution", "command": "late", "exitCode": 0},
+                 {"type": "fileChange", "changes": [{"path": "edited.py", "kind": "update"}]},
+                 {"type": "subAgentActivity", "kind": "started", "agentThreadId": "kid"}):
+        wait.on_event({"method": "item/completed", "params": {
+            "threadId": "root", "turnId": "first", "item": item}})
+    if reader == "worker":
+        assert wait.outcome.input_tokens == 9
+        assert wait.outcome.commands == wait.outcome.file_changes == 1
     else:
-        wait = providers._CodexAppProcess(server, [], "root", "first").stdout._wait
+        assert wait.stream.aggregate_usage()["input_tokens"] == 9
+        kinds = [e["item"]["type"] for e in wait.events if "item" in e]
+        assert kinds.count("command_execution") == kinds.count("file_change") == 1
+    assert len(wait.subs.open_threads()) == 2
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("sibling_first", [True, False])
+@pytest.mark.parametrize("complete", [True, False])
+def test_sibling_network_wait(monkeypatch, reader, sibling_first, complete):
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    wait = _named_reader(reader)
     wait.on_event(turn("turn/started", "root", "older"))
     sibling = (turn("turn/completed", "root", "older", status="completed") if complete
                else message("root", "older", "progress"))
