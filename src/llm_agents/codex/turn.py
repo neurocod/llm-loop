@@ -1870,6 +1870,12 @@ def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
                                     timeout=THREAD_OPEN_TIMEOUT_S,
                                     on_event=runner.on_event)
     finally:
+        if resume_thread:
+            # Replay can settle an older main turn before the resume reply.
+            # Its verdict belongs to neither a refused resume nor the next
+            # turn/start. Keep the accounting and child observations.
+            runner.outcome.status = runner.outcome.error = runner.outcome.error_kind = ""
+            runner.done = False
         log({"_meta": OPENER_META, "phase": OPENER_DONE,
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     thread_id = str((thread.get("thread") or {}).get("id") or "")

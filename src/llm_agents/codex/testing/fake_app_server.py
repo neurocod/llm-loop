@@ -1094,8 +1094,8 @@ def on_steer(request_id, params):
 
 
 def run_turn():
-    if SCENARIO in ("message-replacement", "message-drop", "message-child",
-                    "message-replay", "message-replay-silent", "message-replay-refused"):
+    if SCENARIO in ("message-replacement", "message-drop", "message-child") or SCENARIO.startswith(
+            "message-replay"):
         attempt = attempt_number()
         selected = f"t{attempt}"
         root_turn(selected)
@@ -1520,6 +1520,9 @@ def main():
                 root_turn("t1")
                 says_in("t1", "first")
                 root_done("t1")
+                if SCENARIO == "message-replay-resume-refused":
+                    refuse_start(request_id)
+                    continue
             if SCENARIO == "held-die" and method == "thread/resume":
                 # The request names the parent before either server confirmation.
                 replay_child_work()

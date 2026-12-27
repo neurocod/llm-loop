@@ -2,9 +2,9 @@
 
 import pytest
 
-from llm_agents.codex import events, held_report, protocol, report_snapshots, sandbox, turn
+from llm_agents.codex import cli, events, held_report, protocol, report_snapshots, sandbox, turn
 from llm_agents.codex.held_report import ConfirmedMessage, MessageReport
-from llm_agents.codex.registry import AgentRecord, MESSAGE_REPORT
+from llm_agents.codex.registry import AgentRecord, MESSAGE_REPORT, Registry
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.testing import wire
 from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F401
@@ -98,7 +98,7 @@ def test_restore_keeps_the_saved_turn_as_author(tmp_path):
 
 
 @pytest.mark.parametrize("scenario", ["message-replay", "message-replay-silent",
-                                      "message-replay-refused"])
+                                      "message-replay-refused", "message-replay-resume-refused"])
 def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_report, scenario):
     record, path = worker_report
     record.report_contract = MESSAGE_REPORT
@@ -117,6 +117,8 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
                and e["params"]["item"].get("text") == "first" for e in store.events()) == 2
     old, new = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
     assert old["turnId"] == "t1"
+    status = "failed" if scenario.endswith("refused") else "completed"
+    assert outcome.status == new["status"] == store.last_turn().status == status
     if scenario == "message-replay":
         assert not outcome.error and outcome.text == "complete café"
         assert (new["threadId"], new["turnId"]) == ("th-fake", "t2")
@@ -126,6 +128,28 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
         assert expected in outcome.error and not outcome.text
         assert "turnId" not in new and "threadId" not in new
         assert path.read_bytes() == store.read_answer().encode() == b"first"
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_send_counts_only_the_new_completion_after_replay(
+        tmp_path, monkeypatch, worker_report, capsys, refused):
+    record, _ = worker_report
+    record.report_contract = MESSAGE_REPORT
+    scenario = "message-replay-refused" if refused else "message-replay"
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
+    record.turns = 1
+    record.last_turn = "2000-01-01 00:00:00"
+    Registry().put(record)
+    assert cli.main(["send", "w", "--prompt", "again"]) == (1 if refused else 0)
+    summary = capsys.readouterr().out
+    saved = Registry().get("w")
+    if refused:
+        assert (saved.turns, saved.last_turn) == (1, record.last_turn)
+        assert "[codex:w] failed" in summary
+    else:
+        assert "[codex:w] completed" in summary
+        assert saved.turns == 2 and saved.last_turn != record.last_turn
 
 
 @pytest.mark.parametrize("kind", ["drop", "child", "gate"])
