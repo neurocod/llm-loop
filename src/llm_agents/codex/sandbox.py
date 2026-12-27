@@ -116,12 +116,7 @@ def scratch_root(record: AgentRecord) -> Optional[Path]:
 
 
 def report_path(record: AgentRecord) -> Optional[Path]:
-    """The worker's answer file, shared by spawn, briefing and turn reader.
-
-    Only workers with a scratch root use files. Full-access workers have no
-    scratch root and keep the final-message fallback, explicitly stated in
-    their briefing. Reviewers retain their message and coverage contract.
-    """
+    """Public worker export, also the input for legacy threads (report_input)."""
     scratch = scratch_root(record)
     return scratch / "report.md" if record.role == "worker" and scratch else None
 

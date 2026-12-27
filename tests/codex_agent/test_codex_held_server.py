@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import pytest
 
 from llm_agents.codex import (
-    events, paths, protocol, report_snapshots, service, steer, subagent_wait, subagents, turn,
+    cli, events, paths, protocol, report_snapshots, service, steer, subagent_wait, subagents, turn,
 )
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.registry import Registry
@@ -83,20 +83,23 @@ def held_turn(tmp_path, monkeypatch, servers):
                    if isinstance(message, dict)]
         return any(map(event, waiting + list(AgentStore("w").events())))
 
-    def run(scenario, *, pauses=(0.0, 0.0), arrives=None, reachable=lambda: True,
-            **kwargs):
+    def wait_for(arrives, reachable=lambda: True):
         def check():
             while arrives is not None and not arrived(arrives):
                 assert not clock.hung, "never arrived"
                 time.sleep(0.005)
             return reachable()
+        return check
 
+    def run(scenario, *, pauses=(0.0, 0.0), arrives=None, reachable=lambda: True,
+            **kwargs):
         monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", pauses)
         kwargs.setdefault("sleep", clock.skip)
         return wire.run_fake_turn(tmp_path, monkeypatch, scenario,
                                   timeout=turn.DEFAULT_TURN_TIMEOUT_S,
-                                  reachable=check, **kwargs)
+                                  reachable=wait_for(arrives, reachable), **kwargs)
 
+    run.wait_for = wait_for
     run.clock, run.servers = clock, servers
     run.when = lambda event, act: acts.append((event, act))
     yield run
@@ -1687,6 +1690,34 @@ def test_message_report_before_first_hold_observation(held_turn, worker_report, 
     assert archived["path"] == str(copy) and copy.read_bytes() == b"automatic file"
 
 
+@pytest.mark.parametrize("stop", ["failed", "shared-failed"])
+def test_cli_worker_held_early_file(tmp_path, monkeypatch, capsys, held_turn, worker_report, stop):
+    _, path = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, "held-draft-tagged-prior-" + stop)
+    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "partial report",
+                   lambda: path.write_bytes(b"automatic file"))
+    check = held_turn.wait_for(_turn_event(protocol.N_TURN_COMPLETED, "t-self"))
+
+    def run(**kwargs):
+        return turn.run_turn(**kwargs, sleep=held_turn.clock.skip, reachable=check)
+
+    monkeypatch.setattr(cli, "run_turn", run)
+    monkeypatch.setattr(turn, "SERVICE_RETRY_PAUSES_S", (0.0, 0.0))
+    assert core_main(["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker",
+                      "--expect="]) == 0
+    assert capsys.readouterr().out.count("successful message") == 1
+    assert core_main(["result", "w"]) == 0
+    store = AgentStore("w")
+    answer = capsys.readouterr().out
+    assert answer == store.read_answer() and answer.count("successful message") == 1
+    assert "automatic file" not in answer and path.read_bytes() == b"successful message"
+    copy, = path.parent.glob("report.disputed.*.md")
+    assert copy.read_bytes() == b"automatic file"
+    selection, = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
+    assert selection["turnId"] == "t-prior" and selection["read_error"] == "AmbiguousReportWriter"
+    assert events.last_turn_trace(store.events_path).retries == 1
+
+
 def test_message_report_interrupted_confirmation(held_turn, worker_report, monkeypatch):
     record, report = worker_report
     assign = TurnRunner.__setattr__
@@ -2833,6 +2864,8 @@ def test_interrupt_follow_up_opener_log_failure(tmp_path, monkeypatch, worker_re
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_terminal_log_failure(tmp_path, monkeypatch, worker_report, held_turn,
                               capsys, caplog, failure, interrupted):
+    # Keep exercising legacy file selection on spawn as well as send.
+    monkeypatch.setattr(cli, "MESSAGE_REPORT", "")
     record, report = worker_report
     store = AgentStore(record.name)
     failed = failure == "failed"

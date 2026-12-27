@@ -1117,7 +1117,10 @@ def run_turn():
         if attempt == 2 and SCENARIO == "message-replay-live-accepted":
             fail("turn limit", "usageLimitExceeded")
             return
-        if attempt == 1 or SCENARIO != "message-replay-silent":
+        if SCENARIO == "message-replay-cli":
+            if attempt <= 2:
+                says_in(selected, f"## Report\n### Done\ncafé {attempt}\n### Not done / open questions\nnone")
+        elif attempt == 1 or SCENARIO != "message-replay-silent":
             says_in(selected, "first" if attempt == 1 else "complete café")
         if attempt == 1 and SCENARIO in ("message-drop", "message-replay-drop-open"):
             fail(DROP_MESSAGE, "other", reconnect=True)
@@ -1233,7 +1236,8 @@ def run_turn():
         if SCENARIO == "report-failed" and attempt > 1:
             fail("You've hit your usage limit.", "usageLimitExceeded")
             return
-        item({"type": "agentMessage", "text": message})
+        if SCENARIO != "report-legacy-only":
+            item({"type": "agentMessage", "text": message})
         # "-then-fail": the third (gate follow-up) turn says something and
         # then fails, so its partial message must not take the kept answer's
         # provenance with it.

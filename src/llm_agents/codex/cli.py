@@ -35,7 +35,7 @@ from .events import (
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
 from .paths import agent_name, entered, invocation_root, scratch_dir, state_dir
-from .registry import AgentRecord, Registry, RegistryError
+from .registry import AgentRecord, MESSAGE_REPORT, Registry, RegistryError
 from . import steer
 from .store import AgentStore, free_archive_stamp
 from .roles import ROLES, expected_answer
@@ -304,6 +304,10 @@ def cmd_spawn(args: argparse.Namespace) -> int:
     check_role_sandbox(record)
     check_writable_roots(record)
     check_online_probes(record)
+    # Persist the briefing contract with the reservation, even if the first
+    # turn stops after saving the thread ID. Sends keep the original contract.
+    if report_path(record) is not None:
+        record.report_contract = MESSAGE_REPORT
     # Before the name is claimed and anything archived: replacing an agent
     # whose turn runs would archive the log and queue that turn still writes.
     with _owning(args.name):

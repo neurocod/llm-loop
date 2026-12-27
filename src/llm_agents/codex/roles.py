@@ -3,7 +3,7 @@
 Measured in the wave of 2026-09-13: seven prompts repeated about fifteen lines
 each, and the copies drifted; one worker was told to use git mv in a slot
 that cannot. Centralize those rules here; permissions remain in sandbox.py.
-The worker's report path is told once, immediately before the report skeleton.
+Only legacy workers are told to write the report file.
 """
 
 from dataclasses import dataclass
@@ -29,7 +29,7 @@ def _worker_briefing(worktree_briefed: bool, scratch: Optional[Path],
                      report: Optional[Path] = None) -> str:
     """Add worker rules once, with pytest files outside the project tree.
 
-    Tell the report path once, immediately before the skeleton.
+    Tell legacy workers the report path once, immediately before the skeleton.
 
     Measured 2026-09-13: a worker ran pytest under its scratch root, then
     cleanup_targets refused deletion because it only grants workspace

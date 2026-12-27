@@ -1,6 +1,10 @@
 """A worker's final message as the sole input to report publication."""
 
+from functools import partial
+
 import pytest
+
+from core_policy import core_main
 
 from llm_agents.codex import cli, events, held_report, protocol, report_snapshots, sandbox, turn
 from llm_agents.codex.held_report import ConfirmedMessage, MessageReport
@@ -8,6 +12,100 @@ from llm_agents.codex.registry import AgentRecord, MESSAGE_REPORT, Registry
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.testing import wire
 from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F401
+
+
+@pytest.mark.parametrize("options", [[], ["--sandbox", "danger-full-access"]])
+def test_cli_worker_publishes_once_per_confirmed_turn(
+        tmp_path, monkeypatch, capsys, worker_report, options):
+    _, path = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, "message-replay-cli")
+    store = AgentStore("w")
+    exports = []
+    for number, argv in enumerate((
+            ["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker", *options],
+            ["send", "w", "again"]), 1):
+        assert core_main(argv) == 0
+        output = capsys.readouterr().out
+        assert f"[codex:w] report {path}" in output
+        record = Registry().get("w")
+        assert record.report_contract == "message-v2" and record.turns == number
+        answer = f"## Report\n### Done\ncafé {number}\n### Not done / open questions\nnone"
+        assert output.count("## Report") == 1 and answer in output
+        assert store.read_answer() == answer and path.read_bytes() == answer.encode()
+        exports.append(answer.encode())
+        assert core_main(["result", "w"]) == 0
+        assert capsys.readouterr().out == answer
+        assert core_main(["status", "w"]) == 0
+        assert f"report={path}" in capsys.readouterr().out
+    briefing = wire.first_request(tmp_path, "thread/start")["params"]["developerInstructions"]
+    assert str(path) not in briefing and "complete report in your final message" in briefing
+    assert core_main(["send", "w", "silent", "--quiet"]) == 1
+    output = capsys.readouterr().out
+    assert "No confirmed" in output and "## Report" not in output
+    assert core_main(["result", "w"]) == 0
+    assert capsys.readouterr().out == answer == store.read_answer()
+    assert path.read_bytes() == answer.encode()
+    prompts = [s["params"]["input"][0]["text"] for s in wire.turn_starts(tmp_path)]
+    assert prompts[:-1] == ["task", "again", "silent"]
+    assert "COMPLETE replacement report in your final message" in prompts[-1]
+    reports = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
+    assert [e.get("turnId") for e in reports] == ["t1", "t2", None]
+    archives = [e for e in store.events() if e.get("_meta") in ("report_previous", "report_disputed")]
+    assert [e["_meta"] for e in archives] == ["report_previous"] * 2
+    copies = {str(p): p.read_bytes() for p in path.parent.glob("report.disputed.*.md")}
+    assert len(copies) == 2 and [copies[e["path"]] for e in archives] == exports
+
+
+@pytest.mark.parametrize("role", [[], ["--role", "reviewer"]])
+def test_cli_nonworker_keeps_message_handling(tmp_path, monkeypatch, capsys, worker_report, role):
+    _, path = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, "plain")
+    assert core_main(["spawn", "w", "task", "--cwd", str(tmp_path), "--expect=", *role]) == 0
+    assert "reportContract" not in Registry().get("w").to_json()
+    assert str(path) not in capsys.readouterr().out and not path.exists()
+    assert AgentStore("w").read_answer() == "fake answer"
+
+
+def test_cli_legacy_send_accepts_file_alone(tmp_path, monkeypatch, capsys, worker_report):
+    record, path = worker_report
+    record.thread_id = "th-fake"
+    Registry().put(record)
+    wire.install_fake_server(monkeypatch, tmp_path, "report-legacy-only")
+    assert core_main(["send", "w", "again"]) == 0
+    assert "reportContract" not in Registry().get("w").to_json()
+    assert str(path) in wire.first_request(tmp_path, "thread/resume")["params"]["developerInstructions"]
+    assert capsys.readouterr().out.count("Edited café.") == 1
+    assert core_main(["result", "w"]) == 0
+    assert capsys.readouterr().out == AgentStore("w").read_answer() == path.read_text(encoding="utf-8")
+    assert len(wire.turn_starts(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("kind", ["retry", "expect", "gate"])
+def test_cli_worker_replacement(tmp_path, monkeypatch, capsys, worker_report, kind):
+    _, path = worker_report
+    scenario = "message-drop" if kind == "retry" else "message-replacement"
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    command = wire.GATES[0]
+    gates = wire.GateRunner({command: [1, 0]})
+    monkeypatch.setattr(cli, "run_turn", partial(turn.run_turn, run_gate=gates,
+                                                sleep=lambda _: None, reachable=lambda: True))
+    prompt = "task"
+    options = ["--expect=complete" if kind == "expect" else "--expect="]
+    if kind == "gate":
+        prompt += f"\n## Gates\n```\n{command}\n```"
+        options.append("--gates-from-prompt")
+    assert core_main(["spawn", "w", prompt, "--cwd", str(tmp_path), "--role", "worker", *options]) == 0
+    output = capsys.readouterr().out
+    assert len(wire.turn_starts(tmp_path)) == 2
+    assert [cmd for cmd, _ in gates.calls] == ([command, command] if kind == "gate" else [])
+    store = AgentStore("w")
+    report, = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
+    assert report["turnId"] == "t2" and path.read_bytes() == "complete café".encode()
+    assert core_main(["result", "w"]) == 0
+    answer = capsys.readouterr().out
+    assert answer == store.read_answer() and answer.startswith("complete café")
+    assert answer.count("complete café") == output.count("complete café") == 1
+    assert "first" not in answer and answer.count("## Wrapper gates") == int(kind == "gate")
 
 
 def test_contract_survives_resume(worker_report):

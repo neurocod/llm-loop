@@ -1461,7 +1461,8 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
     not short of a section but of a result. The two answers are joined
     (`join_answers`); the follow-up's own failure keeps the first answer and
     says in the error what was lost.
-    A worker with a report path instead writes a complete replacement file;
+    A message-v2 worker returns a complete replacement in its final message.
+    A legacy worker with a report path writes a complete replacement file;
     its contents have already replaced the message before the regex is tested.
     A message-only follow-up extends the saved first report, with a note
     explaining that the joined answer includes a message.

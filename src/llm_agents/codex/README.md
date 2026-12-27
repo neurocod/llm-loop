@@ -76,8 +76,10 @@ An answer missing the role's last heading is followed up once, on the same
 thread, by the wrapper itself (`turn._follow_up_on_missing`); `--expect=`
 turns that off.
 
-A worker's report file is `sandbox.report_path`; the answer is chosen by
-`turn._read_report`.
+New workers with scratch return the complete report in their final message.
+The wrapper exports it to `sandbox.report_path` (`held_report.MessageReport`).
+Use `result` for the stored answer including wrapper diagnostics. Resuming
+an older file-based worker keeps its original contract (`sandbox.report_input`).
 
 Pass a review file with `--prompt-file` and a short follow-up with `--prompt`.
 Run reviews with `--sandbox read-only` so the agent cannot edit the tree you

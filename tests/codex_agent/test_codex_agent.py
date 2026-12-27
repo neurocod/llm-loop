@@ -817,6 +817,8 @@ def test_worker_failed_attempt_does_not_select_its_file(
 
 def test_spawn_prints_the_same_report_path_as_the_briefing(
         tmp_path, monkeypatch, capsys, worker_report):
+    # Reproduce a spawn under the legacy file contract.
+    monkeypatch.setattr(cli, "MESSAGE_REPORT", "")
     record, report = worker_report
     wire.install_fake_server(monkeypatch, tmp_path, "report-file")
     assert core_main(["spawn", record.name, "task", "--cwd", str(tmp_path),
