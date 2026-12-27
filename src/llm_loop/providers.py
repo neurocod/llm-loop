@@ -140,6 +140,7 @@ class _CodexEventStream:
         # — the main thread's and every sub-agent's: the turn's usage is their
         # sum, so a review that delegated half its work bills that half too.
         self._usage_by_thread = {}
+        self._visible_context = (None, None)
         self.progress = lambda event: None
         self.stop_requested = statusline.stream_stop_requested
         from llm_agents.codex.loop_wait import LoopWait
@@ -236,20 +237,29 @@ class _CodexEventStream:
             if event is not None:
                 return event
 
-    def observe_usage(self, message: dict, *, late: bool = False) -> bool:
+    def observe_usage(self, message: dict, *, late: bool = False,
+                      visible: bool = False) -> Optional[dict]:
+        """Update the thread's bill and return any selected usage event to publish."""
         usage = wire.codex_app_token_usage(message)
         if usage is None:
-            return False
+            return None
         thread = wire.codex_app_event_thread(message)
-        if late:
-            # A replay after the verdict cannot advance a cumulative
-            # reading. Compare within this thread, never across children.
-            prior = self._usage_by_thread.get(thread)
-            if not usage or usage == prior or (prior and any(
-                    usage[key] < prior[key] for key in prior)):
-                return False
-        self._usage_by_thread[thread] = usage
-        return True
+        prior = self._usage_by_thread.get(thread)
+        if late and usage and prior and any(usage[key] < prior[key] for key in prior):
+            return None
+        if usage:
+            self._usage_by_thread[thread] = usage
+        if not visible:
+            return None
+        # Compaction can change occupancy without advancing billing.
+        # Compare only with the last reading shown for the selected turn.
+        event = wire.codex_app_event(message)
+        context = wire.codex_context_usage(event)
+        changed = context != self._visible_context
+        self._visible_context = context
+        if late and not changed and (not usage or usage == prior):
+            return None
+        return event
 
     def close(self) -> None:
         """Nothing to close: the connection's pump owns the read end and

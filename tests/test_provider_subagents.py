@@ -400,6 +400,36 @@ def test_initial_tail_without_deadline(monkeypatch, child):
     assert events[-1]["usage"]["input_tokens"] == 23
 
 
+@pytest.mark.parametrize("sibling_total", [17, 29])
+@pytest.mark.parametrize("late_total", [23, None])
+def test_drain_usage(late_total, sibling_total):
+    from llm_loop import wire
+
+    def reading(total, tokens, window, name="first"):
+        usage = {"last": {"totalTokens": tokens}, "modelContextWindow": window}
+        if total is not None:
+            usage["total"] = {"inputTokens": total}
+        return {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "root", "turnId": name, "tokenUsage": usage}}
+
+    server = Server("timeout")
+    _, answer, verdict = server.events
+    server.events.clear()
+    buffered = [
+        answer, reading(23, 20, 100), verdict,
+        turn("turn/started", "root", "auto"),
+        reading(23, 20, 100),
+        reading(late_total, 10, 100), reading(late_total, 10, 100),
+        reading(late_total, 10, 200), reading(17, 15, 100),
+        reading(sibling_total, 16, 100, "auto"),
+        turn("turn/completed", "root", "auto", status="completed"),
+    ]
+    events = list(providers._CodexAppProcess(server, buffered, "root", "first").stdout)
+    assert events[-1]["usage"]["input_tokens"] == max(23, sibling_total)
+    assert [wire.codex_context_usage(e) for e in events if "tokenUsage" in e] == [
+        (20, 100), (10, 100), (10, 200)]
+
+
 @pytest.mark.parametrize("phase", ["buffer", "overlap", "live", "failed", "follow"])
 @pytest.mark.parametrize("newest_first", [True, False])
 def test_stream_waits_for_both_automatic_turns(phase, newest_first):
