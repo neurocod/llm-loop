@@ -1687,6 +1687,49 @@ def test_message_report_before_first_hold_observation(held_turn, worker_report, 
     assert archived["path"] == str(copy) and copy.read_bytes() == b"automatic file"
 
 
+@pytest.mark.parametrize("boundary", ["before-reply", "after-reply", "after-store"])
+def test_message_report_interrupted_resend(held_turn, worker_report, monkeypatch, boundary):
+    record, report = worker_report
+    store = AgentStore("w")
+    store.write_answer("previous call")
+    held_turn.when(KID_ENDED, lambda: report.write_bytes(b"child file"))
+    reply = TurnRunner.turn_start_answered
+    write = AgentStore.write_answer
+    writes = []
+
+    def answer(runner, turn_id):
+        if turn_id == "t-main2" and boundary == "before-reply":
+            raise KeyboardInterrupt(boundary)
+        return reply(runner, turn_id)
+
+    def publish(self, text):
+        write(self, text)
+        writes.append(text)
+        if len(writes) == 1 and boundary == "after-store":
+            raise KeyboardInterrupt(boundary)
+
+    def interrupt():
+        raise KeyboardInterrupt(boundary)
+
+    monkeypatch.setattr(TurnRunner, "turn_start_answered", answer)
+    monkeypatch.setattr(AgentStore, "write_answer", publish)
+    if boundary == "after-reply":
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-main2"), interrupt)
+    with pytest.raises(KeyboardInterrupt, match=boundary):
+        held_turn("held-draft-tagged-prior-replacement", arrives=KID_ENDED,
+                  sandbox=record.sandbox, role=record.role, report_contract="message-v2")
+    author, text = (("t-prior", "successful message") if boundary == "before-reply"
+                    else ("t-main2", "resend message"))
+    assert store.read_answer().startswith(text)
+    assert report.read_bytes() == text.encode()
+    copy, = report.parent.glob("report.disputed.*.md")
+    assert copy.read_bytes() == b"child file"
+    selection, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and selection["_meta"] == events.REPORT_META
+    assert selection["read_error"] == "AmbiguousReportWriter"
+    assert (selection["threadId"], selection["turnId"]) == ("th-fake", author)
+
+
 @pytest.mark.parametrize("tagged", [False, True])
 def test_message_report_child_file_only(held_turn, worker_report, tagged):
     record, report = worker_report

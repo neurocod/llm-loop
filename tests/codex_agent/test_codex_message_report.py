@@ -71,6 +71,22 @@ def test_uncertain_final_never_confirms(tmp_path, ids):
     assert runner.confirmed is None and not runner.outcome.text
 
 
+def test_restore_keeps_the_saved_turn_as_author(tmp_path):
+    runner = _runner(tmp_path)
+    runner.turn_start_answered("first")
+    _say(runner, "original", turnId="first")
+    _end(runner, "first")
+    kept = runner.answer()
+    runner.turn_start_sent()
+    runner.turn_start_answered("next")
+    _say(runner, "replacement", turnId="next")
+    _end(runner, "next")
+    assert runner.confirmed.turn_id == "next"
+    runner.restore_answer(kept)
+    assert runner.confirmed.turn_id == "first"
+    assert runner.confirmed.text == runner.outcome.text == "original"
+
+
 def test_expect_uses_complete_replacement(tmp_path, monkeypatch, worker_report):
     record, path = worker_report
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement",
@@ -80,6 +96,48 @@ def test_expect_uses_complete_replacement(tmp_path, monkeypatch, worker_report):
     assert path.read_bytes() == "complete café".encode()
     assert outcome.text == AgentStore("w").read_answer() == "complete café"
     assert "COMPLETE replacement" in wire.turn_starts(tmp_path)[1]["params"]["input"][0]["text"]
+
+
+def test_store_failure_keeps_previous_export(tmp_path, monkeypatch, worker_report):
+    record, path = worker_report
+    store = AgentStore("w")
+    store.write_answer("previous")
+    path.parent.mkdir(exist_ok=True)
+    path.write_bytes(b"previous")
+
+    def locked(self, text):
+        raise PermissionError("locked store")
+
+    monkeypatch.setattr(AgentStore, "write_answer", locked)
+    with pytest.raises(PermissionError, match="locked store"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement", sandbox=record.sandbox,
+                           role=record.role, report_contract=MESSAGE_REPORT)
+    assert path.read_bytes() == b"previous" and store.read_answer() == "previous"
+    report, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and report["_meta"] == events.REPORT_META
+    assert report["read_error"] == "AnswerNotStored" and "turnId" not in report
+
+
+def test_failed_expect_restores_author(tmp_path, monkeypatch, worker_report):
+    record, path = worker_report
+    run = turn._run_turn_logged
+
+    def fail_after_confirmation(*args, **kwargs):
+        run(*args, **kwargs)
+        runner = args[7]
+        if runner.follow_up_kind:
+            assert runner.confirmed.turn_id == "t2"
+            runner.outcome.error = "late failure"
+
+    monkeypatch.setattr(turn, "_run_turn_logged", fail_after_confirmation)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement",
+                                 sandbox=record.sandbox, role=record.role,
+                                 report_contract=MESSAGE_REPORT, expect="complete")
+    store = AgentStore("w")
+    assert "late failure" in outcome.error
+    assert outcome.text == store.read_answer() == path.read_text(encoding="utf-8") == "first"
+    report, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and report["turnId"] == "t1"
 
 
 def test_export_interrupt_keeps_store_and_closes_trace(tmp_path, monkeypatch, worker_report):

@@ -319,6 +319,7 @@ class TurnRunner(MainAttempt):
         self.servers = servers or (earlier.servers if earlier else None)
         self.export: Optional[MessageReport] = earlier.export if earlier else None
         self.confirmed: Optional[ConfirmedMessage] = earlier.confirmed if earlier else None
+        self.stored: Optional[ConfirmedMessage] = None
         self._named_request = False
         self.network = NetworkWait(earlier.outcome.network_wait_s if earlier else 0.0)
         self.network.child_s = earlier.network.child_s if earlier else 0.0
@@ -372,11 +373,11 @@ class TurnRunner(MainAttempt):
         children) fails."""
         return (self.outcome.text, self.outcome.message_text,
                 self.outcome.status, self.outcome.error,
-                self.outcome.error_kind)
+                self.outcome.error_kind, self.confirmed)
 
     def restore_answer(self, kept: tuple) -> None:
         (self.outcome.text, self.outcome.message_text, self.outcome.status,
-         self.outcome.error, self.outcome.error_kind) = kept
+         self.outcome.error, self.outcome.error_kind, self.confirmed) = kept
 
     def message(self) -> str:
         return self.outcome.message_text
@@ -1021,14 +1022,17 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             if last.export:
                 outcome = last.outcome
                 outcome.report_source = "message"
-                if last.confirmed:
-                    proof = {"threadId": last.confirmed.thread_id, "turnId": last.confirmed.turn_id}
-                elif _completed(outcome):
+                if last.stored:
+                    proof = {"threadId": last.stored.thread_id, "turnId": last.stored.turn_id}
+                elif not last.confirmed and _completed(outcome):
                     outcome.error = "No confirmed final worker message"
                 try:
-                    outcome.report_read_error = (last.export.finish(last.confirmed)
-                                                 if last.servers.session is None
-                                                 else "ReportWriterStillRunning")
+                    if last.servers.session is not None:
+                        outcome.report_read_error = "ReportWriterStillRunning"
+                    else:
+                        outcome.report_read_error = last.export.finish(last.stored)
+                        if last.confirmed and not last.stored:
+                            outcome.report_read_error = "AnswerNotStored"
                 except KeyboardInterrupt as exc:
                     interrupted = exc
                     outcome.report_read_error = "KeyboardInterrupt"
@@ -1072,6 +1076,9 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     if last.export and not last.confirmed:
         # Gate output alone must not replace a previous call's answer.
         return account, text
+    if last.confirmed and not text:
+        # A resend can be interrupted before its start reply and _carry_over.
+        text = last.outcome.text = last.outcome.message_text = last.confirmed.text
     # Interrupt recovery may have just restored a failed follow-up's base.
     if text:
         text += last.unfinished_gates
@@ -1082,6 +1089,7 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
         # usage limit or a timeout, and `result` then printed nothing at all —
         # indistinguishable from an agent that never answered.
         store.write_answer(text)
+        last.stored = last.confirmed
     return account, text
 
 
@@ -1156,6 +1164,9 @@ def _keep_answer(base: TurnRunner, runner: TurnRunner) -> None:
     """Copy the answer from `base` to `runner` together with its provenance
     and the `confirmed_report` snapshot used for recovery."""
     kept, into = base.outcome, runner.outcome
+    if runner.export:
+        runner.confirmed = base.confirmed
+        into.message_text = kept.message_text
     into.text = kept.text
     _keep_report_source(base, runner)
     into.report_note = kept.report_note
