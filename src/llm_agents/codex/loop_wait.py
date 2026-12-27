@@ -129,6 +129,8 @@ class LoopWait(MainAttempt):
                 self.check_stop()
                 if deadline is not None and time.monotonic() >= deadline:
                     raise TimeoutError("codex app-server event deadline expired")
+                if not self.subs.main_running and self.main_verdict() is None:
+                    self.begin_child_wait()
                 due = self.subs.next_due()
                 if due is not None and time.monotonic() >= due:
                     enforce_deadlines(self, self, self.wait)
@@ -147,6 +149,8 @@ class LoopWait(MainAttempt):
                     raise
         if isinstance(message, dict):
             on_event(message)
+            if not self.done and not self.subs.main_running and not self.settling:
+                self.begin_child_wait()
         elif message is not None:
             self.events.append(message)
 
@@ -243,16 +247,19 @@ class LoopWait(MainAttempt):
         if not wire.codex_app_in_turn(message, target):
             if self.turns.ended(name):
                 return None
+            if self.turns.announced(name):
+                self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
             if starting:
                 self.early_messages.pop(name, None)
             if method == wire.APP_TURN_COMPLETED and name:
                 self.turns.heard(method, params, name)
                 self.early_messages.pop(name, None)
-                if continuing and not self.turns.awaiting_reply:
+                selected = self.turns.reported
+                if continuing and not self.turns.awaiting_reply and selected and selected.ended:
                     if self.turns.active:
                         self.stream.follow_turn(self.turns.active)
-                    elif not self.done and self.turns.reported and self.turns.reported.ended:
-                        self.main_completed()
+                    else:
+                        self.done = True
             if name and item and item.get("type") == "agentMessage":
                 if not self.turns.announced(name):
                     self.early_messages.setdefault(name, []).append(message)
@@ -294,12 +301,9 @@ class LoopWait(MainAttempt):
                 event = {"type": wire.TURN_FAILED, wire.ERROR: heard.error}
             self.terminal = event
             self.terminal_kind = heard.error_kind
-            if continuing and not heard.named and self.turns.active:
-                # Keep the selected continuation's verdict, including a
-                # failure, until its older siblings have stopped working.
-                self.stream.follow_turn(self.turns.active)
-                return event
             self.main_completed()
+            if continuing and not heard.named:
+                self.resume_main()
         return event
 
     def main_verdict(self):
@@ -348,11 +352,18 @@ class LoopWait(MainAttempt):
         except (TimeoutError, RuntimeError, OSError, ValueError):
             pass  # Child settling and answer restoration still have to run.
 
+    def begin_child_wait(self):
+        if self.wait.started is None and self.subs.open_threads(late_only=True):
+            self.wait.begin(self.subs)
+
     def resume_main(self):
         if not self.turns.active:
             return False
+        self.begin_child_wait()
         self.stream.follow_turn(self.turns.active)
-        self.main_started()
+        # Only a selected start can open a generation that might read
+        # child results. Draining siblings leaves the verdict boundary intact.
+        self.done = False
         return True
 
     def finish(self):
@@ -369,8 +380,8 @@ class LoopWait(MainAttempt):
             self.check_stop()
             # The finite reply buffer belongs to the stream even when no
             # child remains to keep the shared idle pump running.
-            if self.subs.open_threads(late_only=True) and self.main_verdict() is None:
-                wait.begin(self.subs)
+            if self.main_verdict() is None:
+                self.begin_child_wait()
             if self.turns.awaiting_reply:
                 self.pump(None, self.on_event)
             await_main_and_sub_agents(

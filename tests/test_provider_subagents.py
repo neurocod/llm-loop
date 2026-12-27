@@ -325,8 +325,8 @@ def test_initial_buffer_wait_drains_work_before_follow_up(cut, expire, monkeypat
     assert kinds.count("command_execution") == kinds.count("file_change") == 1
     assert events[-1]["type"] == "turn.completed"
     assert events[-1]["usage"]["input_tokens"] == 9
-    assert len(server.calls) == int(cut >= 3)
-    assert any(e.get("item", {}).get("text") == "combined answer" for e in events) == (cut >= 3)
+    assert len(server.calls) == 1
+    assert any(e.get("item", {}).get("text") == "combined answer" for e in events)
 
 
 @pytest.mark.parametrize("child", [False, True])
@@ -436,7 +436,7 @@ def test_stream_waits_for_both_automatic_turns(phase, newest_first):
     events = list(proc.stdout)
     assert not server.events
     assert [call["method"] for call in server.calls] == (
-        ["turn/start"] if phase in ("buffer", "follow") else [])
+        ["turn/start"] if phase in ("buffer", "follow", "overlap") else [])
     assert [e["item"]["command"] for e in events
             if e.get("item", {}).get("type") == "command_execution"] == list(order)
     texts = [e["item"]["text"] for e in events
@@ -448,10 +448,102 @@ def test_stream_waits_for_both_automatic_turns(phase, newest_first):
     else:
         assert not {"early", "older", "newer"}.intersection(texts)
         assert proc.stdout._wait.message() == (
-            "initial answer" if phase in ("overlap", "failed") else "combined answer")
+            "initial answer" if phase == "failed" else "combined answer")
     assert bool(proc.stdout._wait.sub_agents.failure) == (phase == "failed")
     assert [e["type"] for e in events if e["type"].startswith("turn.")] == ["turn.completed"]
     assert events[-1]["usage"]["input_tokens"] == 21
+
+
+@pytest.mark.parametrize("order", list(permutations(("older", "newer", "child"))))
+@pytest.mark.parametrize("failed", ["older", "newer", None])
+def test_child_credit_ends_at_selected_verdict(order, failed):
+    server = Server("completed")
+    # The child's real verdict is already queued, even during settling.
+    server.send_request = server.calls.append
+    child, answer, verdict, late, end = server.events
+    server.events = deque([turn("turn/started", "root", name) for name in ("older", "newer")])
+    for name in order:
+        if name == "child":
+            server.events.extend([late, end])
+        else:
+            server.events.extend([message("root", name, name),
+                                  turn("turn/completed", "root", name,
+                                       status="failed" if name == failed else "completed")])
+    proc = providers._CodexAppProcess(server, [child, answer, verdict], "root", "first")
+    events = list(proc.stdout)
+    wait = proc.stdout._wait
+    assert not server.events
+    owed = order.index("child") > order.index("newer")
+    if failed == "newer":
+        assert wait.sub_agents.failure
+        assert [body["method"] for body in server.calls] == (
+            ["turn/interrupt"] if order[-1] == "child" else [])
+        assert wait.message() == "initial answer" and "late finding" in str(events)
+    else:
+        assert [body["method"] for body in server.calls] == (["turn/start"] if owed else [])
+        assert wait.message() == ("combined answer" if owed else "newer")
+    assert events[-1]["type"] == "turn.completed"
+
+
+@pytest.mark.parametrize("network", [True, False])
+def test_resumed_child_window_and_network(monkeypatch, network):
+    now = [1.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    server = Server("completed")
+    child, answer, verdict, late, end = server.events
+    prefix = [answer, verdict, child, turn("turn/started", "root", "auto")]
+    retry = {"method": "error", "params": {"threadId": "root", "turnId": "auto",
+             "willRetry": True, "error": {"codexErrorInfo": "responseStreamDisconnected",
+                                         "message": "Waiting for network"}}}
+    server.events = deque([retry, late, end, message("root", "auto", "unselected"),
+                           turn("turn/completed", "root", "auto", status="completed")])
+    proc = providers._CodexAppProcess(server, prefix, "root", "first")
+    wait = proc.stdout._wait
+    take = server.take
+
+    def read(*args):
+        assert not wait.subs.main_running, "an unselected turn cannot read child results"
+        if server.events[0] is retry and not network:
+            assert wait.subs.next_due() == 1.0 + subagents.SUB_AGENT_GRACE_S
+        event = take(*args)
+        if event is late and network:
+            assert wait.network.started == 1.0
+            now[0] += 1
+        return event
+
+    server.take = read
+    events = list(proc.stdout)
+    assert wait.network.started is None
+    assert wait.network.total_s == int(network)
+    assert "unselected" not in str(events)
+    assert wait.message() == "combined answer"
+
+
+@pytest.mark.parametrize("order", list(permutations(("a", "b", "follow-up"))))
+def test_steer_overlap(order):
+    server = Server("completed")
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    take = server.take
+    remaining = ["a", "b", "follow-up"]
+
+    def request(body, **kwargs):
+        server.calls.append(body)
+        server.events.extend(turn("turn/started", "root", name) for name in ("a", "b"))
+        server.events.extend(turn("turn/completed", "root", name, status="completed")
+                             for name in order)
+        return {"turn": {"id": "follow-up"}}
+
+    def read(*args):
+        if server.calls:
+            assert proc.turn_id == remaining[-1]
+            if len(server.events) <= 3:
+                remaining.remove(server.events[0]["params"]["turn"]["id"])
+        return take(*args)
+
+    server.request = request
+    server.take = read
+    assert list(proc.stdout)[-1]["type"] == "turn.completed"
+    assert not remaining and len(server.calls) == 1
 
 
 @pytest.mark.parametrize("stop", [False, True])
