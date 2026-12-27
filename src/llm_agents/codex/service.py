@@ -174,6 +174,81 @@ class NetworkWaitTimeout(TimeoutError):
 
 
 @dataclass
+class _ChildTurnHistory:
+    """Turn evidence on one child thread, independent of wait intervals."""
+
+    announced: str = ""
+    active: str = ""
+    transport: str = ""
+    isolated: set[str] = field(default_factory=set)
+    displaced: set[str] = field(default_factory=set)
+    superseded: set[str] = field(default_factory=set)
+
+    def _start(self, turn: str) -> bool:
+        # Only a first announcement can confirm a replacement. All IDs
+        # displaced before this boundary now belong to the earlier history.
+        if turn == self.announced:
+            return False
+        self.superseded.update(self.displaced, self.isolated, {self.announced, self.active, self.transport})
+        self.superseded.difference_update(("", turn))
+        self.displaced.clear()
+        self.isolated.clear()
+        self.announced = self.active = turn
+        self.transport = ""
+        return True
+
+    def _retry(self, turn: str) -> bool:
+        # A transport survives recovery on its owner, but a different
+        # retry replaces it. A retry alone never replaces a known start.
+        if self.transport and self.transport not in (turn, self.announced):
+            self.displaced.add(self.transport)
+        if self.active and self.active not in (turn, self.announced):
+            self.displaced.add(self.active)
+            self.active = ""
+        self.transport = turn
+        return True
+
+    def _child_progress(self, turn: str, method: str, retry: bool) -> bool:
+        if turn in self.superseded:
+            return False
+        if method == "turn/started":
+            return self._start(turn)
+        ending = method == "turn/completed"
+        if ending:
+            self.superseded.add(turn)
+        if turn in self.displaced:
+            return False
+
+        # A lone item completion may be late. Remember it for replay
+        # filtering, but let live work establish a missing start.
+        completion = ending or method == "item/completed"
+        if completion and self.announced and turn != self.announced:
+            # A matching transport can recover without taking ownership.
+            if turn == self.transport:
+                return True
+            if not ending:
+                self.isolated.add(turn)
+            return False
+        if turn in self.isolated and (retry or completion):
+            return False
+        self.isolated.discard(turn)
+        if retry:
+            return self._retry(turn)
+
+        if self.transport == turn:
+            self.transport = ""
+        elif self.transport and turn != self.announced:
+            self.displaced.add(self.transport)
+            self.transport = ""
+        if self.active and self.active != turn:
+            self.displaced.add(self.active)
+        if self.announced != turn or ending:
+            self.announced = ""
+        self.active = "" if ending else turn
+        return True
+
+
+@dataclass
 class NetworkWait:
     """One monotonic wait account shared by all threads of this run.
 
@@ -195,12 +270,7 @@ class NetworkWait:
     # A replay can outlive the wait. An empty binding means that multiple
     # children used this turn ID, even if only one is still reconnecting.
     child_threads: dict[str, str] = field(default_factory=dict)
-    # Thread -> (latest ID, explicitly started turn, if any).
-    current_child_turns: dict[str, tuple[str, str]] = field(default_factory=dict)
-    superseded: set[tuple[str, str]] = field(default_factory=set)
-    # Displaced without a definitive turn boundary. A start can still
-    # establish this ID, even when it first appeared as a retry.
-    displaced: set[tuple[str, str]] = field(default_factory=set)
+    current_child_turns: dict[str, _ChildTurnHistory] = field(default_factory=dict)
     main_thread: str = ""
     child_s: float = 0.0
     credited_at: Optional[float] = None
@@ -270,48 +340,6 @@ class NetworkWait:
         self.started = None
         self.credited_at = None
 
-    def _child_progress(self, thread: str, turn: str, method: str, retry: bool) -> bool:
-        # A turn may never reconnect, or recover before its successor.
-        # Keep its place in the thread's history independently of credit.
-        key = (thread, turn)
-        if key in self.superseded:
-            return False
-        previous, announced = self.current_child_turns.get(thread, ("", ""))
-        starting = method == "turn/started"
-        ending = method == "turn/completed"
-        if ending:
-            self.superseded.add(key)
-        if starting:
-            self.displaced.discard(key)
-        elif key in self.displaced:
-            return False
-        # A lone completion can be late. Unlike live work it cannot
-        # establish a successor to an explicitly started turn.
-        completion = ending or method == "item/completed"
-        if completion and announced and turn not in (previous, announced):
-            if not ending:
-                self.displaced.add(key)
-            return False
-        # Recovery on the announced turn says nothing about the lifetime
-        # of its transport ID. Another retry, however, replaces that ID.
-        recovering = not retry and turn == announced
-        if previous and previous not in (turn, announced) and not recovering:
-            self.displaced.add((thread, previous))
-        if announced and turn != announced and not (retry or completion):
-            retired = self.superseded if starting else self.displaced
-            retired.add((thread, announced))
-            announced = ""
-        if starting:
-            announced = turn
-        if ending:
-            if announced and announced != turn:
-                self.current_child_turns[thread] = (announced, announced)
-            else:
-                self.current_child_turns.pop(thread, None)
-        else:
-            self.current_child_turns[thread] = (turn, announced)
-        return True
-
     def observe(self, message: dict, now: float, stamp: str,
                 main_thread: str = "", owner: Optional[str] = None) -> bool:
         """Fold a run's event; return whether the visible state changed."""
@@ -324,8 +352,8 @@ class NetworkWait:
                 thread = self.child_threads.get(turn, "")
                 if not thread or thread == self.main_thread or thread not in self.pending:
                     return False
-                _, announced = self.current_child_turns.get(thread, ("", ""))
-                if turn not in (self.pending_turns.get(thread), announced):
+                history = self.current_child_turns.get(thread)
+                if turn != self.pending_turns.get(thread) and (not history or turn != history.announced):
                     return False
             elif turn and self.child_threads.setdefault(turn, thread) != thread:
                 self.child_threads[turn] = ""
@@ -340,8 +368,10 @@ class NetworkWait:
         method = str(message.get("method") or "")
         progress = method == "error" or method.startswith(("item/", "turn/"))
         retry = method == "error" and is_network_wait(message.get("params") or {})
-        if child and turn and progress and not self._child_progress(thread, turn, method, retry):
-            return False
+        if child and turn and progress:
+            history = self.current_child_turns.setdefault(thread, _ChildTurnHistory())
+            if not history._child_progress(turn, method, retry):
+                return False
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
         self._accrue(now)

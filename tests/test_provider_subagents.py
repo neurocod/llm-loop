@@ -623,6 +623,32 @@ def test_network_child_order_across_held_resend(monkeypatch):
     assert resumed.network.pending == {"A": 30}
 
 
+def test_network_recovered_transport_across_held_resend(monkeypatch):
+    from types import SimpleNamespace
+
+    from llm_agents.codex import turn as worker
+
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    first = _named_reader("worker")
+    first.servers = SimpleNamespace(session=object(), wait=worker.SubAgentWait(lambda _: None, "worker"))
+    first.on_event(turn("turn/started", "A", "T1"))
+    first.on_event(network_retry("X", "A"))
+    first.on_event(message("A", "T1", "answer"))
+    attempts = [first]
+    worker._next_attempt(attempts, "continue")
+    resumed = attempts[-1]
+    resumed.outcome.thread_id = "root"
+    now = 10.0
+    resumed.on_event(turn("turn/started", "A", "T2"))
+    resumed.on_event(network_retry("T2", "A"))
+    now = 20.0
+    resumed.on_event(network_retry("X", "A"))
+    assert resumed.network.pending_turns == {"A": "T2"}
+    # The resumed account must not retire X in the previous snapshot.
+    assert first.network.observe(network_retry("X", "A"), now, "")
+
+
 def test_network_child_identity_survives_held_resend():
     from types import SimpleNamespace
 
@@ -1998,6 +2024,67 @@ def test_network_unseen_child_item_completion(monkeypatch, reader):
     now = 400.0
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not wait.network.pending and wait.network.child_s == 400
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("prior", [
+    "retry", "active", "transport", "recovered", "replacement", "transport_item",
+])
+def test_network_child_predecessor_replay(monkeypatch, reader, prior):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    if prior != "retry":
+        wait.on_event(turn("turn/started", "A", "T1"))
+    if prior == "active":
+        wait.on_event({"method": "item/started", "params": {
+            "threadId": "A", "turnId": "T2", "item": {"type": "commandExecution", "id": "work"}}})
+    else:
+        wait.on_event(network_retry("X", "A"))
+    if prior in ("recovered", "replacement"):
+        wait.on_event(message("A", "T1", "answer"))
+    elif prior == "transport_item":
+        wait.on_event(message("A", "X", "answer"))
+    if prior != "replacement":
+        wait.on_event(turn("turn/started", "A", "T2"))
+    now = 10.0
+    wait.on_event(network_retry("T2", "A"))
+    now = 20.0
+    if prior in ("recovered", "replacement", "transport_item"):
+        wait.on_event(network_retry("X", "A"))
+    else:
+        wait.on_event(turn("turn/started", "A", "T1" if prior == "active" else "X"))
+    assert wait.network.pending_turns == {"A": "T2"}
+    now = 300.0
+    wait.on_event(network_retry("T2", "A"))
+    assert wait.network.pending == {"A": now}
+    now = 400.0
+    wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 390
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("method", ["item/started", "item/agentMessage/delta"])
+def test_network_child_live_after_isolated_completion(monkeypatch, reader, method):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    wait.on_event(network_retry("T1", "A"))
+    now = 10.0
+    wait.on_event(message("A", "T2", "first"))
+    assert wait.network.pending_turns == {"A": "T1"}
+    now = 20.0
+    wait.on_event({"method": method, "params": {
+        "threadId": "A", "turnId": "T2", "delta": "work",
+        "item": {"type": "commandExecution", "id": "work"}}})
+    assert not wait.network.pending
+    now = 30.0
+    wait.on_event(network_retry("T2", "A"))
+    assert wait.network.pending == {"A": now}
+    now = 40.0
+    wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 30
 
 
 def test_network_worker_bare_transport_heartbeat(monkeypatch):
