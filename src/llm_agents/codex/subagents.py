@@ -767,9 +767,10 @@ class SubAgentTracker:
         self._ended_children: set[tuple[str, str]] = set()
         self._child_work = earlier._child_work if earlier else CompletedWork()
         self.usage: dict[ChildKey, dict] = dict(earlier.usage) if earlier else {}
-        self._pending_usage: dict[str, dict[str, dict]] = (
-            {name: dict(totals) for name, totals in earlier._pending_usage.items()}
-            if earlier else {})
+        # Share pending readings with the turn identities across attempts.
+        # Binding clears the history even in attempts kept for their outcomes.
+        self._pending_usage: dict[str, list[tuple[dict, bool]]] = (
+            earlier._pending_usage if earlier else {})
         if earlier:
             self._ended_children.update(earlier._ended_children)
             for child in earlier._children.values():
@@ -1069,10 +1070,13 @@ class SubAgentTracker:
 
     def _note_thread(self, thread: str, name: str) -> None:
         if self._child_work.note_thread(thread, name):
-            pending = self.usage.pop((name,), None)
-            candidates = self._pending_usage.pop(name, {})
-            if pending:
-                self._apply_usage(thread, candidates.get(thread, pending), late=True)
+            self.usage.pop((name,), None)
+            # Each snapshot must respect the bill at binding. _apply_usage
+            # replaces dictionaries, so live resets never move this floor.
+            floor = self.usage.get(thread, {})
+            for reading, late in self._pending_usage.pop(name, ()):
+                if not self._stale_usage(floor, reading):
+                    self._apply_usage(thread, reading, late=late)
 
     @staticmethod
     def _stale_usage(prior: dict, reading: dict) -> bool:
@@ -1080,18 +1084,10 @@ class SubAgentTracker:
 
     def _apply_usage(self, key: ChildKey, reading: dict, *, late: bool) -> None:
         prior = self.usage.get(key, {})
-        if isinstance(key, tuple) and key[0] not in self._child_work.threads:
-            # A later partial update can mask a decrease in a stale snapshot.
-            # Run the late check in arrival order against each possible prior
-            # bill. Keep only accepted fields per candidate: another turn
-            # can advance the omitted fields before this one binds.
-            candidates = self._pending_usage.setdefault(key[0], {})
-            for thread, billed in self.usage.items():
-                if not isinstance(thread, str):
-                    continue
-                pending = candidates.setdefault(thread, prior)
-                if not self._stale_usage(billed, reading) and not self._stale_usage(pending, reading):
-                    candidates[thread] = {**pending, **reading}
+        if isinstance(key, tuple) and key[0] and key[0] not in self._child_work.threads:
+            # The provisional total can hide a decrease in an earlier snapshot.
+            # Keep sparse fields and delivery order until the address is known.
+            self._pending_usage.setdefault(key[0], []).append((reading, late))
         if not late or not self._stale_usage(prior, reading):
             self.usage[key] = {**prior, **reading}
 

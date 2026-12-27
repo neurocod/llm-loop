@@ -614,6 +614,7 @@ def test_child_address_usage(reader, before, after, retry):
     assert report("other", 0) == 110
     # Both addresses now claim the same turn. Neither owns an unaddressed update.
     assert report("", 7) == 117
+    assert not attempt.subs._pending_usage
 
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
@@ -688,6 +689,69 @@ def test_child_address_partial(reader, link):
     attempt.on_event(turn("turn/started", "child", "next"))
     report("next", inputTokens=150)
     assert counts() == (150, *expected[1:])
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+@pytest.mark.parametrize("case,expected", [
+    ("live-reset", (50, 0, 5)),
+    ("cache-reset", (110, 0, 7)),
+    ("delayed-bill", (100, 10, 5)),
+    ("overlap", (100, 0, 7)),
+    ("late", (100, 0, 5)),
+    ("below-floor", (100, 0, 5)),
+])
+def test_child_pending_usage(reader, case, expected):
+    from llm_agents.codex.turn import TurnRunner
+    from llm_loop import wire
+
+    attempt = _named_reader(reader)
+
+    def report(name, **total):
+        event = anonymous("thread/tokenUsage/updated", name)
+        if name == "previous":
+            event["params"]["threadId"] = "child"
+        event["params"]["tokenUsage"] = {"total": total}
+        attempt.on_event(event)
+
+    if case != "delayed-bill":
+        report("previous", inputTokens=40, cachedInputTokens=0, outputTokens=5)
+    attempt.on_event(anonymous("turn/started", "kid"))
+    if case == "delayed-bill":
+        report("kid", inputTokens=30, outputTokens=50)
+        report("previous", inputTokens=40, cachedInputTokens=10, outputTokens=5)
+        report("kid", inputTokens=100)
+    elif case == "cache-reset":
+        report("kid", inputTokens=100, cachedInputTokens=10, outputTokens=6)
+        report("kid", inputTokens=110, cachedInputTokens=0, outputTokens=7)
+    else:
+        report("kid", inputTokens=100)
+        if case == "overlap":
+            report("kid", outputTokens=6)
+            report("previous", outputTokens=7)
+        elif case == "below-floor":
+            report("kid", inputTokens=30, outputTokens=50)
+        else:
+            if case == "late":
+                attempt.on_event(anonymous("turn/completed", "kid", status="completed"))
+            report("kid", inputTokens=50)
+
+    if case in ("late", "live-reset"):
+        assert attempt.subs._pending_usage["kid"] == [
+            ({"input_tokens": 100}, False), ({"input_tokens": 50}, case == "late"),
+        ]
+    first = attempt
+    if reader == "worker":
+        attempt = TurnRunner(first)
+        attempt.outcome.thread_id = "root"
+    attempt.on_event(_child_edit("a"))
+    if reader == "worker":
+        out = attempt.outcome
+        assert (out.input_tokens, out.cached_input_tokens, out.output_tokens) == expected
+    else:
+        assert wire.codex_token_counts({"usage": attempt.stream.aggregate_usage()}) == expected
+    assert not attempt.subs._pending_usage
+    assert not first.subs._pending_usage
+    assert ("kid",) not in attempt.subs.usage
 
 
 def _check_child_logs(records, tmp_path, monkeypatch, capsys, expected):
