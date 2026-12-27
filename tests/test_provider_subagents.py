@@ -2052,6 +2052,24 @@ def test_invalid_items_before_dispatch():
     assert seen == [valid]
 
 
+def test_trace_early_child_command(tmp_path):
+    import json
+
+    params = {"threadId": "kid", "turnId": "b", "item": {"type": "commandExecution"}}
+    records = [{"_meta": codex_events.TURN_META}, turn("turn/started", "root", "first"),
+               {"method": "error", "params": {"threadId": "root", "error": {}}},
+               {"method": "item/started", "params": params},
+               {"method": "item/completed", "params": params},
+               anonymous("turn/completed", "b", status="completed")]
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    trace = codex_events.last_turn_trace(path)
+    assert not trace.ended and trace.commands == 1
+    with path.open("a", encoding="utf-8") as log:
+        log.write(json.dumps(turn("turn/completed", "root", "first")) + "\n")
+    assert codex_events.last_turn_trace(path).status == "failed"
+
+
 def test_trace_skips_conflicting_turn_ids(tmp_path):
     import json
 
@@ -3395,6 +3413,51 @@ def test_child_edit_before_start(reader_name, nested, competing):
         reader.on_event(anonymous("turn/completed", "a", status="completed"))
         assert [f.answer for f in reader.subs.fates()] == ["", "answer A"]
     assert not reader.subs.open_threads()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("method, kind", [
+    ("item/started", "commandExecution"), ("item/completed", "commandExecution"),
+    ("item/started", "fileChange"),
+])
+@pytest.mark.parametrize("scenario", ["finish", "competing", "interrupt"])
+def test_child_tool_before_start(reader_name, method, kind, scenario):
+    from llm_agents.codex import subagent_wait
+
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    tool = {"method": method, "params": {
+        "threadId": "kid", "turnId": "b", "item": {"type": kind}}}
+    reader.on_event(tool)
+    assert subs.open_threads() == {"kid": ""}
+    if scenario == "competing":
+        reader.on_event(message("kid", "a", "answer A"))
+    if scenario == "interrupt":
+        reader.on_event(anonymous("turn/started", "b"))
+    else:
+        reader.on_event(anonymous("turn/completed", "b", status="completed"))
+        if scenario == "competing":
+            assert subs.open_threads() == {"kid": ""}
+            reader.on_event(anonymous("turn/completed", "a", status="completed"))
+
+    calls = []
+    server = Server("timeout")
+    server.send_request = lambda method, params: calls.append((method, params))
+    wait = subagent_wait.SubAgentWait(lambda _: None, None)
+    for _ in range(2):
+        subagent_wait._interrupt(server, reader, wait, subs.interrupt_open(0))
+    if scenario == "interrupt":
+        assert calls == [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
+        return
+    assert not calls and not subs.open_threads()
+    expected = [("kid", "")] + ([("kid", "answer A")] if scenario == "competing" else [])
+    assert [(f.thread_id, f.answer) for f in subs.fates()] == expected
+    assert subs.turn_prompt("", "w").kind == subagents.DONE_TURN
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    assert all(f.told for f in subs.fates())
+    assert subs.turn_prompt("", "w") is None
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
