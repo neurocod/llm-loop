@@ -844,6 +844,8 @@ def test_held_automatic_selection(
     outcome = held_turn(scenario, arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-a"),
                         sandbox=record.sandbox, role=record.role)
     assert len(held_turn.servers) == (2 if stop == "unfinished" else 1)
+    assert [m["params"]["turn"]["status"] for m in AgentStore("w").events()
+            if KID_ENDED(m)] == ["completed"]
     # B superseded A at start. A cannot supply a fallback or replace B
     # by finishing last, even though its verdict is successful.
     selected = stop in ("success", "reverse")
