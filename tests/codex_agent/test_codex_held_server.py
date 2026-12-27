@@ -1082,7 +1082,8 @@ def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
     assert "merged the kid's result" in AgentStore("w").read_answer()
 
 
-def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_turn):
+@pytest.mark.parametrize("status", ["completed", "failed", "cut"])
+def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_turn, status):
     record, report = worker_report
     writers = []
     stat, replace = type(report).stat, type(report).replace
@@ -1094,6 +1095,8 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
         except FileNotFoundError:
             if path == report and live and not writers:
                 writers.append(report.open("wb"))
+                writers[-1].write(b"late ")
+                writers[-1].flush()
             raise
 
     def check(path, target):
@@ -1104,8 +1107,18 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
     def finish():
         live.clear()
         with writers.pop() as writer:
-            writer.write(b"late report")
+            writer.write(b"report")
 
+    original = TurnRunner.on_event
+
+    def deliver(runner, message):
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            if status == "cut":
+                runner.subs.interrupt_open(time.monotonic() + subagents.SUB_AGENT_INTERRUPT_S)
+            message["params"]["turn"]["status"] = "interrupted" if status == "cut" else status
+        original(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
     monkeypatch.setattr(type(report), "stat", race)
     monkeypatch.setattr(type(report), "replace", check)
     held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-wrap"),
@@ -1113,7 +1126,56 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
     held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"), finish)
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
                                  sandbox=record.sandbox, role=record.role)
-    assert outcome.text.startswith("late report") and report.read_bytes() == b"late report"
+    if status == "completed":
+        assert outcome.text.startswith("late report") and report.read_bytes() == b"late report"
+    else:
+        assert (outcome.sub_agents.late[-1].state == "cut") == (status == "cut")
+        assert outcome.text.startswith("## Report\n### Done\nfirst")
+        assert b"### Done\nfirst" in report.read_bytes()
+
+
+@pytest.mark.parametrize("stage", ["wrapper", "partial", "missing", "close", "silent-close"])
+def test_report_interrupt_boundary(tmp_path, monkeypatch, worker_report, held_turn, stage):
+    record, report = worker_report
+    scenario = "subrep-late"
+    stopped = []
+
+    def stop():
+        stopped.append(True)
+        raise KeyboardInterrupt
+
+    if stage in ("close", "silent-close"):
+        close = protocol.AppServer.close
+
+        def retry(server):
+            if not stopped:
+                stop()
+            close(server)
+
+        monkeypatch.setattr(protocol.AppServer, "close", retry)
+        if stage == "close":
+            held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+                           lambda: report.write_bytes(b"wrapper report"))
+            held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"),
+                           lambda: report.write_bytes(b"final report"))
+    elif stage == "missing":
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"), stop)
+    else:
+        scenario = "subrep-fail" if stage == "partial" else "subrep-silent"
+        name = "t-wrap" if stage == "partial" else "t-wrap2"
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, name), stop)
+
+    with pytest.raises(KeyboardInterrupt):
+        wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                           sandbox=record.sandbox, role=record.role)
+    store = AgentStore("w")
+    expected = "final report" if stage == "close" else "## Report\n### Done\nfirst"
+    assert stopped and store.read_answer().startswith(expected)
+    assert report.read_bytes().startswith(expected.encode())
+    selection = next(m for m in store.events() if m.get("_meta") == events.REPORT_META)
+    assert selection["source"] == "file"
+    if stage != "missing":
+        assert "read_error" not in selection
 
 
 @pytest.mark.parametrize("replacement", [None, b"child report"])

@@ -517,6 +517,8 @@ class TurnRunner(MainAttempt):
             wait.child_only = not self.turns.active
             if wait.draft_error or wait.report_error:
                 wait.snapshot_error = wait.draft_error or wait.report_error
+            elif wait.silent_wrapper:
+                wait.silent_wrapper = False
             elif report is not None and (
                     wait.failed_draft or wait.snapshot_error
                     or self.turns.active or self.subs.open_threads()):
@@ -1471,8 +1473,12 @@ class _Servers:
             raise
         finally:
             try:
-                self._close(server, interrupt)
-                self.wait.finish_report()
+                try:
+                    self._close(server, interrupt)
+                finally:
+                    # _close can re-raise Ctrl+C after a successful retry.
+                    if self.session is None:
+                        self.wait.finish_report()
             finally:
                 runner.saved_report = self.wait.selected_report()
                 # With a valid checkpoint, failure to unlink the old file

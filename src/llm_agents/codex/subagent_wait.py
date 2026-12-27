@@ -137,6 +137,9 @@ class SubAgentWait:
     failed_draft: Optional[tuple[Path, Optional[bytes]]] = None
     draft_error: str = ""
     child_only: bool = False
+    # The wrapper already selected the checkpoint. Its first resume must
+    # not snapshot a late child's write in progress as the wrapper's answer.
+    silent_wrapper: bool = False
     # Snapshot errors expire on a confirmed read. A failed attempt to clear
     # the file for a requested replacement can also taint that answer.
     snapshot_error: str = ""
@@ -251,10 +254,21 @@ class SubAgentWait:
         if stopped:
             # A failed replacement does not invalidate the kept answer.
             selected = self.selected_report()
+            if (selected is not None and self.preserve_file
+                    and self.report_error == "KeyboardInterrupt"):
+                # A silent wrapper left the path vacant. After shutdown we
+                # can restore it without displacing a possible child report.
+                try:
+                    selected[0].lstat()
+                except FileNotFoundError:
+                    self.preserve_file = False
+                except OSError:
+                    pass
             if selected is not None and not self.preserve_file:
                 _restore_report(*selected)
             self.preserve_file = False
             self.final_report = None
+            self.silent_wrapper = False
             self.report_restore = None
             self.failed_draft = None
             self.draft_error = ""
@@ -390,7 +404,7 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
     except KeyboardInterrupt:
         # A child's completion may already have been delivered, even if
         # control never made it back from the pump to schedule the refresh.
-        if report is not None and wait.child_only and wait.started is not None:
+        if report is not None and attempt.done and wait.child_only and wait.started is not None:
             wait.preserve_file = True
             wait.report_error = "KeyboardInterrupt"
         raise
@@ -584,6 +598,9 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     # A child may have finished the report since the main answer.
     # Refresh only after normal settlement with no competing main writer.
     saved = _set_report_aside(report, wait, wait.can_refresh(attempt.subs, kind))
+    # The previous child wait remains on the accounting clock during
+    # this request. Only the next selected answer can start a new wait.
+    wait.child_only = False
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()
@@ -612,6 +629,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
                 # Keep the selected bytes in memory. Restoring here can
                 # displace a child that opened the path just after stat().
                 wait.failed_draft = report, current
+                wait.silent_wrapper = True
                 if attempt.message() != message_before:
                     attempt.sub_agents.reply = attempt.message()
                 return True
