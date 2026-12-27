@@ -648,6 +648,9 @@ def held_child_turn():
                 root_done(turn_id)
                 PENDING_START = request_id
                 accept(turn_id)
+            if SCENARIO != "held-self-restored":
+                occupancy("t-self", 14000)
+                root_done("t-self")
             return
         if SCENARIO.startswith("held-self-"):
             # The main thread has run a turn of its own that the client could
@@ -845,6 +848,15 @@ def on_steer(request_id, params):
 
 
 def run_turn():
+    if SCENARIO == "sibling-open":
+        accept("t1")
+        root_turn("t1")
+        says_in("t1", "selected answer")
+        root_turn("t-self")
+        root_done("t1")
+        spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+        says_in("t-self", "unfinished")
+        return
     if SCENARIO == "split-finals":
         root_turn("t1")
         item({"type": "agentMessage", "text": "legacy draft"})

@@ -259,6 +259,13 @@ class LoopWait(MainAttempt):
                 self.early_messages.setdefault(name, []).append(message)
             return None
         pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
+        # A tool may first identify its turn during the drain. Admit its
+        # deliveries without making it a steer target or extending the wait.
+        if continuing and name and method == wire.APP_ITEM_STARTED:
+            started = message["params"].get("item")
+            kind = started.get("type") if isinstance(started, dict) else None
+            if kind and kind != wire.APP_AGENT_MESSAGE:
+                self._accounted_turns.add(name)
         if (not announced and name not in self._accounted_turns
                 and not (continuing and (pinned or self.turns.awaiting_reply))):
             return None
@@ -270,11 +277,6 @@ class LoopWait(MainAttempt):
             if name and wire.codex_app_token_usage(message):
                 self._accounted_turns.add(name)
             return None
-        if name and method == wire.APP_ITEM_STARTED:
-            started = message["params"].get("item")
-            kind = started.get("type") if isinstance(started, dict) else None
-            if kind and kind != wire.APP_AGENT_MESSAGE:
-                self._accounted_turns.add(name)
         if agent_message:
             item = None
         if item and self._record_work(message, item, linked, name):

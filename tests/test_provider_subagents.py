@@ -579,6 +579,113 @@ def _compare_follow_up(initial, before, after, records=None):
     return worker.outcome, events
 
 
+def _run_worker_stream(monkeypatch, server, initial):
+    from types import SimpleNamespace
+    from llm_agents.codex import turn as worker
+
+    def request(method, params, *, on_event, on_poll):
+        assert method == "turn/start"
+        for event in initial:
+            on_event(event)
+        return {"turn": {"id": "first"}}
+
+    wait = worker.SubAgentWait(lambda line: None, "worker")
+    session = SimpleNamespace(server=server, sandbox_policy=None)
+    servers = SimpleNamespace(session=session, wait=wait,
+                              end=lambda runner: worker.settle_sub_agents(server, runner, wait))
+    runner = worker.TurnRunner(servers=servers)
+    server.request = request
+    server.pump = lambda deadline, on_event: on_event(server.take(deadline, "worker"))
+    send = server.send_request
+    server.send_request = lambda method, params: send({"method": method, "params": params})
+    inbox = SimpleNamespace(for_thread=lambda *args: [])
+    monkeypatch.setattr(worker, "SteerInbox", lambda name: inbox)
+    monkeypatch.setattr(worker.sandbox, "report_path", lambda record: None)
+    worker._run_turn_logged(SimpleNamespace(name="worker"), "prompt", "root",
+                            worker.DEFAULT_TURN_TIMEOUT_S, "", None, wait.log, runner)
+    return runner
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+@pytest.mark.parametrize("phase", [
+    "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt"])
+def test_sibling_wait_boundary(monkeypatch, reader, phase):
+    from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
+
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    server = Server("timeout")
+    child, answer, verdict = server.events
+    initial = [_main_reading("first", 24), answer]
+    if phase != "ordinary":
+        initial.append(turn("turn/started", "root", "older"))
+    if phase == "closed":
+        initial.append(turn("turn/completed", "root", "older", status="completed"))
+    if phase == "interrupt":
+        initial.append(child)
+        verdict["params"]["turn"]["status"] = "failed"
+    server.events.clear()
+    (initial if phase == "buffered" else server.events).append(verdict)
+    start = _main_work("auto", "cmd")
+    start["method"] = "item/started"
+    work = _main_work("auto", "cmd")
+    timeout = phase in ("timeout", "chain")
+    drain = timeout or phase in ("live", "buffered")
+    if drain or phase == "interrupt":
+        server.events.extend([
+            message("root", "older", "hidden"), start,
+            *([] if phase == "live" else [
+                turn("turn/completed", "root", "auto", status="completed")]),
+            work, work, _main_reading("auto", 35), _main_reading("older", 17),
+            _main_work("older", "edit", "fileChange")])
+        if phase == "chain":
+            server.events.extend([turn("turn/started", "root", "brief"),
+                                  turn("turn/completed", "root", "brief", status="completed")])
+        elif phase in ("live", "buffered"):
+            server.events.append(turn("turn/completed", "root", "older", status="failed"))
+    sentinel = _main_work("older", "past-end")
+    if phase != "interrupt":
+        server.events.append(sentinel)
+    take = server.take
+
+    def read(deadline, what):
+        if not server.events or server.events[0] is sentinel:
+            assert timeout and now[0] < DEFAULT_TURN_TIMEOUT_S
+            now[0] = DEFAULT_TURN_TIMEOUT_S
+            raise TimeoutError(what)
+        event = take(deadline, what)
+        if phase == "chain" and event["params"].get("turn", {}).get("id") == "brief":
+            now[0] = DEFAULT_TURN_TIMEOUT_S / 2
+        return event
+
+    server.take = read
+    expected = int(drain or (reader == "worker" and phase == "interrupt"))
+    if reader == "worker":
+        attempt = _run_worker_stream(monkeypatch, server, initial)
+        out = attempt.outcome
+        commands, edits, tokens = out.commands, out.file_changes, out.input_tokens
+        assert out.context_tokens == (17 if drain else 24)
+    else:
+        proc = providers._CodexAppProcess(server, initial, "root", "first")
+        events = list(proc.stdout)
+        attempt = proc.stdout._wait
+        assert "hidden" not in str(events)
+        assert [e["item"]["text"] for e in events
+                if e.get("item", {}).get("type") == "agent_message"][0] == "initial answer"
+        assert events[-1]["type"] == ("turn.failed" if phase == "interrupt" else "turn.completed")
+        items = [e["item"]["type"] for e in events if "item" in e]
+        commands, edits = items.count("command_execution"), items.count("file_change")
+        tokens = (_input_tokens(reader, attempt) if phase == "interrupt"
+                  else events[-1]["usage"]["input_tokens"])
+    assert list(server.events) == ([] if phase == "interrupt" else [sentinel])
+    assert len(server.calls) == int(phase == "interrupt")
+    assert now[0] == (DEFAULT_TURN_TIMEOUT_S if timeout else 0)
+    assert attempt.message() == "initial answer"
+    assert bool(attempt.main_verdict()) == (phase == "interrupt")
+    assert bool(attempt.sub_agents.failure) == timeout
+    assert (commands, edits, tokens) == (expected, expected, 35 if expected else 24)
+
+
 def test_retired_follow_up_billing():
     server = Server("completed")
     server.events.appendleft(_main_reading("first", 100))

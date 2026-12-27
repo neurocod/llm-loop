@@ -205,7 +205,7 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                               turn_params: dict, timeout: float,
                               report: Optional[Path],
                               wait: SubAgentWait, *,
-                              resume_main: Optional[Callable[[], bool]] = None) -> None:
+                              resume_main: Callable[[], bool]) -> None:
     """Pump until the main thread's turn completes — and, when sub-agents
     are still running then, until they are done or their deadline
     (`subagents.SUB_AGENT_GRACE_S`) passes.
@@ -231,6 +231,7 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
     subs = attempt.subs
     account = attempt.sub_agents
     deadline = time.monotonic() + timeout
+    sibling_deadline = None
     try:
         while True:
             _pump_main(server, attempt, deadline, wait)
@@ -238,12 +239,19 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                 return
             subs.main_answered()
             kept = attempt.answer()
-            # The provider may have seen an overlapping turn before the
+            # Either reader may have seen an overlapping turn before the
             # requested verdict. Save that verdict before waiting for idle.
-            if resume_main and resume_main():
-                if not _continuation(server, attempt, timeout, wait, kept):
+            if resume_main():
+                # A series of short automatic turns can keep handing us
+                # back the same unfinished sibling. Give the entire drain
+                # one turn budget, even if the selected answer changes.
+                now = time.monotonic()
+                if sibling_deadline is None:
+                    sibling_deadline = now + timeout
+                if not _continuation(server, attempt, sibling_deadline - now, wait, kept):
                     return
                 continue
+            sibling_deadline = None
             if subs.open_threads(late_only=True):
                 if account.turn == subagents.RESTART_TURN:
                     return  # no second wait: the settling cuts them

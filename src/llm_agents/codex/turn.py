@@ -473,6 +473,7 @@ class TurnRunner(MainAttempt):
         turn = self.turns.heard(method, params, turn_id)
         if turn is None:
             return
+        reported = self.turns.reported
         if turn.ended:
             pending = self._pending_usage
             if pending is not None and turn_id:
@@ -480,13 +481,24 @@ class TurnRunner(MainAttempt):
             # While turn/start is pending even an announced completion may
             # be automatic. Keep the request open until the reply selects
             # its verdict, preserving the boundary for each candidate.
-            reported = self.turns.reported
             if turn is reported or (
                     reported is not None and self.turns.announced(turn_id) and not self.turns.active):
                 self._complete_turn(turn)
             else:
                 turn.generation = self.subs.verdict_boundary()
+        # During a sibling drain the selected verdict is already saved.
+        # Reporting it again would stop the pump on a draft or loose error.
+        if reported and reported.ended and turn is not reported and self.turns.active:
+            return
         self._report()
+
+    def resume_main(self, wait: SubAgentWait) -> bool:
+        if not self.turns.active:
+            return False
+        if wait.started is None and self.subs.open_threads(late_only=True):
+            wait.begin(self.subs)
+        self.done = False
+        return True
 
     def _complete_turn(self, turn: MainTurn) -> None:
         self.main_completed()
@@ -830,6 +842,19 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 # Looked up per call, not bound as the default: a default is
                 # evaluated once at import, and `cli` passes none.
                 run_gate=run_gate or gates_module.run_gate)
+        except KeyboardInterrupt as interrupt:
+            runner = attempts[-1]
+            # Ctrl+C during a sibling drain still stops the worker. Its
+            # selected turn is complete, so keep result in sync with the
+            # closing log entry even though normal publication is skipped.
+            if not runner.done and runner.active_turn and _completed(runner.outcome):
+                _read_report(runner.outcome, report)
+                if runner.outcome.text:
+                    try:
+                        store.write_answer(runner.outcome.text)
+                    except OSError as exc:
+                        raise interrupt from exc
+            raise
         finally:
             if attempts[-1].outcome.report_source:
                 log({"_meta": REPORT_META, "name": record.name,
@@ -1465,7 +1490,8 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
                 raise
             mark_carried(carried, turn_id_of(started), log)
             await_main_and_sub_agents(steering, runner, turn_params, timeout,
-                                      sandbox.report_path(record), wait)
+                                      sandbox.report_path(record), wait,
+                                      resume_main=lambda: runner.resume_main(wait))
             held = bool(hold and runner.done and _service_drop(runner.outcome)
                         and hold_sub_agents(runner, wait))
         except TimeoutError as exc:

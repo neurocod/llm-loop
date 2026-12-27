@@ -666,9 +666,52 @@ def test_only_the_turn_the_reply_names_answers_the_resend(tmp_path, held_turn, s
     if scenario == "held-self-restored":
         assert readings == [12000]
         assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 180000
+    if scenario in ("held-self-between", "held-self-after"):
+        assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 14000
     assert outcome.service_retries == 1 and len(held_turn.servers) == 1
     assert len(wire.turn_starts(tmp_path)) == 2
     assert _fates(outcome) == [("/root/kid", "finished", ["kid.py"], True)]
+
+
+@pytest.mark.parametrize("mode", ["default", "explicit", "ctrl-c"])
+def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, mode):
+    # Exercise run_turn's own default. run_fake_turn supplies a test timeout.
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    wire.install_fake_server(monkeypatch, tmp_path, "sibling-open")
+    record = turn.AgentRecord(name="w", cwd=str(tmp_path), sandbox="read-only")
+    clock = held_turn.clock
+    kwargs = {"timeout": subagents.SUB_AGENT_INTERRUPT_S} if mode == "explicit" else {}
+    budget = kwargs.get("timeout", turn.DEFAULT_TURN_TIMEOUT_S)
+    pump = steer.SteeringServer.pump
+    interrupted = []
+
+    def advance(server, deadline, on_event):
+        def receive(message):
+            on_event(message)
+            if (events.completed_item(message) or {}).get("text") != "unfinished":
+                return
+            runner = server._main
+            interrupted.append(runner)
+            assert clock.began + budget <= deadline <= clock.monotonic() + budget
+            assert not runner.done
+            if mode == "ctrl-c":
+                raise KeyboardInterrupt
+            clock.skip(deadline - clock.monotonic())
+            raise TimeoutError
+        pump(server, deadline, receive)
+
+    monkeypatch.setattr(steer.SteeringServer, "pump", advance)
+    if mode == "ctrl-c":
+        with pytest.raises(KeyboardInterrupt):
+            turn.run_turn(record=record, prompt="test", resume=False)
+        outcome = interrupted[0].outcome
+    else:
+        outcome = turn.run_turn(record=record, prompt="test", resume=False, **kwargs)
+        assert outcome.sub_agents.failure
+    assert AgentStore("w").read_answer().startswith("selected answer")
+    assert outcome.message_text == "selected answer" and outcome.status == "completed"
+    assert AgentStore("w").last_turn().ended
+    assert _interrupts(tmp_path) == KID_INTERRUPTED
 
 
 def test_a_network_timeout_with_a_live_child_goes_to_a_fresh_server(
@@ -863,7 +906,7 @@ def test_a_close_that_fails_is_tried_again_and_does_not_hide_a_ctrl_c(
             raise left.pop(0)("the close failed")
         real(server)
 
-    def interrupted(*args):
+    def interrupted(*args, **kwargs):
         raise KeyboardInterrupt
 
     monkeypatch.setattr(turn.AppServer, "close", close)
