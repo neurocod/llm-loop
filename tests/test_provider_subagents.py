@@ -599,6 +599,32 @@ def test_network_unknown_child_never_charges_main_or_resolves_ambiguous_wait():
     assert network.pending == {"two": 14}
 
 
+def test_network_child_identity_survives_held_resend():
+    from types import SimpleNamespace
+
+    from llm_agents.codex import turn as worker
+
+    servers = SimpleNamespace(session=object(), wait=worker.SubAgentWait(lambda _: None, "worker"))
+    first = worker.TurnRunner(servers=servers)
+    attempts = [first]
+    for thread in ("one", "two"):
+        first.network.observe(turn("turn/started", thread, "shared"), 0, "", "root")
+    first.network.observe(turn("turn/completed", "one", "shared"), 1, "")
+    worker._next_attempt(attempts, "continue")
+    resumed = attempts[-1].network
+    retry = {"method": "error", "params": {
+        "turnId": "shared", "threadId": "two", "willRetry": True,
+        "error": {"message": "waiting for network",
+                  "codexErrorInfo": "responseStreamDisconnected"}}}
+    assert resumed.observe(retry, 10, "", "root")
+    replay = {"method": "turn/completed", "params": {"turn": {
+        "id": "shared", "rootTurnId": "first", "status": "completed"}}}
+    assert not resumed.observe(replay, 20, "")
+    assert resumed.pending == {"two": 10}
+    assert resumed.observe(turn("turn/completed", "two", "shared"), 40, "")
+    assert resumed.child_s == 30 and not resumed.pending
+
+
 def _run_worker_stream(monkeypatch, server, initial):
     from types import SimpleNamespace
     from llm_agents.codex import turn as worker

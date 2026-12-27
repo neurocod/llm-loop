@@ -1120,6 +1120,9 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     ended.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended, resend_subs=ended.subs)
+    # Replays can cross the resend boundary with the children. Keep their
+    # turn bindings (including conflicts), but start with no pending waits.
+    runner.network.child_threads = dict(ended.network.child_threads)
     runner.unlink_error = ended.unlink_error
     runner.uncleared_report = ended.uncleared_report
     runner.subs.begin_resend(held=ended.servers.session is not None)
