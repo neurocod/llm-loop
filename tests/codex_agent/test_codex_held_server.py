@@ -1132,16 +1132,25 @@ def test_reused_readable_draft(
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
-@pytest.mark.parametrize("late", [None, "completed", "failed"])
+@pytest.mark.parametrize("late, rewrite", [
+    (None, False), ("completed", False), ("failed", False), (None, True)])
 def test_reused_draft_after_write_off(held_turn, worker_report, write_on_start, monkeypatch,
-                                      reply, late):
+                                      reply, late, rewrite):
     record, report = worker_report
     write_on_start("t-main1", b"partial")
     write_on_start("t-b", b"draft")
     original = TurnRunner.on_event
     clock = held_turn.clock
     cut = []
-    if late:
+    if rewrite:
+        # C observes R's change, then sees it unchanged after the write-off.
+        # Only R is active when the disputed bytes reappear.
+        order = "abABrckCR"
+        write_on_start("t-main2", b"other")
+        trigger = _turn_event(protocol.N_TURN_STARTED, "t-c")
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-c"),
+                       lambda: report.write_bytes(b"draft"))
+    elif late:
         # C observes the cut writer's bytes before its delayed verdict.
         order = "abABrckCR"
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
@@ -1161,7 +1170,8 @@ def test_reused_draft_after_write_off(held_turn, worker_report, write_on_start, 
             message["params"]["turn"]["status"] = late
         original(runner, message)
         if trigger(message):
-            report.write_bytes(b"draft")
+            if not rewrite:
+                report.write_bytes(b"draft")
             subs = runner.subs
             assert subs.open_writers()
             subs.interrupt_open(clock.monotonic() + subagents.SUB_AGENT_INTERRUPT_S)
@@ -1174,7 +1184,12 @@ def test_reused_draft_after_write_off(held_turn, worker_report, write_on_start, 
     outcome = held_turn("held-writers-" + _reply_order(order, reply),
                         sandbox=record.sandbox, role=record.role)
     assert cut and report.read_bytes() == b"draft"
-    _check_partial_message(outcome, "AmbiguousReportWriter")
+    if rewrite:
+        _check_report(outcome, report, b"draft")
+        assert not outcome.report_read_error
+        assert AgentStore("w").read_answer() == outcome.text
+    else:
+        _check_partial_message(outcome, "AmbiguousReportWriter")
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
