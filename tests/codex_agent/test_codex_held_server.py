@@ -2962,7 +2962,10 @@ def test_solo_wrapper_refresh_fallback(tmp_path, monkeypatch, worker_report, hel
     assert not list(report.parent.glob("report.disputed.*.md"))
 
 
-@pytest.mark.parametrize("order", ["after", "locked", "before", "same", "unreadable", "interrupt"])
+@pytest.mark.parametrize("order", [
+    "after", "both", "locked", "before", "same", "unreadable", "interrupt", "retry-close",
+    "blank", "deleted",
+])
 def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, held_turn, order):
     record, report = worker_report
     original, pump = TurnRunner.on_event, steer.SteeringServer.pump
@@ -2970,15 +2973,16 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
 
     def deny(path):
         if path == report and read(path) == b"wrapper report":
-            if order == "interrupt":
-                raise KeyboardInterrupt
             raise PermissionError
         return read(path)
 
     if order == "locked":
         monkeypatch.setattr(type(report), "read_bytes", deny)
-    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap2"),
-                   lambda: report.write_bytes(b"wrapper report"))
+    # Identical observations in "after" and "both": wrapper report, then
+    # later draft. In "both" the child actually wrote both versions.
+    if order != "both":
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap2"),
+                       lambda: report.write_bytes(b"wrapper report"))
 
     def overlap(runner, message):
         if _turn_event(protocol.N_TURN_COMPLETED, "t-wrap2")(message):
@@ -2986,6 +2990,8 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
                 "threadId": "th-fake", "turn": {"id": "automatic"}}))
             if order == "before":
                 report.write_bytes(b"later draft")
+            elif order == "both":
+                report.write_bytes(b"wrapper report")
         original(runner, message)
 
     def fail(server, deadline, on_event):
@@ -2993,8 +2999,12 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
             return pump(server, deadline, on_event)
         on_event(_event(protocol.N_TURN_STARTED, {
             "threadId": "th-new", "turn": {"id": "new"}}))
-        if order in ("unreadable", "interrupt"):
+        if order == "unreadable":
             monkeypatch.setattr(type(report), "read_bytes", deny)
+        elif order == "deleted":
+            report.unlink()
+        elif order == "blank":
+            report.write_bytes(b" \n")
         elif order != "before":
             report.write_bytes(b"wrapper report" if order == "same" else b"later draft")
         for thread, turn in [("th-new", "new"), ("th-fake", "automatic")]:
@@ -3008,34 +3018,40 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
         return wire.run_fake_turn(tmp_path, monkeypatch, "subrep-silent",
                                   sandbox=record.sandbox, role=record.role)
 
-    if order == "interrupt":
+    store = AgentStore("w")
+    if order in ("interrupt", "retry-close"):
+        close = protocol.AppServer.close
+        errors = [KeyboardInterrupt]
+        if order == "retry-close":
+            errors.append(OSError)
+
+        def retry(server):
+            if errors:
+                raise errors.pop(0)
+            close(server)
+
+        monkeypatch.setattr(protocol.AppServer, "close", retry)
         with pytest.raises(KeyboardInterrupt):
             run()
-        store = AgentStore("w")
-        assert store.read_answer().startswith("## Report\n### Done\nfirst")
+        assert not errors
         selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
-        assert selection["read_error"] == "KeyboardInterrupt"
-        disputed, = report.parent.glob("report.disputed.*.md")
-        assert disputed.read_bytes() == read(report) == b"wrapper report"
-        return
-    outcome = run()
-    assert any(f.thread_id == "th-new" and f.status == "failed" for f in outcome.sub_agents.late)
-    assert AgentStore("w").read_answer() == outcome.text
-    if order == "locked":
-        assert outcome.report_read_error == "PermissionError"
-        assert outcome.text.startswith("## Report\n### Done\nfirst")
-        assert read(report) == b"later draft"
-    elif order != "after":
-        expected = b"later draft" if order == "before" else b"wrapper report"
-        assert outcome.text.startswith("## Report\n### Done\nfirst")
-        assert "merged the kid's result" in outcome.text
-        assert outcome.report_read_error == (
-            "PermissionError" if order == "unreadable" else "AmbiguousReportWriter")
-        disputed, = report.parent.glob("report.disputed.*.md")
-        assert disputed.read_bytes() == read(report) == expected
+        error = selection["read_error"]
     else:
-        assert not outcome.report_read_error and outcome.text.startswith("wrapper report")
-        assert read(report) == b"wrapper report"
+        outcome = run()
+        assert any(f.thread_id == "th-new" and f.status == "failed" for f in outcome.sub_agents.late)
+        assert store.read_answer() == outcome.text
+        error = outcome.report_read_error
+    assert store.read_answer().startswith("## Report\n### Done\nfirst")
+    assert "merged the kid's result" in store.read_answer()
+    assert error == ("PermissionError" if order == "locked" else "AmbiguousReportWriter")
+    live = {"deleted": None, "blank": b" \n", "same": b"wrapper report",
+            "unreadable": b"wrapper report"}.get(order, b"later draft")
+    assert (read(report) if report.exists() else None) == live
+    if order != "locked":
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert disputed.read_bytes() == (b"later draft" if order == "before" else b"wrapper report")
+        archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
+        assert archived["path"] == str(disputed)
 
 
 @pytest.mark.parametrize("writer", ["wrapper", "late"])
