@@ -28,23 +28,30 @@ class MessageReport:
     path: Path
     log: Callable[[dict], None]
     pending: list[DisputeCopy] = field(default_factory=list)
-    observed: Optional[DisputeCopy] = None
+    copies: list[DisputeCopy] = field(default_factory=list)
     error: str = ""
     disputed: bool = False
 
-    def observe(self, *, previous: bool = False) -> Optional[bytes]:
+    @property
+    def observed(self) -> Optional[DisputeCopy]:
+        return self.copies[-1] if self.copies else None
+
+    def observe(self, *, previous: bool = False, final: bool = False) -> Optional[bytes]:
         try:
             candidate = _read_snapshot(self.path)
         except OSError as exc:
             self.error = type(exc).__name__
             self.log({"_meta": "report_disputed", "error": self.error,
                       "original": str(self.path)})
+            if final:
+                raise
             return None
         if candidate[1] is None:
             return None
-        if self.observed is None or self.observed.candidate != candidate:
-            self.observed = DisputeCopy(candidate)
         copy = self.observed
+        if copy is None or copy.candidate != candidate:
+            copy = DisputeCopy(candidate)
+            self.copies.append(copy)
         if copy.event is None and all(item is not copy for item in self.pending):
             # Share the shutdown retry queue. A second writer may displace
             # this candidate even while its archive is temporarily locked.
@@ -64,18 +71,19 @@ class MessageReport:
 
     def finish(self, answer: Optional[ConfirmedMessage]) -> str:
         """Called after shutdown, with the store already holding the answer."""
-        current = self.observe()
-        if answer and not self.error:
-            try:
-                if current is not None:
-                    # The writer had access to scratch until shutdown. Verify
-                    # the archived bytes still exist before displacing them.
-                    assert self.observed and self.observed.target
-                    if self.observed.target.read_bytes() != current:
+        try:
+            current = self.observe(final=True)
+            if answer:
+                # Keep transient failures in the trace. Shutdown can finish a
+                # pending archive, but writers could also change older copies.
+                for copy in self.copies:
+                    if copy.event is None or copy.target is None:
+                        return self.error or "DisputeCopyPending"
+                    if copy.target.read_bytes() != copy.candidate[1]:
                         return "DisputeCopyChanged"
                 publish_message(self.path, answer.text, current)
-            except (OSError, UnicodeError) as exc:
-                self.error = type(exc).__name__
+        except (OSError, UnicodeError) as exc:
+            self.error = type(exc).__name__
         return self.error or ("AmbiguousReportWriter" if self.disputed else "")
 
 

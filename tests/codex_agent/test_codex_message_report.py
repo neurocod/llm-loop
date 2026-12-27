@@ -2,8 +2,8 @@
 
 import pytest
 
-from llm_agents.codex import events, protocol, report_snapshots, sandbox, turn
-from llm_agents.codex.held_report import MessageReport
+from llm_agents.codex import events, held_report, protocol, report_snapshots, sandbox, turn
+from llm_agents.codex.held_report import ConfirmedMessage, MessageReport
 from llm_agents.codex.registry import AgentRecord, MESSAGE_REPORT
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.testing import wire
@@ -96,6 +96,43 @@ def test_expect_uses_complete_replacement(tmp_path, monkeypatch, worker_report):
     assert path.read_bytes() == "complete café".encode()
     assert outcome.text == AgentStore("w").read_answer() == "complete café"
     assert "COMPLETE replacement" in wire.turn_starts(tmp_path)[1]["params"]["input"][0]["text"]
+
+
+@pytest.mark.parametrize("locked", ["first", "final"])
+def test_export_requires_a_successful_final_read(tmp_path, monkeypatch, locked):
+    path = tmp_path / "report.md"
+    path.write_bytes(b"child")
+    log = []
+    export = MessageReport(path, log.append)
+    read = held_report._read_snapshot
+    phase = "first"
+
+    def snapshot(target):
+        if target == path and phase == locked:
+            raise PermissionError
+        return read(target)
+
+    monkeypatch.setattr(held_report, "_read_snapshot", snapshot)
+    export.observe()
+    phase = "final"
+    assert export.finish(ConfirmedMessage("main", "t", "answer")) == "PermissionError"
+    assert path.read_bytes() == (b"answer" if locked == "first" else b"child")
+    copy, = path.parent.glob("report.disputed.*.md")
+    assert copy.read_bytes() == b"child"
+    assert any(event.get("error") == "PermissionError" for event in log)
+
+
+def test_export_checks_even_a_displaced_archive(tmp_path):
+    path = tmp_path / "report.md"
+    export = MessageReport(path, lambda event: None)
+    path.write_bytes(b"early")
+    export.observe()
+    copy, = path.parent.glob("report.disputed.*.md")
+    path.write_bytes(b"late")
+    export.observe()
+    copy.write_bytes(b"changed")
+    assert export.finish(ConfirmedMessage("main", "t", "answer")) == "DisputeCopyChanged"
+    assert path.read_bytes() == b"late"
 
 
 def test_store_failure_keeps_previous_export(tmp_path, monkeypatch, worker_report):

@@ -1769,9 +1769,11 @@ def test_message_report_late_writer(monkeypatch, held_turn, worker_report, locke
     assert outcome.text.startswith("resend message")
     assert AgentStore("w").read_answer() == outcome.text
     if locked:
-        assert outcome.report_read_error == "PermissionError" and report.read_bytes() == b"late"
-    else:
-        assert report.read_bytes() == b"resend message"
+        assert outcome.report_read_error == "PermissionError"
+        selection, end = list(AgentStore("w").events())[-2:]
+        assert end["_meta"] == events.END_META and selection["turnId"] == "t-main2"
+        assert selection["read_error"] == outcome.report_read_error
+    assert report.read_bytes() == (b"late" if locked is True else b"resend message")
     if locked is not True:
         assert sorted(p.read_bytes() for p in report.parent.glob("report.disputed.*.md")) == [
             b"early", b"late"]
