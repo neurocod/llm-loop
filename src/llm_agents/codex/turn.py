@@ -1474,7 +1474,10 @@ class _Servers:
                 self._close(server, interrupt)
             finally:
                 runner.saved_report = self.wait.selected_report()
-                runner.report_error = self.wait.report_error or self.wait.snapshot_error
+                # With a valid checkpoint, failure to unlink the old file
+                # is not a read error. A failed refresh still belongs in the log.
+                if runner.saved_report is None or self.wait.preserve_file:
+                    runner.report_error = self.wait.report_error or self.wait.snapshot_error
                 self.wait.restore_report(stopped=self.session is None)
                 if self.session is None:
                     runner.outcome.declined_edits.extend(

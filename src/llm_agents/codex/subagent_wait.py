@@ -142,7 +142,8 @@ class SubAgentWait:
     snapshot_error: str = ""
     report_error: str = ""
     # A failed refresh may have left the only copy of a child's report
-    # on disk. The checkpoint is still publishable if the wrapper fails.
+    # on disk. Even a failed wrapper's draft is indistinguishable from
+    # that file. Publish the checkpoint but leave the entry untouched.
     preserve_file: bool = False
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
@@ -210,6 +211,18 @@ class SubAgentWait:
             self.failed_draft = report, None
         except OSError as exc:
             self.draft_error = type(exc).__name__
+
+    def refresh_report(self, report: Path) -> str:
+        """Protect a settled child's file until its snapshot is confirmed."""
+        self.preserve_file = True
+        try:
+            error = self.save_report(report)
+        except KeyboardInterrupt:
+            self.report_error = "KeyboardInterrupt"
+            raise
+        if not error:
+            self.preserve_file = False
+        return error
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
         # A natural failure is also "finished". Only a successful late
@@ -342,11 +355,12 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                 if (report is not None and not wait.report_error and not wait.draft_error
                         and wait.can_refresh(subs, account.turn)
                         and (wait.report_restore or wait.snapshot_error)):
-                    # On a sharing violation leave the settled child's file
-                    # intact. _read_report retries after server shutdown.
-                    if wait.save_report(report):
+                    wait.snapshot_error = wait.refresh_report(report)
+                    if wait.snapshot_error and wait.failed_draft is None:
+                        # Only an unrestricted read can be retried by
+                        # _read_report after shutdown. It has no draft history.
                         wait.report_restore = None
-                    wait.snapshot_error = ""
+                        wait.snapshot_error = ""
                 return  # one turn per attempt; the rest is the block's
             clause = (f", and write that complete report to {report} again"
                       if report is not None else "")
@@ -493,13 +507,11 @@ def _set_report_aside(report: Optional[Path], wait: SubAgentWait,
         wait.report_error = wait.snapshot_error
         return None
     if refresh or wait.report_restore is None:
-        wait.preserve_file = True
-        wait.report_error = wait.save_report(report)
+        wait.report_error = wait.refresh_report(report)
         if wait.report_error and wait.report_restore:
-            wait.report_error = wait.save_report(report)
+            wait.report_error = wait.refresh_report(report)
         if wait.report_error:
             return None  # Keep the previous snapshot for failure recovery.
-        wait.preserve_file = False
         wait.snapshot_error = ""
     assert wait.report_restore is not None
     try:

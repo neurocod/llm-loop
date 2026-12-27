@@ -775,7 +775,8 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worke
     (stage, stop, "single") for stage in (None, "snapshot", "draft", "success")
     for stop in (True, False, "locked")
 ] + [("success", True, "during-read"), ("success", False, "again"),
-     ("success", False, "child"), ("success", True, "again")])
+     ("success", False, "child"), ("success", True, "again"),
+     ("success", False, "wrapped"), ("refresh", False, "wrapped")])
 def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
                              before, after, interrupt, read_error, sequence):
     record, report = worker_report
@@ -813,6 +814,8 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
     pump = steer.SteeringServer.pump
 
     def inject(server, deadline, on_event):
+        nonlocal stage
+
         def deliver(method, name, thread="th-fake", **fields):
             on_event(_event(method, {"threadId": thread, "turn": {"id": name, **fields}}))
 
@@ -839,14 +842,17 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
                 on_event(_event(protocol.N_ITEM_COMPLETED, {
                     "threadId": "th-fake", "turnId": "last",
                     "item": {"type": "agentMessage", "text": "new answer"}}))
-            if sequence == "child":
+            if sequence in ("child", "wrapped"):
                 deliver(protocol.N_TURN_COMPLETED, "t-self", status="completed")
             elif not interrupt:
                 deliver(protocol.N_TURN_COMPLETED, "t-kid", "th-kid", status="completed")
             deliver(protocol.N_TURN_COMPLETED, "last", status="completed")
 
         selected = server._main.turns.reported_id
-        if selected == "last" and sequence == "child":
+        if selected == "last" and sequence in ("child", "wrapped"):
+            if sequence == "wrapped":
+                server._main.sub_agents.turn = subagents.DONE_TURN
+                stage = "refresh"
             deliver(protocol.N_TURN_COMPLETED, "t-kid", "th-kid", status="completed")
             return
         if selected == "last" and sequence == "again":
@@ -896,7 +902,7 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
         assert outcome.status == "completed"
     if sequence == "again":
         assert len(denied) == 2
-    if read_error and not (sequence in ("again", "child") and after):
+    if read_error and not (sequence in ("again", "child", "wrapped") and after):
         assert denied
         assert AgentStore("w").read_answer().startswith("new answer")
         assert report.read_bytes() == (after or b"partial")
@@ -994,8 +1000,12 @@ def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report, h
     assert "### Done\nfirst" in outcome.text
     if mode in ("both", "child"):
         assert outcome.report_read_error == "PermissionError"
-        assert read(report).endswith(b"child report" if mode == "child" else b"partial")
+        assert read(report) == (b"child report" if mode == "child" else b"## Report\n### Done\npartial")
         return
+    if mode == "unlink":
+        assert not outcome.report_read_error
+        assert "read_error" not in next(m for m in AgentStore("w").events()
+                                        if m.get("_meta") == events.REPORT_META)
     if mode == "expect":
         assert outcome.expect_met and "partial" not in outcome.text
         assert b"partial" in report.read_bytes()
@@ -1051,7 +1061,7 @@ def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held
     assert len(wire.turn_starts(tmp_path)) == 2
 
 
-@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("persistent", [False, True, "interrupt"])
 def test_final_refresh_error(tmp_path, monkeypatch, worker_report, held_turn, persistent):
     record, report = worker_report
     read = type(report).read_bytes
@@ -1060,14 +1070,30 @@ def test_final_refresh_error(tmp_path, monkeypatch, worker_report, held_turn, pe
     def transient(path):
         if path == report and read(path) == b"final report" and (persistent or not failures):
             failures.append(path)
+            if persistent == "interrupt":
+                raise KeyboardInterrupt
             raise PermissionError
         return read(path)
 
     monkeypatch.setattr(type(report), "read_bytes", transient)
     held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"),
                    lambda: report.write_bytes(b"final report"))
-    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
-                                 sandbox=record.sandbox, role=record.role)
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                  sandbox=record.sandbox, role=record.role)
+
+    if persistent == "interrupt":
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+                       lambda: report.write_bytes(b"wrapper report"))
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        assert failures and read(report) == b"final report"
+        store = AgentStore("w")
+        assert store.read_answer().startswith("wrapper report")
+        selection = next(m for m in store.events() if m.get("_meta") == events.REPORT_META)
+        assert selection["source"] == "file" and selection["read_error"] == "KeyboardInterrupt"
+        return
+    outcome = run()
     assert failures and read(report) == b"final report"
     if persistent:
         assert outcome.report_read_error == "PermissionError"
