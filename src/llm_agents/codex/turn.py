@@ -385,6 +385,10 @@ class TurnRunner(MainAttempt):
     def message(self) -> str:
         return self.outcome.message_text
 
+    @property
+    def missing_confirmation(self) -> bool:
+        return self.export is not None and self.confirmed is None
+
     def recover_confirmed_text(self) -> None:
         # Ctrl+C can precede a resend reply or split confirmation from the
         # update of _last_success. Keep any attached gates on a matching answer.
@@ -1146,9 +1150,9 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     # here would count earlier children twice and append another block.
     account = SubAgentAccount.fold([runner.outcome.sub_agents for runner in attempts])
     last = attempts[-1]
-    if last.export and not last.confirmed:
-        # Gate output alone must not replace a previous call's answer.
-        return account, last.outcome.text
+    if last.missing_confirmation:
+        # Show gate and child diagnostics without replacing a previous call's answer.
+        return account, account.under_answer(last.outcome.text, name)
     last.recover_confirmed_text()
     text = last.outcome.text
     # Interrupt recovery may have just restored a failed follow-up's base.
@@ -1445,7 +1449,7 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
         attempts[-2].report.restore()
         followed.expect_met = done.expect_met
         reason = followed.error or followed.status
-        if follow_up.export and not follow_up.confirmed:
+        if follow_up.missing_confirmation:
             # A stored answer from an earlier call says nothing about this one.
             hint = _unconfirmed_message(AgentStore(record.name))
             followed.error = f"{what} failed: {reason}\n{hint}"

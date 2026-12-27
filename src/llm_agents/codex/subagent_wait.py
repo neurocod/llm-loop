@@ -65,6 +65,11 @@ class MainAttempt:
     """Pair the waiter's state with the boundaries seen by children."""
     subs: SubAgentTracker
 
+    @property
+    def missing_confirmation(self) -> bool:
+        """Only message-report workers require proof before keeping an answer."""
+        return False
+
     def main_started(self) -> None:
         # A child ending before turn/started already ends inside this turn.
         self.done = False
@@ -86,6 +91,9 @@ class Attempt(Protocol):
     # tracks a generation that can read child results, or a busy held server.
     done: bool
     network: NetworkWait
+
+    @property
+    def missing_confirmation(self) -> bool: ...
 
     @property
     def sub_agents(self) -> SubAgentAccount:
@@ -678,7 +686,9 @@ def _keep_first_answer(attempt: Attempt, kept: Any, what: str,
     are put back, `sub_agents.note` names `what` was lost, and the main
     thread is no longer waited for."""
     attempt.restore_answer(kept)
-    attempt.sub_agents.failure = TurnFailure(follow_up_failed(what, reason.message), reason.kind)
+    message = (f"{what} failed: {reason.message}" if attempt.missing_confirmation
+               else follow_up_failed(what, reason.message))
+    attempt.sub_agents.failure = TurnFailure(message, reason.kind)
     attempt.done = True
 
 

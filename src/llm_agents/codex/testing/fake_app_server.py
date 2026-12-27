@@ -1112,7 +1112,9 @@ def run_turn():
         attempt = attempt_number()
         selected = f"t{attempt}"
         root_turn(selected)
-        if attempt == 1 and SCENARIO == "message-child":
+        late_child = attempt == 1 and SCENARIO in (
+            "message-child", "message-replay-child-limit", "message-replay-child-unphased-limit")
+        if late_child:
             spawn("th-fake", "th-kid", "/root/kid", "t-kid")
         if attempt == 2 and SCENARIO == "message-replay-live-accepted":
             fail("turn limit", "usageLimitExceeded")
@@ -1120,12 +1122,14 @@ def run_turn():
         if SCENARIO == "message-replay-previous-limit" and attempt == 1:
             says_in(selected, "previous report\n### Not done / open questions\nnone")
         elif attempt == {"message-replay-unphased-limit": 2,
+                         "message-replay-child-limit": 2,
+                         "message-replay-child-unphased-limit": 2,
                          "message-replay-confirmed-limit": 2,
                          "message-replay-previous-limit": 3}.get(SCENARIO):
             fail("You've hit your usage limit.", "usageLimitExceeded")
             return
         elif SCENARIO in ("message-unphased", "message-replay-unphased-limit",
-                          "message-replay-previous-limit"):
+                          "message-replay-previous-limit", "message-replay-child-unphased-limit"):
             note("item/completed", {"threadId": "th-fake", "turnId": selected, "item": {
                 "type": "agentMessage", "text": f"unphased {attempt}\n### Not done / open questions\nnone"}})
         elif SCENARIO == "message-replay-cli":
@@ -1137,7 +1141,7 @@ def run_turn():
             fail(DROP_MESSAGE, "other", reconnect=True)
             return
         root_done(selected)
-        if attempt == 1 and SCENARIO == "message-child":
+        if late_child:
             child_done("th-kid", "t-kid", "the kid's result")
         return
     if SCENARIO in ("sibling-open", "sibling-expect", "child-open"):

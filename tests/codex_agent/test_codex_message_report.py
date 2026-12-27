@@ -499,6 +499,29 @@ def test_send_counts_only_the_new_completion_after_replay(
         assert saved.turns == 2 and saved.last_turn != record.last_turn
 
 
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_failed_turn_about_late_child(tmp_path, monkeypatch, worker_report, capsys, confirmed):
+    record, path = worker_report
+    scenario = "message-replay-child-limit" if confirmed else "message-replay-child-unphased-limit"
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario, sandbox=record.sandbox,
+                                 role=record.role, report_contract=MESSAGE_REPORT, expect="")
+    assert outcome.status == "completed"
+    assert "the kid's result" in wire.turn_starts(tmp_path)[1]["params"]["input"][0]["text"]
+    note = outcome.sub_agents.note
+    assert note.startswith("sub-agent done turn failed: You've hit your usage limit.")
+    assert ("first answer is kept" in note) == confirmed
+    assert cli.print_outcome("w", outcome, quiet=True) == (0 if confirmed else 1)
+    output = capsys.readouterr().out
+    assert note in output and output.count("consider pausing the current task") == 1
+    stored = AgentStore("w").read_answer()
+    if confirmed:
+        assert not outcome.error and path.read_bytes() == b"first"
+        assert stored == outcome.text and stored.startswith("first\n") and note in stored
+    else:
+        assert "No confirmed final worker message" in outcome.error
+        assert not outcome.text and stored is None and not path.exists()
+
+
 @pytest.mark.parametrize("kind", ["drop", "child", "gate"])
 def test_message_report_on_second_turn(tmp_path, monkeypatch, worker_report, kind):
     record, path = worker_report
