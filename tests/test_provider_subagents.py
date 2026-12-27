@@ -1004,29 +1004,50 @@ def test_worker_pre_reply_error_diagnostic():
     assert worker.outcome.status == "completed"
 
 
-@pytest.mark.parametrize("cancel", [True, False])
-def test_rejected_follow_up_drain_keeps_output_unselected(cancel):
-    from llm_agents.codex.loop_wait import WaitStopped
-
+@pytest.mark.parametrize("stage", ["cancel_before_start", "cancel_after_start", "rejected"])
+def test_rejected_follow_up_drain_keeps_output_unselected(stage):
     server = Server("completed")
-    wait = _spawn_reader("loop", server)
+    proc = providers._CodexAppProcess(server, [], "root", "first")
+    wait = proc.stdout._wait
 
-    def request(*args, **kwargs):
-        if cancel:
-            raise WaitStopped("cancelled")
-        return {"turn": {}}
+    def reading(total, name="late", **counts):
+        return {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "root", "turnId": name, "tokenUsage": {
+                "total": {"inputTokens": total, **counts}, "last": {"totalTokens": total}}}}
+
+    def request(body, on_other, on_poll):
+        start = turn("turn/started", "root", "late")
+        command = {"method": "item/completed", "params": {
+            "threadId": "root", "turnId": "late", "item": {
+                "type": "commandExecution", "id": "cmd", "command": "late work", "exitCode": 0}}}
+        tail = [reading(17, outputTokens=3), message("root", "late", "hidden draft"),
+                turn("turn/completed", "root", "late", status="interrupted"),
+                message("root", "late", "hidden replay"), reading(23), reading(19),
+                command, command, turn("turn/completed", "root", "unannounced"),
+                reading(99, "unannounced")]
+        if stage == "rejected":
+            for event in [start, *tail]:
+                on_other(event)
+            return {"turn": {}}
+        if stage == "cancel_after_start":
+            on_other(start)
+        else:
+            server.events.append(start)
+        server.events.extend(tail)
+        proc.stdout.stop_requested = lambda: True
+        on_poll()
+        raise OSError("lost reply after stop")
 
     server.request = request
-    with pytest.raises(WaitStopped if cancel else RuntimeError):
-        wait.request("turn/start", {"threadId": "root"}, on_event=wait.on_event)
-    wait.on_event(turn("turn/started", "root", "late"))
-    wait.on_event({"method": "thread/tokenUsage/updated", "params": {
-        "threadId": "root", "turnId": "late", "tokenUsage": {
-            "total": {"inputTokens": 17}, "last": {"totalTokens": 11}}}})
-    assert wait.stream.aggregate_usage()["input_tokens"] == 17
-    assert not any("tokenUsage" in event for event in wait.events)
+    events = list(proc.stdout)
+    assert wait.message() == "initial answer"
+    assert "hidden" not in str(events)
+    assert not any("tokenUsage" in event for event in events)
     assert wait.stream.turn_id == "first"
     assert wait.turns.reported_id is None
+    assert events[-1]["usage"]["input_tokens"] == 23
+    assert events[-1]["usage"]["output_tokens"] == 3
+    assert sum(e.get("item", {}).get("type") == "command_execution" for e in events) == 1
 
 
 def test_retired_start_during_next_request(tmp_path):

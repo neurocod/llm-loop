@@ -287,12 +287,13 @@ class LoopWait(MainAttempt):
             self.turns.heard(method, params, name)
         linked = self.subs.identity_record(message)
         if self.turns.ended(name):
-            # The verdict seals the answer and network account. Work can
-            # still arrive for the selected turn while we drain children.
-            if name != self.turns.reported_id:
+            # A failed start can leave the drain without a selected turn.
+            # Bill announced work even then, without publishing its context.
+            selected = self.turns.reported_id
+            if name != selected and not (selected is None and self.turns.announced(name)):
                 return None
             if method == wire.APP_TOKEN_USAGE_UPDATED:
-                return self.stream.observe_usage(message, late=True, visible=True)
+                return self.stream.observe_usage(message, late=True, visible=name == selected)
             if (item and item.get("type") != "agentMessage" and
                     self._record_work(item, linked, name, late=True)):
                 return wire.codex_app_event(message)
