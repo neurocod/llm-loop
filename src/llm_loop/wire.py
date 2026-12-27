@@ -494,7 +494,8 @@ def codex_context_usage(ev: dict) -> Optional[tuple]:
 
     `last.totalTokens` includes cached input and output; `total.totalTokens`
     sums requests and can exceed the window. Replace the reading even when it
-    decreases after compaction. Missing/invalid readings are unknown, not zero.
+    decreases after compaction. An absent count leaves the row alone. An
+    explicitly invalid count clears occupancy, as in the named worker.
     """
     if event_type(ev) != TOKEN_USAGE_UPDATED:
         return None
@@ -502,11 +503,11 @@ def codex_context_usage(ev: dict) -> Optional[tuple]:
     if not isinstance(usage, dict):
         return None
     last = usage.get("last")
-    tokens = last.get("totalTokens") if isinstance(last, dict) else None
-    window = usage.get("modelContextWindow")
-    # Billing-only updates carry no new request to display or compare.
-    if type(tokens) is not int or tokens < 0:
+    if not isinstance(last, dict) or "totalTokens" not in last:
         return None
+    tokens = last["totalTokens"]
+    window = usage.get("modelContextWindow")
+    tokens = tokens if type(tokens) is int and tokens >= 0 else None
     window = window if type(window) is int and window > 0 else None
     return tokens, window
 

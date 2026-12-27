@@ -729,6 +729,9 @@ class _Lockstep(appserver.Connection):
 ])
 def test_codex_context_unknowns_and_reset(status_row, tokens, window, expected):
     job = status_row("gpt-test")
+    job.observe_codex_event({"type": "thread.token_usage.updated", "tokenUsage": {
+        "last": {"totalTokens": 500}, "modelContextWindow": 1000}})
+    assert job.snapshot().context_label() == "ctx 500/1k (50%)"
     event = {"type": "thread.token_usage.updated", "tokenUsage": {
         "last": {"totalTokens": tokens}, "modelContextWindow": window}}
     job.observe_codex_event(event)
