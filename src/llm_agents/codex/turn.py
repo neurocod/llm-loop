@@ -440,6 +440,9 @@ class _HeldReport:
         elif child_finished:
             self.uncertain(wait, wait.snapshot_error or "AmbiguousReportWriter", current)
         else:
+            # The previous dispute belongs to different bytes. This draft
+            # has a single failed writer and can retire on a readable change.
+            self.clear_uncertainty(wait)
             wait.report_restore = self.checkpoint
             wait.failed_draft = current
 

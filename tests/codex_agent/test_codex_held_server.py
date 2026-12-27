@@ -1000,6 +1000,7 @@ def test_unchanged_after_locked_start(
 @pytest.mark.parametrize("change, order, draft_reads", [
     ("start", "aArR", 1),
     ("disputed", "abABrR", 2),
+    ("after-dispute", "abABcCrR", 1),
     ("verdict", "aArcCR", 3),
     ("verdict-after-lock", "aArbBcCR", 4),
 ])
@@ -1008,6 +1009,9 @@ def test_reused_readable_draft(
     record, report = worker_report
     write_on_start("t-main1", b"partial")
     writer = "t-b" if change == "disputed" else "t-a"
+    if change == "after-dispute":
+        write_on_start("t-b", b"disputed")
+        writer = "t-c"
     write_on_start(writer, b"draft")
     reads = []
     original = type(report).read_bytes
@@ -1020,7 +1024,7 @@ def test_reused_readable_draft(
 
     held_turn.when(_turn_event(protocol.N_TURN_STARTED, writer),
                    lambda: monkeypatch.setattr(type(report), "read_bytes", read))
-    if change in ("start", "disputed"):
+    if change in ("start", "disputed", "after-dispute"):
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
                        lambda: report.write_bytes(b"other"))
         write_on_start("t-main2", b"draft")
