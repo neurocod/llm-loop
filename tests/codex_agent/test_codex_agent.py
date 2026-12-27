@@ -1431,6 +1431,16 @@ def test_the_turn_start_reply_names_the_turn_the_wrapper_sends_about_children():
     assert runner.active_turn == "t-wrap"
 
 
+def _record_event(records, on_event, method, params):
+    row = _event(method, params)
+    records.append(row)
+    on_event(row)
+
+
+def _notify_turn(records, runner, method, name, status=""):
+    _record_event(records, runner.on_event, method, {"turn": {"id": name, "status": status}})
+
+
 def _trace_from_records(path, records):
     path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
     return events.last_turn_trace(path)
@@ -1444,9 +1454,7 @@ def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name)
     class Stub:
         def request(self, method, params, timeout=0, on_event=None, on_poll=None):
             for notification in (protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED):
-                event = _event(notification, {"turn": {"id": name}})
-                records.append(event)
-                on_event(event)
+                _record_event(records, on_event, notification, {"turn": {"id": name}})
             if lost:
                 raise TimeoutError("no reply")
             return {"turn": {}}
@@ -1476,25 +1484,20 @@ def test_attempt_replay_matches_worker(tmp_path, boundary, reply):
     records = [{"_meta": events.TURN_META}]
     runner = TurnRunner()
 
-    def notify(method, name, status=""):
-        row = _event(method, {"turn": {"id": name, "status": status}})
-        records.append(row)
-        runner.on_event(row)
-
-    notify(protocol.N_TURN_STARTED, "old")
-    notify(protocol.N_TURN_COMPLETED, "old", "failed")
+    _notify_turn(records, runner, protocol.N_TURN_STARTED, "old")
+    _notify_turn(records, runner, protocol.N_TURN_COMPLETED, "old", "failed")
     runner = TurnRunner(earlier=runner)
     records.append({"_meta": boundary, "reachable": True})
     runner.turn_start_sent()
     records.append({"_meta": events.TURN_REQUEST_META})
     runner.turn_start_answered(reply)
     records.append({"_meta": events.TURN_REPLY_META, "turnId": reply})
-    notify(protocol.N_TURN_STARTED, "old")
+    _notify_turn(records, runner, protocol.N_TURN_STARTED, "old")
     if not reply:
-        notify(protocol.N_TURN_COMPLETED, "old", "failed")
+        _notify_turn(records, runner, protocol.N_TURN_COMPLETED, "old", "failed")
         assert not runner.done and not _trace_from_records(path, records).ended
-    notify(protocol.N_TURN_STARTED, "next")
-    notify(protocol.N_TURN_COMPLETED, "next", "completed")
+    _notify_turn(records, runner, protocol.N_TURN_STARTED, "next")
+    _notify_turn(records, runner, protocol.N_TURN_COMPLETED, "next", "completed")
     assert runner.done and not runner.active_turn
     assert _trace_from_records(path, records).status == runner.outcome.status == "completed"
 
@@ -1527,23 +1530,18 @@ def test_repeated_anonymous_start_before_reply(tmp_path):
     records = [{"_meta": events.TURN_META}]
     runner = TurnRunner()
 
-    def notify(method, name, status=""):
-        row = _event(method, {"turn": {"id": name, "status": status}})
-        records.append(row)
-        runner.on_event(row)
-
     class Stub:
         def request(self, method, params, timeout=0, on_event=None, on_poll=None):
             for name in ("", "B"):
-                notify(protocol.N_TURN_STARTED, name)
-                notify(protocol.N_TURN_COMPLETED, name, "completed")
-            notify(protocol.N_TURN_STARTED, "")
+                _notify_turn(records, runner, protocol.N_TURN_STARTED, name)
+                _notify_turn(records, runner, protocol.N_TURN_COMPLETED, name, "completed")
+            _notify_turn(records, runner, protocol.N_TURN_STARTED, "")
             return {"turn": {}}
 
     steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
     path = tmp_path / "events.jsonl"
     assert not runner.done and not _trace_from_records(path, records).ended
-    notify(protocol.N_TURN_COMPLETED, "", "failed")
+    _notify_turn(records, runner, protocol.N_TURN_COMPLETED, "", "failed")
     assert _trace_from_records(path, records).status == runner.outcome.status == "failed"
 
 
@@ -1555,9 +1553,7 @@ def test_unnamed_reply_uses_start_order(tmp_path):
         params = {"turnId": name}
         if method == protocol.N_ERROR:
             params["error"] = "lost"
-        row = _event(method, params)
-        records.append(row)
-        runner.on_event(row)
+        _record_event(records, runner.on_event, method, params)
 
     class Stub:
         def request(self, method, params, timeout=0, on_event=None, on_poll=None):
@@ -1580,22 +1576,17 @@ def test_request_retires_old_start(tmp_path, reuse):
     records = [{"_meta": events.TURN_META}]
     runner = TurnRunner()
 
-    def notify(method, params):
-        row = _event(method, params)
-        records.append(row)
-        runner.on_event(row)
-
     class Stub:
         def request(self, method, params, timeout=0, on_event=None, on_poll=None):
-            notify(protocol.N_TURN_STARTED, {"turnId": "old"})
+            _record_event(records, runner.on_event, protocol.N_TURN_STARTED, {"turnId": "old"})
             assert not runner.active_turn
             return {"turn": {"id": "old"} if reuse else {}}
 
-    notify(protocol.N_TURN_STARTED, {"turnId": "old"})
-    notify(protocol.N_TURN_COMPLETED, {"turnId": "old"})
+    _record_event(records, runner.on_event, protocol.N_TURN_STARTED, {"turnId": "old"})
+    _record_event(records, runner.on_event, protocol.N_TURN_COMPLETED, {"turnId": "old"})
     steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
     assert runner.active_turn == ("old" if reuse else "")
-    notify(protocol.N_TURN_COMPLETED, {})
+    _record_event(records, runner.on_event, protocol.N_TURN_COMPLETED, {})
     trace = _trace_from_records(tmp_path / "events.jsonl", records)
     assert trace.status == runner.outcome.status == "completed"
 
@@ -1608,13 +1599,9 @@ def test_request_drops_previous_anonymous_error(tmp_path):
         def request(self, method, params, timeout=0, on_event=None, on_poll=None):
             return {"turn": {}}
 
-    error = _event(protocol.N_ERROR, {"error": "previous"})
-    records.append(error)
-    runner.on_event(error)
+    _record_event(records, runner.on_event, protocol.N_ERROR, {"error": "previous"})
     steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
-    done = _event(protocol.N_TURN_COMPLETED, {})
-    records.append(done)
-    runner.on_event(done)
+    _record_event(records, runner.on_event, protocol.N_TURN_COMPLETED, {})
     trace = _trace_from_records(tmp_path / "events.jsonl", records)
     assert trace.status == runner.outcome.status == "completed"
 
@@ -1626,11 +1613,6 @@ def test_unnamed_reply_continuations(tmp_path, first, other):
     runner = TurnRunner()
     path = tmp_path / "events.jsonl"
 
-    def notify(method, name, status=""):
-        row = _event(method, {"turn": {"id": name, "status": status}})
-        records.append(row)
-        runner.on_event(row)
-
     def check(expected):
         trace = _trace_from_records(path, records)
         assert trace.ended == (runner.done and not runner.active_turn) == bool(expected)
@@ -1640,7 +1622,7 @@ def test_unnamed_reply_continuations(tmp_path, first, other):
 
     class Stub:
         def request(self, method, params, timeout=0, on_event=None, on_poll=None):
-            notify(protocol.N_TURN_STARTED, first)
+            _notify_turn(records, runner, protocol.N_TURN_STARTED, first)
             check("")
             return {"turn": {}}
 
@@ -1648,21 +1630,21 @@ def test_unnamed_reply_continuations(tmp_path, first, other):
     check("")
     overlap = first and other
     if not overlap:
-        notify(protocol.N_TURN_COMPLETED, first, "completed")
+        _notify_turn(records, runner, protocol.N_TURN_COMPLETED, first, "completed")
         check("completed")
-    notify(protocol.N_TURN_STARTED, other)
+    _notify_turn(records, runner, protocol.N_TURN_STARTED, other)
     check("")
-    notify(protocol.N_TURN_COMPLETED, other, "failed")
+    _notify_turn(records, runner, protocol.N_TURN_COMPLETED, other, "failed")
     if overlap:
         check("")
-        notify(protocol.N_TURN_COMPLETED, first, "completed")
+        _notify_turn(records, runner, protocol.N_TURN_COMPLETED, first, "completed")
     check("failed")
     if other:
-        notify(protocol.N_TURN_STARTED, other)
+        _notify_turn(records, runner, protocol.N_TURN_STARTED, other)
         check("failed")  # A named replay cannot reopen a completed turn.
-    notify(protocol.N_TURN_STARTED, "")
+    _notify_turn(records, runner, protocol.N_TURN_STARTED, "")
     check("")
-    notify(protocol.N_TURN_COMPLETED, "", "completed")
+    _notify_turn(records, runner, protocol.N_TURN_COMPLETED, "", "completed")
     check("completed")
 
 
@@ -1681,9 +1663,7 @@ def test_anonymous_continuation_keeps_its_own_verdict(tmp_path, named):
     def step(method, name, expected, status=""):
         params = {"turn": {"id": name, "status": status}} if method != protocol.N_ERROR else {
             "error": "unattributed"}
-        row = _event(method, params)
-        records.append(row)
-        runner.on_event(row)
+        _record_event(records, runner.on_event, method, params)
         trace = _trace_from_records(path, records)
         assert trace.ended == runner.done == bool(expected)
         assert trace.status == runner.outcome.status == expected

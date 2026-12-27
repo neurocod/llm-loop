@@ -473,6 +473,10 @@ class MainTurnActivity:
     def ended(self, name: str) -> bool:
         return name in self._ended or name in self._retired
 
+    def ended_named(self, name: str) -> bool:
+        """Only a nonempty ID identifies a replay across anonymous starts."""
+        return bool(name and self.ended(name))
+
     def started(self, name: str) -> bool:
         # A reply can activate a turn before its first start. Only an
         # actual announcement makes a later named start a replay.
@@ -592,7 +596,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         elif method == N_ERROR or trace.capacity_retry:
             # Late work still counts below, but cannot end a live retry.
             name = logged_turn_id(message) or active.current
-            if not codex_app_from_sub_agent(message, main) and not (name and active.ended(name)):
+            if not codex_app_from_sub_agent(message, main) and not active.ended_named(name):
                 if method == N_ERROR:
                     trace.capacity_retry = capacity_retry_note(message)
                     if not (message.get("params") or {}).get("willRetry"):
@@ -679,7 +683,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             # turn sent about the children) ends nothing: the wrapper may
             # still wait, interrupt or send.
             name = logged_turn_id(message) or active.current
-            if name and active.ended(name):
+            if active.ended_named(name):
                 continue
             turn = codex_app_verdict(message.get("params") or {}, prior_error=name in errors)
             status = str(turn["status"])

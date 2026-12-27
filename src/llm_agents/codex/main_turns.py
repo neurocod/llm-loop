@@ -173,7 +173,7 @@ class MainTurns:
 
     def ended(self, turn_id: str) -> bool:
         """A replay of this named turn can no longer start or finish work."""
-        return bool(turn_id and self._activity.ended(turn_id))
+        return self._activity.ended_named(turn_id)
 
     def started(self, turn_id: str) -> bool:
         """Accept each named announcement once, even across requests."""
