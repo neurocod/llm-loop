@@ -810,6 +810,7 @@ class SubAgentTracker:
         # A checkpoint can outlive an overlapping main turn. Count only
         # newly accepted completions, never replays or interrupt requests.
         self.last_child_completion = 0
+        self.last_write_off = 0
         self.last_child_verdict = (0, False, frozenset())
         self._answered: dict[int, int] = {}
         self._answer_from: dict[int, int] = {}
@@ -1884,6 +1885,9 @@ class SubAgentTracker:
                 clock.expired = True
             if child.running and child.cut_by is not None and now >= child.cut_by:
                 self._end(child)
+                # A late verdict can replace the result or its end order.
+                # Keep the original write-off visible to report observers.
+                self.last_write_off = self._event_order
 
     def next_due(self) -> Optional[float]:
         """When the next child has to be interrupted or written off; None when

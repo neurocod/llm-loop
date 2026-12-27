@@ -44,6 +44,7 @@ class _HeldReport:
     owners: frozenset[str] = frozenset()
     possible_children: frozenset[ChildWriter] = frozenset()
     child_since_read: bool = False
+    write_off_at_read: int = 0
     child_at_change: bool = False
     child_finished: bool = False
     pending: list[Union[_HeldBytes, _PendingVerdict]] = field(default_factory=list)
@@ -86,7 +87,8 @@ class _HeldReport:
         current = self.reports.capture(self.report)
         # A successful child can close without triggering a read. It can
         # account for a change up to this observation, never a later one.
-        finished = self.child_since_read
+        finished = self.child_since_read or subs.last_write_off > self.write_off_at_read
+        self.write_off_at_read = subs.last_write_off
         self.child_since_read = False
         if self.boundary is not None:
             if self.boundary.snapshot is None:

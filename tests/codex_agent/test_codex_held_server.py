@@ -1051,7 +1051,7 @@ def test_unchanged_after_locked_start(
     ("disputed", "abABrXRZ", 2),
     ("disputed", "abABrkR", 2),
     ("disputed", "abABrkcCR", 2),
-    ("disputed-after-child", "abABrkcCR", 2),
+    ("disputed-after-child", "abABrckCR", 3),
     ("disputed", "abABrcCXZR", 2),
     ("after-dispute", "abABcCrR", 1),
     ("verdict", "aArcCR", 3),
@@ -1088,17 +1088,20 @@ def test_reused_readable_draft(
                        lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
     if change in ("start", "locked-start", "disputed", "after-dispute"):
         if not silent:
-            held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
-                           lambda: report.write_bytes(b"other"))
             if after_child:
-                # C saw the unchanged baseline after the child ended.
+                # C first observes R's change and sees it unchanged after
+                # the child ends. An ownerless change would retire the dispute.
+                write_on_start("t-main2", b"other")
                 held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-c"),
                                lambda: report.write_bytes(b"draft"))
-            elif child_inside:
-                held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
-                               lambda: report.write_bytes(b"draft"))
             else:
-                write_on_start("t-new" if shared else "t-main2", b"draft")
+                held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, writer),
+                               lambda: report.write_bytes(b"other"))
+                if child_inside:
+                    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                                   lambda: report.write_bytes(b"draft"))
+                else:
+                    write_on_start("t-new" if shared else "t-main2", b"draft")
     else:
         # Only C sees the change. R then writes the old bytes as sole owner.
         if change == "verdict-after-lock":
@@ -1116,7 +1119,7 @@ def test_reused_readable_draft(
     if change in ("locked-start", "verdict-after-lock"):
         assert len(failures) == 2
     baseline = b"draft" if silent else b"other"
-    expected = [b"draft"] * draft_reads + [baseline] * (3 if after_child else 1) + [b"draft"]
+    expected = [b"draft"] * draft_reads + [baseline] * (2 if after_child else 1) + [b"draft"]
     assert reads[:len(expected)] == expected
     if silent or shared or (child_inside and not after_child):
         assert report.read_bytes() == b"draft"
@@ -1126,6 +1129,52 @@ def test_reused_readable_draft(
     _check_report(outcome, report, b"draft")
     assert AgentStore("w").read_answer() == outcome.text
     assert not outcome.report_read_error
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("late", [None, "completed", "failed"])
+def test_reused_draft_after_write_off(held_turn, worker_report, write_on_start, monkeypatch,
+                                      reply, late):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-b", b"draft")
+    original = TurnRunner.on_event
+    clock = held_turn.clock
+    cut = []
+    if late:
+        # C observes the cut writer's bytes before its delayed verdict.
+        order = "abABrckCR"
+        held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
+                       lambda: report.write_bytes(b"other"))
+        trigger = _turn_event(protocol.N_TURN_STARTED, "t-main2")
+    else:
+        # C fails while the writer is open. Only R sees the rewrite.
+        order = "abABrcCkR"
+        write_on_start("t-main2", b"other")
+        trigger = _turn_event(protocol.N_TURN_COMPLETED, "t-c")
+
+    def deliver(runner, message):
+        if KID_ENDED(message):
+            assert cut
+            if not late:
+                return
+            message["params"]["turn"]["status"] = late
+        original(runner, message)
+        if trigger(message):
+            report.write_bytes(b"draft")
+            subs = runner.subs
+            assert subs.open_writers()
+            subs.interrupt_open(clock.monotonic() + subagents.SUB_AGENT_INTERRUPT_S)
+            clock.skip(subagents.SUB_AGENT_INTERRUPT_S)
+            subs.write_off(clock.monotonic())
+            assert not subs.open_writers()
+            cut.append(True)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    outcome = held_turn("held-writers-" + _reply_order(order, reply),
+                        sandbox=record.sandbox, role=record.role)
+    assert cut and report.read_bytes() == b"draft"
+    _check_partial_message(outcome, "AmbiguousReportWriter")
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
