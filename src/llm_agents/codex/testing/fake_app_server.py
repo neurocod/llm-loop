@@ -580,7 +580,18 @@ def held_child_turn():
                 spawn("th-fake", "th-peer", "/root/peer", "t-peer")
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
-            if "-pause-" in SCENARIO or "-inside-" in SCENARIO:
+            if "-known-" in SCENARIO:
+                writer_child_done()
+                root_turn("t-a")
+                fail("automatic failed", "other", turn_id="t-a")
+                root_turn("t-b")
+                spawn("th-fake", "th-new", "/root/new", "t-new")
+                if "-paused-" in SCENARIO:
+                    child_done("th-new", "t-new", status="failed")
+                else:
+                    spawn("th-fake", "th-other", "/root/other", "t-other")
+                root_done("t-b")
+            elif "-pause-" in SCENARIO or "-inside-" in SCENARIO:
                 root_turn("t-a")
                 if "-inside-" in SCENARIO:
                     writer_child_done(True)
@@ -685,6 +696,12 @@ def held_child_turn():
                 sys.exit(1)
             elif event in ("k", "K"):
                 writer_child_done(event == "K")
+            elif event == "X":
+                spawn("th-fake", "th-new", "/root/new", "t-new")
+            elif event == "Z":
+                child_done("th-new", "t-new", status="failed")
+                if "-known-" in SCENARIO:
+                    child_done("th-other", "t-other")
             elif event.islower():
                 root_turn(name)
             elif event in ("R", "S"):

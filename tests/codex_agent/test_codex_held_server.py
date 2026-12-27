@@ -917,9 +917,54 @@ def test_drop_with_sibling(held_turn, worker_report, write_on_start, order, hold
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("paused", [True, False])
+def test_known_draft_before_failed_child(held_turn, worker_report, write_on_start, reply, paused):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-a", b"draft")
+    order = "rR" if paused else "ZrR"
+    sequence = "p" + order if reply == "before" else order + "p"
+    prefix = "held-writers-known-paused-" if paused else "held-writers-known-"
+    outcome = held_turn(prefix + sequence, arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
+                        sandbox=record.sandbox, role=record.role)
+    _check_report(outcome, report, b"partial")
+    assert not outcome.report_read_error
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("order", ["aAKrR", "raKAR", "raXZAR", "rR"])
+def test_child_at_observation(held_turn, worker_report, write_on_start, reply, order):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    if order == "aAKrR":
+        write_on_start("t-a", b"disputed")
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       lambda: report.write_bytes(b"partial"))
+    elif order == "rR":
+        # A write after the last verdict but before the resend starts
+        # cannot be the resend's answer.
+        held_turn.when(KID_ENDED, lambda: report.write_bytes(b"observed"))
+    else:
+        write_on_start("t-main2", b"observed")
+    sequence = "p" + order if reply == "before" else order + "p"
+    outcome = held_turn("held-writers-" + sequence, arrives=None if "K" in order else KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    if order in ("raKAR", "rR"):
+        assert report.read_bytes() == b"observed"
+        assert outcome.status == "completed" and outcome.report_source == "message"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.text.startswith("partial report")
+    else:
+        _check_report(outcome, report, b"partial" if order == "aAKrR" else b"observed")
+        assert not outcome.report_read_error
+    assert AgentStore("w").read_answer() == outcome.text
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("boundary", [protocol.N_TURN_STARTED, protocol.N_TURN_COMPLETED])
 @pytest.mark.parametrize("order", ["bBrR", "sSaArR"])
 def test_unchanged_after_locked_start(
-        held_turn, worker_report, write_on_start, monkeypatch, reply, order):
+        held_turn, worker_report, write_on_start, monkeypatch, reply, order, boundary):
     record, report = worker_report
     write_on_start("t-main1", b"partial")
     write_on_start("t-s", b"confirmed")
@@ -932,7 +977,8 @@ def test_unchanged_after_locked_start(
             raise PermissionError
         return read(path)
 
-    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-" + order[0]),
+    target = "a" if boundary == protocol.N_TURN_STARTED and order.startswith("s") else order[0]
+    held_turn.when(_turn_event(boundary, "t-" + target),
                    lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
     outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
                         arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
@@ -987,6 +1033,8 @@ def test_shared_writer_before_child_end(held_turn, worker_report, write_on_start
     outcome = held_turn(prefix + sequence, arrives=KID_ENDED if order == "rR" else None,
                         sandbox=record.sandbox, role=record.role)
     assert report.read_bytes() == b"disputed"
+    assert outcome.status == "completed" and outcome.report_source == "message"
+    assert outcome.text.startswith("partial report")
     assert outcome.report_read_error == "AmbiguousReportWriter"
     assert "disputed" not in AgentStore("w").read_answer()
 
