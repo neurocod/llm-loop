@@ -2204,16 +2204,27 @@ def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_
     assert archived["path"] == str(disputed)
 
 
-@pytest.mark.parametrize("stage", ["create", "write", "log", "denied"])
+@pytest.mark.parametrize("stage", ["create", "write", "log", "denied", "retry-denied", "retry-log"])
 def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage):
     record, report = worker_report
     original, read = TurnRunner.on_event, type(report).read_bytes
     create = report_snapshots.tempfile.NamedTemporaryFile
     stopped, rereads = [], []
+    retry = stage.startswith("retry-")
+    if retry:
+        close = protocol.AppServer.close
+        errors = [KeyboardInterrupt, OSError]
+
+        def fail_close(server):
+            if errors:
+                raise errors.pop(0)
+            close(server)
+
+        monkeypatch.setattr(protocol.AppServer, "close", fail_close)
 
     def interrupt(*args):
         stopped.append(stage)
-        if stage == "denied":
+        if stage in ("denied", "retry-denied"):
             raise PermissionError
         raise KeyboardInterrupt
 
@@ -2225,7 +2236,7 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     def archive(**kwargs):
         if kwargs.get("prefix") != "report.disputed.":
             return create(**kwargs)
-        if stage in ("create", "denied"):
+        if stage in ("create", "denied") or (stage == "retry-denied" and not stopped):
             interrupt()
         stream = create(**kwargs)
         if stage == "write":
@@ -2235,10 +2246,20 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     def deliver(runner, message):
         if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
             message["params"]["turn"]["status"] = "failed"
-            if stage == "log":
+            if retry:
+                report.write_bytes(b"later draft")
+            if stage in ("log", "retry-log"):
                 wait = runner.servers.wait
                 log = wait.log
-                wait.log = lambda m: interrupt() if m.get("_meta") == "report_disputed" else log(m)
+
+                def log_once(message):
+                    if stage == "log" and message.get("_meta") == "report_disputed":
+                        interrupt()
+                    log(message)
+                    if message.get("_meta") == "report_disputed" and not stopped:
+                        interrupt()
+
+                wait.log = log_once
         original(runner, message)
 
     monkeypatch.setattr(TurnRunner, "on_event", deliver)
@@ -2260,7 +2281,16 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
         with pytest.raises(KeyboardInterrupt):
             run()
     assert stopped == [stage] and not rereads
-    assert read(report) == b"rejected"
+    if retry:
+        assert not errors and read(report) == b"later draft"
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert disputed.read_bytes() == b"rejected"
+        entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
+        if stage == "retry-denied":
+            assert entries.pop(0)["error"] == "PermissionError"
+        assert [m["path"] for m in entries] == [str(disputed)]
+    else:
+        assert read(report) == b"rejected"
     assert store.read_answer().startswith("## Report\n### Done\nfirst")
     assert "waiting for the last report" in store.read_answer()
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]

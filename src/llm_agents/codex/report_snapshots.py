@@ -221,20 +221,18 @@ class ReportSnapshots:
         self.report_error = error or "AmbiguousReportWriter"
 
     @staticmethod
-    def archive_dispute(candidate: Optional[Snapshot], log: Callable[[dict], None]) -> None:
+    def archive_dispute(candidate: Snapshot) -> dict:
         # The live entry may already contain a third version. Keep the
         # candidate separately without ever replacing a writer's path.
-        if candidate is None or candidate[1] is None:
-            return
         path, data = candidate
+        assert data is not None
         try:
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix="report.disputed.",
                                              suffix=".md", delete=False) as copy:
                 copy.write(data)
         except OSError as exc:
-            log({"_meta": "report_disputed", "error": type(exc).__name__})
-        else:
-            log({"_meta": "report_disputed", "path": copy.name})
+            return {"_meta": "report_disputed", "error": type(exc).__name__}
+        return {"_meta": "report_disputed", "path": copy.name}
 
     def restore_report(self, *, stopped: bool) -> None:
         """Restore only after shutdown. A timed-out writer may still be live."""

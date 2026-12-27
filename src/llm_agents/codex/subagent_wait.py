@@ -267,11 +267,12 @@ class SubAgentWait:
         # Even Ctrl+C inside the archive or log must find the saved
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
-        # A failed close runs settlement again. Keep a single copy even
-        # when the server never stops and restoration remains unsafe.
+        # A failed close runs settlement again. Retry a failed copy, but
+        # record a completed one before Ctrl+C can interrupt the log.
         if wrapper and not wrapper.archived and archive and report_text(archive[1]):
-            self.reports.archive_dispute(archive, self.log)
-            wrapper.archived = True
+            event = self.reports.archive_dispute(archive)
+            wrapper.archived = "path" in event
+            self.log(event)
         self.reports.restore_report(stopped=stopped)
         if stopped:
             self.wrapper = None
