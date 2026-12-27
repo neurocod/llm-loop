@@ -1771,7 +1771,7 @@ def test_message_report_child_file_only(held_turn, worker_report, tagged):
     assert "turnId" not in selection and selection["read_error"] == "AmbiguousReportWriter"
 
 
-@pytest.mark.parametrize("locked", [False, True, "once"])
+@pytest.mark.parametrize("locked", [False, True, "once", "early"])
 def test_message_report_late_writer(monkeypatch, held_turn, worker_report, locked):
     record, report = worker_report
     held_turn.when(KID_ENDED, lambda: report.write_bytes(b"early"))
@@ -1782,7 +1782,7 @@ def test_message_report_late_writer(monkeypatch, held_turn, worker_report, locke
         failures = []
 
         def blocked(copy):
-            if locked == "once" and failures:
+            if (locked == "once" and failures) or (locked == "early" and copy.candidate[1] != b"early"):
                 return archive(copy)
             failures.append(copy)
             return {"_meta": "report_disputed", "error": "PermissionError"}
@@ -1798,8 +1798,12 @@ def test_message_report_late_writer(monkeypatch, held_turn, worker_report, locke
         selection, end = list(AgentStore("w").events())[-2:]
         assert end["_meta"] == events.END_META and selection["turnId"] == "t-main2"
         assert selection["read_error"] == outcome.report_read_error
-    assert report.read_bytes() == (b"late" if locked is True else b"resend message")
-    if locked is not True:
+    assert report.read_bytes() == (b"late" if locked in (True, "early") else b"resend message")
+    if locked == "early":
+        assert len(failures) > 1
+        copy, = report.parent.glob("report.disputed.*.md")
+        assert copy.read_bytes() == b"late"
+    elif locked is not True:
         assert sorted(p.read_bytes() for p in report.parent.glob("report.disputed.*.md")) == [
             b"early", b"late"]
 
