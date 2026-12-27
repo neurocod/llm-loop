@@ -122,30 +122,35 @@ class HeldAttempt(Attempt, Protocol):
 class _WrapperCandidate:
     boundary: int
     captured: int
+    contested: bool
     saved: Snapshot
     candidate: Optional[Snapshot]
     account: SubAgentAccount
     reply: str
     silent: bool = False
 
-    def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> bool:
-        # An interrupted or unreadable comparison never establishes a
-        # baseline, even if a later child reports success.
+    def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> str:
+        """Return the reason to fall back, or an empty string to publish."""
         final = reports.selected_report()
-        if not final or not report_text(final[1]):
-            return True
-        if self.silent:
-            return False
-        if self.candidate is None:
-            return True
-        if not subs.unconfirmed_writer_since(self.boundary):
-            return False
-        # A failure inside the wrapper cannot taint a distinct final
-        # refresh confirmed by a later child with no competing failure.
-        if not reports.final_report or reports.report_error or final == self.candidate:
-            return True
-        return (subs.last_child_completion <= self.captured
-                or subs.unconfirmed_writer_since(self.captured))
+        error = reports.snapshot_error or reports.report_error
+        if not final or (not self.silent and not self.candidate and not reports.final_report):
+            return error or "AmbiguousReportWriter"
+        # Later writers cannot invalidate a clean snapshot. They can
+        # still taint a replacement observed after close.
+        uncertain = (not self.silent and (self.contested or final != self.candidate)
+                     and subs.unconfirmed_writer_since(self.boundary))
+        if not report_text(final[1]):
+            if error or uncertain:
+                return error or "AmbiguousReportWriter"
+            return "FileNotFoundError" if final[1] is None else "EmptyReport"
+        if not uncertain:
+            return ""
+        # A failed sibling inside the wrapper cannot taint a later clean write.
+        if (reports.final_report and not error and final != self.candidate
+                and subs.last_child_completion > self.captured
+                and not subs.unconfirmed_writer_since(self.captured)):
+            return ""
+        return error or "AmbiguousReportWriter"
 
 
 @dataclass
@@ -205,6 +210,10 @@ class SubAgentWait:
             subs.last_child_completion if report is not None and overlapping else None)
         if reports.silent_wrapper:
             reports.silent_wrapper = False
+            if overlapping and reports.snapshot_error:
+                # A concurrent main turn can replace an unreadable file
+                # before the retry. Keep the failed comparison in force.
+                reports.report_error = reports.snapshot_error
             return
         # A subsequent main success supersedes the wrapper verdict.
         self.wrapper = None
@@ -242,18 +251,16 @@ class SubAgentWait:
         if (checkpoint is not None and (interrupted or failed)
                 and subs.last_child_completion > checkpoint):
             self.reports.preserve_automatic_report(interrupted=interrupted)
-        disputed = self.wrapper if self.wrapper and self.wrapper.disputed(subs, self.reports) else None
-        if disputed:
-            error = self.reports.snapshot_error or self.reports.report_error
-            if not error and (disputed.silent or not subs.unconfirmed_writer_since(disputed.boundary)):
-                error = "EmptyReport"
-            self.reports.dispute_wrapper(disputed.saved, error)
-            disputed.account.reply = disputed.reply
+        wrapper = self.wrapper
+        error = wrapper.disputed(subs, self.reports) if wrapper else ""
+        if wrapper and error:
+            self.reports.dispute_wrapper(wrapper.saved, error)
+            wrapper.account.reply = wrapper.reply
         # Even Ctrl+C inside the archive or log must find the saved
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
-        if disputed and self.reports.report_error != "EmptyReport":
-            self.reports.archive_dispute(disputed.candidate, self.log)
+        if wrapper and error and wrapper.candidate and report_text(wrapper.candidate[1]):
+            self.reports.archive_dispute(wrapper.candidate, self.log)
         self.reports.restore_report(stopped=stopped)
         if stopped:
             self.wrapper = None
@@ -546,13 +553,17 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     attempt.main_started()
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
-    if not reason:
-        reply = attempt.message() if attempt.message() != message_before else ""
-        reports = wait.reports
-        # Arm recovery before any interruptible stat or comparison read.
-        if report is not None and saved is not None:
-            wait.wrapper = _WrapperCandidate(boundary, attempt.subs.writer_boundary(),
-                                             (report, saved), None, attempt.sub_agents, reply)
+    if reason:
+        _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
+        return False
+    reply = attempt.message() if attempt.message() != message_before else ""
+    reports = wait.reports
+    # Arm recovery before any interruptible stat or comparison read.
+    if report is not None and saved is not None:
+        wait.wrapper = _WrapperCandidate(
+            boundary, attempt.subs.writer_boundary(), attempt.subs.unconfirmed_writer_since(boundary),
+            (report, saved), None, attempt.sub_agents, reply)
+    try:
         if reports.accept_wrapper(report, saved):
             attempt.sub_agents.reply = reply
             if wait.wrapper:
@@ -566,12 +577,16 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
             candidate = reports.capture(report)
             wait.wrapper.candidate = candidate.snapshot
             reports.report_restore = candidate.snapshot
-            reports.report_error = candidate.error
+            if wait.wrapper.contested:
+                reports.report_error = candidate.error
+            else:
+                reports.snapshot_error = candidate.error  # Retry after close if still alone.
         else:
             wait.wrapper = None
-        return True
-    _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
-    return False
+    except KeyboardInterrupt:
+        reports.report_error = "KeyboardInterrupt"
+        raise
+    return True
 
 
 def _extra_main_turn(server: Server, attempt: Attempt, timeout: float,
