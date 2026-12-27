@@ -257,7 +257,7 @@ LIVE_CHILD_SCENARIOS = (
     "sub-agent-live", "sub-agent-gap", "sub-agent-stale", "sub-agent-stuck",
     "sub-agent-continue", "sub-agent-busy-continue", "sub-agent-late-root",
     "sub-agent-fail", "sub-agent-mixed", "sub-agent-deaf", "sub-agent-mute",
-    "subrep-live", "subrep-fail", "subrep-timeout", "subrep-silent",
+    "subrep-live", "subrep-fail", "subrep-timeout", "subrep-silent", "subrep-late",
     "sub-agent-revive",
     "sub-agent-idle-grand", "sub-agent-done-fail", "sub-agent-done-reject",
     "sub-agent-restart-timeout", "sub-agent-restart-spawn",
@@ -395,6 +395,12 @@ def live_child_turn():
         elif SCENARIO in ("subrep-silent", "subrep-silent-gatefail"):
             # Completes, answering in the message only: no new report.
             wrapper_turn("merged the kid's result in the message only")
+        elif SCENARIO == "subrep-late":
+            root_turn("t-wrap")
+            spawn("th-fake", "th-late", "/root/late", "t-late")
+            root_says("waiting for the last report")
+            root_done("t-wrap")
+            child_done("th-late", "t-late", "finished the report")
         elif SCENARIO == "subrep-timeout":
             # Keeps rewriting the report until the wrapper stops the server.
             root_turn("t-wrap")

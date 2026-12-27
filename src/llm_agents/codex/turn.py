@@ -305,6 +305,8 @@ class TurnRunner(MainAttempt):
         self._saved_answer: Optional[tuple] = None
         self.saved_report: Optional[tuple[Path, Optional[bytes]]] = None
         self.follow_up_kind = ""
+        self.uncleared_report: Optional[tuple[Path, Optional[bytes]]] = None
+        self.unlink_error = ""
         self.report_error = ""
         self._held_answer = None
         # An earlier attempt has results the caller is owed, whatever becomes
@@ -500,6 +502,8 @@ class TurnRunner(MainAttempt):
                 and self._saved_answer is not None and not _completed(self.outcome)):
             # A later automatic turn can still answer while the older one
             # works. Keep this failure until then, without adopting its draft.
+            if self.servers is not None:
+                self.servers.wait.discard_draft()
             self.done = False
 
     def resume_main(self, wait: SubAgentWait, report: Optional[Path]) -> bool:
@@ -508,9 +512,11 @@ class TurnRunner(MainAttempt):
         if self.turns.reported is not self._saved_turn:
             self._saved_turn = self.turns.reported
             self._saved_answer = self.answer()
-            wait.report_restore = None
+            blocked = wait.failed_draft is not None
+            if not blocked:
+                wait.report_restore = None
             wait.child_only = not self.turns.active
-            if report is not None and (self.turns.active or self.subs.open_threads()):
+            if report is not None and (blocked or self.turns.active or self.subs.open_threads()):
                 wait.save_report(report)
         if not self.turns.active:
             return False
@@ -878,6 +884,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     # Keep the actual status of an unfinished follow-up.
                     # Only its answer and provenance come from the base.
                     _keep_answer(base.outcome, outcome)
+                    if runner.follow_up_kind == FOLLOWUP_GATES:
+                        _attach_gates(outcome, base.outcome.gates, 1)
                     if base.saved_report is not None:
                         _restore_report(*base.saved_report)
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
@@ -1108,12 +1116,14 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     return text
 
 
-def _clear_report(report: Path, log: Callable[[dict], None]) -> None:
+def _clear_report(report: Path, log: Callable[[dict], None]) -> str:
     try:
         report.unlink(missing_ok=True)
     except OSError as exc:
         log({"_meta": "report_unlink_error", "path": str(report),
              "error": type(exc).__name__})
+        return type(exc).__name__
+    return ""
 
 
 def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
@@ -1143,8 +1153,16 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
                 return
             data = report.read_bytes()
             runner.saved_report = report, data
+    except FileNotFoundError as exc:
+        runner.saved_report = report, None
+        outcome.report_read_error = type(exc).__name__
+        return
     except OSError as exc:
         outcome.report_read_error = type(exc).__name__
+        return
+    if runner.unlink_error and (runner.uncleared_report is None or
+                                runner.uncleared_report == runner.saved_report):
+        outcome.report_read_error = runner.unlink_error
         return
     # PowerShell 5.1 redirection writes UTF-16; its UTF-8 encoding adds a BOM.
     encoding = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
@@ -1184,7 +1202,9 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     attempts.append(TurnRunner(attempts[-1]))
     attempts[-1].follow_up_kind = kind
     if report is not None:
-        _clear_report(report, log)
+        attempts[-1].unlink_error = _clear_report(report, log)
+        if attempts[-1].unlink_error:
+            attempts[-1].uncleared_report = attempts[-2].saved_report
     try:
         _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
                          on_thread, log, attempts[-1])
@@ -1323,6 +1343,7 @@ def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
     if all(result.passed for result in results) or not done.thread_id:
         _attach_gates(done, results, 0)
         return
+    done.gates = results  # Still available if the gate follow-up is interrupted.
     ok = _send_follow_up(
         record=record, attempts=attempts, done=done, kind=FOLLOWUP_GATES,
         meta={"gates": [result.command for result in results

@@ -80,7 +80,8 @@ class Attempt(Protocol):
     # Fed by `on_event`.
     subs: SubAgentTracker
     # We no longer wait for the main turn. After a timeout _keep_first_answer
-    # sets this even though the server may still run it (subs.main_running).
+    # sets this even if turns.active still names a live turn. subs.main_running
+    # tracks a generation that can read child results, or a busy held server.
     done: bool
     network: NetworkWait
 
@@ -131,6 +132,10 @@ class SubAgentWait:
     # The selected worker report before a continuation or child turn,
     # as (path, bytes or None for "absent").
     report_restore: Optional[tuple[Path, Optional[bytes]]] = None
+    # A failed continuation can leave a draft at the shared path. Compare
+    # before accepting a successor's file, even if Windows denies replacement.
+    # None in the tuple means even the draft was unreadable.
+    failed_draft: Optional[tuple[Path, Optional[bytes]]] = None
     child_only: bool = False
     report_error: str = ""
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -160,16 +165,31 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
-    def save_report(self, report: Path) -> None:
-        self.report_error = ""
+    def save_report(self, report: Path) -> str:
+        """Replace the checkpoint only on a confirmed read or absence."""
         try:
             data = report.read_bytes()
         except FileNotFoundError:
             data = None
         except OSError as exc:
-            self.report_error = type(exc).__name__
-            return  # An unreadable file is not ours to unlink as absent.
+            return type(exc).__name__
+        if self.failed_draft and self.failed_draft[1] in (None, data):
+            return ""
+        self.failed_draft = None
         self.report_restore = report, data
+        return ""
+
+    def discard_draft(self) -> None:
+        if self.report_restore is None:
+            return
+        report, data = self.report_restore
+        if _restore_report(report, data):
+            self.failed_draft = None
+            return
+        try:
+            self.failed_draft = report, report.read_bytes()
+        except OSError:
+            self.failed_draft = report, None
 
     def restore_report(self, *, stopped: bool) -> None:
         """Put back the selected report.
@@ -179,6 +199,7 @@ class SubAgentWait:
             _restore_report(*self.report_restore)
             if stopped:
                 self.report_restore = None
+                self.failed_draft = None
 
 
 def _over(deadline: float) -> None:
@@ -286,6 +307,12 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                         return
                 continue
             if account.turn:
+                # No more requests to send. A child of the wrapper turn
+                # may itself have finished the report after that answer.
+                if (report is not None and wait.child_only and wait.report_restore
+                        and account.turn == subagents.DONE_TURN
+                        and all(f.state != "cut" for f in subs.fates())):
+                    wait.save_report(report)
                 return  # one turn per attempt; the rest is the block's
             clause = (f", and write that complete report to {report} again"
                       if report is not None else "")
@@ -421,16 +448,18 @@ def _pump_idle_main(server: Server, attempt: Attempt,
     return True
 
 
-def _set_report_aside(report: Optional[Path], wait: SubAgentWait) -> Optional[bytes]:
+def _set_report_aside(report: Optional[Path], wait: SubAgentWait,
+                      refresh: bool) -> Optional[bytes]:
     """Read and remove the worker's report before a turn that is asked for a
     new one, as `turn._send_follow_up` clears it: an unchanged file must not
     pass for the new answer. The bytes come back for `_restore_report`."""
     if report is None:
         return None
-    if wait.report_restore is None:
-        wait.save_report(report)
-    if wait.report_restore is None:
-        return None
+    if refresh or wait.report_restore is None:
+        wait.report_error = wait.save_report(report)
+        if wait.report_error:
+            return None  # Keep the previous snapshot for failure recovery.
+    assert wait.report_restore is not None
     try:
         report.unlink(missing_ok=True)
     except OSError as exc:
@@ -438,9 +467,9 @@ def _set_report_aside(report: Optional[Path], wait: SubAgentWait) -> Optional[by
     return wait.report_restore[1]
 
 
-def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
+def _restore_report(report: Optional[Path], data: Optional[bytes]) -> bool:
     if report is None:
-        return
+        return True
     try:
         if data is None:
             report.unlink(missing_ok=True)
@@ -457,7 +486,8 @@ def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
                 staged.unlink(missing_ok=True)
                 raise
     except OSError:
-        pass
+        return False
+    return True
 
 
 def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
@@ -481,9 +511,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     message_before = attempt.message()
     # A child may have finished the report since the main answer.
     # Refresh only after normal settlement with no competing main writer.
-    if wait.child_only and kind == subagents.DONE_TURN:
-        wait.report_restore = None
-    saved = _set_report_aside(report, wait)
+    saved = _set_report_aside(report, wait, wait.child_only and kind == subagents.DONE_TURN)
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()
@@ -491,10 +519,23 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
         **turn_params, "input": [{"type": "text", "text": text}]})
     if not reason:
         wait.report_restore = None
-        if report is not None and saved is not None and not report.exists():
-            _restore_report(report, saved)
-            if attempt.message() != message_before:
-                attempt.sub_agents.reply = attempt.message()
+        if report is not None and saved is not None:
+            # Windows may permit an in-place rewrite but deny deletion.
+            # Only changed bytes then establish a replacement.
+            missing = not report.exists()
+            if wait.report_error and not missing:
+                try:
+                    current = report.read_bytes()
+                    missing = (current == saved or wait.failed_draft in
+                               ((report, None), (report, current)))
+                except OSError:
+                    missing = True
+            wait.report_error = ""
+            if missing:
+                _restore_report(report, saved)
+                if attempt.message() != message_before:
+                    attempt.sub_agents.reply = attempt.message()
+        wait.failed_draft = None
         return True
     _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
     return False

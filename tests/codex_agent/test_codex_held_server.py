@@ -757,6 +757,75 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worke
     assert _interrupts(tmp_path) == KID_INTERRUPTED
 
 
+@pytest.mark.parametrize("before, after", [(b"complete", None), (None, None),
+                                           (b"complete", b"replacement")])
+@pytest.mark.parametrize("interrupt", [True, False, "locked"])
+def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
+                             before, after, interrupt):
+    record, report = worker_report
+    if interrupt == "locked":
+        replace, unlink = type(report).replace, type(report).unlink
+
+        def locked_replace(path, target):
+            if target == report:
+                raise PermissionError
+            return replace(path, target)
+
+        def locked_unlink(path, **kwargs):
+            if path == report and path.exists():
+                raise PermissionError
+            return unlink(path, **kwargs)
+
+        monkeypatch.setattr(type(report), "replace", locked_replace)
+        monkeypatch.setattr(type(report), "unlink", locked_unlink)
+    if before is not None:
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                       lambda: report.write_bytes(before))
+    pump = steer.SteeringServer.pump
+
+    def inject(server, deadline, on_event):
+        def deliver(method, name, thread="th-fake", **fields):
+            on_event(_event(method, {"threadId": thread, "turn": {"id": name, **fields}}))
+
+        def receive(message):
+            on_event(message)
+            if (events.completed_item(message) or {}).get("text") != "unfinished":
+                return
+            deliver(protocol.N_TURN_STARTED, "brief")
+            report.write_bytes(b"partial")
+            deliver(protocol.N_TURN_COMPLETED, "brief", status="failed")
+            deliver(protocol.N_TURN_STARTED, "last")
+            if after is not None:
+                report.write_bytes(after)
+            if not interrupt:
+                deliver(protocol.N_TURN_COMPLETED, "t-kid", "th-kid", status="completed")
+            deliver(protocol.N_TURN_COMPLETED, "last", status="completed")
+
+        if server._main.turns.reported_id == "last" and server._main.turns.active:
+            if interrupt:
+                raise KeyboardInterrupt
+            deliver(protocol.N_TURN_COMPLETED, "t-self", status="completed")
+            return
+        pump(server, deadline, receive)
+
+    monkeypatch.setattr(steer.SteeringServer, "pump", inject)
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "sibling-open",
+                                  sandbox=record.sandbox, role=record.role)
+
+    if interrupt:
+        with pytest.raises(KeyboardInterrupt):
+            run()
+    else:
+        assert run().status == "completed"
+    expected = after or before
+    assert AgentStore("w").read_answer().startswith(
+        expected.decode() if expected else "selected answer")
+    if interrupt != "locked" or after:
+        assert (report.read_bytes() if report.exists() else None) == expected
+
+
 @pytest.mark.parametrize("scenario", ["subrep-silent", "subrep-fail"])
 @pytest.mark.parametrize("draft", [False, True])
 def test_child_completes_report_after_main_answer(
@@ -797,7 +866,84 @@ def test_unreadable_report_cannot_replace_child_reply(
     assert report.exists()
 
 
-@pytest.mark.parametrize("kind", ["expect", "gate", "silent"])
+def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report):
+    record, report = worker_report
+    read = type(report).read_bytes
+    reads = []
+
+    def transient(path):
+        if path == report:
+            reads.append(path)
+            if len(reads) == 2:
+                raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(type(report), "read_bytes", transient)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-fail",
+                                 sandbox=record.sandbox, role=record.role)
+    assert len(reads) >= 2
+    assert "### Done\nfirst" in outcome.text
+    assert outcome.text.startswith(report.read_text(encoding="utf-8"))
+    assert b"### Done\nfirst" in report.read_bytes()
+
+
+def test_snapshot_error_before_continuation(tmp_path, monkeypatch, worker_report, held_turn):
+    record, report = worker_report
+    read = type(report).read_bytes
+    failures = []
+
+    def transient(path):
+        if path == report and not failures:
+            failures.append(path)
+            raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(type(report), "read_bytes", transient)
+    held_turn.when(KID_ENDED, lambda: report.write_bytes(b"final report"))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "sub-agent-continue",
+                                 sandbox=record.sandbox, role=record.role)
+    assert failures and outcome.text.startswith("final report")
+
+
+def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held_turn):
+    record, report = worker_report
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"),
+                   lambda: report.write_bytes(b"final report"))
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                 sandbox=record.sandbox, role=record.role)
+    assert outcome.text.startswith("final report")
+    assert report.read_bytes() == b"final report"
+    assert len(wire.turn_starts(tmp_path)) == 2
+
+
+@pytest.mark.parametrize("scenario", ["subrep-live", "subrep-silent",
+                                      "report-fallback", "report-partial"])
+def test_locked_unlink(tmp_path, monkeypatch, worker_report, scenario):
+    record, report = worker_report
+    unlink = type(report).unlink
+    blocked = []
+
+    def locked(path, **kwargs):
+        if path == report and path.exists():
+            blocked.append(path)
+            raise PermissionError
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(type(report), "unlink", locked)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                                 sandbox=record.sandbox, role=record.role,
+                                 expect="^### Not done")
+    assert blocked and outcome.report_source == "file"
+    assert "### Done" in outcome.text
+    if scenario.startswith("subrep"):
+        assert "merged the kid's result" in outcome.text
+        assert ("### Done\nfirst" in outcome.text) == (scenario == "subrep-silent")
+    else:
+        assert outcome.expect_met
+        assert bool(outcome.report_note) == (scenario == "report-fallback")
+
+
+@pytest.mark.parametrize("kind", ["expect", "gate", "silent", "absent"])
 def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, kind):
     record, report = worker_report
     original = TurnRunner.on_event
@@ -815,13 +961,22 @@ def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, ki
                             wire.GateRunner({wire.GATES[0]: [1]}),
                             commands=wire.GATES[:1], record=record)
         else:
-            wire.run_fake_turn(tmp_path, monkeypatch,
-                               "report-silent" if kind == "silent" else "report-partial",
+            scenario = {"silent": "report-silent", "absent": "report-missing"}
+            wire.run_fake_turn(tmp_path, monkeypatch, scenario.get(kind, "report-partial"),
                                sandbox=record.sandbox, role=record.role, expect="^### Not done")
     store = AgentStore("w")
-    assert store.read_answer() == "## Report\n### Done\nEdited café."
+    if kind == "absent":
+        assert store.read_answer() == "Finished editing."
+        assert not report.exists()
+        return
+    answer = "## Report\n### Done\nEdited café."
+    if kind == "gate":
+        assert store.read_answer().startswith(answer + "\n\n## Wrapper gates")
+        assert "- FAIL" in store.read_answer() and wire.GATES[0] in store.read_answer()
+    else:
+        assert store.read_answer() == answer
     assert [m["source"] for m in store.events() if m.get("_meta") == events.REPORT_META] == ["file"]
-    assert report.read_text(encoding="utf-8") == store.read_answer()
+    assert report.read_text(encoding="utf-8") == answer
 
 
 def test_a_network_timeout_with_a_live_child_goes_to_a_fresh_server(
