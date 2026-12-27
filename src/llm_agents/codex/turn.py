@@ -398,7 +398,13 @@ class _HeldReport:
                       current: Optional[tuple[Path, Optional[bytes]]]) -> bool:
         # A missed read leaves the draft possible. A readable change ends
         # its lifetime, even if a later writer reproduces the same bytes.
-        if current is None or self.known_draft is None:
+        if current is None:
+            return False
+        if self.known_draft is None:
+            # An ordinary failure lives only in wait. A disputed snapshot
+            # must stay quarantined until a verdict identifies its writer.
+            if not wait.snapshot_error and current != wait.failed_draft:
+                wait.failed_draft = None
             return False
         if current == self.known_draft:
             return True
