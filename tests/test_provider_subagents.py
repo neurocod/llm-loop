@@ -1987,6 +1987,51 @@ def test_network_delayed_start_after_retry_replacement(monkeypatch, reader):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
+def test_network_successor_after_delayed_start(monkeypatch, reader):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(network_retry("X", "A"))
+    wait.on_event(network_retry("Y", "A"))
+    now = 10.0
+    wait.on_event(turn("turn/started", "A", "X"))
+    assert not wait.network.pending
+    wait.on_event(turn("turn/started", "A", "Y"))
+    now = 20.0
+    wait.on_event(network_retry("Y", "A"))
+    assert wait.network.pending_turns == {"A": "Y"}
+    now = 30.0
+    wait.on_event(turn("turn/completed", "A", "Y", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 20
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("waiting", [False, True])
+def test_network_successor_after_replayed_start(monkeypatch, reader, waiting):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    wait.on_event({"method": "item/started", "params": {
+        "threadId": "A", "turnId": "T2", "item": {"type": "commandExecution", "id": "work"}}})
+    if waiting:
+        wait.on_event(network_retry("T2", "A"))
+    now = 10.0
+    wait.on_event(turn("turn/started", "A", "T1"))
+    if waiting:
+        assert wait.network.pending_turns == {"A": "T2"}
+    now = 20.0
+    wait.on_event(turn("turn/started", "A", "T2"))
+    assert not wait.network.pending
+    now = 30.0
+    wait.on_event(network_retry("T2", "A"))
+    assert wait.network.pending_turns == {"A": "T2"}
+    now = 40.0
+    wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
+    assert not wait.network.pending and wait.network.child_s == (30 if waiting else 10)
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
 @pytest.mark.parametrize("shared", [False, True])
 def test_network_threadless_announced_child(monkeypatch, reader, shared):
     now = 0.0

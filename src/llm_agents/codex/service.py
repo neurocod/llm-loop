@@ -180,19 +180,26 @@ class _ChildTurnHistory:
     announced: str = ""
     active: str = ""
     transport: str = ""
+    seen_starts: set[str] = field(default_factory=set)
     isolated: set[str] = field(default_factory=set)
     displaced: set[str] = field(default_factory=set)
     superseded: set[str] = field(default_factory=set)
 
     def _start(self, turn: str) -> bool:
-        # Only a first announcement can confirm a replacement. All IDs
-        # displaced before this boundary now belong to the earlier history.
-        if turn == self.announced:
+        # Live work can clear the current announcement before its replay.
+        if turn in self.seen_starts:
             return False
-        self.superseded.update(self.displaced, self.isolated, {self.announced, self.active, self.transport})
-        self.superseded.difference_update(("", turn))
-        self.displaced.clear()
-        self.isolated.clear()
+        self.seen_starts.add(turn)
+        # A displaced ID's first start is late. It can recover the wait,
+        # but cannot establish that the intervening IDs are older.
+        delayed = turn in self.displaced
+        self.displaced.update({self.announced, self.active, self.transport} - {"", turn})
+        self.displaced.discard(turn)
+        self.isolated.discard(turn)
+        if not delayed:
+            self.superseded.update(self.displaced, self.isolated)
+            self.displaced.clear()
+            self.isolated.clear()
         self.announced = self.active = turn
         self.transport = ""
         return True
