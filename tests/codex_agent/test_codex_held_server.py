@@ -719,7 +719,7 @@ def test_held_report_boundaries(held_turn, worker_report, mode, original):
 
 
 @pytest.mark.parametrize("scenario", [
-    "held-self-restored", "held-self-overlap-file", "held-limit-early",
+    "held-limit-early",
     "held-child-resend-pending", "held-child-resend-late", "held-child-resend-write-late"])
 @pytest.mark.parametrize("original", [None, b"partial"])
 def test_file_before_sibling_failure(held_turn, worker_report, scenario, original):
@@ -735,7 +735,7 @@ def test_file_before_sibling_failure(held_turn, worker_report, scenario, origina
     else:
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"),
                        lambda: report.write_bytes(expected))
-    if scenario in ("held-self-overlap-file", "held-child-resend-write-late"):
+    if scenario == "held-child-resend-write-late":
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
                        lambda: report.write_bytes(b"draft"))
     outcome = held_turn(scenario, arrives=KID_ENDED if scenario.startswith("held-self-") else None,
@@ -748,9 +748,86 @@ def test_file_before_sibling_failure(held_turn, worker_report, scenario, origina
         assert outcome.text.startswith(expected.decode())
 
 
+@pytest.mark.parametrize("original", [None, b"partial"])
+@pytest.mark.parametrize("automatic_first", [True, False])
+@pytest.mark.parametrize("resend", [True, False])
+@pytest.mark.parametrize("automatic", [True, False])
+def test_overlapping_resend_file(held_turn, worker_report, original, automatic_first,
+                                 resend, automatic):
+    record, report = worker_report
+
+    def write(name, data):
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, name),
+                       lambda: report.write_bytes(data))
+
+    if original:
+        write("t-main1", original)
+    if resend:
+        write("t-main2", b"replacement")
+    if automatic:
+        write("t-self", b"draft")
+    scenario = "held-self-overlap-file" if automatic_first else "held-self-restored"
+    outcome = held_turn(scenario, arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed"
+    # Only writes visible before the second announcement have a sole author.
+    ambiguous = resend if automatic_first else automatic
+    expected = original if automatic_first else (b"replacement" if resend else original)
+    if ambiguous:
+        expected = b"replacement" if automatic_first else b"draft"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+    assert (report.read_bytes() if report.exists() else None) == expected
+    if expected and not ambiguous:
+        assert outcome.report_source == "file" and outcome.text.startswith(expected.decode())
+    else:
+        assert outcome.report_source == "message"
+        assert outcome.text.startswith("partial report" if automatic_first else "## Findings")
+    assert "draft" not in outcome.text
+    assert AgentStore("w").read_answer() == outcome.text
+
+
+def test_child_finishing_inside_failed_automatic_turn(held_turn, worker_report):
+    record, report = worker_report
+    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                   lambda: report.write_bytes(b"child file"))
+    outcome = held_turn("held-draft-child-inside-failed",
+                        arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                        sandbox=record.sandbox, role=record.role)
+    assert report.read_bytes() == b"child file"
+    assert outcome.report_read_error == "AmbiguousReportWriter"
+
+
+def test_interrupt_preserves_resend_partial(held_turn, worker_report):
+    record, report = worker_report
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                   lambda: report.write_bytes(b"draft"))
+
+    def interrupt():
+        report.write_bytes(b"replacement")
+        raise KeyboardInterrupt
+
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"), interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        held_turn("held-draft-failed", arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
+    assert report.read_bytes() == b"replacement"
+
+
+def test_unanswered_resend_cannot_publish_an_unfinished_file(held_turn, worker_report):
+    record, report = worker_report
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                   lambda: report.write_bytes(b"unconfirmed"))
+    outcome = held_turn("held-self-unfinished-file", arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed" and len(held_turn.servers) == 2
+    assert report.read_bytes() == b"unconfirmed"
+    assert outcome.report_read_error == "AmbiguousReportWriter"
+    assert "unconfirmed" not in outcome.text
+
+
+@pytest.mark.parametrize("stop", ["failed", "unfinished"])
+@pytest.mark.parametrize("original", [None, b"partial"])
 @pytest.mark.parametrize("transient", [True, False])
 def test_child_refresh_error_before_unfinished_turn(
-        monkeypatch, held_turn, worker_report, transient):
+        monkeypatch, held_turn, worker_report, transient, original, stop):
     record, report = worker_report
     read = type(report).read_bytes
     failures = []
@@ -763,24 +840,28 @@ def test_child_refresh_error_before_unfinished_turn(
 
     def start_draft():
         monkeypatch.setattr(type(report), "read_bytes", read)
-        report.write_bytes(b"draft")
+        if transient:
+            report.write_bytes(b"draft")
 
     def finish_child():
-        if transient:
-            report.write_bytes(b"child file")
+        report.write_bytes(b"child file")
         monkeypatch.setattr(type(report), "read_bytes", locked)
 
-    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main1"),
-                   lambda: report.write_bytes(b"partial"))
+    if original:
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main1"),
+                       lambda: report.write_bytes(original))
     held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
                    finish_child)
     held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"), start_draft)
-    outcome = held_turn("held-draft-child-first-unfinished",
+    outcome = held_turn("held-draft-child-first-" + stop,
                         arrives=_turn_event(protocol.N_TURN_STARTED, "t-self"),
                         sandbox=record.sandbox, role=record.role)
     assert failures and outcome.status == "completed"
-    expected = b"child file" if transient else b"partial"
-    assert report.read_bytes() == expected and outcome.text.startswith(expected.decode())
+    assert report.read_bytes() == b"child file"
+    if transient:
+        assert outcome.text.startswith("child file")
+    else:
+        assert outcome.report_read_error == "PermissionError"
 
 
 @pytest.mark.parametrize("prior", ["absent", "partial", "success"])

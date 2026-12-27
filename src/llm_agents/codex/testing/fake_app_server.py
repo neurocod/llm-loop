@@ -567,7 +567,7 @@ def held_child_turn():
             child_edit("th-kid", "kid.py")
         if SCENARIO == "held-ended-first":
             child_done("th-a", "t-a", "A's result")
-        if SCENARIO.startswith("held-draft-"):
+        if SCENARIO.startswith("held-draft-") or SCENARIO == "held-self-overlap-file":
             root_says("partial report")
         fail(DROP_MESSAGE, "other", reconnect=True)
         if SCENARIO.startswith("held-draft-"):
@@ -579,6 +579,8 @@ def held_child_turn():
                 root_done("t-prior")
             root_turn("t-self")
             root_says("automatic answer" if SCENARIO.endswith("-success") else "discard me")
+            if "-child-inside-" in SCENARIO:
+                child_done("th-kid", "t-kid", "the kid's result")
             if SCENARIO.endswith("-success"):
                 root_done("t-self")
             elif not SCENARIO.endswith("-unfinished"):
@@ -586,7 +588,7 @@ def held_child_turn():
                 if SCENARIO.endswith(("-silent", "-updated")):
                     root_turn("t-silent")
                     root_done("t-silent")
-            if "-child-first-" not in SCENARIO:
+            if "-child-first-" not in SCENARIO and "-child-inside-" not in SCENARIO:
                 child_done("th-kid", "t-kid", "the kid's result")
             if SCENARIO.endswith("-unfinished"):
                 sys.exit(1)
@@ -750,6 +752,8 @@ def held_child_turn():
                 return
             root_turn("t-self")
             root_says("noted")
+            if SCENARIO == "held-self-unfinished-file":
+                sys.exit(1)
             if SCENARIO == "held-self-done":
                 root_done("t-self")
             elif SCENARIO in ("held-self-fail", "held-self-fail-file"):

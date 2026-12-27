@@ -270,6 +270,43 @@ class _PendingUsage:
     context_boundary: int = 0
 
 
+@dataclass
+class _HeldReport:
+    """One shared path during a resend. Only the first announced writer
+    has an interval in which its changes can be attributed to it."""
+
+    checkpoint: tuple[Path, Optional[bytes]]
+    first: Optional[str] = None
+    boundary: Optional[tuple[Path, Optional[bytes]]] = None
+    child_finished: bool = False
+    pending: list[tuple[MainTurn, str, tuple[Path, Optional[bytes]]]] = field(default_factory=list)
+
+    def read(self, wait: SubAgentWait) -> Optional[tuple[Path, Optional[bytes]]]:
+        report = self.checkpoint[0]
+        try:
+            return report, report.read_bytes()
+        except FileNotFoundError:
+            return report, None
+        except OSError as exc:
+            self.uncertain(wait, type(exc).__name__)
+            return None
+
+    @staticmethod
+    def uncertain(wait: SubAgentWait, error: str) -> None:
+        wait.preserve_file = True
+        wait.snapshot_error = wait.report_error = error
+
+    def failed(self, wait: SubAgentWait, name: str,
+               current: tuple[Path, Optional[bytes]]) -> None:
+        if self.child_finished and current != self.checkpoint:
+            self.uncertain(wait, "AmbiguousReportWriter")
+        elif self.boundary is not None and current != self.boundary:
+            self.uncertain(wait, "AmbiguousReportWriter")
+        elif name == self.first and current != self.checkpoint:
+            wait.report_restore = self.checkpoint
+            wait.failed_draft = current
+
+
 class TurnRunner(MainAttempt):
     """Collects one turn's events into a TurnOutcome.
 
@@ -309,9 +346,7 @@ class TurnRunner(MainAttempt):
         self.unlink_error = ""
         self.report_error = ""
         self._held_answer = None
-        self._held_checkpoint: Optional[tuple[Path, Optional[bytes]]] = None
-        self._first_writer: Optional[str] = None
-        self._pending_draft: Optional[tuple[MainTurn, Optional[tuple[Path, Optional[bytes]]], str]] = None
+        self._held_checkpoint: Optional[_HeldReport] = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
@@ -424,18 +459,19 @@ class TurnRunner(MainAttempt):
                 outcome.text, outcome.message_text = self._held_answer
 
     def checkpoint_hold(self, report: Path) -> None:
-        self._first_writer = None
         wait = self.servers.wait
         error = wait.save_report(report)
         if error:
             # Retry a sharing violation before another writer can start.
             error = wait.save_report(report)
-        if error and self._held_checkpoint is not None:
+        if error:
+            _HeldReport.uncertain(wait, error)
             return
         wait.snapshot_error = error
         # Keep a known draft quarantined. Otherwise only an automatic start
         # should arm rollback, even on the second hold of the same server.
-        self._held_checkpoint = wait.report_restore
+        assert wait.report_restore is not None
+        self._held_checkpoint = _HeldReport(wait.report_restore)
         if not wait.failed_draft:
             wait.report_restore = None
 
@@ -454,16 +490,16 @@ class TurnRunner(MainAttempt):
             if method == N_TURN_STARTED:
                 if not self.turns.started(name):
                     return
-                if self._held_checkpoint is not None:
+                held = self._held_checkpoint
+                if held is not None:
                     if self._held_answer is not None:
-                        self.servers.wait.report_restore = self._held_checkpoint
-                        self._held_checkpoint = None
-                    elif self._first_writer is None:
-                        self._first_writer = name
-                    else:
-                        # Once two turns could have written the shared path,
-                        # a sibling's failure cannot identify a draft.
-                        self._held_checkpoint = None
+                        if held.first is None:
+                            self.servers.wait.report_restore = held.checkpoint
+                        held.first = name
+                    elif held.first is None:
+                        held.first = name
+                    elif held.boundary is None and not self.turns.ended(held.first):
+                        held.boundary = held.read(self.servers.wait)
                 self.main_started()
                 self._report()
         owner = self.turns.network_owner
@@ -482,10 +518,13 @@ class TurnRunner(MainAttempt):
         if child:
             child_completion = self.subs.last_child_completion
             self._on_sub_agent(message, item)
-            if (self._held_checkpoint is not None and self._first_writer is None
-                    and self.subs.last_child_completion > child_completion):
-                # A child may finish during the pause or the start RPC.
-                self.checkpoint_hold(self._held_checkpoint[0])
+            held = self._held_checkpoint
+            if held is not None and self.subs.last_child_completion > child_completion:
+                if held.first is None:
+                    # A child may finish during the pause or the start RPC.
+                    self.checkpoint_hold(held.checkpoint[0])
+                elif not self.turns.ended(held.first):
+                    held.child_finished = True
             return
         if method == N_THREAD_STARTED:
             # The first one is ours: a sub-agent's thread can only start
@@ -521,16 +560,20 @@ class TurnRunner(MainAttempt):
         reported = self.turns.reported
         if turn.ended:
             pending = self._pending_usage
-            if (self._held_checkpoint is not None and self._saved_answer is None
+            held = self._held_checkpoint
+            if (held is not None and self._saved_answer is None
                     and (pending is not None or turn is not reported)
-                    and self._first_writer == turn_id and (turn.status != "completed" or turn.error)):
+                    and (held.first == turn_id or held.boundary is not None)
+                    and (turn.status != "completed" or turn.error)):
                 # A turn can fail on either side of the resend reply. Read
                 # its draft now, before the next start can replace the file.
                 wait = self.servers.wait
-                if pending is not None:
-                    self._pending_draft = turn, wait.failed_draft, wait.draft_error
-                wait.report_restore = self._held_checkpoint
-                wait.discard_draft()
+                current = held.read(wait)
+                if current is not None:
+                    if pending is not None:
+                        held.pending.append((turn, turn_id, current))
+                    else:
+                        held.failed(wait, turn_id, current)
             if pending is not None and turn_id:
                 pending.billing_boundaries[turn_id] = len(pending.readings)
             # While turn/start is pending even an announced completion may
@@ -554,6 +597,8 @@ class TurnRunner(MainAttempt):
                     wait.snapshot_error = wait.save_report(wait.report_restore[0])
             else:
                 wait.discard_draft()
+                if held and held.child_finished and wait.failed_draft != held.checkpoint:
+                    held.uncertain(wait, "AmbiguousReportWriter")
         if (turn is reported and turn.ended and not turn.named and self.turns.active
                 and self._saved_answer is not None and not _completed(self.outcome)):
             # A later automatic turn can still answer while the older one
@@ -647,16 +692,12 @@ class TurnRunner(MainAttempt):
         # completion, so we ignore it and never replay that ID's readings.
         reused = self.turns.retired(turn_id)
         turn = self.turns.answered(turn_id)
-        if self._pending_draft is not None:
-            candidate, draft, error = self._pending_draft
-            self._pending_draft = None
-            if candidate is turn:
-                # The reply named the dropped resend itself. Its partial
-                # report belongs to the next attempt.
-                wait = self.servers.wait
-                wait.failed_draft, wait.draft_error = draft, error
-                if draft is None:
-                    wait.report_restore = None
+        held = self._held_checkpoint
+        if held is not None:
+            for candidate, name, current in held.pending:
+                if candidate is not turn:
+                    held.failed(self.servers.wait, name, current)
+            held.pending.clear()
         selected = self.turns.reported_id
         pending = self._pending_usage
         self._pending_usage = None
@@ -1191,7 +1232,12 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended, resend_subs=ended.subs)
     if ended.servers.session is not None:
-        runner._held_checkpoint = ended._held_checkpoint or ended.servers.wait.report_restore
+        if ended.servers.wait.report_restore is not None:
+            runner._held_checkpoint = _HeldReport(ended.servers.wait.report_restore)
+        else:
+            runner._held_checkpoint = ended._held_checkpoint
+    elif ended.report_error:
+        _HeldReport.uncertain(ended.servers.wait, ended.report_error)
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)
@@ -1703,13 +1749,19 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         except (RuntimeError, OSError) as exc:
             runner.outcome.status = runner.outcome.status or "failed"
             runner.outcome.error = runner.outcome.error or str(exc)
-        if (resent_here and not held and runner._saved_answer is None
-                and wait.report_restore is not None):
-            # Even a timeout or refusal can leave a new partial file.
-            # Only the unchanged automatic draft warrants rollback.
-            wait.snapshot_error = wait.save_report(wait.report_restore[0])
     finally:
         try:
+            if resent_here and not held and runner._saved_answer is None:
+                checkpoint = runner._held_checkpoint
+                if runner.unstarted and checkpoint and checkpoint.first is not None:
+                    # Without the reply we cannot tell whether this was the
+                    # requested turn or an automatic one that never finished.
+                    current = checkpoint.read(wait)
+                    if current and current != checkpoint.checkpoint:
+                        checkpoint.uncertain(wait, "AmbiguousReportWriter")
+                if wait.report_restore is not None and not wait.report_error:
+                    # Timeout, refusal and Ctrl+C can all leave a new partial.
+                    wait.snapshot_error = wait.save_report(wait.report_restore[0])
             runner.stop_network_wait()  # writes the log, which may fail
         finally:
             if not held:
