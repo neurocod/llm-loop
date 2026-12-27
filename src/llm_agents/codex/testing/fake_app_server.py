@@ -567,7 +567,9 @@ def held_child_turn():
             child_edit("th-kid", "kid.py")
         if SCENARIO == "held-ended-first":
             child_done("th-a", "t-a", "A's result")
-        if SCENARIO.startswith("held-draft-") or SCENARIO == "held-self-overlap-file":
+        if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
+                or SCENARIO in ("held-self-fail-file", "held-self-late-fail-file",
+                                "held-self-failed-refused")):
             root_says("partial report")
         fail(DROP_MESSAGE, "other", reconnect=True)
         if SCENARIO.startswith("held-draft-"):
@@ -583,6 +585,9 @@ def held_child_turn():
                 child_done("th-kid", "t-kid", "the kid's result")
             if SCENARIO.endswith("-success"):
                 root_done("t-self")
+                if "-then-fail-" in SCENARIO:
+                    root_turn("t-next")
+                    fail("automatic failed", "other", turn_id="t-next")
             elif not SCENARIO.endswith("-unfinished"):
                 fail("automatic failed", "other", turn_id="t-self")
                 if SCENARIO.endswith(("-silent", "-updated")):
@@ -740,6 +745,25 @@ def held_child_turn():
             # The main thread has run a turn of its own that the client could
             # not have seen when it asked: it began before the reply.
             request_id, PENDING_START = PENDING_START, None
+            if SCENARIO.startswith("held-self-overlap"):
+                if "-resend-first-" in SCENARIO:
+                    root_turn(turn_id)
+                root_turn("t-self")
+                says_in("t-self", "noted")
+                if "-early-" not in SCENARIO:
+                    PENDING_START = request_id
+                    accept(turn_id)
+                if "-resend-first-" not in SCENARIO:
+                    root_turn(turn_id)
+                if "-reverse-" in SCENARIO:
+                    root_done(turn_id)
+                fail("automatic failed", "other", turn_id="t-self")
+                if "-reverse-" not in SCENARIO:
+                    root_done(turn_id)
+                if "-early-" in SCENARIO:
+                    PENDING_START = request_id
+                    accept(turn_id)
+                return
             if SCENARIO in ("held-self-refused", "held-self-silent", "held-self-exit"):
                 # ... and ours never comes to be.
                 root_turn("t-self")
@@ -752,6 +776,10 @@ def held_child_turn():
                 return
             root_turn("t-self")
             root_says("noted")
+            if SCENARIO == "held-self-failed-refused":
+                fail("automatic failed", "other", turn_id="t-self")
+                refuse_start(request_id)
+                return
             if SCENARIO == "held-self-unfinished-file":
                 sys.exit(1)
             if SCENARIO == "held-self-done":
@@ -761,11 +789,6 @@ def held_child_turn():
                 root_turn(turn_id)  # ours is announced before the reply too
             PENDING_START = request_id
             accept(turn_id)
-            if SCENARIO == "held-self-overlap-file":
-                root_turn(turn_id)
-                fail("automatic failed", "other", turn_id="t-self")
-                root_done(turn_id)
-                return
             if SCENARIO == "held-self-late":
                 root_done("t-self")
             elif SCENARIO in ("held-self-late-fail", "held-self-late-fail-file"):
@@ -791,6 +814,10 @@ def held_child_turn():
             root_says("## Findings\nthe resend's own answer")
             root_done(turn_id)
             return
+    elif SCENARIO == "held-self-failed-refused":
+        root_turn(turn_id)
+        root_done(turn_id)
+        return
     elif SCENARIO == "held-always":
         root_turn(turn_id)
         fail(DROP_MESSAGE, "other", reconnect=True)

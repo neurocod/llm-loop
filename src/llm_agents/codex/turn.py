@@ -272,39 +272,136 @@ class _PendingUsage:
 
 @dataclass
 class _HeldReport:
-    """One shared path during a resend. Only the first announced writer
-    has an interval in which its changes can be attributed to it."""
+    """Track the exclusive interval before overlap and the first verdict.
+
+    At that verdict the shared bytes either still belong to the first
+    writer or have no provable owner. Only the remaining writer can change
+    them afterwards. The start reply may identify the writers later.
+    """
 
     checkpoint: tuple[Path, Optional[bytes]]
     first: Optional[str] = None
     boundary: Optional[tuple[Path, Optional[bytes]]] = None
     child_finished: bool = False
-    pending: list[tuple[MainTurn, str, tuple[Path, Optional[bytes]]]] = field(default_factory=list)
-
-    def read(self, wait: SubAgentWait) -> Optional[tuple[Path, Optional[bytes]]]:
-        report = self.checkpoint[0]
-        try:
-            return report, report.read_bytes()
-        except FileNotFoundError:
-            return report, None
-        except OSError as exc:
-            self.uncertain(wait, type(exc).__name__)
-            return None
+    pending: Optional[tuple[MainTurn, str, tuple[Path, Optional[bytes]]]] = None
+    selected: bool = False
 
     @staticmethod
-    def uncertain(wait: SubAgentWait, error: str) -> None:
-        wait.preserve_file = True
-        wait.snapshot_error = wait.report_error = error
+    def read(wait: SubAgentWait, report: Path) -> Optional[tuple[Path, Optional[bytes]]]:
+        for retry in (False, True):
+            try:
+                return report, report.read_bytes()
+            except FileNotFoundError:
+                return report, None
+            except OSError as exc:
+                if retry:
+                    _HeldReport.uncertain(wait, type(exc).__name__)
+        return None
 
-    def failed(self, wait: SubAgentWait, name: str,
+    @staticmethod
+    def uncertain(wait: SubAgentWait, error: str,
+                  current: Optional[tuple[Path, Optional[bytes]]] = None) -> None:
+        # With known bytes save_report can recognize a later replacement.
+        # Without them, wait for a new baseline before trusting any read.
+        wait.preserve_file = True
+        wait.failed_draft = current
+        wait.snapshot_error = error
+        wait.report_error = "" if current else error
+
+    def started(self, wait: SubAgentWait, name: str, automatic: bool, overlap: bool) -> None:
+        if automatic:
+            wait.report_restore = self.checkpoint
+            self.first = name
+        elif self.first is None:
+            self.first = name
+        elif overlap and self.boundary is None:
+            self.boundary = self.read(wait, self.checkpoint[0])
+
+    def failed(self, wait: SubAgentWait, name: Optional[str],
                current: tuple[Path, Optional[bytes]]) -> None:
-        if self.child_finished and current != self.checkpoint:
-            self.uncertain(wait, "AmbiguousReportWriter")
-        elif self.boundary is not None and current != self.boundary:
-            self.uncertain(wait, "AmbiguousReportWriter")
+        if wait.report_error:
+            self.uncertain(wait, wait.report_error, current)
+        elif ((self.child_finished and current != self.checkpoint)
+              or (self.boundary is not None and current != self.boundary)):
+            self.uncertain(wait, "AmbiguousReportWriter", current)
         elif name == self.first and current != self.checkpoint:
             wait.report_restore = self.checkpoint
             wait.failed_draft = current
+
+    def ended(self, wait: SubAgentWait, turn: MainTurn, name: str,
+              awaiting_reply: bool, requested: Optional[MainTurn]) -> None:
+        if self.pending is not None or self.selected:
+            return
+        if self.boundary is None and not wait.report_error:
+            # Outside an overlap only a failed automatic turn can leave
+            # a draft. Before the reply we don't know whose failure it is.
+            if name != self.first or (turn.status == "completed" and not turn.error):
+                return
+        current = self.read(wait, self.checkpoint[0])
+        if current is not None:
+            self.pending = turn, name, current
+            if not awaiting_reply:
+                self.settled(wait, requested)
+
+    def settled(self, wait: SubAgentWait, requested: Optional[MainTurn]) -> None:
+        if self.pending is None:
+            return
+        candidate, name, current = self.pending
+        self.pending = None
+        if candidate is not requested:
+            if candidate.status != "completed" or candidate.error:
+                self.failed(wait, name, current)
+            self.boundary = None
+        elif self.boundary is not None:
+            # The resend ended first. Freeze its answer now, before a
+            # sibling can overwrite it, even if the reply is still in flight.
+            self.selected = True
+            if current != self.boundary or self.child_finished:
+                self.uncertain(wait, "AmbiguousReportWriter", current)
+            elif name == self.first and current != wait.failed_draft:
+                wait.report_restore = current
+                wait.snapshot_error = ""
+            else:
+                wait.report_restore = self.checkpoint
+
+    @staticmethod
+    def confirm(wait: SubAgentWait, report: Path) -> bool:
+        # Never turn a previously unreadable draft into a checkpoint
+        # just because the path became readable at a later verdict.
+        if wait.report_error:
+            current = _HeldReport.read(wait, report)
+            _HeldReport.uncertain(wait, wait.report_error, current)
+            return False
+        error = wait.save_report(report)
+        if error:
+            error = wait.save_report(report)
+        if error:
+            if not wait.failed_draft or error != wait.snapshot_error:
+                _HeldReport.uncertain(wait, error)
+            return False
+        wait.snapshot_error = ""
+        wait.preserve_file = False
+        return True
+
+    def paused_verdict(self, wait: SubAgentWait, success: bool) -> None:
+        if success:
+            if self.confirm(wait, self.checkpoint[0]):
+                assert wait.report_restore is not None
+                self.checkpoint = wait.report_restore
+        else:
+            current = self.read(wait, self.checkpoint[0])
+            if current is not None:
+                self.failed(wait, self.first, current)
+        self.first = None
+        self.child_finished = False
+
+    def unanswered(self, wait: SubAgentWait) -> None:
+        # A failed candidate is a draft whichever turn the reply would
+        # have named. Preserve any subsequent write, including on Ctrl+C.
+        self.settled(wait, None)
+        current = self.read(wait, self.checkpoint[0])
+        if current and current != self.checkpoint and current != wait.failed_draft:
+            self.uncertain(wait, "AmbiguousReportWriter", current)
 
 
 class TurnRunner(MainAttempt):
@@ -460,14 +557,8 @@ class TurnRunner(MainAttempt):
 
     def checkpoint_hold(self, report: Path) -> None:
         wait = self.servers.wait
-        error = wait.save_report(report)
-        if error:
-            # Retry a sharing violation before another writer can start.
-            error = wait.save_report(report)
-        if error:
-            _HeldReport.uncertain(wait, error)
+        if not _HeldReport.confirm(wait, report):
             return
-        wait.snapshot_error = error
         # Keep a known draft quarantined. Otherwise only an automatic start
         # should arm rollback, even on the second hold of the same server.
         assert wait.report_restore is not None
@@ -492,14 +583,8 @@ class TurnRunner(MainAttempt):
                     return
                 held = self._held_checkpoint
                 if held is not None:
-                    if self._held_answer is not None:
-                        if held.first is None:
-                            self.servers.wait.report_restore = held.checkpoint
-                        held.first = name
-                    elif held.first is None:
-                        held.first = name
-                    elif held.boundary is None and not self.turns.ended(held.first):
-                        held.boundary = held.read(self.servers.wait)
+                    held.started(self.servers.wait, name, self._held_answer is not None,
+                                 held.first is not None and not self.turns.ended(held.first))
                 self.main_started()
                 self._report()
         owner = self.turns.network_owner
@@ -561,19 +646,8 @@ class TurnRunner(MainAttempt):
         if turn.ended:
             pending = self._pending_usage
             held = self._held_checkpoint
-            if (held is not None and self._saved_answer is None
-                    and (pending is not None or turn is not reported)
-                    and (held.first == turn_id or held.boundary is not None)
-                    and (turn.status != "completed" or turn.error)):
-                # A turn can fail on either side of the resend reply. Read
-                # its draft now, before the next start can replace the file.
-                wait = self.servers.wait
-                current = held.read(wait)
-                if current is not None:
-                    if pending is not None:
-                        held.pending.append((turn, turn_id, current))
-                    else:
-                        held.failed(wait, turn_id, current)
+            if held is not None and self._held_answer is None:
+                held.ended(self.servers.wait, turn, turn_id, pending is not None, reported)
             if pending is not None and turn_id:
                 pending.billing_boundaries[turn_id] = len(pending.readings)
             # While turn/start is pending even an announced completion may
@@ -589,16 +663,8 @@ class TurnRunner(MainAttempt):
         if reported and reported.ended and turn is not reported and self.turns.active:
             return
         self._report()
-        if (self._held_answer is not None and turn is reported and turn.ended
-                and self.servers is not None):
-            wait = self.servers.wait
-            if _completed(self.outcome):
-                if wait.report_restore is not None:
-                    wait.snapshot_error = wait.save_report(wait.report_restore[0])
-            else:
-                wait.discard_draft()
-                if held and held.child_finished and wait.failed_draft != held.checkpoint:
-                    held.uncertain(wait, "AmbiguousReportWriter")
+        if turn.ended and turn is reported and self._held_answer is not None and held:
+            held.paused_verdict(self.servers.wait, _completed(self.outcome))
         if (turn is reported and turn.ended and not turn.named and self.turns.active
                 and self._saved_answer is not None and not _completed(self.outcome)):
             # A later automatic turn can still answer while the older one
@@ -620,7 +686,8 @@ class TurnRunner(MainAttempt):
                 self.subs.last_child_completion if report is not None and self.turns.active else None)
             if wait.draft_error or wait.report_error:
                 wait.snapshot_error = wait.draft_error or wait.report_error
-            elif wait.silent_wrapper:
+            elif wait.silent_wrapper or (self._held_checkpoint and self._held_checkpoint.selected):
+                # Already frozen at the first verdict or by the wrapper.
                 wait.silent_wrapper = False
             elif report is not None and (
                     wait.failed_draft or wait.snapshot_error
@@ -632,6 +699,7 @@ class TurnRunner(MainAttempt):
                     raise
             else:
                 wait.report_restore = None
+        self._held_checkpoint = None
         if not self.turns.active:
             return False
         wait.begin_child_wait(self.subs)
@@ -694,10 +762,7 @@ class TurnRunner(MainAttempt):
         turn = self.turns.answered(turn_id)
         held = self._held_checkpoint
         if held is not None:
-            for candidate, name, current in held.pending:
-                if candidate is not turn:
-                    held.failed(self.servers.wait, name, current)
-            held.pending.clear()
+            held.settled(self.servers.wait, turn)
         selected = self.turns.reported_id
         pending = self._pending_usage
         self._pending_usage = None
@@ -1236,8 +1301,14 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
             runner._held_checkpoint = _HeldReport(ended.servers.wait.report_restore)
         else:
             runner._held_checkpoint = ended._held_checkpoint
-    elif ended.report_error:
-        _HeldReport.uncertain(ended.servers.wait, ended.report_error)
+    # The old server is closed or the held main thread is idle. Only
+    # bytes written after this point can resolve an earlier uncertainty.
+    wait = ended.servers.wait
+    error = wait.report_error if ended.servers.session else ended.report_error
+    if error:
+        report = sandbox.report_path(ended.servers.record)
+        if report is not None:
+            _HeldReport.uncertain(wait, error, _HeldReport.read(wait, report))
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)
@@ -1594,6 +1665,10 @@ class _Servers:
                 finally:
                     # _close can re-raise Ctrl+C after a successful retry.
                     if self.session is None:
+                        held = runner._held_checkpoint
+                        if (held and runner._held_answer is not None and held.first is not None
+                                and held.child_finished):
+                            held.paused_verdict(self.wait, False)
                         self.wait.finish_report()
             finally:
                 # An overlapping automatic turn shares the path with children.
@@ -1753,12 +1828,8 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
         try:
             if resent_here and not held and runner._saved_answer is None:
                 checkpoint = runner._held_checkpoint
-                if runner.unstarted and checkpoint and checkpoint.first is not None:
-                    # Without the reply we cannot tell whether this was the
-                    # requested turn or an automatic one that never finished.
-                    current = checkpoint.read(wait)
-                    if current and current != checkpoint.checkpoint:
-                        checkpoint.uncertain(wait, "AmbiguousReportWriter")
+                if checkpoint and runner._pending_usage is not None and checkpoint.first is not None:
+                    checkpoint.unanswered(wait)
                 if wait.report_restore is not None and not wait.report_error:
                     # Timeout, refusal and Ctrl+C can all leave a new partial.
                     wait.snapshot_error = wait.save_report(wait.report_restore[0])
