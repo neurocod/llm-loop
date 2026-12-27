@@ -620,7 +620,7 @@ def cmd_logs(args: argparse.Namespace) -> int:
             lines.append(f"--- {note}")
             continue
         item = completed_item(message)
-        if work.logged_replay(message, item, child) or item is None:
+        if work.logged_replay(message, item, child, main) or item is None:
             continue
         mark = ""
         if child:

@@ -3975,6 +3975,36 @@ def _usage(total: dict, last: dict, window: int) -> dict:
         "total": total, "last": last, "modelContextWindow": window}})
 
 
+@pytest.mark.parametrize("known", [True, False])
+@pytest.mark.parametrize("address_first", [True, False])
+def test_main_work_address_in_logs(tmp_path, monkeypatch, capsys, known, address_first):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    store = AgentStore("w")
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main" if known else ""
+    runner.turn_start_answered("first")
+    records = [{"_meta": events.TURN_META}]
+    if known:
+        records.append({"_meta": events.TURN_REQUEST_META, "threadId": "main"})
+    item = {"type": "fileChange", "id": "same", "changes": [{"path": "a"}]}
+    params = {"turnId": "first", "item": item}
+    addressed = _event("item/completed", dict(params, threadId="main"))
+    anonymous = _event("item/completed", params)
+    first, replay = (addressed, anonymous) if address_first else (anonymous, addressed)
+    runner.on_event(first)
+    runner.on_sub_agent_event(replay)
+    records.extend([first, replay])
+    if known:
+        child = _event("item/completed", dict(params, threadId="child"))
+        runner.on_sub_agent_event(child)
+        records.append(child)
+    store.append_events(records)
+    # With no known main thread the two addresses remain distinct. With
+    # one, the child is distinct even under the same turn and item IDs.
+    assert runner.outcome.file_changes == store.last_turn().file_changes == 2
+    assert _cli(capsys, "logs", "w", "--tail", "0").count("~ ") == 2
+
+
 def test_worker_work_replays_in_summary_status_and_logs(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     store = AgentStore("w")

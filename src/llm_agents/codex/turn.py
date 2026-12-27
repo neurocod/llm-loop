@@ -373,7 +373,8 @@ class TurnRunner(MainAttempt):
             # The raw log includes the interrupt drain. Count newly delivered
             # work even here, without reopening the verdict or context.
             item = completed_item(message)
-            if item is not None and not self._work.replay(message, item):
+            if item is not None and not self._work.replay(
+                    message, item, main=self.outcome.thread_id):
                 self._count_work(item)
             elif message.get("method") == N_TOKEN_USAGE:
                 self._on_usage(message.get("params") or {}, codex_app_event_thread(message),
@@ -439,7 +440,7 @@ class TurnRunner(MainAttempt):
             self.outcome.thread_id = (self.outcome.thread_id
                                       or codex_app_event_thread(message))
         elif item is not None:
-            if self._work.replay(message, item):
+            if self._work.replay(message, item, main=self.outcome.thread_id):
                 return
             self._on_item(item)
             if item.get("type") == "agentMessage":

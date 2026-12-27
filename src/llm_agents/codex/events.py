@@ -189,14 +189,14 @@ class CompletedWork:
         self._seen.update((thread, name, key) for key in self._anonymous.get(name, ()))
         return True
 
-    def logged_replay(self, message: dict, item: Optional[dict], child: bool) -> bool:
+    def logged_replay(self, message: dict, item: Optional[dict], child: bool, main: str) -> bool:
         if child:
             self.note_thread(codex_app_event_thread(message), logged_turn_id(message) or "")
         if item and (name := activity_turn(item)):
             self.note_thread(str(item.get("agentThreadId") or ""), name)
-        return item is not None and self.replay(message, item, child=child)
+        return item is not None and self.replay(message, item, child=child, main=main)
 
-    def replay(self, message: dict, item: dict, *, child: bool = False) -> bool:
+    def replay(self, message: dict, item: dict, *, child: bool = False, main: str = "") -> bool:
         if item.get("type") not in ("commandExecution", "fileChange"):
             return False
         name = logged_turn_id(message)
@@ -206,6 +206,10 @@ class CompletedWork:
         if not name or not isinstance(item_id, str) or not item_id:
             return False
         thread = codex_app_event_thread(message)
+        # Only a known main thread supplies a missing address. Anonymous
+        # child work still waits for its own turn-to-thread binding.
+        if not child and not thread:
+            thread = main
         if child and not thread:
             seen = self._anonymous.setdefault(name, set())
             if item_id in seen:
@@ -765,7 +769,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             continue
         item = completed_item(message)
         child = codex_app_from_sub_agent(message, main)
-        if work.logged_replay(message, item, child):
+        if work.logged_replay(message, item, child, main):
             continue
         if message.get("method") == N_TURN_COMPLETED:
             if child:

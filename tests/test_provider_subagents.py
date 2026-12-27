@@ -544,6 +544,26 @@ def test_previous_turn_after_send(before_reply, kind):
         assert worker.outcome.context_tokens == 25
 
 
+@pytest.mark.parametrize("address_first", [True, False])
+@pytest.mark.parametrize("phase", ["selected", "overlap", "late"])
+def test_main_work_address(address_first, phase):
+    worker = _named_reader("worker")
+    loop = _named_reader("loop")
+    name = "auto" if phase == "overlap" else "first"
+    addressed = _main_work(name, "same")
+    anonymous = _main_work(name, "same")
+    del anonymous["params"]["threadId"]
+    first, replay = (addressed, anonymous) if address_first else (anonymous, addressed)
+    for reader in (loop, worker):
+        if phase == "overlap":
+            reader.on_event(turn("turn/started", "root", "auto"))
+        reader.on_event(first)
+        if phase == "late":
+            reader.on_event(turn("turn/completed", "root", "first", status="completed"))
+        reader.on_event(replay)
+    assert len(loop.events) == worker.outcome.commands == 1
+
+
 @pytest.mark.parametrize("proof", ["work", "usage"])
 def test_unannounced_turn_tail(proof):
     server = Server("completed")

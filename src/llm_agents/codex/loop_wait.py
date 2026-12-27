@@ -226,7 +226,7 @@ class LoopWait(MainAttempt):
 
     def _record_work(self, message, item, linked, name, *, late=False):
         if item and item.get("type") in (wire.APP_COMMAND_EXECUTION, wire.APP_FILE_CHANGE):
-            if self._main_work.replay(message, item):
+            if self._main_work.replay(message, item, main=self.stream.thread_id):
                 return False
         elif name and item and item.get("type") != "agentMessage":
             item_id = item.get("id")
