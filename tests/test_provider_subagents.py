@@ -436,6 +436,32 @@ def test_drain_usage(late_total, sibling_total):
         (20, 100), None, (10, 100), (10, 200), (0, 200), None]
 
 
+def test_partial_totals_in_both_codex_readers():
+    from llm_agents.codex.turn import TurnRunner
+    from llm_loop import wire
+
+    reader = providers._CodexAppProcess(Server("timeout"), [], "root", "first").stdout
+    worker = TurnRunner()
+    worker.outcome.thread_id = "root"
+    worker.turn_start_answered("first")
+
+    def report(thread, total, expected):
+        event = {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": thread, "turnId": "first", "tokenUsage": {"total": total}}}
+        reader.observe_usage(event)
+        worker.on_event(event)
+        out = worker.outcome
+        assert wire.codex_token_counts({"usage": reader.aggregate_usage()}) == expected
+        assert (out.input_tokens, out.cached_input_tokens, out.output_tokens) == expected
+
+    report("root", {"inputTokens": 23, "cachedInputTokens": 9, "outputTokens": 8}, (23, 9, 8))
+    report("child", {"inputTokens": 7}, (30, 9, 8))
+    report("root", {"inputTokens": 24}, (31, 9, 8))
+    report("root", {"totalTokens": 32}, (31, 9, 8))
+    report("root", {"cachedInputTokens": 0}, (31, 0, 8))
+    report("root", {"inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0}, (7, 0, 0))
+
+
 def test_stream_usage_survives_empty_updates_per_thread():
     def stream(root):
         return providers._CodexAppProcess(Server("timeout"), [], root, "first").stdout

@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from llm_loop.wire import codex_app_event_thread, codex_app_from_sub_agent
+from llm_loop.wire import codex_app_event_thread, codex_app_from_sub_agent, codex_app_total_counts
 from .. import host_policy
 from ..git import live_workers
 from ..answer_contract import (
@@ -597,10 +597,9 @@ class TurnRunner(MainAttempt):
         """
         usage = params.get("tokenUsage") or {}
         total = usage.get("total") or {}
-        if isinstance(total, dict) and total:
-            self._totals[thread] = (int(total.get("inputTokens") or 0),
-                                    int(total.get("cachedInputTokens") or 0),
-                                    int(total.get("outputTokens") or 0))
+        counts = codex_app_total_counts(total, self._totals.get(thread))
+        if counts is not None:
+            self._totals[thread] = tuple(int(value or 0) for value in counts)
             self._sum_totals()
         if occupancy and update_context(self.outcome, params, self.turns.context_turn):
             self.outcome.context_invalidated = not self.outcome.context_tokens

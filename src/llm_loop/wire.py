@@ -481,7 +481,10 @@ def codex_token_counts(ev: dict) -> Optional[tuple]:
     treat as "print no token line" — as opposed to a block of zeroes, which is a
     turn that really did use nothing.
     """
-    usage = ev.get("usage") or {}
+    return _codex_counts(ev.get("usage"))
+
+
+def _codex_counts(usage: Optional[dict]) -> Optional[tuple]:
     if not usage:
         return None
     return (usage.get(INPUT_TOKENS, 0),
@@ -752,7 +755,16 @@ def codex_app_in_turn(message: dict, turn_id: str) -> bool:
     return bool(declared) and declared == turn_id
 
 
-def codex_app_token_usage(message: dict) -> Optional[dict]:
+def codex_app_total_counts(total: dict, prior: Optional[tuple]) -> Optional[tuple]:
+    """Fill only omitted counters from this thread. A complete snapshot
+    replaces all three, including a reset to zero."""
+    fields = ("inputTokens", "cachedInputTokens", "outputTokens")
+    if not isinstance(total, dict) or not any(field in total for field in fields):
+        return None
+    return tuple(total.get(field, old) for field, old in zip(fields, prior or (0, 0, 0)))
+
+
+def codex_app_token_usage(message: dict, prior: Optional[dict] = None) -> Optional[dict]:
     """One thread's cumulative token counts so far (``tokenUsage.total``), in
     the normalized loop event shape; None for another notification, {}
     for one that carries no total.
@@ -768,13 +780,10 @@ def codex_app_token_usage(message: dict) -> Optional[dict]:
         return {}
     params = message.get("params") or {}
     usage = (params.get("tokenUsage") or {}).get("total") or {}
-    if not usage:
+    counts = codex_app_total_counts(usage, _codex_counts(prior))
+    if counts is None:
         return {}
-    return {
-        INPUT_TOKENS: usage.get("inputTokens", 0),
-        CACHED_INPUT_TOKENS: usage.get("cachedInputTokens", 0),
-        OUTPUT_TOKENS: usage.get("outputTokens", 0),
-    }
+    return dict(zip((INPUT_TOKENS, CACHED_INPUT_TOKENS, OUTPUT_TOKENS), counts))
 
 
 def codex_app_usage_sum(readings) -> Optional[dict]:

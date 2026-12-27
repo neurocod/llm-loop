@@ -240,11 +240,11 @@ class _CodexEventStream:
     def observe_usage(self, message: dict, *, late: bool = False,
                       visible: bool = False) -> Optional[dict]:
         """Update the thread's bill and return any selected usage event to publish."""
-        usage = wire.codex_app_token_usage(message)
-        if usage is None:
-            return None
         thread = wire.codex_app_event_thread(message)
         prior = self._usage_by_thread.get(thread)
+        usage = wire.codex_app_token_usage(message, prior)
+        if usage is None:
+            return None
         if late and usage and prior and any(usage[key] < prior[key] for key in prior):
             return None
         if usage:
