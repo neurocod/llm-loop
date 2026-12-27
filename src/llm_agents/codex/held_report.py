@@ -133,11 +133,15 @@ class _HeldReport:
                    known_draft=previous.known_draft if previous else None)
 
     def checkpoint_hold(self) -> None:
+        if self._confirm_checkpoint():
+            self.reports.checkpoint_held()
+
+    def _confirm_checkpoint(self) -> bool:
         if not self.confirm():
-            return
+            return False
         assert self.reports.report_restore is not None
         self.checkpoint = self.reports.report_restore
-        self.reports.checkpoint_held()
+        return True
 
     @classmethod
     def for_resend(cls, reports: ReportSnapshots, previous: Optional[_HeldReport],
@@ -367,9 +371,7 @@ class _HeldReport:
 
     def paused_verdict(self, success: bool) -> None:
         if success:
-            if self.confirm():
-                assert self.reports.report_restore is not None
-                self.checkpoint = self.reports.report_restore
+            self._confirm_checkpoint()
         else:
             self.paused_failure(self.child_finished)
         self.first = None
