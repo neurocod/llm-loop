@@ -1094,12 +1094,21 @@ def on_steer(request_id, params):
 
 
 def run_turn():
-    if SCENARIO == "message-replacement":
+    if SCENARIO in ("message-replacement", "message-drop", "message-child",
+                    "message-replay", "message-replay-silent", "message-replay-refused"):
         attempt = attempt_number()
         selected = f"t{attempt}"
         root_turn(selected)
-        says_in(selected, "first" if attempt == 1 else "complete café")
+        if attempt == 1 and SCENARIO == "message-child":
+            spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+        if attempt == 1 or SCENARIO != "message-replay-silent":
+            says_in(selected, "first" if attempt == 1 else "complete café")
+        if attempt == 1 and SCENARIO == "message-drop":
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            return
         root_done(selected)
+        if attempt == 1 and SCENARIO == "message-child":
+            child_done("th-kid", "t-kid", "the kid's result")
         return
     if SCENARIO in ("sibling-open", "sibling-expect", "child-open"):
         if SCENARIO == "sibling-expect" and attempt_number() == 1:
@@ -1507,6 +1516,10 @@ def main():
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"userAgent": "fake-app-server"}})
         elif method in ("thread/start", "thread/resume"):
+            if SCENARIO.startswith("message-replay") and method == "thread/resume":
+                root_turn("t1")
+                says_in("t1", "first")
+                root_done("t1")
             if SCENARIO == "held-die" and method == "thread/resume":
                 # The request names the parent before either server confirmation.
                 replay_child_work()
@@ -1525,6 +1538,9 @@ def main():
                 time.sleep(60)  # alive, and reads nothing more
                 sys.exit(1)
         elif method == "turn/start":
+            if SCENARIO == "message-replay-refused" and turns_asked() == 2:
+                refuse_start(request_id)
+                continue
             # Whether each extra writable root exists AT THIS MOMENT — the
             # agent starts writing right after this reply, so a root created
             # later is one it could not use.

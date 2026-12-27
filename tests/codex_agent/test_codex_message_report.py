@@ -97,6 +97,66 @@ def test_restore_keeps_the_saved_turn_as_author(tmp_path):
     assert runner.confirmed.text == runner.outcome.text == "original"
 
 
+@pytest.mark.parametrize("scenario", ["message-replay", "message-replay-silent",
+                                      "message-replay-refused"])
+def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_report, scenario):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    first = turn.run_turn(record=record, prompt="start", resume=False)
+    assert first.text == "first" and path.read_bytes() == b"first"
+    record.thread_id = first.thread_id
+    resumed = AgentRecord.from_json(record.name, record.to_json())
+    outcome = turn.run_turn(record=resumed, prompt="send", resume=True)
+    assert wire.first_request(tmp_path, "thread/resume")["params"]["threadId"] == "th-fake"
+    store = AgentStore("w")
+    # The old final was delivered twice, including before the resume reply.
+    assert sum(e.get("method") == protocol.N_ITEM_COMPLETED
+               and e["params"].get("turnId") == "t1"
+               and e["params"]["item"].get("text") == "first" for e in store.events()) == 2
+    old, new = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
+    assert old["turnId"] == "t1"
+    if scenario == "message-replay":
+        assert not outcome.error and outcome.text == "complete café"
+        assert (new["threadId"], new["turnId"]) == ("th-fake", "t2")
+        assert path.read_bytes() == store.read_answer().encode() == outcome.text.encode()
+    else:
+        expected = "no such thread" if scenario.endswith("refused") else "No confirmed"
+        assert expected in outcome.error and not outcome.text
+        assert "turnId" not in new and "threadId" not in new
+        assert path.read_bytes() == store.read_answer().encode() == b"first"
+
+
+@pytest.mark.parametrize("kind", ["drop", "child", "gate"])
+def test_message_report_on_second_turn(tmp_path, monkeypatch, worker_report, kind):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    if kind == "gate":
+        command = wire.GATES[0]
+        gates = wire.GateRunner({command: [1, 0]})
+        outcome = wire.gated_turn(tmp_path, monkeypatch, "message-replacement", gates,
+                                  commands=[command], record=record)
+        assert [cmd for cmd, _ in gates.calls] == [command, command]
+        assert "## Wrapper gates (1/1 green, after 1 gate follow-up)" in outcome.text
+    else:
+        outcome = wire.run_fake_turn(tmp_path, monkeypatch, "message-" + kind,
+                                     sandbox=record.sandbox, role=record.role,
+                                     report_contract=MESSAGE_REPORT, sleep=lambda _: None,
+                                     reachable=lambda: True)
+        if kind == "drop":
+            assert outcome.service_retries == 1
+            assert sum(e.get("method") == "initialize" for e in wire.received(tmp_path)) == 2
+            assert wire.first_request(tmp_path, "thread/resume")["params"]["threadId"] == "th-fake"
+        else:
+            assert "the kid's result" in wire.turn_starts(tmp_path)[1]["params"]["input"][0]["text"]
+    store = AgentStore("w")
+    assert not outcome.error and not outcome.report_read_error
+    assert outcome.text == store.read_answer() and outcome.text.startswith("complete café")
+    assert path.read_bytes() == "complete café".encode()
+    report, = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
+    assert (report["threadId"], report["turnId"]) == ("th-fake", "t2")
+
+
 def test_expect_uses_complete_replacement(tmp_path, monkeypatch, worker_report):
     record, path = worker_report
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement",
