@@ -1970,7 +1970,7 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
 
     def capture(attempts, *args):
         published.append(attempts[-1].outcome)
-        publish(attempts, *args)
+        return publish(attempts, *args)
 
     monkeypatch.setattr(turn, "_publish", capture)
 
@@ -2309,7 +2309,7 @@ def test_network_stop_log_failure(tmp_path, monkeypatch, network_clock, caplog, 
 
 @pytest.mark.parametrize("mode", ["green", "red", "persistent", "locked", "runner-error",
                                   "rerun-error", "answer-error"])
-def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode):
+def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode, capsys):
     record, report = worker_report
     persistent = mode in ("persistent", "locked")
     failures = _break_log_after_completion(monkeypatch, events.GATE_META,
@@ -2342,8 +2342,15 @@ def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode):
         with pytest.raises(PermissionError, match="gate runner denied"):
             run()
         assert len(runner.calls) == int(mode == "rerun-error")
-        assert "### Not done" in report.read_text(encoding="utf-8")
-        assert AgentStore("w").read_answer() == report.read_text(encoding="utf-8")
+        original = report.read_text(encoding="utf-8")
+        assert "### Not done" in original and "gate runner denied" not in original
+        saved = AgentStore("w").read_answer()
+        assert saved.startswith(original)
+        assert f"Gates not finished: {command}: gate runner denied" in saved
+        assert (f"Previously failed: {command}" in saved) == (mode == "rerun-error")
+        capsys.readouterr()
+        assert core_main(["result", "w"]) == 0
+        assert capsys.readouterr().out == saved
         return
     outcome = run()
     assert failures[0]["running"] and failures[1]["exit"] == int(mode != "green")
@@ -2359,6 +2366,38 @@ def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode):
         assert outcome.text.startswith("## Report\n### Done\nEdited café.")
         assert "## Wrapper gates (0/1 green" in outcome.text and "- FAIL" in outcome.text
     assert AgentStore("w").read_answer() == outcome.text
+
+
+@pytest.mark.parametrize("rerun", [False, True])
+def test_gate_error_publish_interrupted(tmp_path, monkeypatch, worker_report, held_turn, rerun):
+    record, _ = worker_report
+    command = wire.GATES[0]
+    runner = wire.GateRunner({command: [1]})
+    interrupt = KeyboardInterrupt()
+    writes = []
+    write = AgentStore.write_answer
+
+    def gate(*args):
+        if rerun and not runner.calls:
+            return runner(*args)
+        raise PermissionError("gate runner denied")
+
+    def interrupt_once(store, text):
+        writes.append(text)
+        write(store, text)
+        if len(writes) == 1:
+            raise interrupt
+
+    monkeypatch.setattr(AgentStore, "write_answer", interrupt_once)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "subrep-silent", gate,
+                        commands=[command], record=record)
+    assert caught.value is interrupt
+    first, retry = writes
+    assert first == retry == AgentStore("w").read_answer()
+    assert retry.count("### Sub-agents unfinished") == 1
+    assert retry.count("/root/kid") == 1
+    assert retry.count("gate runner denied") == 1
 
 
 def _lock_existing_report(monkeypatch, report):

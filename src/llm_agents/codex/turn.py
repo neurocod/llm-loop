@@ -878,6 +878,15 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         try:
             return gate_runner(command, cwd, timeout)
         except OSError as failure:
+            outcome = attempts[-1].outcome
+            if outcome.text:
+                # Only the stored answer carries this note. The worker's
+                # report remains the original input to the gate pass.
+                outcome.text += f"\n\nGates not finished: {command}: {failure}\n"
+                failed = [gate.command for attempt in attempts[:-1]
+                          for gate in attempt.outcome.gates if not gate.passed]
+                if failed:
+                    outcome.text += "Previously failed: " + ", ".join(failed) + "\n"
             try:
                 _publish(attempts, record.name, store)
             except OSError as error:
@@ -954,7 +963,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     _join_expect(base.outcome, outcome)
             if _completed(outcome) or runner.follow_up_kind:
                 try:
-                    _publish(attempts, record.name, store)
+                    outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
                 except OSError as exc:
                     raise interrupt from exc
             raise
@@ -985,21 +994,22 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     outcome.log_path = str(store.events_path)
     outcome.steer_left = [note.path.name for note in
                           SteerInbox(record.name).pending()]
-    _publish(attempts, record.name, store)
+    outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
     return outcome
 
 
-def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> None:
-    outcome = attempts[-1].outcome
-    outcome.sub_agents = SubAgentAccount.fold(
-        [runner.outcome.sub_agents for runner in attempts])
-    outcome.text = outcome.sub_agents.under_answer(outcome.text, name)
-    if outcome.text:
+def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[SubAgentAccount, str]:
+    # Ctrl+C can retry a gate error's write. Folding into the last attempt
+    # here would count earlier children twice and append another block.
+    account = SubAgentAccount.fold([runner.outcome.sub_agents for runner in attempts])
+    text = account.under_answer(attempts[-1].outcome.text, name)
+    if text:
         # Only a turn that SAID something replaces the stored answer. Writing
         # `text or ""` erased a good report whenever the next message hit a
         # usage limit or a timeout, and `result` then printed nothing at all —
         # indistinguishable from an agent that never answered.
-        store.write_answer(outcome.text)
+        store.write_answer(text)
+    return account, text
 
 
 def _service_drop(outcome: TurnOutcome) -> str:
