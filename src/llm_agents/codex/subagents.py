@@ -773,6 +773,7 @@ class SubAgentTracker:
         # A follow-up inherits the bill but starts with a fresh child roster.
         # Keep resolved verdicts, including those delivered without an ID.
         self._ended_children: set[tuple[str, str]] = set()
+        self._usage_threads: dict[str, str] = dict(earlier._usage_threads) if earlier else {}
         if earlier:
             self._ended_children.update(earlier._ended_children)
             for child in earlier._children.values():
@@ -1070,17 +1071,45 @@ class SubAgentTracker:
             return True
         return False
 
+    def _note_thread(self, thread: str, name: str) -> None:
+        # An empty value marks conflicting addresses. Never choose between them.
+        if thread and name and self._usage_threads.setdefault(name, thread) != thread:
+            self._usage_threads[name] = ""
+
+    def usage_key(self, thread: str, name: str, totals: dict) -> ChildKey:
+        """Keep an anonymous reading separate from the main thread's bill.
+        Move it to the unique named address before comparing the next snapshot."""
+        if not name:
+            return thread
+        known = self._usage_threads.get(name)
+        anonymous = (name,)
+        if not known:
+            return thread or anonymous
+        if anonymous in totals:
+            # A preceding turn may already have billed the named thread.
+            # Apply the late-snapshot rule to the whole anonymous reading.
+            reading = totals.pop(anonymous)
+            prior = totals.get(known)
+            # The worker stores tuples, the provider stores named counters.
+            keys = prior.keys() if isinstance(prior, dict) else range(len(reading))
+            if prior is None or all(reading[k] >= prior[k] for k in keys):
+                totals[known] = reading
+        return known
+
     def usage_late(self, thread: str, name: str) -> bool:
+        thread = thread or self._usage_threads.get(name, "")
         child = self._children.get(thread)
         inherited = (thread, name) in self._ended_children
         if not name:
             # An identity record alone cannot reopen an inherited bill.
-            if child and child.running:
+            if child and child.running and child.opened:
                 return False
             return inherited or (child is not None and child.last is not None)
         if inherited or (child and child.past(name)):
             return True
         if child and child.running and child.turn_id == name:
+            return False
+        if thread and self._usage_threads.get(name) == "":
             return False
         # A reading can be the only event carrying the thread ID.
         # Consult the anonymous verdict without changing the roster.
@@ -1095,6 +1124,7 @@ class SubAgentTracker:
         turn_id = event_turn_id(message.get("params"))
         if turn_id is None:
             return
+        self._note_thread(thread, turn_id)
         params = message.get("params") or {}
         item = completed_item(message)
         if thread and turn_id and message.get("method") == N_ITEM_STARTED:
@@ -1146,7 +1176,7 @@ class SubAgentTracker:
                 return linked
             candidates = [key for key, child in self._children.items() if turn_id in child.errors]
             return candidates[0] if len(candidates) == 1 else anonymous
-        if turn_id and anonymous in self._children:
+        if turn_id and anonymous in self._children and self._usage_threads.get(turn_id) != "":
             child = self._children.pop(anonymous)
             known = self._children.get(thread)
             if known is None:
@@ -1502,6 +1532,7 @@ class SubAgentTracker:
         if item.get("kind") != "started":
             # A duplicate can supply identity, never the verdict itself.
             if turn_id := activity_turn(item):
+                self._note_thread(thread, turn_id)
                 self._linked_threads[turn_id] = thread
                 self._turn_key(thread, turn_id)
                 child = self._child(thread)

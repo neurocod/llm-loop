@@ -162,8 +162,9 @@ class CompletedWork:
 
     def __init__(self) -> None:
         self._seen: set[tuple[str, str, str]] = set()
+        self._child_threads: dict[tuple[str, str], set[str]] = {}
 
-    def replay(self, message: dict, item: dict) -> bool:
+    def replay(self, message: dict, item: dict, *, child: bool = False) -> bool:
         if item.get("type") not in ("commandExecution", "fileChange"):
             return False
         name = logged_turn_id(message)
@@ -172,7 +173,17 @@ class CompletedWork:
         # declared IDs distinguish it from a new execution of the same text.
         if not name or not isinstance(item_id, str) or not item_id:
             return False
-        key = codex_app_event_thread(message), name, item_id
+        thread = codex_app_event_thread(message)
+        if child:
+            # Only a child-marked delivery may change address. An anonymous
+            # item can match one named delivery, never two distinct threads.
+            threads = self._child_threads.setdefault((name, item_id), set())
+            if thread in threads:
+                return True
+            alias = len(threads) == 1 and (not thread or "" in threads)
+            threads.add(thread)
+            return alias
+        key = thread, name, item_id
         if key in self._seen:
             return True
         self._seen.add(key)
@@ -739,7 +750,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.ended = bool(trace.status)
             continue
         item = completed_item(message)
-        if item is None or work.replay(message, item):
+        if item is None or work.replay(message, item, child=codex_app_from_sub_agent(message, main)):
             continue
         commands, file_changes = item_work(item)
         trace.commands += commands

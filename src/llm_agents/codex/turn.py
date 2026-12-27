@@ -36,7 +36,7 @@ from .subagent_wait import (
 )
 from .main_turns import MainTurn, MainTurns
 from .subagent_report import SubAgentAccount, TurnFailure
-from .subagents import SUB_AGENT_INTERRUPT_S, SubAgentTracker
+from .subagents import ChildKey, SUB_AGENT_INTERRUPT_S, SubAgentTracker
 from .steer import (
     SteerInbox, SteeringServer, carried_input, mark_carried, mark_not_carried,
     mark_sending, turn_id_of,
@@ -317,7 +317,7 @@ class TurnRunner(MainAttempt):
         # replaces the entry, but a child's thread is over with the attempt
         # that spawned it and never reports again — started empty, the
         # follow-up of review-a dropped the child's 433k from the bill.
-        self._totals: dict[str, tuple[int, int, int]] = (
+        self._totals: dict[ChildKey, tuple[int, int, int]] = (
             dict(earlier._totals) if earlier is not None else {})
         self._sum_totals()
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
@@ -587,17 +587,22 @@ class TurnRunner(MainAttempt):
         What it says about its own lifetime is kept, though — see `subs`: the
         main thread may answer before it is done. A grandchild's spawn is
         recorded on its parent's thread, so records count from any thread."""
-        replay = item is not None and self._work.replay(message, item)
+        replay = item is not None and self._work.replay(message, item, child=True)
         self.subs.on_child_message(message, replay=replay)
         if item is not None and not replay:
             self._count_work(item)
         elif message.get("method") == N_TOKEN_USAGE:
             thread = codex_app_event_thread(message)
             name = event_turn_id(message.get("params")) or ""
-            self._on_usage(message.get("params") or {}, thread, occupancy=False,
+            size = len(self._totals)
+            key = self.subs.usage_key(thread, name, self._totals)
+            if len(self._totals) != size:
+                # Even a rejected replay can resolve two addresses into one.
+                self._sum_totals()
+            self._on_usage(message.get("params") or {}, key, occupancy=False,
                            late=self.subs.usage_late(thread, name))
 
-    def _on_usage(self, params: dict, thread: str = "", *,
+    def _on_usage(self, params: dict, thread: ChildKey = "", *,
                   occupancy: bool = True, late: bool = False) -> None:
         """Two different numbers arrive here, and confusing them misleads badly.
 

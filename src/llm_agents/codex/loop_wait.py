@@ -278,7 +278,7 @@ class LoopWait(MainAttempt):
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
         item = completed_item(message)
         if child:
-            replay = item is not None and self._child_work.replay(message, item)
+            replay = item is not None and self._child_work.replay(message, item, child=True)
             self.subs.on_child_message(message, replay=replay)
             if method == wire.APP_TOKEN_USAGE_UPDATED:
                 thread = wire.codex_app_event_thread(message)

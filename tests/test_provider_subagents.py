@@ -582,6 +582,85 @@ def test_anonymous_child_usage(reader, thread):
             assert report(0) == 0
 
 
+@pytest.mark.parametrize("reader,retry", [("worker", False), ("worker", True), ("loop", False)])
+@pytest.mark.parametrize("before,after", [("", "child"), ("child", ""), ("", "")])
+def test_child_address_usage(reader, before, after, retry):
+    from llm_agents.codex.turn import TurnRunner
+
+    attempt = _named_reader(reader)
+
+    def report(thread, total):
+        event = anonymous("thread/tokenUsage/updated", "kid")
+        if thread:
+            event["params"]["threadId"] = thread
+        event["params"]["tokenUsage"] = {"total": {"inputTokens": total}}
+        attempt.on_event(event)
+        return (attempt.outcome.input_tokens if reader == "worker"
+                else attempt.stream.aggregate_usage()["input_tokens"])
+
+    attempt.on_event(anonymous("turn/started", "kid"))
+    assert report(before, 100) == 100
+    if not after:
+        attempt.on_event(_child_edit("a"))
+    attempt.on_event(anonymous("turn/completed", "kid", status="completed"))
+    if retry:
+        attempt = TurnRunner(attempt)
+        attempt.outcome.thread_id = "root"
+    assert report(after, 100) == 100
+    assert report(after, 60) == 100
+    assert report(after, 110) == 110
+    attempt.on_event(turn("turn/started", "other", "kid"))
+    assert report("other", 20) == 130
+    assert report("other", 0) == 110
+    # Both addresses now claim the same turn. Neither owns an unaddressed update.
+    assert report("", 7) == 117
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+def test_child_address_previous_turn(reader):
+    attempt = _named_reader(reader)
+    attempt.on_event(turn("turn/started", "child", "previous"))
+    attempt.on_event({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": "child", "turnId": "previous", "tokenUsage": {"total": {"inputTokens": 40}}}})
+    attempt.on_event(turn("turn/completed", "child", "previous", status="completed"))
+    attempt.on_event(anonymous("turn/started", "kid"))
+    event = anonymous("thread/tokenUsage/updated", "kid")
+    event["params"]["tokenUsage"] = {"total": {"inputTokens": 100}}
+    attempt.on_event(event)
+    attempt.on_event(anonymous("turn/completed", "kid", status="completed"))
+    event["params"]["threadId"] = "child"
+    event["params"]["tokenUsage"] = {"total": {"inputTokens": 60}}
+    attempt.on_event(event)
+    assert (attempt.outcome.input_tokens if reader == "worker"
+            else attempt.stream.aggregate_usage()["input_tokens"]) == 100
+
+
+def test_inherited_spawn_usage():
+    from llm_agents.codex.turn import TurnRunner
+
+    worker = _named_reader("worker")
+    spawn = link_record("a")
+    spawn["params"]["item"].update(kind="started", id="spawn")
+
+    def report(total):
+        worker.on_event({"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "kid", "tokenUsage": {"total": {"inputTokens": total}}}})
+        return worker.outcome.input_tokens
+
+    worker.on_event(spawn)
+    worker.on_event(turn("turn/started", "kid", "a"))
+    assert report(100) == 100
+    worker.on_event(turn("turn/completed", "kid", "a", status="completed"))
+    worker = TurnRunner(worker)
+    worker.outcome.thread_id = "root"
+    worker.turn_start_answered("first")
+    worker.on_event(spawn)
+    assert worker.subs.open_threads() == {"kid": ""}
+    assert report(60) == 100
+    worker.on_event(turn("turn/started", "kid", "b"))
+    assert report(0) == 0
+
+
 def _child_edit(key):
     return {"method": "item/completed", "params": {
         "threadId": "child", "turnId": "kid", "item": {
@@ -589,15 +668,32 @@ def _child_edit(key):
 
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
-def test_child_files_in_resend(reader):
+@pytest.mark.parametrize("order", ["named", "anonymous-first", "anonymous-last"])
+def test_child_files_in_resend(reader, order, tmp_path):
+    import json
     from types import SimpleNamespace
     from llm_agents.codex.subagent_wait import SubAgentWait
     from llm_agents.codex.turn import _carry_over, _next_attempt
 
     worker = _named_reader(reader)
-    worker.on_event(turn("turn/started", "child", "kid"))
+    records = [{"_meta": codex_events.TURN_META}, turn("turn/started", "root", "first")]
+
+    def deliver(event):
+        records.append(event)
+        worker.on_event(event)
+
+    def edit(key, threadless):
+        event = _child_edit(key)
+        if threadless:
+            params = event["params"]
+            del params["threadId"]
+            params["turn"] = {"id": "kid", "rootTurnId": "first"}
+        return event
+
+    deliver(anonymous("turn/started", "kid") if order == "anonymous-first"
+            else turn("turn/started", "child", "kid"))
     for key in ("a", "a", "b"):
-        worker.on_event(_child_edit(key))
+        deliver(edit(key, order == "anonymous-first"))
     worker.subs.interrupt_open(1)
     worker.subs.write_off(1)
     if reader == "worker":
@@ -608,12 +704,32 @@ def test_child_files_in_resend(reader):
         assert _next_attempt(attempts, "resume").count("a.py") == 2
         worker = attempts[-1]
         worker.outcome.thread_id = "root"
-        worker.on_event(_child_edit("a"))
+        deliver(edit("a", order == "anonymous-last"))
         _carry_over(attempts[0].outcome, worker.outcome)
         assert worker.outcome.file_changes == 2
+    else:
+        deliver(edit("a", order == "anonymous-last"))
     fate, = worker.subs.fates()
     assert fate.files == ["a.py", "a.py"]
     assert worker.subs.retry_prompt("retry", "worker", 1).text.count("a.py") == 2
+
+    def traced():
+        path = tmp_path / "events.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        return codex_events.last_turn_trace(path).file_changes
+
+    assert traced() == 2
+    other = _child_edit("a")
+    other["params"]["threadId"] = "other"
+    deliver(other)
+    if reader == "worker":
+        assert worker.outcome.file_changes == 3
+    deliver(edit("a", True))
+    # With two candidates only an exact replay can be identified.
+    expected = 4 if order == "named" else 3
+    if reader == "worker":
+        assert worker.outcome.file_changes == expected
+    assert traced() == expected
 
 
 def test_worker_child_replay_links_anonymous_start():
