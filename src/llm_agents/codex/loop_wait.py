@@ -81,6 +81,7 @@ class LoopWait(MainAttempt):
         self.turns = MainTurns(unattributed_error=self._unattributed_error)
         self.turns.answered(stream.turn_id, buffered=buffered)
         self.events = []
+        self.last_success = ("", 0)
         self.early_messages = {}
         self.settling = False
         self.stopped = False
@@ -247,7 +248,9 @@ class LoopWait(MainAttempt):
         if not wire.codex_app_in_turn(message, target):
             if self.turns.ended(name):
                 return None
-            if self.turns.announced(name):
+            # NetworkWait keys recovery by thread. Only the turn we are
+            # following can report a retry or progress on that thread.
+            if self.turns.announced(name) and name == self.stream.turn_id:
                 self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
             if starting:
                 self.early_messages.pop(name, None)
@@ -302,7 +305,14 @@ class LoopWait(MainAttempt):
             self.terminal = event
             self.terminal_kind = heard.error_kind
             self.main_completed()
-            if continuing and not heard.named:
+            if self.main_verdict() is None:
+                # Return to the shared wait loop to credit this generation
+                # and save the answer before resuming any older sibling.
+                self.last_success = self.text, len(self.events)
+            elif continuing and not heard.named and self.turns.active:
+                # Another continuation may supersede this failure while
+                # we drain. Keep its verdict, but never inherit its text.
+                self.restore_answer((self.terminal, self.terminal_kind, *self.last_success))
                 self.resume_main()
         return event
 
