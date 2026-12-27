@@ -1472,6 +1472,7 @@ class _Servers:
         finally:
             try:
                 self._close(server, interrupt)
+                self.wait.finish_report()
             finally:
                 runner.saved_report = self.wait.selected_report()
                 # With a valid checkpoint, failure to unlink the old file

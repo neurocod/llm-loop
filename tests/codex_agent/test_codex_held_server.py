@@ -902,8 +902,10 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
         assert outcome.status == "completed"
     if sequence == "again":
         assert len(denied) == 2
-    if read_error and not (sequence in ("again", "child", "wrapped") and after):
+    if read_error:
         assert denied
+    if read_error and read_error != "refresh" and not (
+            sequence in ("again", "child", "wrapped") and after):
         assert AgentStore("w").read_answer().startswith("new answer")
         assert report.read_bytes() == (after or b"partial")
         assert published[-1].report_read_error == (
@@ -912,7 +914,7 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
         return
     expected = after or before
     assert AgentStore("w").read_answer().startswith(
-        expected.decode() if expected else "selected answer")
+        expected.decode() if expected else ("new answer" if read_error else "selected answer"))
     if interrupt != "locked" or after:
         assert (report.read_bytes() if report.exists() else None) == expected
 
@@ -1061,7 +1063,94 @@ def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held
     assert len(wire.turn_starts(tmp_path)) == 2
 
 
-@pytest.mark.parametrize("persistent", [False, True, "interrupt"])
+def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
+    record, report = worker_report
+    replace = type(report).replace
+    denied = []
+
+    def locked(path, target):
+        if target == report:
+            denied.append(path)
+            raise PermissionError
+        return replace(path, target)
+
+    monkeypatch.setattr(type(report), "replace", locked)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-silent",
+                                 sandbox=record.sandbox, role=record.role)
+    assert denied and not report.exists()
+    assert outcome.report_source == "file" and "### Done\nfirst" in outcome.text
+    assert "merged the kid's result" in AgentStore("w").read_answer()
+
+
+def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_turn):
+    record, report = worker_report
+    writers = []
+    stat, replace = type(report).stat, type(report).replace
+    live = []
+
+    def race(path, **kwargs):
+        try:
+            return stat(path, **kwargs)
+        except FileNotFoundError:
+            if path == report and live and not writers:
+                writers.append(report.open("wb"))
+            raise
+
+    def check(path, target):
+        if target == report:
+            assert not writers
+        return replace(path, target)
+
+    def finish():
+        live.clear()
+        with writers.pop() as writer:
+            writer.write(b"late report")
+
+    monkeypatch.setattr(type(report), "stat", race)
+    monkeypatch.setattr(type(report), "replace", check)
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-wrap"),
+                   lambda: live.append(True))
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"), finish)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
+                                 sandbox=record.sandbox, role=record.role)
+    assert outcome.text.startswith("late report") and report.read_bytes() == b"late report"
+
+
+@pytest.mark.parametrize("replacement", [None, b"child report"])
+def test_closed_report_after_rejected_draft(tmp_path, monkeypatch, worker_report,
+                                            held_turn, replacement):
+    record, report = worker_report
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
+                   lambda: report.write_bytes(b"wrapper report"))
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "brief"),
+                   lambda: report.write_bytes(b"rejected"))
+    ended, denied = [], []
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"), lambda: ended.append(True))
+    read, close = type(report).read_bytes, protocol.AppServer.close
+
+    def transient(path):
+        if path == report and ended and not denied:
+            denied.append(path)
+            raise PermissionError
+        return read(path)
+
+    def flush(server):
+        close(server)
+        assert read(report) == b"rejected"
+        if replacement:
+            report.write_bytes(replacement)
+
+    monkeypatch.setattr(type(report), "read_bytes", transient)
+    monkeypatch.setattr(protocol.AppServer, "close", flush)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-chain",
+                                 sandbox=record.sandbox, role=record.role)
+    assert denied and len(wire.turn_starts(tmp_path)) == 2
+    assert outcome.message_text == "new answer" and not outcome.report_read_error
+    expected = replacement or b"wrapper report"
+    assert outcome.text.startswith(expected.decode()) and read(report) == expected
+
+
+@pytest.mark.parametrize("persistent", [False, True, "interrupt", "before"])
 def test_final_refresh_error(tmp_path, monkeypatch, worker_report, held_turn, persistent):
     record, report = worker_report
     read = type(report).read_bytes
@@ -1082,12 +1171,18 @@ def test_final_refresh_error(tmp_path, monkeypatch, worker_report, held_turn, pe
         return wire.run_fake_turn(tmp_path, monkeypatch, "subrep-late",
                                   sandbox=record.sandbox, role=record.role)
 
-    if persistent == "interrupt":
+    if persistent in ("interrupt", "before"):
+        if persistent == "before":
+            def stop():
+                raise KeyboardInterrupt
+
+            held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-late"), stop)
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap"),
                        lambda: report.write_bytes(b"wrapper report"))
         with pytest.raises(KeyboardInterrupt):
             run()
-        assert failures and read(report) == b"final report"
+        assert bool(failures) == (persistent == "interrupt")
+        assert read(report) == b"final report"
         store = AgentStore("w")
         assert store.read_answer().startswith("wrapper report")
         selection = next(m for m in store.events() if m.get("_meta") == events.REPORT_META)

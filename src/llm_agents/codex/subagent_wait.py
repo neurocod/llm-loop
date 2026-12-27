@@ -145,6 +145,7 @@ class SubAgentWait:
     # on disk. Even a failed wrapper's draft is indistinguishable from
     # that file. Publish the checkpoint but leave the entry untouched.
     preserve_file: bool = False
+    final_report: Optional[Path] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
     unread: frozenset[str] = frozenset()
@@ -191,6 +192,8 @@ class SubAgentWait:
             return type(exc).__name__
         if self.draft_error:
             return self.draft_error
+        # Equality can reject a known draft. Different bytes alone cannot
+        # identify the author when several writers share the path.
         if self.failed_draft == (report, data):
             return self.snapshot_error or ("" if self.report_restore else "UnchangedDraft")
         self.report_restore = report, data
@@ -231,6 +234,18 @@ class SubAgentWait:
                 and all(f.status == "completed" and not f.error and f.state != "cut"
                         for f in subs.fates() if not f.told))
 
+    def finish_report(self) -> None:
+        """Read after close, keeping draft history across a sharing violation."""
+        report = self.final_report
+        if report is None:
+            return
+        error = self.refresh_report(report)
+        if error:
+            # Leave any earlier snapshot error in force until a confirmed
+            # replacement. A transient final error must not taint that read.
+            error = self.refresh_report(report)
+        self.snapshot_error = error
+
     def restore_report(self, *, stopped: bool) -> None:
         """Restore only after shutdown. A timed-out writer may still be live."""
         if stopped:
@@ -239,6 +254,7 @@ class SubAgentWait:
             if selected is not None and not self.preserve_file:
                 _restore_report(*selected)
             self.preserve_file = False
+            self.final_report = None
             self.report_restore = None
             self.failed_draft = None
             self.draft_error = ""
@@ -355,12 +371,8 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                 if (report is not None and not wait.report_error and not wait.draft_error
                         and wait.can_refresh(subs, account.turn)
                         and (wait.report_restore or wait.snapshot_error)):
-                    wait.snapshot_error = wait.refresh_report(report)
-                    if wait.snapshot_error and wait.failed_draft is None:
-                        # Only an unrestricted read can be retried by
-                        # _read_report after shutdown. It has no draft history.
-                        wait.report_restore = None
-                        wait.snapshot_error = ""
+                    wait.preserve_file = True
+                    wait.final_report = report
                 return  # one turn per attempt; the rest is the block's
             clause = (f", and write that complete report to {report} again"
                       if report is not None else "")
@@ -375,6 +387,13 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
             if not _sub_agent_turn(server, attempt, turn_params, planned.text,
                                    planned.kind, timeout, report, wait):
                 return  # untold: their results are quoted under the answer
+    except KeyboardInterrupt:
+        # A child's completion may already have been delivered, even if
+        # control never made it back from the pump to schedule the refresh.
+        if report is not None and wait.child_only and wait.started is not None:
+            wait.preserve_file = True
+            wait.report_error = "KeyboardInterrupt"
+        raise
     finally:
         wait.account_time(account)
 
@@ -571,10 +590,10 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
     if not reason:
-        wait.report_restore = None
         if report is not None and saved is not None:
             # Windows may permit an in-place rewrite but deny deletion.
             # Only changed bytes then establish a replacement.
+            current = None
             try:
                 if wait.report_error:
                     current = report.read_bytes()
@@ -586,12 +605,17 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
                 missing = True
             except OSError as exc:
                 wait.report_error = type(exc).__name__
+                wait.report_restore = None
                 return True
             wait.report_error = ""
             if missing:
-                _restore_report(report, saved)
+                # Keep the selected bytes in memory. Restoring here can
+                # displace a child that opened the path just after stat().
+                wait.failed_draft = report, current
                 if attempt.message() != message_before:
                     attempt.sub_agents.reply = attempt.message()
+                return True
+        wait.report_restore = None
         wait.failed_draft = None
         wait.draft_error = ""
         return True
