@@ -389,11 +389,6 @@ with open(sys.argv[1], 'w+b') as stream:
 
     def wait_until_ready(process):
         nonlocal start
-        if kind == "early_exit":
-            # The relay itself waits for readiness. Time only cleanup after exit.
-            wait(process)
-            start = time.monotonic()
-            return
         deadline = time.monotonic() + SHORT_TIMEOUT
         while not ready.exists():
             assert time.monotonic() < deadline, f"no grandchild ready after {SHORT_TIMEOUT}s"
