@@ -1144,6 +1144,35 @@ def run_turn():
         if late_child:
             child_done("th-kid", "t-kid", "the kid's result")
         return
+    if SCENARIO == "child-usage-collision":
+        first = attempt_number() == 1
+        selected = "t1" if first else "t2"
+        accept(selected)
+        root_turn(selected)
+        edit = {"type": "fileChange", "id": "same", "changes": [{"path": "a.py"}]}
+        if first:
+            kid = {"id": "kid", "rootTurnId": selected}
+            note("item/completed", {"turn": kid, "item": edit})
+            note("turn/completed", {"turn": dict(kid, status="completed")})
+            says_in(selected, "first part")
+        else:
+            def bill(thread, total):
+                note("thread/tokenUsage/updated", {"threadId": thread, "turnId": "kid",
+                     "tokenUsage": {"total": {"inputTokens": total}}})
+
+            bill("a", 100)
+            child_turn("b", "kid")
+            bill("b", 40)
+            bill("a", 10)
+            bill("b", 7)
+            note("item/completed", {"threadId": "a", "turnId": "kid", "item": edit})
+            for _ in range(2):
+                note("item/completed", {"threadId": "b", "turnId": "kid",
+                     "item": dict(edit, changes=[{"path": "b.py"}])})
+            child_done("b", "kid")
+            says_in(selected, "selected answer")
+        root_done(selected)
+        return
     if SCENARIO in ("sibling-open", "sibling-expect", "child-open"):
         if SCENARIO == "sibling-expect" and attempt_number() == 1:
             root_turn("t1")

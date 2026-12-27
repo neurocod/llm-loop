@@ -768,6 +768,7 @@ class SubAgentTracker:
         # A follow-up inherits the bill but starts with a fresh child roster.
         # Keep resolved verdicts, including those delivered without an ID.
         self._ended_children: set[tuple[str, str]] = set()
+        self._late_before_collision: dict[str, str] = {}
         self._bound_report_verdicts: dict[str, str] = {}
         self._report_starts: set[tuple[str, str]] = set()
         self._child_work = earlier._child_work if earlier else CompletedWork()
@@ -778,6 +779,7 @@ class SubAgentTracker:
             earlier._pending_usage if earlier else {})
         if earlier:
             self._ended_children.update(earlier._ended_children)
+            self._late_before_collision.update(earlier._late_before_collision)
             self._bound_report_verdicts.update(earlier._bound_report_verdicts)
             for child in earlier._children.values():
                 # Match _Child.past: a cut can be written off without a verdict.
@@ -1086,6 +1088,11 @@ class SubAgentTracker:
         return False
 
     def _note_thread(self, thread: str, name: str) -> None:
+        # A collision makes future anonymous readings ambiguous. Preserve
+        # the known address of a closed bill before note_thread clears it.
+        prior = self._child_work.threads.get(name)
+        if thread and prior and prior != thread and self.usage_late(prior, name):
+            self._late_before_collision[name] = prior
         if self._child_work.note_thread(thread, name):
             self.usage.pop((name,), None)
             # Each snapshot must respect the bill at binding. _apply_usage
@@ -1142,7 +1149,7 @@ class SubAgentTracker:
         if child and child.running and child.turn_id == name:
             return False
         if thread and self._child_work.threads.get(name) == "":
-            return False
+            return self._late_before_collision.get(name) == thread
         # A reading can be the only event carrying the thread ID.
         # Consult the anonymous verdict without changing the roster.
         anonymous = self._children.get((name,))

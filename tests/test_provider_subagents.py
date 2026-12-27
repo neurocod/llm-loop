@@ -1353,6 +1353,40 @@ def test_child_pending_usage_in_resend():
     assert ("kid",) not in resent.subs.usage
 
 
+@pytest.mark.parametrize("reader,followup", [
+    ("worker", "before"), ("worker", "after"), ("worker", ""), ("loop", "")])
+def test_bound_child_usage_collision(reader, followup):
+    from llm_agents.codex.turn import TurnRunner
+
+    attempt = _named_reader(reader)
+
+    def report(thread, total):
+        attempt.on_event({"method": "thread/tokenUsage/updated", "params": {
+            "threadId": thread, "turnId": "kid", "tokenUsage": {"total": {"inputTokens": total}}}})
+        return _input_tokens(reader, attempt)
+
+    attempt.on_event(anonymous("turn/completed", "kid", status="completed"))
+    if followup == "before":
+        attempt = TurnRunner(attempt)
+        attempt.outcome.thread_id = "root"
+    assert report("a", 100) == 100
+    if followup == "after":
+        attempt = TurnRunner(attempt)
+        attempt.outcome.thread_id = "root"
+    attempt.on_event(turn("turn/started", "b", "kid"))
+    assert report("b", 40) == 140
+    assert report("a", 10) == 140
+    assert report("a", 110) == 150
+    assert report("b", 0) == 110
+    if reader == "worker":
+        attempt.on_event(turn("turn/completed", "b", "kid", status="completed"))
+        attempt = TurnRunner(attempt)
+        attempt.outcome.thread_id = "root"
+        assert report("a", 10) == 110
+        attempt.on_event(turn("turn/started", "a", "kid"))
+        assert report("a", 0) == 0
+
+
 def test_inherited_spawn_usage():
     from llm_agents.codex.turn import TurnRunner
 

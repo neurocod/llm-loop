@@ -4001,6 +4001,30 @@ def test_the_directory_run_prefers_its_own_src(tmp_path):
 # --- context window -------------------------------------------------------
 
 
+def test_inherited_child_usage_collision(tmp_path, monkeypatch, capsys):
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "child-usage-collision", expect="selected")
+    assert outcome.status == "completed"
+    store = AgentStore("w")
+    assert outcome.file_changes == store.last_turn().file_changes == 2
+    logs = _cli(capsys, "logs", "w", "--tail", "0")
+    assert logs.count("a.py") == logs.count("b.py") == 1
+
+    # Replay the child notifications across the same follow-up boundary.
+    replay = None
+    totals = []
+    for event in store.events():
+        params = event.get("params") or {}
+        if params.get("threadId") == "th-fake" and event.get("method") == "turn/started":
+            replay = TurnRunner(replay)
+            replay.outcome.thread_id = "th-fake"
+        if events.logged_turn_id(event) == "kid":
+            replay.on_event(event)
+            if event["method"] == "thread/tokenUsage/updated":
+                totals.append(replay.outcome.input_tokens)
+    assert (outcome.input_tokens, totals) == (107, [100, 140, 140, 107])
+    assert replay.subs.usage == {"a": {"input_tokens": 100}, "b": {"input_tokens": 7}}
+
+
 def _usage(total: dict, last: dict, window: int) -> dict:
     return _event("thread/tokenUsage/updated", {"tokenUsage": {
         "total": total, "last": last, "modelContextWindow": window}})
