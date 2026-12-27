@@ -4092,6 +4092,36 @@ def test_silent_follow_up_before_failure(tmp_path, monkeypatch, worker_report,
     assert report.read_text(encoding="utf-8") == expected
 
 
+@pytest.mark.parametrize("locked", [False, True])
+def test_interrupt_staged_unlink(tmp_path, monkeypatch, caplog, locked):
+    report = tmp_path / "report.md"
+    attempt = report_snapshots.AttemptReport(confirmed_report=(report, b"complete"))
+    interrupt = KeyboardInterrupt("unlink interrupted")
+    unlink = type(report).unlink
+    removals = []
+
+    def interrupt_once(path, **kwargs):
+        removals.append(path)
+        if len(removals) == 1:
+            assert path != report and path.samefile(report)
+            raise interrupt
+        if locked:
+            raise PermissionError("cleanup denied")
+        return unlink(path, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(report), "unlink", interrupt_once)
+        with pytest.raises(KeyboardInterrupt) as caught:
+            attempt.restore(only_if_missing=True)
+    assert caught.value is interrupt
+    assert report.read_bytes() == b"complete"
+    staged = removals[0]
+    assert staged.exists() == locked
+    assert removals == [staged, staged]
+    if locked:
+        assert f"Cannot remove {staged}: cleanup denied" in caplog.text
+
+
 @pytest.mark.parametrize("linked", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("transient", [False, True])

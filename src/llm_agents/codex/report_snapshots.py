@@ -375,15 +375,16 @@ class ReportSnapshots:
 
 
 def _remove_staged_report(staged: Path) -> None:
-    # Retry a transient lock. Cleanup neither invalidates a published link
-    # nor supersedes a pending Ctrl+C.
-    for attempt in range(2):
+    # Ctrl+C can leave the staging link behind. Retry once before propagating it.
+    try:
+        staged.unlink(missing_ok=True)
+    except (OSError, KeyboardInterrupt) as first:
         try:
             staged.unlink(missing_ok=True)
-            return
         except OSError as cleanup:
-            if attempt:
-                logging.getLogger(__name__).warning("Cannot remove %s: %s", staged, cleanup)
+            logging.getLogger(__name__).warning("Cannot remove %s: %s", staged, cleanup)
+        if isinstance(first, KeyboardInterrupt):
+            raise
 
 
 def _restore_report(report: Optional[Path], data: Optional[bytes], *,
