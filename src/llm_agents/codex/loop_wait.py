@@ -294,6 +294,7 @@ class LoopWait(MainAttempt):
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
         item = completed_item(message)
         if child:
+            self.network.observe(message, time.monotonic(), "", self.stream.thread_id)
             self.subs.on_child_message(message)
             return None
         self.turns.request_event(name, method, params, item)
