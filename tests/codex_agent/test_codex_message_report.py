@@ -268,8 +268,8 @@ def test_failure_during_follow_up(tmp_path, monkeypatch, worker_report, kind, er
         assert "this pass" not in saved and "No result" not in saved
 
 
-def test_failed_expect_restores_author(tmp_path, monkeypatch, worker_report):
-    record, path = worker_report
+@pytest.fixture
+def failed_follow_up(monkeypatch):
     run = turn._run_turn_logged
 
     def fail_after_confirmation(*args, **kwargs):
@@ -280,6 +280,36 @@ def test_failed_expect_restores_author(tmp_path, monkeypatch, worker_report):
             runner.outcome.error = "late failure"
 
     monkeypatch.setattr(turn, "_run_turn_logged", fail_after_confirmation)
+
+
+def test_render_failure_counts_first_pass_once(tmp_path, monkeypatch, worker_report, failed_follow_up):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    first, second = wire.GATES[:2]
+    gates = wire.GateRunner({first: [0], second: [1]})
+
+    def fail_render(results, follow_ups):
+        raise RuntimeError("render failed")
+
+    monkeypatch.setattr(turn.gates_module, "render", fail_render)
+    with pytest.raises(RuntimeError, match="render failed"):
+        wire.gated_turn(tmp_path, monkeypatch, "message-replacement", gates,
+                        commands=[first, second], record=record)
+    assert [command for command, _ in gates.calls] == [first, second]
+    store = AgentStore("w")
+    saved = store.read_answer()
+    assert saved.startswith("first") and path.read_bytes() == b"first"
+    report, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and report["turnId"] == "t1"
+    assert saved.splitlines()[-3:] == [
+        "Gates not rerun: render failed",
+        f"Previously passed: {first}",
+        f"Previously failed: {second}",
+    ]
+
+
+def test_failed_expect_restores_author(tmp_path, monkeypatch, worker_report, failed_follow_up):
+    record, path = worker_report
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement",
                                  sandbox=record.sandbox, role=record.role,
                                  report_contract=MESSAGE_REPORT, expect="complete")

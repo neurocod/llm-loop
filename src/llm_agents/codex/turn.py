@@ -1504,9 +1504,10 @@ def _gate_failure_note(attempts: list[TurnRunner], commands: list[str], *,
 
 def _attach_gates(outcome: TurnOutcome, results: list[gates_module.GateRun],
                   follow_ups: int) -> None:
+    # If rendering fails, recovery still counts the first pass on its original attempt.
+    block = gates_module.render(results, follow_ups)
     outcome.gates = results
     outcome.gate_follow_ups = follow_ups
-    block = gates_module.render(results, follow_ups)
     outcome.text = (outcome.text.rstrip() + "\n\n" if outcome.text else "") + block + "\n"
 
 
