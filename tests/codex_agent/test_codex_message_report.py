@@ -135,6 +135,7 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
 
 
 @pytest.mark.parametrize("scenario", ["message-replay-live-only", "message-replay-mixed",
+                                      "message-replay-unfinished", "message-replay-live-accepted",
                                       "message-replay-failed", "message-replay-limit"])
 def test_only_live_resume_errors_trigger_retry(tmp_path, monkeypatch, worker_report, scenario):
     record, path = worker_report
@@ -143,24 +144,86 @@ def test_only_live_resume_errors_trigger_retry(tmp_path, monkeypatch, worker_rep
     record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
     outcome = turn.run_turn(record=record, prompt="again", resume=True,
                             sleep=lambda _: None, reachable=lambda: True)
-    trace = list(AgentStore("w").events())
+    store = AgentStore("w")
+    trace = list(store.events())
+    final = events.last_turn_trace(store.events_path)
+    assert final.ended and final.status == outcome.status and final.retries == outcome.service_retries
     if scenario in ("message-replay-failed", "message-replay-mixed"):
         assert any(e.get("method") == protocol.N_TURN_COMPLETED
                    and e["params"]["turn"].get("error", {}).get("message") == "old disconnect"
                    for e in trace)
     retries = [e["reason"] for e in trace
                if e.get("_meta") == events.RETRY_META and e.get("waiting")]
-    if scenario == "message-replay-limit":
-        assert outcome.status == "failed" and outcome.error == "live limit"
+    if scenario in ("message-replay-limit", "message-replay-live-accepted"):
+        accepted = scenario == "message-replay-live-accepted"
+        assert outcome.status == "failed" and outcome.error == ("turn limit" if accepted else "live limit")
         assert outcome.error_kind == "usageLimitExceeded" and not retries
+        assert [s["params"]["input"][0]["text"] for s in wire.turn_starts(tmp_path)] == (
+            ["start", "again"] if accepted else ["start"])
+        assert path.read_bytes() == b"first"
     elif scenario == "message-replay-failed":
         assert outcome.status == "failed" and "no such thread" in outcome.error
         assert not outcome.error_kind and not outcome.service_retries and not retries
         assert path.read_bytes() == b"first"
     else:
         assert retries == ["serverOverloaded"] and outcome.service_retries == 1
+        assert [s["params"]["input"][0]["text"] for s in wire.turn_starts(tmp_path)] == [
+            "start", "again"]
         assert outcome.status == "completed" and not outcome.error
         assert path.read_bytes() == "complete café".encode()
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_successful_opener_cannot_mask_start_refusal(tmp_path, monkeypatch, worker_report, resume):
+    record, _ = worker_report
+    scenario = "message-replay-live-refused" if resume else "message-replay-start-refused"
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    if resume:
+        record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
+    outcome = turn.run_turn(record=record, prompt="again", resume=resume,
+                            sleep=lambda _: None, reachable=lambda: True)
+    assert outcome.status == "failed" and "no such thread" in outcome.error
+    assert not outcome.error_kind and not outcome.service_retries
+    assert not any(e.get("_meta") == events.RETRY_META for e in AgentStore("w").events())
+    assert events.last_turn_trace(AgentStore("w").events_path).status == "failed"
+
+
+def test_replay_does_not_close_the_live_status(tmp_path, monkeypatch, worker_report):
+    record, _ = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, "message-replay")
+    record.thread_id = turn.run_turn(record=record, prompt="start", resume=False).thread_id
+    turn.run_turn(record=record, prompt="again", resume=True)
+    log = list(AgentStore("w").events())
+    start = max(i for i, e in enumerate(log) if e.get("_meta") == events.TURN_META)
+    partial = AgentStore("partial")
+    for entry in log[start:]:
+        if entry.get("_meta") == events.END_META:
+            break
+        partial.append_events([entry])
+        status = events.last_turn_trace(partial.events_path)
+        if (entry.get("method") == protocol.N_TURN_COMPLETED
+                and entry["params"]["turn"]["id"] == "t2"):
+            assert status.ended and status.status == "completed"
+            return
+        assert not status.ended and not status.status
+    pytest.fail("missing new completion")
+
+
+@pytest.mark.parametrize("scenario, retries, expected", [
+    ("message-replay-start-drop", 1, ["task B"]),
+    ("message-drop", 1, ["task B", turn.SERVICE_RETRY_PROMPT]),
+    ("message-replay-drop-open", 2, ["task B", turn.SERVICE_RETRY_PROMPT]),
+])
+def test_opener_retry_preserves_the_pending_input(
+        tmp_path, monkeypatch, worker_report, scenario, retries, expected):
+    record, _ = worker_report
+    record.report_contract = MESSAGE_REPORT
+    wire.install_fake_server(monkeypatch, tmp_path, scenario)
+    outcome = turn.run_turn(record=record, prompt="task B", resume=False,
+                            sleep=lambda _: None, reachable=lambda: True)
+    assert [s["params"]["input"][0]["text"] for s in wire.turn_starts(tmp_path)] == expected
+    assert outcome.status == "completed" and not outcome.error and not outcome.error_kind
+    assert outcome.service_retries == retries
 
 
 @pytest.mark.parametrize("worker", [False, True])

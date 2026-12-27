@@ -164,7 +164,7 @@ MAX_SERVICE_RETRIES = len(SERVICE_RETRY_PAUSES_S)
 RESEND_OVERHEAD_S = (API_PROBE_TIMEOUT_S + 2 * DRAIN_QUEUED_S
                      + 2 * SUB_AGENT_INTERRUPT_S)
 
-# What the resent turn says. Not the original prompt: that would have the agent
+# Once the task reached turn/start, repeating its original prompt could have the agent
 # start its task over with a tree it has already half-edited. This exact text
 # is the one an operator typed three times on 2026-09-13, and all three workers
 # picked their work back up from it — which is the whole reason it names
@@ -303,6 +303,7 @@ class TurnRunner(MainAttempt):
         `servers`: where the caller turn's app-server is started and stopped,
         inherited likewise."""
         self.outcome = TurnOutcome()
+        self.start_requested = False
         self._last_success = ""
         self._resume_errors: Optional[MainTurnErrors] = None
         self._saved_turn: Optional[MainTurn] = None
@@ -509,20 +510,21 @@ class TurnRunner(MainAttempt):
     @contextmanager
     def resuming(self):
         # Track replayed turns for accounting and ID retirement, but never
-        # publish them. Only loose errors outside a turn describe the opener.
+        # publish them. An unfinished replay can leave an old turn active.
+        # During resume, attribute untagged main errors to the opener.
         self._resume_errors = MainTurnErrors()
         try:
             yield
         finally:
             self._resume_errors = None
+            self.turns.finish_replay()
             self.done = False
 
     def _on_answer(self, method: str, params: dict, turn_id: str) -> None:
         # A retryable error is already being handled by the server.
         if method == N_ERROR and params.get("willRetry"):
             return
-        if (self._resume_errors is not None and method == N_ERROR
-                and not turn_id and not self.turns.active):
+        if self._resume_errors is not None and method == N_ERROR and not turn_id:
             self._resume_errors.record_error(params)
             self.outcome.error = self._resume_errors.error
             self.outcome.error_kind = self._resume_errors.error_kind
@@ -637,6 +639,7 @@ class TurnRunner(MainAttempt):
         return self.outcome.thread_id, self.active_turn
 
     def turn_start_sent(self) -> None:
+        self.start_requested = True
         self._named_request = False
         self._pending_usage = _PendingUsage(self._totals.copy())
         self.turns.asked(self.subs)
@@ -979,7 +982,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                                  timeout, effort, on_thread, log, attempts[0],
                                  hold=MAX_SERVICE_RETRIES > 0)
                 _retry_service_drops(
-                    record=record, attempts=attempts, timeout=timeout,
+                    record=record, attempts=attempts, prompt=prompt, timeout=timeout,
                     effort=effort, on_thread=on_thread, log=log, sleep=sleep,
                     reachable=reachable)
             finally:
@@ -1217,7 +1220,7 @@ def _keep_answer(base: TurnRunner, runner: TurnRunner) -> None:
 
 
 def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
-                         timeout: float, effort: str,
+                         prompt: str, timeout: float, effort: str,
                          on_thread: Optional[Callable[[str], None]],
                          log: Callable[[dict], None],
                          sleep: Callable[[float], None],
@@ -1288,8 +1291,12 @@ def _retry_service_drops(*, record: AgentRecord, attempts: list[TurnRunner],
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})
         if not alive:
             continue
-        prompt = (NETWORK_RETRY_PROMPT if dropped.network_wait_timeout
-                  else SERVICE_RETRY_PROMPT)
+        # An opener failure leaves the pending input untouched. Once sent,
+        # even a missing reply cannot prove the server did not take it.
+        # Keep the continuation across later failures to reopen the thread.
+        if ended.start_requested:
+            prompt = (NETWORK_RETRY_PROMPT if dropped.network_wait_timeout
+                      else SERVICE_RETRY_PROMPT)
         if held is not None:
             if not ready_for_resend(held.steering, ended, servers.wait, timeout):
                 servers.end(ended)
@@ -1890,6 +1897,9 @@ def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
                                     sandbox.thread_params(record),
                                     timeout=THREAD_OPEN_TIMEOUT_S,
                                     on_event=runner.on_event)
+        # A loose error only explains a failed opener. A later refusal or
+        # timeout of turn/start must stand on its own on either path.
+        runner.outcome.error = runner.outcome.error_kind = ""
     finally:
         log({"_meta": OPENER_META, "phase": OPENER_DONE,
              "at": time.strftime("%Y-%m-%d %H:%M:%S")})

@@ -298,6 +298,19 @@ def root_done(turn_id):
     child_done("th-fake", turn_id)
 
 
+def opener_overload():
+    marker = os.path.join(WORK, "opener-error")
+    if os.path.exists(marker):
+        return
+    with open(marker, "w") as handle:
+        handle.write("1")
+    note("error", {"threadId": "th-fake", "willRetry": False,
+                   "error": {"message": "live overload", "codexErrorInfo": "serverOverloaded"}})
+    if SCENARIO not in ("message-replay-start-refused", "message-replay-live-refused",
+                        "message-replay-live-accepted"):
+        sys.exit(1)
+
+
 def refuse_start(request_id):
     write({"jsonrpc": "2.0", "id": request_id, "error": {
         "code": -32600, "message": "no such thread"}})
@@ -1101,9 +1114,12 @@ def run_turn():
         root_turn(selected)
         if attempt == 1 and SCENARIO == "message-child":
             spawn("th-fake", "th-kid", "/root/kid", "t-kid")
+        if attempt == 2 and SCENARIO == "message-replay-live-accepted":
+            fail("turn limit", "usageLimitExceeded")
+            return
         if attempt == 1 or SCENARIO != "message-replay-silent":
             says_in(selected, "first" if attempt == 1 else "complete café")
-        if attempt == 1 and SCENARIO == "message-drop":
+        if attempt == 1 and SCENARIO in ("message-drop", "message-replay-drop-open"):
             fail(DROP_MESSAGE, "other", reconnect=True)
             return
         root_done(selected)
@@ -1520,7 +1536,9 @@ def main():
                 if SCENARIO in ("message-replay-failed", "message-replay-mixed"):
                     root_turn("t-old")
                     fail("old disconnect", "responseStreamDisconnected", turn_id="t-old")
-                elif SCENARIO != "message-replay-live-only":
+                elif SCENARIO == "message-replay-unfinished":
+                    root_turn("t-old")
+                elif SCENARIO not in ("message-replay-live-only", "message-replay-start-drop"):
                     root_turn("t1")
                     says_in("t1", "first")
                     root_done("t1")
@@ -1530,15 +1548,10 @@ def main():
                                              "codexErrorInfo": "usageLimitExceeded"}})
                     refuse_start(request_id)
                     continue
-                if SCENARIO in ("message-replay-live-only", "message-replay-mixed"):
-                    marker = os.path.join(WORK, "resume-failed")
-                    if not os.path.exists(marker):
-                        with open(marker, "w") as handle:
-                            handle.write("1")
-                        note("error", {"threadId": "th-fake", "willRetry": False,
-                                       "error": {"message": "live overload",
-                                                 "codexErrorInfo": "serverOverloaded"}})
-                        sys.exit(1)
+                if SCENARIO in ("message-replay-live-only", "message-replay-mixed",
+                                "message-replay-unfinished", "message-replay-drop-open",
+                                "message-replay-live-refused", "message-replay-live-accepted"):
+                    opener_overload()
                 if SCENARIO in ("message-replay-resume-refused", "message-replay-failed"):
                     refuse_start(request_id)
                     continue
@@ -1552,6 +1565,9 @@ def main():
                 out({"jsonrpc": "2.0", "id": request_id,
                      "method": "item/tool/requestUserInput", "params": {}})
             note("thread/started", {"thread": {"id": "th-fake"}})
+            if method == "thread/start" and SCENARIO in (
+                    "message-replay-start-drop", "message-replay-start-refused"):
+                opener_overload()
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"thread": {"id": "th-fake"}}})
         elif method == "thread/name/set":
@@ -1560,7 +1576,9 @@ def main():
                 time.sleep(60)  # alive, and reads nothing more
                 sys.exit(1)
         elif method == "turn/start":
-            if SCENARIO == "message-replay-refused" and turns_asked() == 2:
+            if (SCENARIO == "message-replay-start-refused" or
+                    SCENARIO in ("message-replay-refused", "message-replay-live-refused")
+                    and turns_asked() == 2):
                 refuse_start(request_id)
                 continue
             # Whether each extra writable root exists AT THIS MOMENT — the

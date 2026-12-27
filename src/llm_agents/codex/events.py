@@ -546,6 +546,12 @@ class MainTurnActivity:
     def current(self) -> str:
         return next(reversed(self._open), "")
 
+    def finish_replay(self) -> None:
+        # An interrupted turn can be replayed without a completion. It must
+        # neither hold the new request open nor claim a late verdict.
+        self._retired.update(self._open)
+        self._open.clear()
+
     def asked(self) -> None:
         self._requested = ""
         self.selected = None
@@ -723,6 +729,10 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.status = str(message.get("status") or "")
             continue
         if meta == OPENER_META:
+            if message.get("phase") == OPENER_DONE:
+                active.finish_replay()
+                errors.clear()
+                trace.capacity_retry = ""
             trace.opener_grace_s = (float(message.get("grace_s") or 0)
                                     if message.get("phase") == OPENER_THREAD_OPEN
                                     else 0.0)
@@ -800,7 +810,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             turn = errors.pop(name, MainTurnErrors()).verdict(message.get("params") or {})
             status = str(turn["status"])
             active.completed(name, status)
-            trace.status = "" if trace.sub_agent_phase else active.verdict(status)
+            trace.status = ("" if trace.sub_agent_phase or trace.opener_grace_s
+                            else active.verdict(status))
             trace.ended = bool(trace.status)
             continue
         if item is None:

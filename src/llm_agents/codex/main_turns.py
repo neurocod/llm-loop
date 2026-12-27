@@ -122,6 +122,10 @@ class MainTurns:
         name = self.reported_id
         return None if name is None else self._turns.get(name)
 
+    def finish_replay(self) -> None:
+        self._activity.finish_replay()
+        self._turns.clear()
+
     def asked(self, subs: SubAgentTracker) -> None:
         """A `turn/start` is on its way."""
         self._pending = subs
