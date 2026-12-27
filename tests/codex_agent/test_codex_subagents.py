@@ -601,6 +601,57 @@ def test_a_child_that_ignores_its_interrupt_costs_the_drain_bound_once(
     assert outcome.sub_agents.turn == subagents.RESTART_TURN
 
 
+@pytest.mark.parametrize("retry", ["close", "interrupt", "successor"])
+def test_wrapper_selection_after_a_late_write(tmp_path, monkeypatch, retry):
+    runner = TurnRunner()
+    subs = runner.subs
+    events = []
+    wait = subagent_wait.SubAgentWait(log=events.append, name="w")
+    report = tmp_path / "report.md"
+    report.write_bytes(b"candidate")
+    wait.capture_wrapper(runner, subs.writer_boundary(), report, b"first", "wrapper reply")
+    report.write_bytes(b"late")
+    wait.select_report(subs, report, overlapping=True, frozen=False)
+
+    def finish(stopped):
+        wait.finish_attempt(subs, runner.report, failed=False, interrupted=False, stopped=stopped)
+
+    if retry == "close":
+        finish(False)
+        assert runner.report.saved_report == (report, b"candidate")
+        assert not runner.sub_agents.reply and not events
+    subs.on_turn_started("kid", "turn")
+    subs.on_turn_completed("kid", {"id": "turn", "status": "failed"})
+    if retry == "successor":
+        wait.select_report(subs, report, overlapping=True, frozen=False)
+        finish(True)
+        assert runner.report.saved_report == (report, b"late")
+        assert not runner.sub_agents.reply and not events
+        return
+    if retry == "interrupt":
+        dispute = wait.reports.dispute_wrapper
+
+        def stop_after_selection(saved, error):
+            dispute(saved, error)
+            monkeypatch.setattr(wait.reports, "dispute_wrapper", dispute)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(wait.reports, "dispute_wrapper", stop_after_selection)
+        with pytest.raises(KeyboardInterrupt):
+            finish(True)
+        wait.retry_dispute()
+    else:
+        finish(False)
+        finish(True)
+    assert runner.report.saved_report == (report, b"first")
+    assert runner.report.report_error == "AmbiguousReportWriter"
+    assert runner.sub_agents.reply == "wrapper reply"
+    assert report.read_bytes() == b"late"
+    copy, = tmp_path.glob("report.disputed.*.md")
+    assert copy.read_bytes() == b"candidate"
+    assert [event["path"] for event in events] == [str(copy)]
+
+
 @pytest.mark.parametrize("scenario", ["subrep-live", "subrep-fail"])
 def test_a_worker_report_is_set_aside_for_the_sub_agent_turn(
         tmp_path, monkeypatch, capsys, worker_report, scenario):

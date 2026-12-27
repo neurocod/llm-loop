@@ -128,27 +128,73 @@ class HeldAttempt(Attempt, Protocol):
         """`on_event`, but the attempt's verdict stays the drop."""
 
 
+@dataclass(frozen=True)
+class _WrapperDecision:
+    """One publication, including a retry interrupted after changing the selection."""
+    fallback: Optional[Snapshot] = None
+    error: str = ""
+    reply: Optional[str] = None
+    archive: Optional[Snapshot] = None
+
+
 @dataclass
 class _WrapperCandidate:
+    """A legacy worker's wrapper turn with a previous file to fall back to."""
     boundary: int
     captured: int
     contested: bool
     saved: Snapshot
-    candidate: Optional[Snapshot]
     account: SubAgentAccount
     reply: str
+    candidate: Optional[Snapshot] = None
     silent: bool = False
+    pending_selection: bool = True
     archived: Optional[DisputeCopy] = None
 
-    def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> str:
+    def capture(self, reports: ReportSnapshots) -> None:
+        report, saved = self.saved
+        if reports.accept_wrapper(report, saved):
+            self.account.reply = self.reply
+            self.silent = True
+            return
+        # Presence at stat cannot distinguish a wrapper replacement from
+        # an open child's partial write. Keep both until settlement.
+        if reports.report_error:
+            return  # No readable comparison. Never accept a blind reread.
+        candidate = reports.capture(report)
+        self.candidate = candidate.snapshot
+        reports.record_candidate(candidate, contested=self.contested)
+
+    def resume(self, reports: ReportSnapshots, *, overlapping: bool) -> bool:
+        # Only the first selection is the wrapper's own answer. It already
+        # froze a checkpoint or candidate before a late writer could start.
+        if not self.pending_selection:
+            return False
+        self.pending_selection = False
+        reports.select_wrapper(overlapping=overlapping)
+        return True
+
+    def decide(self, subs: SubAgentTracker, reports: ReportSnapshots) -> _WrapperDecision:
+        # A child's first write can precede its start notification.
+        # The same child could have written both versions of the file.
+        uncertain = not self.silent and subs.unconfirmed_writer_since(self.boundary)
+        error = self.disputed(subs, reports, uncertain)
+        if not error:
+            return _WrapperDecision()
+        candidate = self.candidate
+        if candidate and report_text(candidate[1]):
+            if not self.contested and not uncertain:
+                # A failed refresh does not invalidate a confirmed answer.
+                return _WrapperDecision(candidate, error)
+            return _WrapperDecision(self.saved, error, self.reply, candidate)
+        return _WrapperDecision(self.saved, error, self.reply)
+
+    def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots, uncertain: bool) -> str:
         """Return the reason to fall back, or an empty string to publish."""
         final = reports.selected_report()
         error = reports.snapshot_error or reports.report_error
         if not final or (not self.silent and not self.candidate and not reports.final_report):
             return error or "AmbiguousReportWriter"
-        # A child's first write can precede its start notification.
-        # The same child could have written both versions of the file.
-        uncertain = not self.silent and subs.unconfirmed_writer_since(self.boundary)
         if not report_text(final[1]):
             if error or uncertain:
                 return error or "AmbiguousReportWriter"
@@ -216,9 +262,10 @@ class SubAgentWait:
         self.child_only = not overlapping
         self.overlap_checkpoint = (
             subs.last_child_completion if report is not None and overlapping else None)
-        if not reports.silent_wrapper:
-            # Supersede the wrapper verdict before any interruptible read.
-            self.wrapper = None
+        if self.wrapper and self.wrapper.resume(reports, overlapping=overlapping):
+            return
+        # Supersede the wrapper verdict before any interruptible read.
+        self.wrapper = None
         reports.select_report(report, overlapping=overlapping, frozen=frozen,
                               children_open=bool(report is not None and subs.open_threads()))
 
@@ -232,6 +279,26 @@ class SubAgentWait:
         self.overlap_checkpoint = None
         return saved
 
+    def capture_wrapper(self, attempt: Attempt, boundary: int, report: Optional[Path],
+                        saved: Optional[bytes], reply: str) -> None:
+        subs = attempt.subs
+        wrapper = None
+        if report is not None and saved is not None:
+            # Arm recovery before any interruptible stat or comparison read.
+            wrapper = _WrapperCandidate(
+                boundary, subs.writer_boundary(), subs.unconfirmed_writer_since(boundary),
+                (report, saved), attempt.sub_agents, reply)
+            self.wrapper = wrapper
+        try:
+            if wrapper:
+                wrapper.capture(self.reports)
+            else:
+                self.reports.accept_wrapper(report, saved)
+                self.wrapper = None
+        except KeyboardInterrupt:
+            self.reports.report_error = "KeyboardInterrupt"
+            raise
+
     def finish_attempt(self, subs: SubAgentTracker, attempt: AttemptReport, *,
                        failed: bool, interrupted: bool, stopped: bool) -> None:
         # An overlapping automatic turn shares the path with children.
@@ -242,30 +309,24 @@ class SubAgentWait:
                 and subs.last_child_completion > checkpoint):
             self.reports.preserve_automatic_report(interrupted=interrupted)
         wrapper = self.wrapper
-        error = None
+        # Reuse the decision only within this call. A failed close leaves
+        # writers live and the next finish_attempt can see a new selection.
+        decision = None
 
         def publish_report() -> None:
-            nonlocal error
-            # Decide once against the original snapshots. dispute_wrapper
-            # changes the selection that disputed() examines.
-            if error is None:
-                error = wrapper.disputed(subs, self.reports) if wrapper else ""
-            archive = None
-            if wrapper and error:
-                candidate = wrapper.candidate
-                if (candidate and report_text(candidate[1]) and not wrapper.contested
-                        and not subs.unconfirmed_writer_since(wrapper.boundary)):
-                    # A failed refresh does not invalidate a confirmed answer.
-                    self.reports.dispute_wrapper(candidate, error)
-                else:
-                    self.reports.dispute_wrapper(wrapper.saved, error)
-                    wrapper.account.reply = wrapper.reply
-                    archive = candidate
+            nonlocal decision
+            if wrapper and decision is None:
+                decision = wrapper.decide(subs, self.reports)
+            if wrapper and decision and decision.fallback:
+                self.reports.dispute_wrapper(decision.fallback, decision.error)
+                if decision.reply is not None:
+                    wrapper.account.reply = decision.reply
             self.reports.publish(attempt)
-            queue_dispute(archive)
+            if decision and decision.archive:
+                queue_dispute(decision.archive)
 
-        def queue_dispute(archive: Optional[Snapshot]) -> None:
-            if not wrapper or wrapper.archived is not None or not archive or not report_text(archive[1]):
+        def queue_dispute(archive: Snapshot) -> None:
+            if not wrapper or wrapper.archived is not None:
                 return
             # Ctrl+C can leave the append committed but the marker unset.
             # Equal bytes from another wrapper still need their own copy.
@@ -609,31 +670,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
         _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
         return False
     reply = attempt.message() if attempt.message() != message_before else ""
-    reports = wait.reports
-    # Arm recovery before any interruptible stat or comparison read.
-    if report is not None and saved is not None:
-        wait.wrapper = _WrapperCandidate(
-            boundary, attempt.subs.writer_boundary(), attempt.subs.unconfirmed_writer_since(boundary),
-            (report, saved), None, attempt.sub_agents, reply)
-    try:
-        if reports.accept_wrapper(report, saved):
-            attempt.sub_agents.reply = reply
-            if wait.wrapper:
-                wait.wrapper.silent = True
-        elif wait.wrapper and report is not None:
-            # Presence at stat cannot distinguish a wrapper replacement
-            # from an open child's partial write. Keep both until settlement.
-            reports.silent_wrapper = True
-            if reports.report_error:
-                return True  # No readable comparison. Never accept a blind reread.
-            candidate = reports.capture(report)
-            wait.wrapper.candidate = candidate.snapshot
-            reports.record_candidate(candidate, contested=wait.wrapper.contested)
-        else:
-            wait.wrapper = None
-    except KeyboardInterrupt:
-        reports.report_error = "KeyboardInterrupt"
-        raise
+    wait.capture_wrapper(attempt, boundary, report, saved, reply)
     return True
 
 

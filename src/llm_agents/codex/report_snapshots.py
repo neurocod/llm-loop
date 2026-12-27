@@ -120,9 +120,6 @@ class ReportSnapshots:
     # before accepting a successor's file. Never replace a live writer's entry.
     failed_draft: Optional[Snapshot] = None
     draft_error: str = ""
-    # The wrapper already froze a checkpoint or candidate. Its first resume must
-    # not snapshot a late child's write in progress as the wrapper's answer.
-    silent_wrapper: bool = False
     # Snapshot errors expire on a confirmed read. A failed attempt to clear
     # the file for a requested replacement can also taint that answer.
     snapshot_error: str = ""
@@ -255,15 +252,14 @@ class ReportSnapshots:
         self.failed_draft = None
         return ""
 
+    def select_wrapper(self, *, overlapping: bool) -> None:
+        if overlapping and self.snapshot_error:
+            # A concurrent main turn can replace an unreadable file
+            # before the retry. Keep the failed comparison in force.
+            self.report_error = self.snapshot_error
+
     def select_report(self, report: Optional[Path], *, overlapping: bool,
                       frozen: bool, children_open: bool) -> None:
-        if self.silent_wrapper:
-            self.silent_wrapper = False
-            if overlapping and self.snapshot_error:
-                # A concurrent main turn can replace an unreadable file
-                # before the retry. Keep the failed comparison in force.
-                self.report_error = self.snapshot_error
-            return
         # An unreadable draft cannot identify a replacement.
         if self.draft_error or self.report_error:
             self.snapshot_error = self.draft_error or self.report_error
@@ -413,7 +409,6 @@ class ReportSnapshots:
                 _restore_report(*selected)
             self.preserve_file = False
             self.final_report = None
-            self.silent_wrapper = False
             self.report_restore = None
             self.failed_draft = None
             self.draft_error = ""
@@ -472,7 +467,6 @@ class ReportSnapshots:
                 # Keep the selected bytes in memory. Restoring here can
                 # displace a child that opened the path just after stat().
                 self.failed_draft = report, current
-                self.silent_wrapper = True
                 return True
         self.report_restore = None
         self.failed_draft = None
