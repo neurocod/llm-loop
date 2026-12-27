@@ -848,7 +848,11 @@ def codex_app_turn_payload(params: dict) -> dict:
     """Legacy completions carry verdict fields directly, even without an ID.
     The caller decides whether the notification belongs to its turn."""
     turn = params.get("turn")
-    return params if turn is None else turn
+    payload = params if turn is None else turn
+    # A malformed snapshot cannot invalidate the verdict or the live stream.
+    if "items" in payload and not isinstance(payload["items"], list):
+        return {**payload, "items": []}
+    return payload
 
 
 def codex_app_verdict(params: dict, *, prior_error: bool = False, child: bool = False) -> dict:

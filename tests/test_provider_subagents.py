@@ -1315,6 +1315,107 @@ def test_early_child_diagnostic(reader_name, source):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("names", [("a",), ("a", "b")])
+def test_diagnostic_names_held_child(reader_name, started, names):
+    reader = _spawn_reader(reader_name)
+    if started:
+        reader.on_event(turn("turn/started", "kid", ""))
+    for name in names:
+        reader.on_event({"method": "error", "params": {
+            "threadId": "kid", "turnId": name, "error": "lost"}})
+    reader.on_event({"method": "turn/completed", "params": {"threadId": "kid"}})
+    fate, = reader.subs.fates()
+    assert (fate.status, fate.error) == (("failed", "lost") if len(names) == 1
+                                        else ("completed", ""))
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["early", "late", "late_start"])
+@pytest.mark.parametrize("fields, status, state", [
+    ({}, "failed", "cut"),
+    ({"status": "failed"}, "failed", "cut"),
+    ({"status": "completed"}, "completed", "finished"),
+])
+def test_linked_diagnostic(reader_name, link, fields, status, state):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid",
+                     "error": {"message": "lost", "codexErrorInfo": "serverOverloaded"}}})
+    if link == "early":
+        reader.on_event(link_record())
+    if link == "late_start":
+        reader.on_event(anonymous("turn/started", "a"))
+    reader.subs.interrupt_open(0)
+    reader.on_event(anonymous("turn/completed", "a", **fields))
+    if link != "early":
+        reader.on_event(link_record())
+    fate, = reader.subs.fates()
+    assert (fate.status, fate.error, fate.error_kind, fate.state) == (
+        status, "lost", "serverOverloaded", state)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("timing", ["before_start", "after_end", "other_turn"])
+def test_unrelated_diagnostic(reader_name, timing):
+    reader = _spawn_reader(reader_name)
+    error = {"method": "error", "params": {"threadId": "kid", "error": "foreign"}}
+    if timing == "before_start":
+        reader.on_event(turn("turn/started", "kid", "old"))
+        reader.on_event({"method": "error", "params": {**error["params"], "turnId": "x"}})
+        reader.on_event(turn("turn/completed", "kid", "old"))
+    reader.on_event(turn("turn/started", "kid", ""))
+    if timing == "after_end":
+        reader.on_event(anonymous("turn/completed", "a"))
+        reader.on_event(error)
+        reader.on_event(link_record())
+    else:
+        if timing == "other_turn":
+            reader.on_event({"method": "error", "params": {**error["params"], "turnId": "x"}})
+            reader.on_event(message("kid", "a", "answer"))
+        reader.on_event({"method": "turn/completed", "params": {"threadId": "kid"}})
+    fate = reader.subs.fates()[-1]
+    assert (fate.status, fate.error) == ("completed", "")
+    if timing == "other_turn":
+        assert fate.answer == "answer"
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_unaddressed_child(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event(turn("turn/started", "kid", "b"))
+    # An unnamed failure could be the old turn's late completion.
+    reader.on_event({"method": "turn/completed", "params": {
+        "threadId": "kid", "status": "failed", "error": "old"}})
+    assert reader.subs.open_threads() == {"kid": "b"}
+    reader.on_event(turn("turn/completed", "kid", "b"))
+    fate, = reader.subs.fates()
+    assert (fate.status, fate.error) == ("completed", "")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop", "log"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_malformed_verdict_items(reader_name, nested, capsys):
+    from types import SimpleNamespace
+    from llm_agents.codex import cli
+
+    fields = {"items": 1, "error": "denied"}
+    events = [link_record(), turn("turn/started", "kid", ""), message("kid", "", "partial"),
+              {"method": "turn/completed", "params": {
+                  "threadId": "kid", **({"turn": fields} if nested else fields)}}]
+    if reader_name == "log":
+        cli._child_messages(SimpleNamespace(events=lambda: iter(events), name="w"), "/root/kid")
+        assert "partial" in capsys.readouterr().out
+    else:
+        reader = _spawn_reader(reader_name)
+        for event in events:
+            reader.on_event(event)
+        fate, = reader.subs.fates()
+        assert (fate.status, fate.error, fate.answer) == ("failed", "denied", "partial")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 def test_late_child_diagnostic(reader_name):
     reader = _spawn_reader(reader_name)
     reader.on_event(turn("turn/started", "kid", "a"))

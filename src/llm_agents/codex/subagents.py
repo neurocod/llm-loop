@@ -277,7 +277,7 @@ class _Child:
     early: dict[str, list[tuple[int, dict]]] = field(default_factory=dict)
     # Named errors can precede a start or outlive a cut. An untagged
     # error on a nameless start belongs only to that opening.
-    errors: dict[Union[str, int], object] = field(default_factory=dict)
+    errors: dict[Union[str, int], tuple[int, object]] = field(default_factory=dict)
     unassigned: list[tuple[int, dict]] = field(default_factory=list)
     openings: dict[int, int] = field(default_factory=dict)
     # A tagged spawn or displaced start can own a prefix before there
@@ -399,6 +399,15 @@ class _Child:
         candidates = self.early
         return self.owner or (next(iter(candidates)) if len(candidates) == 1 else "")
 
+    def verdict_owner(self) -> str:
+        """Only a sole error from this opening can name an otherwise
+        unidentified completion. Never use it to select a message stream."""
+        if self.owner or self.early:
+            return self.message_owner()
+        names = [name for name, (order, _) in self.errors.items()
+                 if isinstance(name, str) and order > self.opened_at]
+        return names[0] if len(names) == 1 else ""
+
     def early_messages(self, turn_id: str, *, consume: bool) -> _Messages:
         stream = self.early.pop(turn_id, []) if consume else self.early.get(turn_id, [])
         said = _Messages()
@@ -486,6 +495,7 @@ class _Result:
     cut_after: int = 0
     # The turn's own verdict; "" when it was written off without one.
     status: str = ""
+    explicit_status: bool = False
     error: str = ""
     error_kind: str = ""
     told: Optional[_Sent] = None
@@ -503,6 +513,20 @@ class _Result:
 
     def interrupted_after(self, cut_after: int) -> bool:
         return cut_after < self.order and self.status != "completed"
+
+    def apply_errors(self, child: _Child) -> None:
+        """Identity can arrive after the verdict. Only earlier diagnostics
+        can fill gaps, and only an implicit success can become a failure."""
+        for key in (self.turn_id, self.opened):
+            pending = child.errors.pop(key, None)
+            if pending is None or pending[0] >= self.ended_at:
+                continue
+            error = pending[1]
+            detail = error.get("message") if isinstance(error, dict) else error
+            self.error = self.error or str(detail or "")
+            self.error_kind = self.error_kind or error_kind(error)
+            if not self.explicit_status:
+                self.status = "failed"
 
     def bind_opening(self, child: _Child) -> None:
         """Compare the opening and verdict, regardless of when the address arrived."""
@@ -973,7 +997,9 @@ class SubAgentTracker:
                         return
                     turn_id = child.turn_id
                 if turn_id not in child.ended:
-                    child.errors.setdefault(turn_id or child.opened, params.get("error") or params)
+                    self._event_order += 1
+                    child.errors.setdefault(turn_id or child.opened,
+                                            (self._event_order, params.get("error") or params))
             elif message["method"] == N_TURN_STARTED:
                 self.on_turn_started(key, turn_id)
             else:
@@ -1048,6 +1074,11 @@ class SubAgentTracker:
                 result = child.results[-1]
                 known.observed = result
                 result.bind_opening(known)
+                if result.status:
+                    result.apply_errors(known)
+                    if known.cut_by is not None and result.interrupted_after(known.cut_after):
+                        result.cut = True
+                        result.maybe_read = False
                 if known.spawn_drain and known.spawn_drain.opening == result.opened:
                     known.spawn_drain.apply_to(result)
                 self._replay_early(known, turn_id, result)
@@ -1144,6 +1175,7 @@ class SubAgentTracker:
         else:
             candidate.attached_to.provisional = None
         result.opened = preview.opened
+        result.apply_errors(known)
         result.late |= preview.late
         result.cut = result.interrupted_after(preview.cut_after)
         if result.cut:
@@ -1180,6 +1212,7 @@ class SubAgentTracker:
             result.bind_opening(known)
             if provisional:
                 result.opened = provisional.opened
+            result.apply_errors(known)
             known.running = False
             known.turn_id = turn_id
             self._replay_early(known, turn_id, result)
@@ -1309,7 +1342,7 @@ class SubAgentTracker:
             child.results[child.results.index(preview)] = result
             child.observed = result
         if result is None and self._resolve_running(child, turn_id):
-            result = self._end(child, turn_id or child.message_owner(), verdict=True)
+            result = self._end(child, turn_id or child.verdict_owner(), verdict=True)
         else:
             if result is None:
                 if not turn_id:
@@ -1320,26 +1353,25 @@ class SubAgentTracker:
                                  main_turn=self._main_turn(), order=self._ends)
                 self._append_verdict(child, result)
             result.main_turn = self._main_turn()
-            result.turn_id = turn_id or result.turn_id or child.message_owner()
+            result.turn_id = turn_id or result.turn_id or child.verdict_owner()
             self._replay_early(child, result.turn_id, result)
             self._event_order += 1
             result.ended_at = self._event_order
         if result.turn_id:
             child.ended.add(result.turn_id)
-        unnamed = child.errors.pop(result.opened, None)
-        prior = child.errors.pop(result.turn_id, None) or unnamed
-        verdict = codex_app_verdict({"turn": turn}, prior_error=bool(prior), child=True)
+        verdict = codex_app_verdict({"turn": turn}, child=True)
         error = turn.get("error")
-        result.said.replay(turn.get("items") or [])
+        result.said.replay(verdict.get("items") or [])
         result.status = str(verdict["status"])
+        result.explicit_status = bool(turn.get("status"))
+        detail = error.get("message") if isinstance(error, dict) else error
+        result.error = str(detail or "")
+        result.error_kind = error_kind(error)
+        result.apply_errors(child)
         result.starts_seen = self._starts
         if result is child.last:
             result.close_pending()
         result.cut = result.cut and result.status != "completed"
-        detail = error.get("message") if isinstance(error, dict) else error
-        fallback = prior.get("message") if isinstance(prior, dict) else prior
-        result.error = str(detail or fallback or "")
-        result.error_kind = error_kind(error) or error_kind(prior)
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event
