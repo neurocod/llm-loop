@@ -1469,6 +1469,78 @@ def test_pre_reply_completion_selected_at_start_resolution(tmp_path, lost, name)
     assert trace.ended and trace.status == runner.outcome.status == "completed"
 
 
+def test_unnamed_reply_uses_start_order(tmp_path):
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+
+    def notify(method, name):
+        params = {"turnId": name}
+        if method == protocol.N_ERROR:
+            params["error"] = "lost"
+        row = _event(method, params)
+        records.append(row)
+        runner.on_event(row)
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            notify(protocol.N_ERROR, "A")
+            notify(protocol.N_TURN_STARTED, "B")
+            notify(protocol.N_TURN_COMPLETED, "B")
+            notify(protocol.N_TURN_STARTED, "A")
+            return {"turn": {}}
+
+    steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
+    assert records[-1]["announced"] == runner.active_turn == "A"
+    assert not runner.done
+    notify(protocol.N_TURN_COMPLETED, "A")
+    trace = _trace_from_records(tmp_path / "events.jsonl", records)
+    assert trace.status == runner.outcome.status == "failed"
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_request_retires_old_start(tmp_path, reuse):
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+
+    def notify(method, params):
+        row = _event(method, params)
+        records.append(row)
+        runner.on_event(row)
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            notify(protocol.N_TURN_STARTED, {"turnId": "old"})
+            assert not runner.active_turn
+            return {"turn": {"id": "old"} if reuse else {}}
+
+    notify(protocol.N_TURN_STARTED, {"turnId": "old"})
+    notify(protocol.N_TURN_COMPLETED, {"turnId": "old"})
+    steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
+    assert runner.active_turn == ("old" if reuse else "")
+    notify(protocol.N_TURN_COMPLETED, {})
+    trace = _trace_from_records(tmp_path / "events.jsonl", records)
+    assert trace.status == runner.outcome.status == "completed"
+
+
+def test_request_drops_previous_anonymous_error(tmp_path):
+    records = [{"_meta": events.TURN_META}]
+    runner = TurnRunner()
+
+    class Stub:
+        def request(self, method, params, timeout=0, on_event=None, on_poll=None):
+            return {"turn": {}}
+
+    error = _event(protocol.N_ERROR, {"error": "previous"})
+    records.append(error)
+    runner.on_event(error)
+    steer.SteeringServer(Stub(), None, runner, records.append).request(protocol.M_TURN_START, {})
+    done = _event(protocol.N_TURN_COMPLETED, {})
+    records.append(done)
+    runner.on_event(done)
+    trace = _trace_from_records(tmp_path / "events.jsonl", records)
+    assert trace.status == runner.outcome.status == "completed"
+
+
 @pytest.mark.parametrize("first", ["", "announced"])
 @pytest.mark.parametrize("other", ["", "continuation"])
 def test_unnamed_reply_continuations(tmp_path, first, other):

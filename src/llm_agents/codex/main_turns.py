@@ -27,7 +27,6 @@ class MainTurn:
     """What one main turn has said so far."""
     generation: Optional[tuple[int, int]] = None  # child accounting at this verdict
     closed: bool = False  # already applied the main lifecycle transition
-    announced: bool = False  # its `turn/started` was read
     named: bool = False      # the reply to our `turn/start` named it
     ended: bool = False
     status: str = ""
@@ -79,15 +78,8 @@ class MainTurns:
         self._unattributed_error = unattributed_error
         # The turn in progress, "" between turns: the one a `steer` note is
         # sent into.
-        self._activity = MainTurnActivity()
+        self._activity = MainTurnActivity(earlier._activity if earlier else None)
         self._turns: dict[str, MainTurn] = {}
-        # Turns that ended before the last `turn/start`, those of `earlier`
-        # attempts included: a late or replayed event of one, on the same
-        # server or a resumed thread, says nothing.
-        self._over: set[str] = earlier._ended() if earlier else set()
-        # The id of the turn the attempt reports, None while a `turn/start`
-        # awaits its reply: until then no turn is known to be ours.
-        self._reported: Optional[str] = ""
         self._pending: Optional[SubAgentTracker] = None
 
     @property
@@ -98,23 +90,19 @@ class MainTurns:
     def awaiting_reply(self) -> bool:
         return self._activity.pending
 
-    def _ended(self) -> set[str]:
-        return self._over | {turn_id for turn_id, turn in self._turns.items()
-                             if turn_id and turn.ended}
-
     @property
     def context_turn(self) -> Optional[str]:
         """Only a start notification or a named reply admits usage. A resume
         can replay usage even after the opener returns. An announced turn
         on an old server has id "", distinct from no active turn."""
         turn = self._turns.get(self.active)
-        if turn and not turn.ended and (turn.announced or turn.named):
+        if turn and not turn.ended and (self.announced(self.active) or turn.named):
             return self.active
         return None
 
     @property
     def reported_id(self) -> Optional[str]:
-        return self._reported
+        return self._activity.selected
 
     @property
     def network_owner(self) -> Optional[str]:
@@ -123,21 +111,20 @@ class MainTurns:
         during buffered replay before steering catches up."""
         if self.reported and self.reported.ended:
             return self.active
-        return self._reported
+        return self.reported_id
 
     @property
     def reported(self) -> Optional[MainTurn]:
-        return None if self._reported is None else self._turns.get(self._reported)
+        name = self.reported_id
+        return None if name is None else self._turns.get(name)
 
     def asked(self, subs: SubAgentTracker) -> None:
         """A `turn/start` is on its way."""
         self._pending = subs
         self._activity.asked()
         subs._request_sent()
-        self._over = self._ended()
         self._turns = {turn_id: turn for turn_id, turn in self._turns.items()
                        if turn_id and not turn.ended}
-        self._reported = None
 
     def request_event(self, turn_id: str, method: str, params: dict,
                       item: Optional[dict]) -> None:
@@ -157,13 +144,13 @@ class MainTurns:
     def finish_request(self, turn_id: str) -> None:
         """Apply the reply only after the last pre-reply event. A buffered
         reader knows the output filter earlier than the owner of loose errors."""
+        self._finish_tracking(turn_id)
+        self._activity.finish_buffer(turn_id)
+
+    def _finish_tracking(self, turn_id: str) -> None:
         if self._pending is not None:
             self._pending._request_answered(turn_id)
             self._pending = None
-        # A buffered reader can reach the reply after the verdict, or even
-        # after a later request has retired the turn.
-        if turn_id not in self._over:
-            self._activity.answered(turn_id)
 
     def answered(self, turn_id: str, *, buffered: bool = False) -> MainTurn:
         """The reply names the turn that took our input: a new one, or the
@@ -171,47 +158,31 @@ class MainTurns:
         already. A reply that names none ("", an old server) means the last one
         announced, or the next."""
         named = bool(turn_id)
-        turn_id = turn_id or self.last_announced()
-        self._over.discard(turn_id)  # ids are the server's own: a new one may reuse them
+        turn_id = turn_id or self._activity.last_announced()
         turn = self._turns.setdefault(turn_id, MainTurn())
         turn.named = named
-        self._reported = turn_id
         if buffered:
-            # Initial streams have no explicit asked() before replay.
-            if not self._activity.pending:
-                self._activity.asked()
+            self._activity.buffered(turn_id)
         else:
-            self.finish_request(turn_id)
+            self._finish_tracking(turn_id)
+            self._activity.answered(turn_id, unnamed=not named)
         return turn
 
-    def last_announced(self) -> str:
-        return next((turn_id for turn_id, turn in reversed(self._turns.items())
-                     if turn.announced), "")
-
     def announced(self, turn_id: str) -> bool:
-        turn = self._turns.get(turn_id)
-        return bool(turn and turn.announced)
+        return self._activity.announced(turn_id)
 
     def ended(self, turn_id: str) -> bool:
         """A replay of this named turn can no longer start or finish work."""
-        turn = self._turns.get(turn_id)
-        return turn_id in self._over or bool(turn_id and turn and turn.ended)
+        return bool(turn_id and self._activity.ended(turn_id))
 
     def started(self, turn_id: str) -> bool:
-        """A `turn/started` was read; False for a turn that is already over.
-        It is the reported one unless we wait for the turn we asked for."""
+        """Accept each named announcement once, even across requests."""
         turn_id = turn_id or self.active
-        turn = self._turns.get(turn_id)
-        if self.ended(turn_id):
+        if not self._activity.started(turn_id):
             return False
+        turn = self._turns.get(turn_id)
         if turn is None or turn.ended:
-            turn = self._turns[turn_id] = MainTurn()
-        turn.announced = True
-        self._activity.started(turn_id)
-        ours = self.reported
-        if not self._activity.pending and self._reported is not None and not (
-                ours is not None and ours.named and not ours.ended):
-            self._reported = turn_id
+            self._turns[turn_id] = MainTurn()
         return True
 
     def heard(self, method: str, params: dict, turn_id: str) -> Optional[MainTurn]:
@@ -221,7 +192,7 @@ class MainTurns:
         if (method == N_ERROR and not turn_id and self._activity.pending
                 and self.context_turn is None):
             self._unattributed_error()
-        if turn_id in self._over:
+        if self.ended(turn_id):
             return None
         turn = self._turns.setdefault(turn_id, MainTurn())
         if turn.ended:

@@ -1004,6 +1004,41 @@ def test_worker_pre_reply_error_diagnostic():
     assert worker.outcome.status == "completed"
 
 
+def test_retired_start_during_next_request(tmp_path):
+    import json
+    from llm_agents.codex import steer
+
+    server = Server("completed")
+    worker = _spawn_reader("worker", server)
+    follow = _spawn_reader("loop", server)
+    old = turn("turn/started", "root", "first")
+    records = [{"_meta": codex_events.TURN_META}, old,
+               turn("turn/completed", "root", "first")]
+
+    def request(*args, on_event=None, on_other=None, **kwargs):
+        if on_event:
+            records.append(old)
+        (on_event or on_other)(old)
+        return {"turn": {"id": "next"}}
+
+    server.request = request
+    transport = steer.SteeringServer(server, None, worker, records.append, fresh=False)
+    for client, reader in ((transport, worker), (follow, follow)):
+        reader.main_started()
+        client.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
+    for event in (turn("turn/started", "root", "next"), old,
+                  turn("turn/completed", "root", "next")):
+        records.append(event)
+        for reader in (worker, follow):
+            reader.on_event(event)
+    for reader in (worker, follow):
+        assert reader.done and not reader.turns.active
+        assert reader.turns.reported.status == "completed"
+    log = tmp_path / "events.jsonl"
+    log.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    assert codex_events.last_turn_trace(log).status == "completed"
+
+
 @pytest.mark.parametrize("old_before", [True, False])
 @pytest.mark.parametrize("replay", [False, True])
 def test_selected_continuation(tmp_path, old_before, replay):

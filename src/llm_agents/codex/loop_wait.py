@@ -301,7 +301,7 @@ class LoopWait(MainAttempt):
         # turn. Only the continuing reader can follow another turn's output.
         starting = method == wire.APP_TURN_STARTED and name
         previous = self.turns.reported_id
-        if starting and (self.turns.announced(name) or not self.turns.started(name)):
+        if starting and not self.turns.started(name):
             return None
         if name and name == self.turns.network_owner:
             self.network.observe(message, time.monotonic(), "", self.stream.thread_id)

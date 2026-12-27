@@ -414,17 +414,24 @@ def ends_with_turn_close(path: Path) -> bool:
 
 
 class MainTurnActivity:
-    """Route untagged events during overlapping main turns, including the
-    interval before the reply tells us which open turn was requested."""
+    """Select the result independently of the current steer target.
 
-    def __init__(self) -> None:
+    An unnamed reply follows every new announcement. A named request
+    keeps its result until it ends and a new continuation starts.
+    """
+
+    def __init__(self, earlier: Optional["MainTurnActivity"] = None) -> None:
         self._open: dict[str, None] = {}
-        self._announced: set[str] = set()
+        # An error or item can create a turn long before its announcement.
+        self._announced: dict[str, None] = {}
         self._ended: dict[str, str] = {}
+        self._retired: set[str] = set()
+        if earlier:
+            self._retired.update(earlier._retired)
+            self._retired.update(filter(None, earlier._ended))
         self._requested = ""
-        # None while awaiting a reply, "" for logs without request markers.
-        # Only the named request has priority when restoring the active turn.
-        self._selected: Optional[str] = ""
+        self.selected: Optional[str] = ""
+        self.pending = False
         self._unnamed_reply = False
 
     @property
@@ -433,35 +440,52 @@ class MainTurnActivity:
 
     def asked(self) -> None:
         self._requested = ""
-        self._selected = None
+        self.selected = None
+        self.pending = True
         self._unnamed_reply = False
+        self._retired.update(filter(None, self._ended))
+        self._announced = {name: None for name in self._announced if name in self._open}
         self._ended.clear()
 
-    @property
-    def pending(self) -> bool:
-        return self._selected is None
+    def buffered(self, name: str) -> None:
+        # The output filter is known before replay. The reply must not
+        # redirect untagged events until replay reaches it.
+        if not self.pending:
+            self.asked()
+        self.selected = name
+
+    def finish_buffer(self, name: str) -> None:
+        # A later request may already have retired the initial stream.
+        if not self.pending or name in self._retired:
+            return
+        if self.selected is None:
+            # Cancelled or invalid RPC. Draining it selects no output.
+            self.pending = False
+            return
+        self.answered(name)
+
+    def announced(self, name: str) -> bool:
+        return name in self._announced
+
+    def last_announced(self) -> str:
+        return next(reversed(self._announced), "")
 
     def ended(self, name: str) -> bool:
-        return name in self._ended
+        return name in self._ended or name in self._retired
 
     def started(self, name: str) -> bool:
         # A reply can activate a turn before its first start. Only an
         # actual announcement makes a later named start a replay.
-        if name and name in self._announced:
-            return False
-        announced = name
         name = name or self.current
-        if name and name in self._ended:
+        if name and (self.announced(name) or self.ended(name)):
             return False
-        if announced:
-            self._announced.add(announced)
+        self._announced[name] = None
         if not name:
             # A server without turn IDs reuses the empty slot on every start.
             self._ended.pop("", None)
-        if self._unnamed_reply or (self._requested and self._requested in self._ended):
-            # MainTurns.reported follows each subsequent start, even if
-            # several continuations overlap and close in reverse order.
-            self._selected = name
+        if not self.pending and (self._unnamed_reply or not self._requested
+                                 or self.ended(self._requested)):
+            self.selected = name
         if name:
             self._activate(name)
         return True
@@ -473,8 +497,11 @@ class MainTurnActivity:
 
     def answered(self, name: str, *, unnamed: bool = False) -> None:
         self._requested = name
-        self._selected = name
+        self.selected = name
+        self.pending = False
         self._unnamed_reply = unnamed
+        if not unnamed:
+            self._retired.discard(name)
         if name and name not in self._ended:
             self._activate(name)
 
@@ -485,18 +512,17 @@ class MainTurnActivity:
             return
         current = self.current
         self._ended.setdefault(name, status)
-        self._announced.discard(name)
         self._open.pop(name, None)
         if name == current and self._requested in self._open:
             self._activate(self._requested)
 
     def verdict(self, fallback: str = "") -> str:
-        if self.current or self._selected is None:
+        if self.current or self.pending or self.selected is None:
             return ""
         # Only legacy logs without a request boundary use the last closer.
         if not self._requested and not self._unnamed_reply:
             return fallback
-        return self._ended.get(self._selected, "")
+        return self._ended.get(self.selected, "")
 
 
 def last_turn_trace(path: Path) -> Optional[TurnTrace]:
@@ -537,6 +563,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
         method = message.get("method")
         if meta == TURN_REQUEST_META:
             active.asked()
+            errors.discard("")
             trace.ended = False
             trace.status = ""
             main = str(message.get("threadId") or main)
@@ -559,7 +586,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             if active.started(logged_turn_id(message) or ""):
                 trace.ended = False
                 trace.status = ""
-            trace.capacity_retry = ""
+                trace.capacity_retry = ""
         elif method == N_ERROR or trace.capacity_retry:
             if not codex_app_from_sub_agent(message, main):
                 if method == N_ERROR:
@@ -649,6 +676,8 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             # turn sent about the children) ends nothing: the wrapper may
             # still wait, interrupt or send.
             name = logged_turn_id(message) or active.current
+            if name and active.ended(name):
+                continue
             turn = codex_app_verdict(message.get("params") or {}, prior_error=name in errors)
             status = str(turn["status"])
             active.completed(name, status)

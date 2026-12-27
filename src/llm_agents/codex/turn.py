@@ -398,7 +398,7 @@ class TurnRunner(MainAttempt):
             # A new continuation can take over the network account on
             # this very start, before it sends any other progress.
             if method == N_TURN_STARTED:
-                if (name and self.turns.announced(name)) or not self.turns.started(name):
+                if not self.turns.started(name):
                     return
                 self.main_started()
                 self._report()
@@ -436,6 +436,7 @@ class TurnRunner(MainAttempt):
         # A retryable error is already being handled by the server.
         if method == N_ERROR and params.get("willRetry"):
             return
+        turn_id = turn_id or self.turns.active
         turn = self.turns.heard(method, params, turn_id)
         if turn is None:
             return
@@ -445,7 +446,7 @@ class TurnRunner(MainAttempt):
             # its verdict, preserving the boundary for each candidate.
             reported = self.turns.reported
             if turn is reported or (
-                    reported is not None and turn.announced and not self.turns.active):
+                    reported is not None and self.turns.announced(turn_id) and not self.turns.active):
                 self._complete_turn(turn)
             else:
                 turn.generation = self.subs.verdict_boundary()
@@ -502,7 +503,7 @@ class TurnRunner(MainAttempt):
             # Only the reply identified its verdict as ours.
             self._complete_turn(turn)
         self._report()
-        return turn_id or self.turns.last_announced()
+        return self.turns.reported_id or ""
 
     def turn_start_unanswered(self) -> Optional[str]:
         turn_id = self.turn_start_answered("")
