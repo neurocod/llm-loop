@@ -232,10 +232,10 @@ class ReportSnapshots:
             self.snapshot_error = ""
             self.report_error = ""
 
-    def _set_report_aside(self, report: Optional[Path], refresh: bool) -> Optional[bytes]:
+    def set_report_aside(self, report: Optional[Path], refresh: bool) -> Optional[bytes]:
         """Read and remove the worker's report before a turn that is asked for a
         new one, as `turn._send_follow_up` clears it: an unchanged file must not
-        pass for the new answer. The bytes come back for `_restore_report`."""
+        pass for the new answer. Return the prior bytes for `accept_wrapper`."""
         if report is None:
             return None
         if not refresh and self.snapshot_error:

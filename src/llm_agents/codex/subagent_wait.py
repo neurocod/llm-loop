@@ -191,7 +191,7 @@ class SubAgentWait:
     def prepare_wrapper(self, subs: SubAgentTracker, kind: str,
                         report: Optional[Path]) -> Optional[bytes]:
         # A child may have finished the report since the main answer.
-        saved = self.reports._set_report_aside(report, self.can_refresh(subs, kind))
+        saved = self.reports.set_report_aside(report, self.can_refresh(subs, kind))
         # The previous child wait remains on the accounting clock during
         # this request. Only the next selected answer can start a new wait.
         self.child_only = False

@@ -695,6 +695,32 @@ def test_worker_report_is_read_once_after_service_retries(
     assert reads == [2]
 
 
+def test_worker_file_only_followup_clears_previous_read_error(
+        tmp_path, monkeypatch, worker_report):
+    record, report = worker_report
+    read_bytes = Path.read_bytes
+    locked = True
+
+    def read(path):
+        nonlocal locked
+        if path == report and locked:
+            locked = False
+            raise PermissionError
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read)
+    # The first message lacks Done. Its replacement arrives only in the
+    # file, so the silent turn initially inherits the first read error.
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "report-file-only",
+                                 sandbox=record.sandbox, role=record.role, expect="^### Done")
+    assert not locked and outcome.follow_ups == 1 and outcome.expect_met
+    assert outcome.message_text == "" and outcome.report_source == "file"
+    assert outcome.text == report.read_text(encoding="utf-8")
+    assert not outcome.report_read_error
+    selection, = [m for m in AgentStore("w").events() if m.get("_meta") == events.REPORT_META]
+    assert selection["source"] == "file" and "read_error" not in selection
+
+
 @pytest.mark.parametrize("scenario", ["report-silent", "report-file-only"])
 def test_worker_silent_followup_keeps_file_provenance(
         tmp_path, monkeypatch, worker_report, scenario):
