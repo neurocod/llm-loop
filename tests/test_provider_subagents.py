@@ -636,7 +636,9 @@ def test_child_address_previous_turn(reader):
 
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
-@pytest.mark.parametrize("link", ["completion", "edit", "usage", "parent", "stale"])
+@pytest.mark.parametrize("link", [
+    "completion", "edit", "usage", "parent", "stale", "stale-partial", "interleaved",
+])
 def test_child_address_partial(reader, link):
     from llm_agents.codex.turn import TurnRunner
     from llm_loop import wire
@@ -658,11 +660,16 @@ def test_child_address_partial(reader, link):
 
     report("previous", "child", inputTokens=40, cachedInputTokens=10, outputTokens=5)
     attempt.on_event(anonymous("turn/started", "kid"))
-    if link == "stale":
+    if link.startswith("stale"):
         report("kid", inputTokens=30, outputTokens=50)
-    else:
+        if link == "stale-partial" and reader == "worker":
+            attempt = TurnRunner(attempt)
+            attempt.outcome.thread_id = "root"
+    if link != "stale":
         report("kid", inputTokens=100)
-    if link in ("completion", "stale"):
+    if link == "interleaved":
+        report("previous", "child", outputTokens=6)
+    if link in ("completion", "stale", "stale-partial", "interleaved"):
         attempt.on_event(turn("turn/completed", "child", "kid", status="completed"))
     elif link == "edit":
         attempt.on_event(_child_edit("a"))
@@ -672,7 +679,7 @@ def test_child_address_partial(reader, link):
         attempt.on_event(record)
     else:
         report("kid", "child", outputTokens=6)
-    expected = (40 if link == "stale" else 100, 10, 6 if link == "usage" else 5)
+    expected = (40 if link == "stale" else 100, 10, 6 if link in ("usage", "interleaved") else 5)
     assert counts() == expected
     if reader == "worker":
         attempt = TurnRunner(attempt)

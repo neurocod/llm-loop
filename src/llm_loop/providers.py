@@ -136,9 +136,8 @@ class _CodexEventStream:
     def __init__(self, owner, buffered: list):
         from . import statusline
         self._owner = owner
-        # Each thread's latest cumulative reading (`wire.codex_app_token_usage`)
-        # — the main thread's and every sub-agent's: the turn's usage is their
-        # sum, so a review that delegated half its work bills that half too.
+        # Main-thread cumulative readings. aggregate_usage adds the child
+        # readings held by SubAgentTracker.usage.
         self._usage_by_thread = {}
         self._visible_context = None
         self.progress = lambda event: None

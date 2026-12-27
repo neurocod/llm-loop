@@ -437,6 +437,10 @@ def test_a_held_server_that_dies_leaves_the_resend_to_a_fresh_one(
     assert len(held_turn.servers) == 2
     resumed = _sent(tmp_path, "thread/resume")
     assert [message["params"]["threadId"] for message in resumed] == ["th-fake"]
+    # The fresh server replayed A's edit and bill before replying to resume.
+    trace = AgentStore("w").last_turn()
+    assert trace.file_changes == outcome.file_changes == 2
+    assert outcome.input_tokens == 100
     asked = _asked(wire.turn_starts(tmp_path)[1])
     assert "A's result" in asked and "### Interrupted: /root/b" in asked
     assert _interrupts(tmp_path) == []

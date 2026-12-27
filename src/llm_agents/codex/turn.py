@@ -279,7 +279,7 @@ class TurnRunner(MainAttempt):
                  servers: Optional["_Servers"] = None) -> None:
         """`earlier`: the attempt this one follows within the same caller
         turn (a service-drop resend or a follow-up), whose token readings
-        this one inherits — see `_totals`.
+        this one inherits — see `_totals` and `SubAgentTracker.usage`.
 
         `week_used(percent, why)`: where the account's weekly utilisation
         goes (`agent_counter.Beacon.report_week_used`). Inherited from
@@ -304,8 +304,8 @@ class TurnRunner(MainAttempt):
             earlier.turns if earlier else None,
             unattributed_error=lambda: self.event_log({"_meta": "unattributed_pre_reply_error"}))
         self._week_used = week_used or (earlier._week_used if earlier else None)
-        # Each thread's own cumulative `tokenUsage.total` (in, cached, out):
-        # the main thread and every sub-agent report theirs separately
+        # Main-thread cumulative `tokenUsage.total` (in, cached, out).
+        # SubAgentTracker.usage holds the separate child readings
         # (measured on `.codex-agents/review-a`: the child's first reading
         # was 36k against the main thread's 115k), so the bill is their sum.
         # That holds only while a forked child's total starts at zero, i.e.
@@ -313,11 +313,9 @@ class TurnRunner(MainAttempt):
         # are at `llm_loop.wire.codex_app_usage_sum`; `sandbox.thread_params`
         # must not add `historyMode` or `ephemeral`.
         #
-        # Carried from the attempt before: the main thread's total runs on
-        # across attempts by itself (`_carry_over`) and its next reading
-        # replaces the entry, but a child's thread is over with the attempt
-        # that spawned it and never reports again — started empty, the
-        # follow-up of review-a dropped the child's 433k from the bill.
+        # Carry both stores across attempts. A resumed main thread replaces
+        # its entry, but a child may never report again (starting empty
+        # dropped 433k from the follow-up of review-a).
         self._totals: dict[str, tuple[int, int, int]] = (
             dict(earlier._totals) if earlier is not None else {})
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
@@ -609,9 +607,8 @@ class TurnRunner(MainAttempt):
         million as if it were occupancy would suggest the agent had long overrun
         a window it was in fact a third into.
 
-        A sub-agent's reading (`occupancy=False`) adds to the bill and never
-        to the occupancy: its window is not the one `send` will resume, and
-        taking its `last` reported the child's context as the agent's.
+        During the interrupt drain, main usage updates only the bill (`occupancy=False`).
+        Child readings go through SubAgentTracker and never set this window.
         """
         usage = params.get("tokenUsage") or {}
         total = usage.get("total") or {}
@@ -856,7 +853,7 @@ def _carry_over(dropped: TurnOutcome, resent: TurnOutcome) -> None:
     drop and the first after the resume both read 400 578 input, and the turn
     that followed grew from there. Adding them would have reported nearly twice
     the bill the account was charged. The resend's `TurnRunner` was handed the
-    dropped one's per-thread readings instead (`TurnRunner._totals`), so each
+    earlier readings in `TurnRunner._totals` and `SubAgentTracker.usage`, so each
     thread's newest reading counts once. The context numbers are a level
     rather than a total: the newest wins, the dropped attempt's kept only when
     the resend reported none at all.
@@ -1459,6 +1456,9 @@ def _open_thread(record: AgentRecord, server: AppServer, resume_thread: str,
          "at": time.strftime("%Y-%m-%d %H:%M:%S")})
     try:
         if resume_thread:
+            # A child replay can precede both thread/started and the reply.
+            # Route it against the inherited child work and usage immediately.
+            runner.outcome.thread_id = resume_thread
             thread = server.request(
                 M_THREAD_RESUME,
                 {"threadId": resume_thread, **sandbox.thread_params(record)},

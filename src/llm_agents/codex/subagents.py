@@ -767,6 +767,9 @@ class SubAgentTracker:
         self._ended_children: set[tuple[str, str]] = set()
         self._child_work = earlier._child_work if earlier else CompletedWork()
         self.usage: dict[ChildKey, dict] = dict(earlier.usage) if earlier else {}
+        self._pending_usage: dict[str, dict[str, dict]] = (
+            {name: dict(totals) for name, totals in earlier._pending_usage.items()}
+            if earlier else {})
         if earlier:
             self._ended_children.update(earlier._ended_children)
             for child in earlier._children.values():
@@ -1067,14 +1070,30 @@ class SubAgentTracker:
     def _note_thread(self, thread: str, name: str) -> None:
         if self._child_work.note_thread(thread, name):
             pending = self.usage.pop((name,), None)
+            candidates = self._pending_usage.pop(name, {})
             if pending:
-                self._apply_usage(thread, pending, late=True)
+                self._apply_usage(thread, candidates.get(thread, pending), late=True)
+
+    @staticmethod
+    def _stale_usage(prior: dict, reading: dict) -> bool:
+        return any(value < prior.get(field, 0) for field, value in reading.items())
 
     def _apply_usage(self, key: ChildKey, reading: dict, *, late: bool) -> None:
         prior = self.usage.get(key, {})
-        if late and any(value < prior.get(field, 0) for field, value in reading.items()):
-            return
-        self.usage[key] = {**prior, **reading}
+        if isinstance(key, tuple) and key[0] not in self._child_work.threads:
+            # A later partial update can mask a decrease in a stale snapshot.
+            # Run the late check in arrival order against each possible prior
+            # bill. Keep only accepted fields per candidate: another turn
+            # can advance the omitted fields before this one binds.
+            candidates = self._pending_usage.setdefault(key[0], {})
+            for thread, billed in self.usage.items():
+                if not isinstance(thread, str):
+                    continue
+                pending = candidates.setdefault(thread, prior)
+                if not self._stale_usage(billed, reading) and not self._stale_usage(pending, reading):
+                    candidates[thread] = {**pending, **reading}
+        if not late or not self._stale_usage(prior, reading):
+            self.usage[key] = {**prior, **reading}
 
     def observe_usage(self, message: dict, *, late: bool = False) -> None:
         thread = codex_app_event_thread(message)

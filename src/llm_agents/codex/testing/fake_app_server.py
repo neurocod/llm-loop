@@ -516,6 +516,15 @@ def delayed_work(turn_id, tokens):
         "total": {"inputTokens": tokens}}})
 
 
+def replay_child_work():
+    params = {"threadId": "th-a", "turnId": "t-a"}
+    note("item/completed", {**params, "item": {
+        "type": "fileChange", "id": "edit-a", "changes": [
+            {"path": "a.py", "kind": {"type": "update"}}]}})
+    note("thread/tokenUsage/updated", {**params, "tokenUsage": {
+        "total": {"inputTokens": 100}}})
+
+
 def held_child_turn():
     """The service drops the main turn while a child runs ("held-*"). The turns
     asked for are counted on disk, so a resend is told from the first turn
@@ -531,7 +540,10 @@ def held_child_turn():
             delayed_work(turn_id, 10)
         if SCENARIO in ("held-die", "held-ended-first"):
             spawn("th-fake", "th-a", "/root/a", "t-a")
-            child_edit("th-a", "a.py")
+            if SCENARIO == "held-die":
+                replay_child_work()
+            else:
+                child_edit("th-a", "a.py")
             spawn("th-fake", "th-b", "/root/b", "t-b")
             child_edit("th-b", "b.py")
         else:
@@ -1213,6 +1225,9 @@ def main():
             out({"jsonrpc": "2.0", "id": request_id,
                  "result": {"userAgent": "fake-app-server"}})
         elif method in ("thread/start", "thread/resume"):
+            if SCENARIO == "held-die" and method == "thread/resume":
+                # The request names the parent before either server confirmation.
+                replay_child_work()
             if SCENARIO == "id-clash":
                 # A request of the server's own, numbered by ITS counter,
                 # that happens to carry the id the client awaits; asked
