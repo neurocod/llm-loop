@@ -434,6 +434,7 @@ class _Sent:
     text: Optional[str]
     # Quoted to its end.
     whole: bool
+    verdict: str = ""
     owner: str = ""
     # Individual finals in a complete quote can survive a later identity split.
     finals: frozenset[int] = frozenset()
@@ -517,7 +518,17 @@ class _Result:
     def apply_errors(self, child: _Child) -> None:
         """Identity can arrive after the verdict. Only earlier diagnostics
         can fill gaps, and only an implicit success can become a failure."""
-        for key in (self.turn_id, self.opened):
+        keys: list[Union[str, int]] = [self.turn_id, self.opened]
+        # A late link may identify an opening already written off under
+        # another address. A start after that write-off can be a restart.
+        started = child.openings.get(self.opened)
+        boundaries = []
+        for preview in self._previews():
+            if not started or started >= preview.written_off_at:
+                break
+            keys.append(preview.opened)
+            boundaries.append(preview.cut_after)
+        for key in keys:
             pending = child.errors.pop(key, None)
             if pending is None or pending[0] >= self.ended_at:
                 continue
@@ -527,6 +538,9 @@ class _Result:
             self.error_kind = self.error_kind or error_kind(error)
             if not self.explicit_status:
                 self.status = "failed"
+        if any(self.interrupted_after(boundary) for boundary in boundaries):
+            self.cut = True
+            self.maybe_read = False
 
     def bind_opening(self, child: _Child) -> None:
         """Compare the opening and verdict, regardless of when the address arrived."""
@@ -646,7 +660,8 @@ class _Report:
     @cached_property
     def end_told(self) -> bool:
         sent, _ = self.delivery
-        return sent is not None and sent.cut == self.result.cut
+        return (sent is not None and sent.cut == self.result.cut
+                and (sent.cut or sent.verdict == _verdict(self.result)))
 
     @cached_property
     def text_told(self) -> bool:
@@ -1074,6 +1089,8 @@ class SubAgentTracker:
                 result = child.results[-1]
                 known.observed = result
                 result.bind_opening(known)
+                result.provisional = known.provisional
+                known.provisional = None
                 if result.status:
                     result.apply_errors(known)
                     if known.cut_by is not None and result.interrupted_after(known.cut_after):
@@ -1082,18 +1099,24 @@ class SubAgentTracker:
                 if known.spawn_drain and known.spawn_drain.opening == result.opened:
                     known.spawn_drain.apply_to(result)
                 self._replay_early(known, turn_id, result)
-                result.provisional = known.provisional
-                known.provisional = None
         elif child.cut_by is not None and child.running:
             self._end(child)
-        elif child.running:
-            known.ended.add(child.turn_id)
         if older:
             if (child.last and child.last.status and known.spawn_drain
                     and child.last.starts_seen < known.spawn_drain.opening):
                 self._reclaim_drain(known, child.last, known.spawn_drain)
             known.openings.update(child.openings)
             candidate = _find_preview(known, child.opened, verdict_only=False)
+            if child.running:
+                # A start first seen during the drain has no interrupt
+                # of its own. Its late verdict can still resolve the cut
+                # on the thread that was written off before the link.
+                if (candidate and candidate.result.opened
+                        and child.opened_at < candidate.result.written_off_at):
+                    candidate.result.turn_id = turn_id
+                    self._replay_early(child, turn_id, candidate.result)
+                else:
+                    known.ended.add(child.turn_id)
             if candidate:
                 preview = candidate.result
                 if candidate.attached_to is None:
@@ -1112,6 +1135,8 @@ class SubAgentTracker:
                         # the earlier cut. Keep it in its own history slot.
                         self._restore_history(known, preview, child.opened)
                     candidate.attached_to.provisional = None
+                if child.last and child.last.status and child.last.provisional is preview:
+                    child.last.apply_errors(known)
         # A name added to an existing live start supplied no new opening.
         if older or known.opened == child.opened:
             known.settled = max(known.settled, child.settled)
@@ -1621,6 +1646,7 @@ class SubAgentTracker:
                 self._carried[result] = _Sent(
                     result.cut, message if fits else None,
                     whole=quote in (message, "(no message)"),
+                    verdict=verdict,
                     owner=result.turn_id or child.message_owner(),
                     finals=report.finals if fits else frozenset())
             label = ("Its last message:" if result.status == "completed"

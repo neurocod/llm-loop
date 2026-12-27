@@ -1355,6 +1355,104 @@ def test_linked_diagnostic(reader_name, link, fields, status, state):
         status, "lost", "serverOverloaded", state)
 
 
+def _diagnostic_orders():
+    # Cancel precedes write-off. A successor B between write-off and
+    # link forces the older-child path. Without a start, only a verdict
+    # before B can identify the original opening.
+    for steps in ("CWEL", "CWELB"):
+        for seq in permutations(steps):
+            order = "".join(seq)
+            if order.index("C") > order.index("W"):
+                continue
+            if "B" in order and not order.index("W") < order.index("B") < order.index("L"):
+                continue
+            yield "S" + order
+            if order.startswith("C"):
+                yield "CS" + order[1:]
+            if "B" not in order or order.index("E") < order.index("B"):
+                yield order
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("order", list(_diagnostic_orders()))
+@pytest.mark.parametrize("status", ["", "failed", "completed"])
+def test_write_off_diagnostic(reader_name, order, status):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid",
+                     "error": {"message": "lost", "codexErrorInfo": "serverOverloaded"}}})
+    for step in order:
+        if step == "C":
+            subs.interrupt_open(0)
+        elif step == "S":
+            reader.on_event(anonymous("turn/started", "a"))
+        elif step == "W":
+            subs.write_off(0)
+        elif step == "E":
+            reader.on_event(anonymous("turn/completed", "a", status=status))
+        elif step == "L":
+            reader.on_event(link_record())
+        else:
+            reader.on_event(turn("turn/started", "kid", "b"))
+            reader.on_event(turn("turn/completed", "kid", "b"))
+    first, *later = subs.fates()
+    cut = order.index("C") < order.index("E") and status != "completed"
+    assert (first.status, first.error, first.error_kind, first.state) == (
+        status or "failed", "lost", "serverOverloaded", "cut" if cut else "finished")
+    assert [(f.status, f.error) for f in later] == ([("completed", "")] if "B" in order else [])
+    assert subs.turn_prompt("", "w").kind == (
+        subagents.RESTART_TURN if cut else subagents.DONE_TURN)
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("linked", [False, True])
+def test_restart_after_write_off_diagnostic(reader_name, linked):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "old"}})
+    reader.subs.interrupt_open(0)
+    reader.subs.write_off(0)
+    reader.on_event(anonymous("turn/started", "a"))
+    if linked:
+        reader.on_event(link_record())
+    reader.on_event(anonymous("turn/completed", "a"))
+    if not linked:
+        reader.on_event(link_record())
+    fate = reader.subs.fates()[-1]
+    assert (fate.status, fate.error, fate.state) == ("completed", "", "finished")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("started", [False, True])
+@pytest.mark.parametrize("status", ["", "failed", "completed"])
+def test_corrected_delivery(reader_name, started, status):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    reader.on_event(turn("turn/started", "kid", ""))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "lost"}})
+    if started:
+        reader.on_event(anonymous("turn/started", "a"))
+    reader.on_event(anonymous("turn/completed", "a", status=status))
+    subs.interrupt_open(0)
+    subs.write_off(0)
+    assert "Finished" in subs.turn_prompt("", "w").text
+    subs.main_started()
+    subs.main_completed()
+    subs.main_answered()
+    reader.on_event(link_record())
+    prompt = subs.turn_prompt("", "w")
+    if status == "completed":
+        assert prompt is None
+    else:
+        assert prompt and prompt.kind == subagents.DONE_TURN
+        assert "failed: lost" in prompt.text
+        subs.main_started()
+        subs.main_completed()
+        subs.main_answered()
+        assert subs.turn_prompt("", "w") is None
+
+
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("timing", ["before_start", "after_end", "other_turn"])
 def test_unrelated_diagnostic(reader_name, timing):
