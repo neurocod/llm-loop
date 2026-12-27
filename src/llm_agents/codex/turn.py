@@ -309,6 +309,7 @@ class TurnRunner(MainAttempt):
         self.report = AttemptReport()
         self.follow_up_kind = ""
         self.unfinished_gates = ""
+        self.gates_attached = False
         self._held_answer = None
         self._held_checkpoint: Optional[_HeldReport] = None
         # An earlier attempt has results the caller is owed, whatever becomes
@@ -942,11 +943,13 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         except KeyboardInterrupt as interrupt:
             runner = attempts[-1]
             outcome = runner.outcome
-            if runner._saved_answer is not None and not _completed(outcome):
+            if not runner.gates_attached and runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
             if _completed(outcome) and not outcome.report_source and report is not None:
                 _read_report(runner, report)
-            if runner.follow_up_kind:
+            # A failed nested expect has already kept the base answer by
+            # the time gates attach. Restoring it again strips their block.
+            if runner.follow_up_kind and not runner.gates_attached:
                 base = attempts[-2]
                 if not _completed(outcome) or not outcome.text:
                     # Keep the actual status of an unfinished follow-up.
@@ -966,6 +969,10 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 except OSError as exc:
                     raise interrupt from exc
             raise
+        else:
+            # Ctrl+C during the closing log writes must find the answer on disk.
+            outcome = attempts[-1].outcome
+            outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
         finally:
             if attempts[-1].outcome.report_source:
                 outcome = attempts[-1].outcome
@@ -986,14 +993,12 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                  "status": attempts[-1].outcome.status or "aborted",
                  "at": time.strftime("%Y-%m-%d %H:%M:%S")})
 
-    outcome = attempts[-1].outcome
     if log_errors:
         outcome.error = "\n".join(filter(None, [outcome.error, *log_errors]))
     outcome.duration_s = time.monotonic() - started
     outcome.log_path = str(store.events_path)
     outcome.steer_left = [note.path.name for note in
                           SteerInbox(record.name).pending()]
-    outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
     return outcome
 
 
@@ -1451,8 +1456,8 @@ def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
         _attach_gates(outcome, results, follow_ups)
     except KeyboardInterrupt:
         runner = attempts[-1]
-        attached = before_attach is not None and runner.outcome.text != before_attach
-        if not attached and not runner.unfinished_gates:
+        runner.gates_attached = before_attach is not None and runner.outcome.text != before_attach
+        if not runner.gates_attached and not runner.unfinished_gates:
             runner.unfinished_gates = _gate_failure_note(
                 attempts, commands, between_passes=between_passes)
         raise
