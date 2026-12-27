@@ -855,16 +855,34 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             logging.getLogger(__name__).error(note)
 
     def log(message: dict) -> None:
+        closing_opener = (message.get("_meta") == OPENER_META
+                          and message["phase"] == OPENER_DONE
+                          and isinstance(sys.exc_info()[1], KeyboardInterrupt))
         try:
             append(message)
         except OSError as error:
             # These diagnostics can run after an answer is confirmed, even
             # while unwinding Ctrl+C. Keep the transport's own failure path.
             meta = message.get("_meta")
-            if not (meta in (REPORT_META, END_META, GATE_META, FOLLOWUP_META)
+            if not (closing_opener or meta in (REPORT_META, END_META, GATE_META, FOLLOWUP_META)
+                    or (meta == "report_unlink_error" and attempts[-1].follow_up_kind)
                     or (meta == NETWORK_WAIT_META and not message["active"])):
                 raise
             log_failure(error)
+
+    gate_runner = run_gate or gates_module.run_gate
+
+    def checked_gate(command: str, cwd: Path, timeout: float) -> gates_module.GateRun:
+        # Both gate passes start with a confirmed answer. An infrastructure
+        # exception has no GateRun to attach and must still reach the caller.
+        try:
+            return gate_runner(command, cwd, timeout)
+        except OSError as failure:
+            try:
+                _publish(attempts, record.name, store)
+            except OSError as error:
+                raise failure from error
+            raise
 
     # The on-screen counter is told here rather than in `cli`, so a turn started
     # programmatically is as visible as one started from the command line — the
@@ -913,9 +931,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             _check_gates(
                 record=record, attempts=attempts, timeout=timeout,
                 effort=effort, on_thread=on_thread, log=log, report=report,
-                # Looked up per call, not bound as the default: a default is
-                # evaluated once at import, and `cli` passes none.
-                run_gate=run_gate or gates_module.run_gate)
+                run_gate=checked_gate)
         except KeyboardInterrupt as interrupt:
             runner = attempts[-1]
             outcome = runner.outcome

@@ -2272,7 +2272,9 @@ def _break_log_after_completion(monkeypatch, meta, *, persistent, interrupt=None
     def broken(store, **kwargs):
         with event_log(store, **kwargs) as append:
             def write(message):
-                if (completed and message.get("_meta") == meta) or (failures and persistent):
+                matches = message.get("_meta") == meta and (
+                    meta != events.OPENER_META or message.get("phase") == events.OPENER_DONE)
+                if (completed and matches) or (failures and persistent):
                     failures.append(message)
                     raise OSError("late log failure")
                 append(message)
@@ -2305,26 +2307,43 @@ def test_network_stop_log_failure(tmp_path, monkeypatch, network_clock, caplog, 
     assert AgentStore("w").read_answer() == "network recovered"
 
 
-@pytest.mark.parametrize("mode", ["green", "red", "persistent", "runner-error"])
+@pytest.mark.parametrize("mode", ["green", "red", "persistent", "locked", "runner-error",
+                                  "rerun-error", "answer-error"])
 def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode):
-    record, _ = worker_report
+    record, report = worker_report
+    persistent = mode in ("persistent", "locked")
     failures = _break_log_after_completion(monkeypatch, events.GATE_META,
-                                           persistent=mode == "persistent")
+                                           persistent=persistent)
+    if mode == "locked":
+        _lock_existing_report(monkeypatch, report)
     command = wire.GATES[0]
     runner = wire.GateRunner({command: [int(mode != "green")]})
 
     def gate(*args):
-        if mode == "runner-error":
+        if mode in ("runner-error", "answer-error") or (mode == "rerun-error" and runner.calls):
             raise PermissionError("gate runner denied")
         return runner(*args)
 
     def run():
-        return wire.gated_turn(tmp_path, monkeypatch, "report-file", gate,
+        scenario = "report-partial" if mode == "rerun-error" else "report-file"
+        return wire.gated_turn(tmp_path, monkeypatch, scenario, gate,
                                commands=[command], record=record)
 
-    if mode == "runner-error":
+    if mode == "answer-error":
+        def reject_answer(store, text):
+            raise OSError("answer denied")
+
+        monkeypatch.setattr(AgentStore, "write_answer", reject_answer)
+        with pytest.raises(PermissionError, match="gate runner denied") as caught:
+            run()
+        assert str(caught.value.__cause__) == "answer denied"
+        return
+    if mode in ("runner-error", "rerun-error"):
         with pytest.raises(PermissionError, match="gate runner denied"):
             run()
+        assert len(runner.calls) == int(mode == "rerun-error")
+        assert "### Not done" in report.read_text(encoding="utf-8")
+        assert AgentStore("w").read_answer() == report.read_text(encoding="utf-8")
         return
     outcome = run()
     assert failures[0]["running"] and failures[1]["exit"] == int(mode != "green")
@@ -2332,7 +2351,58 @@ def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode):
     assert "late log failure" in outcome.error
     assert outcome.gates[0].passed == (mode == "green")
     assert outcome.report_source == "file" and "### Done" in outcome.text
+    if persistent:
+        assert failures[2]["_meta"] == events.FOLLOWUP_META
+        if mode == "locked":
+            assert failures[3]["_meta"] == "report_unlink_error"
+        assert "gate follow-up failed" in outcome.error and "first answer is kept" in outcome.error
+        assert outcome.text.startswith("## Report\n### Done\nEdited café.")
+        assert "## Wrapper gates (0/1 green" in outcome.text and "- FAIL" in outcome.text
     assert AgentStore("w").read_answer() == outcome.text
+
+
+def _lock_existing_report(monkeypatch, report):
+    unlink = type(report).unlink
+
+    def locked(path, **kwargs):
+        if path == report and path.exists():
+            raise PermissionError("report locked")
+        return unlink(path, **kwargs)
+
+    monkeypatch.setattr(type(report), "unlink", locked)
+
+
+def test_expect_locked_report_log_failure(tmp_path, monkeypatch, worker_report):
+    record, report = worker_report
+    _lock_existing_report(monkeypatch, report)
+    failures = _break_log_after_completion(monkeypatch, events.FOLLOWUP_META, persistent=True)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "report-partial", expect="^### Not done",
+                                 sandbox=record.sandbox, role=record.role)
+    assert failures[1]["_meta"] == "report_unlink_error"
+    assert "late log failure" in outcome.error and "first answer is kept" in outcome.error
+    assert outcome.text == report.read_text(encoding="utf-8") == "## Report\n### Done\nEdited café."
+    assert AgentStore("w").read_answer() == outcome.text
+
+
+def test_interrupt_follow_up_opener_log_failure(tmp_path, monkeypatch, worker_report, caplog):
+    record, report = worker_report
+    failures = _break_log_after_completion(monkeypatch, events.OPENER_META, persistent=True)
+    request = protocol.AppServer.request
+    interrupt = KeyboardInterrupt()
+
+    def resume(server, method, *args, **kwargs):
+        if method == protocol.M_THREAD_RESUME:
+            raise interrupt
+        return request(server, method, *args, **kwargs)
+
+    monkeypatch.setattr(protocol.AppServer, "request", resume)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.run_fake_turn(tmp_path, monkeypatch, "report-partial", expect="^### Not done",
+                           sandbox=record.sandbox, role=record.role)
+    assert caught.value is interrupt and failures[0]["phase"] == events.OPENER_DONE
+    assert "late log failure" in caplog.text
+    assert AgentStore("w").read_answer() == report.read_text(encoding="utf-8")
+    assert AgentStore("w").read_answer() == "## Report\n### Done\nEdited café."
 
 
 @pytest.mark.parametrize("failure", ["write", "flush", "close", "end", "failed", "answer"])
