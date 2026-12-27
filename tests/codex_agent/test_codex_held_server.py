@@ -645,6 +645,59 @@ def test_held_server_without_automatic_turn_keeps_child_file(held_turn, worker_r
     assert report.read_bytes() == b"child file"
 
 
+@pytest.mark.parametrize("mode", [
+    "child-first-failed", "child-first-unfinished", "redrop-failed", "redrop-success",
+    "redrop-rehold-failed", "redrop-rehold-success", "redrop-unchanged-failed",
+    "redrop-early-failed", "redrop-rehold-unchanged-failed",
+    "pending", "late", "pending-replace", "late-replace"])
+@pytest.mark.parametrize("original", [None, b"partial"])
+def test_held_report_boundaries(held_turn, worker_report, mode, original):
+    record, report = worker_report
+
+    def write(name, data):
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, name),
+                       lambda: report.write_bytes(data))
+
+    if original:
+        write("t-main1", original)
+    expected = original
+    scenario = "held-draft-" + mode
+    arrivals = [KID_ENDED]
+    if mode.startswith("child-first"):
+        # The child writes after the drop, before its verdict.
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       lambda: report.write_bytes(b"child file"))
+        arrivals[0] = _turn_event(protocol.N_TURN_STARTED, "t-self")
+        expected = b"child file"
+    else:
+        write("t-self", b"draft")
+        if mode.startswith("redrop"):
+            if "unchanged" not in mode:
+                write("t-main2", b"new partial")
+                expected = b"new partial"
+            if "rehold" in mode:
+                held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"),
+                               lambda: arrivals.append(_turn_event(protocol.N_TURN_COMPLETED, "t-kid2")))
+                held_turn.when(lambda m: (events.completed_item(m) or {}).get("text")
+                               == "child finished",
+                               lambda: report.write_bytes(b"child file"))
+                expected = b"child file"
+        else:
+            scenario = "held-self-" + ("late-" if mode.startswith("late") else "") + "fail-file"
+            if mode.endswith("replace"):
+                write("t-main2", b"replacement")
+                expected = b"replacement"
+    outcome = held_turn(scenario, arrives=lambda m: arrivals[-1](m),
+                        sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed"
+    assert outcome.service_retries == (2 if mode.startswith("redrop") else 1)
+    if expected is None:
+        assert not report.exists() and outcome.report_source == "message"
+    else:
+        assert report.read_bytes() == expected
+        assert outcome.report_source == "file" and outcome.text.startswith(expected.decode())
+
+
 @pytest.mark.parametrize("prior", ["absent", "partial", "success"])
 @pytest.mark.parametrize("stop", [
     "failed", "unfinished", "silent", "success", "updated", "replacement"])

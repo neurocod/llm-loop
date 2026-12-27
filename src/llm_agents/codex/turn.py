@@ -310,6 +310,7 @@ class TurnRunner(MainAttempt):
         self.report_error = ""
         self._held_answer = None
         self._held_checkpoint: Optional[tuple[Path, Optional[bytes]]] = None
+        self._pending_draft: Optional[tuple[MainTurn, Optional[tuple[Path, Optional[bytes]]], str]] = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
@@ -410,8 +411,13 @@ class TurnRunner(MainAttempt):
             self._held_answer = outcome.text, outcome.message_text
         verdict = outcome.status, outcome.error, outcome.error_kind
         outcome.status = outcome.error = outcome.error_kind = ""
+        child_completion = self.subs.last_child_completion
         try:
             self.on_event(message)
+            if (self._held_checkpoint is not None and not self.turns.active
+                    and self.subs.last_child_completion > child_completion):
+                # A child may have finished the file and woken the main thread.
+                self.checkpoint_hold(self._held_checkpoint[0])
         finally:
             outcome.status, outcome.error, outcome.error_kind = verdict
             # A resend can start after any event, even without a verdict.
@@ -420,6 +426,15 @@ class TurnRunner(MainAttempt):
                 outcome.text = outcome.message_text = self._last_success
             else:
                 outcome.text, outcome.message_text = self._held_answer
+
+    def checkpoint_hold(self, report: Path) -> None:
+        wait = self.servers.wait
+        wait.snapshot_error = wait.save_report(report)
+        # Keep a known draft quarantined. Otherwise only an automatic start
+        # should arm rollback, even on the second hold of the same server.
+        self._held_checkpoint = wait.report_restore
+        if not wait.failed_draft:
+            wait.report_restore = None
 
     def on_event(self, message: dict) -> None:
         method = message.get("method")
@@ -436,7 +451,7 @@ class TurnRunner(MainAttempt):
             if method == N_TURN_STARTED:
                 if not self.turns.started(name):
                     return
-                if self._held_checkpoint is not None and self.servers is not None:
+                if self._held_checkpoint is not None and self._held_answer is not None:
                     self.servers.wait.report_restore = self._held_checkpoint
                     self._held_checkpoint = None
                 self.main_started()
@@ -491,6 +506,16 @@ class TurnRunner(MainAttempt):
         reported = self.turns.reported
         if turn.ended:
             pending = self._pending_usage
+            if (self._held_checkpoint is not None and self._saved_answer is None
+                    and (pending is not None or turn is not reported)
+                    and self.turns.announced(turn_id) and (turn.status != "completed" or turn.error)):
+                # A turn can fail on either side of the resend reply. Read
+                # its draft now, before the next start can replace the file.
+                wait = self.servers.wait
+                if pending is not None:
+                    self._pending_draft = turn, wait.failed_draft, wait.draft_error
+                wait.report_restore = self._held_checkpoint
+                wait.discard_draft()
             if pending is not None and turn_id:
                 pending.billing_boundaries[turn_id] = len(pending.readings)
             # While turn/start is pending even an announced completion may
@@ -607,6 +632,13 @@ class TurnRunner(MainAttempt):
         # completion, so we ignore it and never replay that ID's readings.
         reused = self.turns.retired(turn_id)
         turn = self.turns.answered(turn_id)
+        if self._pending_draft is not None:
+            candidate, draft, error = self._pending_draft
+            self._pending_draft = None
+            if candidate is turn:
+                # The reply named the dropped resend itself. Its partial
+                # report belongs to the next attempt.
+                self.servers.wait.failed_draft, self.servers.wait.draft_error = draft, error
         selected = self.turns.reported_id
         pending = self._pending_usage
         self._pending_usage = None
@@ -1140,6 +1172,8 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     ended.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended, resend_subs=ended.subs)
+    if ended.servers.session is not None:
+        runner._held_checkpoint = ended._held_checkpoint or ended.servers.wait.report_restore
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)
@@ -1637,12 +1671,12 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
             if held and report is not None:
                 # A child can wake the main thread during the pause. Keep
                 # the file before pumping its events, even if it never ends.
-                new_checkpoint = wait.report_restore is None
-                wait.snapshot_error = wait.save_report(report)
-                # Only arm a new rollback on a main start. A child alone
-                # can finish the file before its server exits.
-                if new_checkpoint:
-                    runner._held_checkpoint, wait.report_restore = wait.report_restore, None
+                runner.checkpoint_hold(report)
+            elif resent_here and report is not None and _service_drop(runner.outcome):
+                # No child left to hold. Closing must not roll back a new
+                # partial file written by the requested resend.
+                if wait.report_restore is not None:
+                    wait.snapshot_error = wait.save_report(report)
         except TimeoutError as exc:
             runner.outcome.status = "timeout"
             runner.outcome.error = str(exc)

@@ -571,6 +571,8 @@ def held_child_turn():
             root_says("partial report")
         fail(DROP_MESSAGE, "other", reconnect=True)
         if SCENARIO.startswith("held-draft-"):
+            if "-child-first-" in SCENARIO:
+                child_done("th-kid", "t-kid", "the kid's result")
             if "-prior-" in SCENARIO:
                 root_turn("t-prior")
                 root_says("successful message")
@@ -584,7 +586,8 @@ def held_child_turn():
                 if SCENARIO.endswith(("-silent", "-updated")):
                     root_turn("t-silent")
                     root_done("t-silent")
-            child_done("th-kid", "t-kid", "the kid's result")
+            if "-child-first-" not in SCENARIO:
+                child_done("th-kid", "t-kid", "the kid's result")
             if SCENARIO.endswith("-unfinished"):
                 sys.exit(1)
             return
@@ -622,11 +625,25 @@ def held_child_turn():
         elif SCENARIO == "held-wakes-stuck":
             root_turn("t-self")  # and never ends
         return
-    if attempt == 2:
-        if SCENARIO.startswith("held-draft-"):
-            root_turn(turn_id)
+    if SCENARIO.startswith("held-draft-"):
+        early = attempt == 2 and "-early-" in SCENARIO
+        if early:
+            request_id, PENDING_START = PENDING_START, None
+        root_turn(turn_id)
+        if attempt == 2 and "-redrop-" in SCENARIO:
+            if "-rehold-" in SCENARIO:
+                child_turn("th-kid", "t-kid2")
+            fail(DROP_MESSAGE, "other", reconnect=True)
+            if early:
+                PENDING_START = request_id
+                accept(turn_id)
+            if "-rehold-" in SCENARIO:
+                child_done("th-kid", "t-kid2", "child finished")
+                sys.exit(1)
+        else:
             root_done(turn_id)
-            return
+        return
+    if attempt == 2:
         if SCENARIO in ("held-always", "held-twice"):
             root_turn(turn_id)
             fail(DROP_MESSAGE, "other", reconnect=True)
@@ -710,17 +727,18 @@ def held_child_turn():
             root_says("noted")
             if SCENARIO == "held-self-done":
                 root_done("t-self")
-            elif SCENARIO == "held-self-fail":
+            elif SCENARIO in ("held-self-fail", "held-self-fail-file"):
                 fail("You've hit your usage limit.", "usageLimitExceeded")
                 root_turn(turn_id)  # ours is announced before the reply too
             PENDING_START = request_id
             accept(turn_id)
             if SCENARIO == "held-self-late":
                 root_done("t-self")
-            elif SCENARIO == "held-self-late-fail":
+            elif SCENARIO in ("held-self-late-fail", "held-self-late-fail-file"):
                 fail("You've hit your usage limit.", "usageLimitExceeded", turn_id="t-self")
             root_turn(turn_id)
-            root_says("## Findings\nthe resend's own answer")
+            if not SCENARIO.endswith("-file"):
+                root_says("## Findings\nthe resend's own answer")
             root_done(turn_id)
             return
         if SCENARIO == "held-delayed":
