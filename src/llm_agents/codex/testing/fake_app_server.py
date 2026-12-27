@@ -1107,8 +1107,8 @@ def on_steer(request_id, params):
 
 
 def run_turn():
-    if SCENARIO in ("message-replacement", "message-drop", "message-child") or SCENARIO.startswith(
-            "message-replay"):
+    if SCENARIO in ("message-replacement", "message-drop", "message-child",
+                    "message-unphased") or SCENARIO.startswith("message-replay"):
         attempt = attempt_number()
         selected = f"t{attempt}"
         root_turn(selected)
@@ -1117,7 +1117,10 @@ def run_turn():
         if attempt == 2 and SCENARIO == "message-replay-live-accepted":
             fail("turn limit", "usageLimitExceeded")
             return
-        if SCENARIO == "message-replay-cli":
+        if SCENARIO == "message-unphased":
+            note("item/completed", {"threadId": "th-fake", "turnId": selected, "item": {
+                "type": "agentMessage", "text": f"unphased {attempt}\n### Not done / open questions\nnone"}})
+        elif SCENARIO == "message-replay-cli":
             if attempt <= 2:
                 says_in(selected, f"## Report\n### Done\ncafé {attempt}\n### Not done / open questions\nnone")
         elif attempt == 1 or SCENARIO != "message-replay-silent":

@@ -1090,7 +1090,11 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 if last.stored:
                     proof = {"threadId": last.stored.thread_id, "turnId": last.stored.turn_id}
                 elif not last.confirmed and _completed(outcome):
-                    outcome.error = "No confirmed final worker message"
+                    outcome.error = (
+                        "No confirmed final worker message. Expected an agentMessage "
+                        "with phase=final_answer for the selected thread and turn. "
+                        f"See logs {record.name} --tail 0 for message previews "
+                        f"and {store.events_path} for raw events.")
                 try:
                     if last.servers.session is not None:
                         outcome.report_read_error = "ReportWriterStillRunning"

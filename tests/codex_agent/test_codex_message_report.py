@@ -56,6 +56,24 @@ def test_cli_worker_publishes_once_per_confirmed_turn(
     assert len(copies) == 2 and [copies[e["path"]] for e in archives] == exports
 
 
+def test_cli_worker_unphased_messages_are_visible_only_in_logs(
+        tmp_path, monkeypatch, capsys, worker_report):
+    _, path = worker_report
+    wire.install_fake_server(monkeypatch, tmp_path, "message-unphased")
+    assert core_main(["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker"]) == 1
+    output = capsys.readouterr().out
+    assert "phase=final_answer" in output and "logs w --tail 0" in output
+    assert "unphased 1" not in output and "unphased 2" not in output
+    store = AgentStore("w")
+    assert store.read_answer() is None and not path.exists()
+    report, = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
+    assert "turnId" not in report and "threadId" not in report
+    assert core_main(["logs", "w", "--tail", "0"]) == 0
+    logs = capsys.readouterr().out
+    assert logs.count("unphased 1") == logs.count("unphased 2") == 1
+    assert len(wire.turn_starts(tmp_path)) == 2
+
+
 @pytest.mark.parametrize("role", [[], ["--role", "reviewer"]])
 def test_cli_nonworker_keeps_message_handling(tmp_path, monkeypatch, capsys, worker_report, role):
     _, path = worker_report
