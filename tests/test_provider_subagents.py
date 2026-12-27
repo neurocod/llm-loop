@@ -789,6 +789,34 @@ def test_child_collision(reader, tmp_path, monkeypatch, capsys):
     _check_child_logs(records, tmp_path, monkeypatch, capsys, 2)
 
 
+def test_child_pending_usage_in_resend():
+    from types import SimpleNamespace
+    from llm_agents.codex.subagent_wait import SubAgentWait
+    from llm_agents.codex.turn import _next_attempt
+
+    def usage(**total):
+        event = anonymous("thread/tokenUsage/updated", "kid")
+        event["params"]["tokenUsage"] = {"total": total}
+        return event
+
+    first = _named_reader("worker")
+    first.on_event(anonymous("turn/started", "kid"))
+    first.on_event(usage(inputTokens=100))
+    first.on_event(anonymous("turn/completed", "kid", status="completed"))
+    first.servers = SimpleNamespace(wait=SubAgentWait(log=lambda _: None, name="w"),
+                                    session=None)
+    attempts = [first]
+    _next_attempt(attempts, "resume")
+    resent = attempts[-1]
+    resent.outcome.thread_id = "root"
+    resent.on_event(usage(outputTokens=6))
+    resent.on_event(_child_edit("a"))
+
+    assert (resent.outcome.input_tokens, resent.outcome.output_tokens) == (100, 6)
+    assert not resent.subs._pending_usage
+    assert ("kid",) not in resent.subs.usage
+
+
 def test_inherited_spawn_usage():
     from llm_agents.codex.turn import TurnRunner
 
