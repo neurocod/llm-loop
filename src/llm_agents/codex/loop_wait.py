@@ -8,7 +8,7 @@ from typing import Callable, Protocol
 
 from llm_loop import wire, stopchannel
 
-from .events import completed_item, event_turn_id
+from .events import CompletedWork, completed_item, event_turn_id
 from .main_turns import MainTurns
 from .steer import start_reply_id
 from .service import NetworkWait
@@ -73,6 +73,7 @@ class LoopWait(MainAttempt):
     def __init__(self, stream: WaitStream, *, buffered: bool = False):
         self.stream = stream
         self.subs = SubAgentTracker()
+        self._child_work = CompletedWork()
         self.main_started()
         self.sub_agents = SubAgentAccount()
         self.network = NetworkWait()
@@ -277,7 +278,8 @@ class LoopWait(MainAttempt):
         child = wire.codex_app_from_sub_agent(message, self.stream.thread_id)
         item = completed_item(message)
         if child:
-            self.subs.on_child_message(message)
+            replay = item is not None and self._child_work.replay(message, item)
+            self.subs.on_child_message(message, replay=replay)
             if method == wire.APP_TOKEN_USAGE_UPDATED:
                 thread = wire.codex_app_event_thread(message)
                 self.stream.observe_usage(message, late=self.subs.usage_late(thread, name))

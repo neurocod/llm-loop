@@ -776,7 +776,9 @@ class SubAgentTracker:
         if earlier:
             self._ended_children.update(earlier._ended_children)
             for child in earlier._children.values():
-                self._ended_children.update((child.thread, name) for name in child.ended)
+                # Match _Child.past: a cut can be written off without a verdict.
+                past = child.ended.union(child.displaced, (r.turn_id for r in child.results))
+                self._ended_children.update((child.thread, name) for name in past if name)
                 if child.last:
                     self._ended_children.add((child.thread, ""))
         # An item or parent record can identify a thread before turn/started
@@ -1070,12 +1072,21 @@ class SubAgentTracker:
 
     def usage_late(self, thread: str, name: str) -> bool:
         child = self._children.get(thread)
-        if child:
-            if not name:
-                return child.last is not None
-            if child.past(name):
-                return True
-        return (thread, name) in self._ended_children
+        inherited = (thread, name) in self._ended_children
+        if not name:
+            # An identity record alone cannot reopen an inherited bill.
+            if child and child.running:
+                return False
+            return inherited or (child is not None and child.last is not None)
+        if inherited or (child and child.past(name)):
+            return True
+        if child and child.running and child.turn_id == name:
+            return False
+        # A reading can be the only event carrying the thread ID.
+        # Consult the anonymous verdict without changing the roster.
+        anonymous = self._children.get((name,))
+        return ("", name) in self._ended_children or (
+            anonymous is not None and anonymous.past(name))
 
     def on_child_message(self, message: dict, *, replay: bool = False) -> None:
         """A notification already classified as a child's, including records

@@ -502,7 +502,8 @@ def test_worker_overlap_bills_live_turn_without_changing_context():
 
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
-@pytest.mark.parametrize("verdict,reading", [("kid", "kid"), ("", "kid"), ("kid", "")])
+@pytest.mark.parametrize("verdict,reading", [
+    ("kid", "kid"), ("", "kid"), ("kid", ""), ("cut", "kid")])
 def test_child_usage_after_verdict(reader, verdict, reading):
     from llm_agents.codex.turn import TurnRunner
 
@@ -516,7 +517,7 @@ def test_child_usage_after_verdict(reader, verdict, reading):
         return (attempt.outcome.input_tokens if reader == "worker"
                 else attempt.stream.aggregate_usage()["input_tokens"])
 
-    attempt.on_event(turn("turn/started", "child", verdict))
+    attempt.on_event(turn("turn/started", "child", "kid" if verdict else ""))
     if not verdict:
         # Only an unnamed opening accepts an unnamed verdict. Its sole
         # message stream identifies the completed turn.
@@ -528,7 +529,11 @@ def test_child_usage_after_verdict(reader, verdict, reading):
         assert attempt.subs.open_threads() == {"child": "kid"}
         assert report("kid", 0) == 0
         assert report("kid", 100) == 100
-    attempt.on_event(turn("turn/completed", "child", verdict, status="completed"))
+    if verdict == "cut":
+        attempt.subs.interrupt_open(1)
+        attempt.subs.write_off(1)
+    else:
+        attempt.on_event(turn("turn/completed", "child", verdict, status="completed"))
     assert not attempt.subs.open_threads()
     assert report(reading, 60) == 100
     assert report(reading, 110) == 110
@@ -536,25 +541,97 @@ def test_child_usage_after_verdict(reader, verdict, reading):
         attempt = TurnRunner(attempt)
         attempt.outcome.thread_id = "root"
         assert report(reading, 60) == 110
+        identity = link_record("kid")
+        identity["params"]["item"]["agentThreadId"] = "child"
+        attempt.on_event(identity)
+        assert report(reading, 60) == 110
     attempt.on_event(turn("turn/started", "child", "next"))
     assert report("", 0) == 0
     assert report("next", 120) == 120
     assert report("kid", 60) == 120
 
 
-def test_worker_child_files_in_resend():
-    worker = _named_reader("worker")
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+@pytest.mark.parametrize("thread", ["", "child"])
+def test_anonymous_child_usage(reader, thread):
+    from llm_agents.codex.turn import TurnRunner
+
+    attempt = _named_reader(reader)
+
+    def report(total):
+        event = anonymous("thread/tokenUsage/updated", "kid")
+        if thread:
+            event["params"]["threadId"] = thread
+        event["params"]["tokenUsage"] = {"total": {"inputTokens": total}}
+        attempt.on_event(event)
+        return (attempt.outcome.input_tokens if reader == "worker"
+                else attempt.stream.aggregate_usage()["input_tokens"])
+
+    attempt.on_event(anonymous("turn/started", "kid"))
+    assert report(100) == 100
+    attempt.on_event(anonymous("turn/completed", "kid", status="completed"))
+    assert report(60) == 100
+    assert report(110) == 110
+    if reader == "worker":
+        attempt = TurnRunner(attempt)
+        attempt.outcome.thread_id = "root"
+        assert report(60) == 110
+        if thread:
+            # An explicitly live address takes precedence over an anonymous match.
+            attempt.on_event(turn("turn/started", thread, "kid"))
+            assert report(0) == 0
+
+
+def _child_edit(key):
+    return {"method": "item/completed", "params": {
+        "threadId": "child", "turnId": "kid", "item": {
+            "type": "fileChange", "id": key, "changes": [{"path": "a.py"}]}}}
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+def test_child_files_in_resend(reader):
+    from types import SimpleNamespace
+    from llm_agents.codex.subagent_wait import SubAgentWait
+    from llm_agents.codex.turn import _carry_over, _next_attempt
+
+    worker = _named_reader(reader)
     worker.on_event(turn("turn/started", "child", "kid"))
     for key in ("a", "a", "b"):
-        worker.on_event({"method": "item/completed", "params": {
-            "threadId": "child", "turnId": "kid", "item": {
-                "type": "fileChange", "id": key, "changes": [{"path": "a.py"}]}}})
+        worker.on_event(_child_edit(key))
     worker.subs.interrupt_open(1)
     worker.subs.write_off(1)
+    if reader == "worker":
+        assert worker.outcome.file_changes == 2
+        worker.servers = SimpleNamespace(wait=SubAgentWait(log=lambda _: None, name="w"),
+                                         session=None)
+        attempts = [worker]
+        assert _next_attempt(attempts, "resume").count("a.py") == 2
+        worker = attempts[-1]
+        worker.outcome.thread_id = "root"
+        worker.on_event(_child_edit("a"))
+        _carry_over(attempts[0].outcome, worker.outcome)
+        assert worker.outcome.file_changes == 2
     fate, = worker.subs.fates()
-    assert worker.outcome.file_changes == 2
     assert fate.files == ["a.py", "a.py"]
     assert worker.subs.retry_prompt("retry", "worker", 1).text.count("a.py") == 2
+
+
+def test_worker_child_replay_links_anonymous_start():
+    from llm_agents.codex.turn import TurnRunner
+
+    first = _named_reader("worker")
+    first.on_event(_child_edit("a"))
+    follow = TurnRunner(first)
+    follow.outcome.thread_id = "root"
+    follow.on_event(anonymous("turn/started", "kid"))
+    assert follow.subs.open_threads() == {("kid",): "kid"}
+    follow.on_event(_child_edit("a"))
+    assert follow.subs.open_threads() == {"child": "kid"}
+    assert follow.outcome.file_changes == 0
+    follow.subs.interrupt_open(1)
+    follow.subs.write_off(1)
+    fate, = follow.subs.fates()
+    assert fate.files == []
 
 
 def test_partial_totals_in_both_codex_readers():
