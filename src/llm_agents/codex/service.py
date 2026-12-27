@@ -195,6 +195,8 @@ class NetworkWait:
     # A replay can outlive the wait. An empty binding means that multiple
     # children used this turn ID, even if only one is still reconnecting.
     child_threads: dict[str, str] = field(default_factory=dict)
+    # Thread -> (current turn, explicitly started).
+    current_child_turns: dict[str, tuple[str, bool]] = field(default_factory=dict)
     superseded: set[tuple[str, str]] = field(default_factory=set)
     main_thread: str = ""
     child_s: float = 0.0
@@ -265,6 +267,30 @@ class NetworkWait:
         self.started = None
         self.credited_at = None
 
+    def _child_progress(self, thread: str, turn: str, method: str, retry: bool) -> bool:
+        # A turn may never reconnect, or recover before its successor.
+        # Keep its place in the thread's history independently of credit.
+        if (thread, turn) in self.superseded:
+            return False
+        previous, announced = self.current_child_turns.get(thread, ("", False))
+        starting = method == "turn/started"
+        ending = method == "turn/completed"
+        if previous and previous != turn:
+            # An isolated verdict or item cannot displace an announced turn.
+            # Without a start, the wait may only have a transport ID.
+            if announced and not (starting or retry):
+                if ending:
+                    self.superseded.add((thread, turn))
+                return False
+            self.superseded.add((thread, previous))
+            announced = False
+        if ending:
+            self.superseded.add((thread, turn))
+            self.current_child_turns.pop(thread, None)
+        else:
+            self.current_child_turns[thread] = (turn, starting or announced)
+        return True
+
     def observe(self, message: dict, now: float, stamp: str,
                 main_thread: str = "", owner: Optional[str] = None) -> bool:
         """Fold a run's event; return whether the visible state changed."""
@@ -279,29 +305,23 @@ class NetworkWait:
                     return False
             elif turn and self.child_threads.setdefault(turn, thread) != thread:
                 self.child_threads[turn] = ""
-            if (thread, turn) in self.superseded:
-                return False
         elif not thread and turn:
             # A bare ID cannot prove child origin, even if a child used it.
             # A continuation can take ownership on this very notification.
             if turn in self.child_threads or (
                     len(self.pending) > 1 and self.main_thread in self.pending
-                    and (owner or self.pending_turns.get(self.main_thread)) != turn):
+                    and turn not in (owner, self.pending_turns.get(self.main_thread))):
                 return False
         thread = thread or self.main_thread
+        method = str(message.get("method") or "")
+        progress = method == "error" or method.startswith(("item/", "turn/"))
+        retry = method == "error" and is_network_wait(message.get("params") or {})
+        if child and turn and progress and not self._child_progress(thread, turn, method, retry):
+            return False
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
         self._accrue(now)
-        method = str(message.get("method") or "")
-        progress = method == "error" or method.startswith(("item/", "turn/"))
-        if child and turn and progress:
-            # Both a replacement retry and live progress can arrive before
-            # the old verdict. Neither that verdict nor a replayed retry
-            # may change the replacement wait. IDs can recur on other threads.
-            previous = self.pending_turns.get(thread)
-            if previous and previous != turn:
-                self.superseded.add((thread, previous))
-        if method == "error" and is_network_wait(message.get("params") or {}):
+        if retry:
             if self.started is not None and self._stale(now):
                 self.stop(now)
             if self.started is None:
