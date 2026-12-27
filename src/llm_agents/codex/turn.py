@@ -12,6 +12,7 @@ does about sub-agents that outlive its main answer is `subagent_wait`'s.
 
 from __future__ import annotations
 
+import logging
 import sys
 import time
 from contextlib import contextmanager
@@ -843,6 +844,21 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     store: AgentStore) -> TurnOutcome:
     """`run_turn` under the agent's turn lock (`AgentStore.turn_lock`)."""
     started = time.monotonic()
+    log_errors = []
+
+    def log_failure(error: OSError) -> None:
+        # Ctrl+C has no returned outcome. Diagnose it here as well as
+        # failing the live command when there is a result to print.
+        note = f"Cannot finish {store.events_path}: {type(error).__name__}: {error}"
+        if note not in log_errors:
+            log_errors.append(note)
+            logging.getLogger(__name__).error(note)
+
+    def final_log(message: dict) -> None:
+        try:
+            log(message)
+        except OSError as error:
+            log_failure(error)
 
     # The on-screen counter is told here rather than in `cli`, so a turn started
     # programmatically is as visible as one started from the command line — the
@@ -850,7 +866,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     # for. The label names the checkout too: one badge serves every clone.
     with _contained(record) as (live, job), \
             announce(f"{record.name}@{host_root().name}") as counter, \
-            store.event_log() as log:
+            store.event_log(on_close_error=log_failure) as log:
         # `owned`: this turn ran under the lock, so once the lock is free an
         # unended trace is a killed process (`cli._turn_liveness`).
         log({"_meta": TURN_META, "name": record.name, "resume": resume,
@@ -922,13 +938,13 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             raise
         finally:
             if attempts[-1].outcome.report_source:
-                log({"_meta": REPORT_META, "name": record.name,
-                     "path": str(report) if report is not None else None,
-                     "source": attempts[-1].outcome.report_source,
-                     "status": attempts[-1].outcome.status,
-                     "differs": attempts[-1].outcome.report_differs,
-                     **({"read_error": attempts[-1].outcome.report_read_error}
-                        if attempts[-1].outcome.report_read_error else {})})
+                outcome = attempts[-1].outcome
+                final_log({"_meta": REPORT_META, "name": record.name,
+                           "path": str(report) if report is not None else None,
+                           "source": outcome.report_source, "status": outcome.status,
+                           "differs": outcome.report_differs,
+                           **({"read_error": outcome.report_read_error}
+                              if outcome.report_read_error else {})})
             # The closing line is what tells a turn in progress from one that
             # is over (`events.last_turn_trace`): without it `status` showed a
             # running worker as "0 turns · last -" for its whole first turn,
@@ -936,11 +952,13 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # on EVERY exit, including the operator-typo SystemExit that
             # `sandbox.prepare_workspace` raises for a missing workspace, so
             # an aborted turn does not read as one still running.
-            log({"_meta": END_META, "name": record.name,
-                 "status": attempts[-1].outcome.status or "aborted",
-                 "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+            final_log({"_meta": END_META, "name": record.name,
+                       "status": attempts[-1].outcome.status or "aborted",
+                       "at": time.strftime("%Y-%m-%d %H:%M:%S")})
 
     outcome = attempts[-1].outcome
+    if log_errors:
+        outcome.error = "\n".join(filter(None, [outcome.error, *log_errors]))
     outcome.duration_s = time.monotonic() - started
     outcome.log_path = str(store.events_path)
     outcome.steer_left = [note.path.name for note in

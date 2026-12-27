@@ -96,7 +96,8 @@ class AgentStore:
     # --- the event log ----------------------------------------------------
 
     @contextmanager
-    def event_log(self) -> Iterator[Callable[[dict], None]]:
+    def event_log(self, *, on_close_error: Optional[Callable[[OSError], None]] = None
+                  ) -> Iterator[Callable[[dict], None]]:
         """Open the log for appending and yield the function that appends one
         message, flushed at once so `status` and `logs` see a running turn.
 
@@ -106,11 +107,21 @@ class AgentStore:
         path = self.events_path
         path.parent.mkdir(parents=True, exist_ok=True)
         _terminate_last_line(path)
-        with path.open("a", encoding="utf-8") as handle:
+        handle = path.open("a", encoding="utf-8")
+        try:
             def append(message: dict) -> None:
                 handle.write(json.dumps(message, ensure_ascii=False) + "\n")
                 handle.flush()
             yield append
+        finally:
+            # A buffered write can fail again here, even on the way out
+            # of Ctrl+C. Only the turn has an outcome to carry this error.
+            try:
+                handle.close()
+            except OSError as error:
+                if on_close_error is None:
+                    raise
+                on_close_error(error)
 
     def append_events(self, messages: Iterable[dict]) -> None:
         """Append `messages` in one opening of the log."""

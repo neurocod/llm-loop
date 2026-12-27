@@ -1,5 +1,6 @@
 """A dropped Codex turn keeps its server while its children run."""
 
+import json
 import os
 import re
 import time
@@ -10,6 +11,7 @@ from llm_agents.codex import (
     events, paths, protocol, report_snapshots, service, steer, subagent_wait, subagents, turn,
 )
 from llm_agents.codex.store import AgentStore
+from llm_agents.codex.registry import Registry
 from llm_agents.codex.testing import wire
 from llm_agents.codex.testing.fixtures import no_badge, worker_report  # noqa: F401
 from llm_agents.codex.testing.wire import LOGGED_DROP
@@ -19,6 +21,7 @@ from codex_wire_support import (
     _asked, _cli, _event, _fates, _interrupts, _sub_agent_lines,
 )
 from codex_wire_support import network_clock, network_clock_base, servers  # noqa: F401
+from core_policy import core_main
 
 
 class _Clock:
@@ -2250,6 +2253,126 @@ def test_disputed_copy_locked_target(tmp_path, monkeypatch, renamed):
         assert not blocked and read(first) == b"other writer"
         assert len(targets) == 2 and targets[1] != first
         assert event["path"] == str(targets[1]) and read(targets[1]) == b"candidate"
+
+
+@pytest.mark.parametrize("failure", ["write", "flush", "close", "end", "failed", "answer"])
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_terminal_log_failure(tmp_path, monkeypatch, worker_report, held_turn,
+                              capsys, caplog, failure, interrupted):
+    record, report = worker_report
+    store = AgentStore(record.name)
+    failed = failure == "failed"
+    wire.install_fake_server(monkeypatch, tmp_path,
+                             "report-terminal-failure" if failed else "subrep-late")
+    original = TurnRunner.on_event
+
+    def deliver(runner, message):
+        if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
+            message["params"]["turn"]["status"] = "failed"
+        original(runner, message)
+
+    monkeypatch.setattr(TurnRunner, "on_event", deliver)
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-late"),
+                   lambda: report.write_bytes(b"rejected"))
+    interrupt = KeyboardInterrupt("operator")
+    start = events.END_META if failure == "end" else (
+        events.REPORT_META if failed else "report_disputed")
+    seen, errors, outcomes = [], [], []
+    open_file = type(report).open
+
+    def open_log(path, *args, **kwargs):
+        handle = open_file(path, *args, **kwargs)
+        if path != store.events_path or handle.mode != "a":
+            return handle
+        write, flush, close = handle.write, handle.flush, handle.close
+
+        def deny(operation):
+            errors.append(operation)
+            raise OSError(f"broken {operation}")
+
+        def append(line):
+            meta = json.loads(line).get("_meta")
+            seen.append(meta)
+            if start in seen and failure not in ("flush", "close"):
+                deny("write")
+            return write(line)
+
+        def drain():
+            if start in seen and failure == "flush":
+                deny("flush")
+            flush()
+
+        def finish():
+            handle.flush = flush
+            close()
+            if failure in ("close", "flush"):
+                deny("close")
+
+        handle.write, handle.flush, handle.close = append, drain, finish
+        return handle
+
+    monkeypatch.setattr(type(report), "open", open_log)
+    check = turn._check_gates
+
+    def before_final_events(**kwargs):
+        outcomes.append(kwargs["attempts"][-1].outcome)
+        check(**kwargs)
+        if interrupted:
+            raise interrupt
+
+    monkeypatch.setattr(turn, "_check_gates", before_final_events)
+    argv = ["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker", "--expect="]
+    if failure in ("close", "failed"):
+        record.thread_id = "th-fake"
+        Registry().put(record)
+        argv = ["send", "w", "task", "--expect="]
+    if failure == "answer":
+        def reject_answer(store, text):
+            raise PermissionError("answer denied")
+
+        monkeypatch.setattr(AgentStore, "write_answer", reject_answer)
+    if interrupted:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            core_main(argv)
+        assert caught.value is interrupt
+        if failure == "answer":
+            assert isinstance(interrupt.__cause__, PermissionError)
+    elif failure == "answer":
+        with pytest.raises(PermissionError, match="answer denied"):
+            core_main(argv)
+    else:
+        assert core_main(argv + ["--quiet"]) == 1
+    live = capsys.readouterr().out
+    outcome, = outcomes
+    assert seen[-2:] == [events.REPORT_META, events.END_META]
+    assert errors
+    for operation in set(errors):
+        diagnostic = f"broken {operation}"
+        assert diagnostic in caplog.text and "events.jsonl" in caplog.text
+        if not interrupted and failure != "answer":
+            assert diagnostic in outcome.error and diagnostic in live
+    if failure == "answer":
+        assert store.read_answer() is None
+        return
+    if interrupted and failed:
+        # An interrupted failed attempt has no confirmed answer to publish.
+        assert store.read_answer() is None and report.is_file()
+        return
+    assert store.read_answer() == outcome.text
+    assert core_main(["result", "w"]) == 0
+    assert capsys.readouterr().out == outcome.text
+    if not interrupted:
+        assert outcome.text.rstrip() in live
+    if failed:
+        assert outcome.status == "failed" and "usage limit" in outcome.error
+        assert outcome.report_source == "message" and report.is_file()
+        assert outcome.text == "## Report\n### Not done / open questions\nnone"
+    else:
+        assert outcome.status == "completed" and outcome.report_source == "file"
+        assert outcome.text.startswith("## Report\n### Done\nfirst")
+        assert "waiting for the last report" in outcome.text
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert report.read_bytes() == disputed.read_bytes() == b"rejected"
 
 
 @pytest.mark.parametrize("stage", [
