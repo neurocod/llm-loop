@@ -914,6 +914,10 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 raise failure from error
             raise
 
+    # Reject an unknown report contract before opening the turn trace.
+    path = sandbox.report_path(record)
+    report = sandbox.report_input(record)
+
     # The on-screen counter is told here rather than in `cli`, so a turn started
     # programmatically is as visible as one started from the command line — the
     # invisibility this fixes belongs to the TURN, not to the way it was asked
@@ -931,8 +935,6 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         # one that was running — including when an exception escapes.
         attempts = [TurnRunner(week_used=counter.report_week_used,
                                servers=_Servers(record, append, job, live.add_process))]
-        path = sandbox.report_path(record)
-        report = sandbox.report_input(record)
         if path is not None and report is None:
             attempts[0].export = MessageReport(path, log, attempts[0].servers.wait.pending_disputes)
         try:

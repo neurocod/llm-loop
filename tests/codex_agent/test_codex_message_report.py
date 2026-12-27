@@ -25,6 +25,16 @@ def test_contract_survives_resume(worker_report):
         sandbox.report_input(resumed)
 
 
+@pytest.mark.parametrize("contract", ["future", None, 42])
+def test_unknown_contract_does_not_open_a_trace(tmp_path, monkeypatch, worker_report, contract):
+    record, path = worker_report
+    with pytest.raises(ValueError, match="Unknown worker report contract"):
+        wire.run_fake_turn(tmp_path, monkeypatch, "message-replacement", sandbox=record.sandbox,
+                           role=record.role, report_contract=contract)
+    assert not AgentStore("w").events_path.exists()
+    assert not path.exists()
+
+
 def _runner(tmp_path):
     runner = turn.TurnRunner()
     runner.export = MessageReport(tmp_path / "report.md", lambda event: None)
