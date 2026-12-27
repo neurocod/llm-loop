@@ -825,6 +825,23 @@ def test_child_finishing_inside_failed_automatic_turn(held_turn, worker_report, 
     assert outcome.report_read_error == "AmbiguousReportWriter"
 
 
+def _reply_order(order, reply):
+    return "p" + order if reply == "before" else order + "p"
+
+
+def _deny_reads(report, count):
+    read = type(report).read_bytes
+    failures = []
+
+    def locked(path):
+        if path == report and len(failures) < count:
+            failures.append(path)
+            raise PermissionError
+        return read(path)
+
+    return failures, locked
+
+
 @pytest.mark.parametrize("reply", ["before", "after"])
 @pytest.mark.parametrize("order, write, expected", [
     ("raAbBR", "b", None), ("arAbBR", "b", None),
@@ -859,7 +876,7 @@ def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, orde
         write_on_start("t-main2", b"final" if write == "r" else b"")
     elif write:
         write_on_start("t-" + write, b"draft")
-    outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
+    outcome = held_turn("held-writers-" + _reply_order(order, reply),
                         arrives=None if "k" in order else KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
     assert outcome.status == "completed"
@@ -877,14 +894,7 @@ def test_completed_before_later_writers_and_reply(
     write_on_start("t-main2", b"confirmed")
     write_on_start("t-a", b"first draft")
     write_on_start("t-b", b"second draft")
-    read = type(report).read_bytes
-    errors = []
-
-    def lock(path):
-        if path == report and len(errors) < 2:
-            errors.append(path)
-            raise PermissionError
-        return read(path)
+    errors, lock = _deny_reads(report, 2)
 
     if locked:
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-a"),
@@ -923,7 +933,7 @@ def test_known_draft_before_failed_child(held_turn, worker_report, write_on_star
     write_on_start("t-main1", b"partial")
     write_on_start("t-a", b"draft")
     order = "rR" if paused else "ZrR"
-    sequence = "p" + order if reply == "before" else order + "p"
+    sequence = _reply_order(order, reply)
     prefix = "held-writers-known-paused-" if paused else "held-writers-known-"
     outcome = held_turn(prefix + sequence, arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
                         sandbox=record.sandbox, role=record.role)
@@ -946,7 +956,7 @@ def test_child_at_observation(held_turn, worker_report, write_on_start, reply, o
         held_turn.when(KID_ENDED, lambda: report.write_bytes(b"observed"))
     else:
         write_on_start("t-main2", b"observed")
-    sequence = "p" + order if reply == "before" else order + "p"
+    sequence = _reply_order(order, reply)
     outcome = held_turn("held-writers-" + sequence, arrives=None if "K" in order else KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
     if order in ("raKAR", "rR"):
@@ -968,19 +978,12 @@ def test_unchanged_after_locked_start(
     record, report = worker_report
     write_on_start("t-main1", b"partial")
     write_on_start("t-s", b"confirmed")
-    read = type(report).read_bytes
-    failures = []
-
-    def locked(path):
-        if path == report and len(failures) < 2:
-            failures.append(path)
-            raise PermissionError
-        return read(path)
+    failures, locked = _deny_reads(report, 2)
 
     target = "a" if boundary == protocol.N_TURN_STARTED and order.startswith("s") else order[0]
     held_turn.when(_turn_event(boundary, "t-" + target),
                    lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
-    outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
+    outcome = held_turn("held-writers-" + _reply_order(order, reply),
                         arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
     assert len(failures) == 2
     _check_report(outcome, report, b"confirmed" if order.startswith("s") else b"partial")
@@ -1006,7 +1009,7 @@ def test_failed_child_writer(held_turn, worker_report, write_on_start, reply, re
         else:
             write_on_start("t-main2", b"final")
     last = _turn_event(protocol.N_TURN_COMPLETED, "t-peer") if pair else KID_ENDED
-    sequence = "p" + order if reply == "before" else order + "p"
+    sequence = _reply_order(order, reply)
     outcome = held_turn(f"held-writers-{kind}-{sequence}", arrives=last if order == "rR" else None,
                         sandbox=record.sandbox, role=record.role)
     if not replace and (pair or overlap):
@@ -1029,7 +1032,7 @@ def test_shared_writer_before_child_end(held_turn, worker_report, write_on_start
     if order != "aAkrR":
         prefix += order + "-"
         order = "rR"
-    sequence = "p" + order if reply == "before" else order + "p"
+    sequence = _reply_order(order, reply)
     outcome = held_turn(prefix + sequence, arrives=KID_ENDED if order == "rR" else None,
                         sandbox=record.sandbox, role=record.role)
     assert report.read_bytes() == b"disputed"
@@ -1067,7 +1070,7 @@ def test_idle_child_with_error(held_turn, worker_report, write_on_start, reply, 
         write_on_start("t-main2", b"final")
     order = "rR" if pause else "aAKrR"
     scenario = "held-writers-error-" if pause else "held-writers-"
-    outcome = held_turn(scenario + ("p" + order if reply == "before" else order + "p"),
+    outcome = held_turn(scenario + _reply_order(order, reply),
                         arrives=KID_ENDED if pause else None,
                         sandbox=record.sandbox, role=record.role)
     _check_report(outcome, report, b"final" if replace else b"partial")
@@ -1084,15 +1087,8 @@ def test_idle_child_recovery(
     write_on_start("t-main1", b"partial")
     if replace:
         write_on_start("t-main2", b"final")
-    read = type(report).read_bytes
-    failures = []
     count = 4 if mode in ("repeated", "pause") else 2
-
-    def locked(path):
-        if path == report and len(failures) < count:
-            failures.append(path)
-            raise PermissionError
-        return read(path)
+    failures, locked = _deny_reads(report, count)
 
     if mode in ("repeated", "start"):
         write_on_start("t-b", b"first")
@@ -1113,7 +1109,7 @@ def test_idle_child_recovery(
 
         held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
                        child_write)
-    outcome = held_turn("held-writers-" + ("p" + order if reply == "before" else order + "p"),
+    outcome = held_turn("held-writers-" + _reply_order(order, reply),
                         arrives=KID_ENDED if mode == "pause" else None,
                         sandbox=record.sandbox, role=record.role)
     assert len(failures) == count
@@ -1129,14 +1125,7 @@ def test_idle_child_recovery(
 @pytest.mark.parametrize("replace", [True, False])
 def test_locked_rehold(monkeypatch, held_turn, worker_report, write_on_start, replace):
     record, report = worker_report
-    read = type(report).read_bytes
-    failures = []
-
-    def locked(path):
-        if path == report and len(failures) < 2:
-            failures.append(path)
-            raise PermissionError
-        return read(path)
+    failures, locked = _deny_reads(report, 2)
 
     write_on_start("t-main1", b"partial")
     held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main1"),
