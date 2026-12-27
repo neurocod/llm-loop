@@ -742,6 +742,27 @@ def test_codex_context_unknowns_and_reset(status_row, tokens, window, expected):
     assert job.snapshot().context_label() == ""
 
 
+def test_codex_context_survives_incomplete_readings_in_one_thread(status_row):
+    job = status_row("gpt-test")
+
+    def report(usage):
+        job.observe_codex_event({"type": "thread.token_usage.updated", "tokenUsage": usage})
+
+    start = {"type": "thread.started", "thread_id": "first"}
+    job.observe_codex_event(start)
+    report({"last": {"totalTokens": 500}, "modelContextWindow": 1000})
+    job.observe_codex_event(start)
+    for empty in (None, {}, {"total": {"inputTokens": 23}},
+                  {"last": {}, "modelContextWindow": 2000}, {"last": {"inputTokens": 1}}):
+        report(empty)
+        assert job.snapshot().context_label() == "ctx 500/1k (50%)"
+    report({"last": {"totalTokens": 0}})
+    assert job.snapshot().context_label() == "ctx 0"
+    job.observe_codex_event({**start, "thread_id": "second"})
+    report(None)
+    assert job.snapshot().context_label() == ""
+
+
 def test_exec_cumulative_usage_is_not_displayed_as_context(status_row):
     job = status_row("gpt-test")
     job.observe_codex_event({"type": "turn.completed", "usage": {

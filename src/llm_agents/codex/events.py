@@ -242,7 +242,7 @@ def update_context(target: ContextUsage, params: dict, started: Optional[str]) -
     if not isinstance(usage, dict):
         return False
     last = usage.get("last")
-    if not isinstance(last, dict) or not last:
+    if not isinstance(last, dict) or "totalTokens" not in last:
         return False
     # Both numbers describe one request. A missing window invalidates
     # the percentage even if the previous request supplied one.

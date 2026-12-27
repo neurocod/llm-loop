@@ -420,6 +420,7 @@ class Job:
     # Includes waiting for the fleet's usage lock, before the provider starts.
     waiting_for_usage: bool = False
     progress: str = ""
+    codex_thread: str = ""
 
     def model_label(self) -> str:
         """The model as the rows show it: `claude-opus-5-5 · 1M`.
@@ -461,6 +462,7 @@ class Job:
         self.item = item
         self.model = model or ""
         self.resolved_model = ""
+        self.codex_thread = ""
         self.context_window = None
         self.context_tokens = None
         self.prompt = prompt
@@ -521,6 +523,11 @@ class Job:
             self.context_window = wire.result_context_window(
                 change.result, self.resolved_model or self.model)
 
+    def start_codex_thread(self, thread: str) -> None:
+        if thread != self.codex_thread:
+            self.codex_thread = thread
+            self.context_tokens = self.context_window = None
+
     def apply_codex_reading(self, reading: tuple) -> None:
         """`wire.codex_context_usage`'s (tokens, window): the latest wins whole."""
         self.context_tokens, self.context_window = reading
@@ -530,7 +537,8 @@ class Job:
         return Job(self.job_id, self.running, self.iteration, self.item,
                    self.model, self.prompt, self.started_at,
                    self.resolved_model, self.context_window,
-                   self.context_tokens, self.waiting_for_usage, self.progress)
+                   self.context_tokens, self.waiting_for_usage, self.progress,
+                   self.codex_thread)
 
 
 # The row that describes the stream THIS thread is reading: the runners bind
@@ -2494,6 +2502,11 @@ class JobHandle:
     def observe_codex_event(self, ev: dict) -> None:
         """The latest root-thread Codex reading, posted the same way
         (`Job.apply_codex_reading`)."""
+        if wire.event_type(ev) == wire.THREAD_STARTED:
+            thread = wire.codex_thread_id(ev)
+            if thread != "?":
+                self._post(Job.start_codex_thread, thread)
+            return
         reading = wire.codex_context_usage(ev)
         if reading is not None:
             self._post_latest(("codex",), Job.apply_codex_reading, reading)

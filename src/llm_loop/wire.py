@@ -504,7 +504,9 @@ def codex_context_usage(ev: dict) -> Optional[tuple]:
     last = usage.get("last")
     tokens = last.get("totalTokens") if isinstance(last, dict) else None
     window = usage.get("modelContextWindow")
-    tokens = tokens if type(tokens) is int and tokens >= 0 else None
+    # Billing-only updates carry no new request to display or compare.
+    if type(tokens) is not int or tokens < 0:
+        return None
     window = window if type(window) is int and window > 0 else None
     return tokens, window
 

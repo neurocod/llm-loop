@@ -3797,6 +3797,35 @@ def _usage(total: dict, last: dict, window: int) -> dict:
         "total": total, "last": last, "modelContextWindow": window}})
 
 
+def test_worker_usage_survives_empty_updates_per_thread():
+    runner = TurnRunner()
+    runner.outcome.thread_id = "main"
+    runner.turn_start_answered("first")
+
+    def report(usage, thread="main", turn_id="first"):
+        runner.on_event(_event("thread/tokenUsage/updated", {
+            "threadId": thread, "turnId": turn_id, "tokenUsage": usage}))
+
+    out = runner.outcome
+    total = {"inputTokens": 23}
+    report({"total": total, "last": {"totalTokens": 20}, "modelContextWindow": 100})
+    report({"total": {"inputTokens": 7}, "last": {"totalTokens": 3}}, "child")
+    for empty in (None, {}, {"total": {}}, {"total": total}, {"last": {"inputTokens": 1}}):
+        report(empty)
+        assert (out.input_tokens, out.context_tokens, out.context_window) == (30, 20, 100)
+    report({"total": total, "last": {"totalTokens": 10}})
+    assert (out.input_tokens, out.context_tokens, out.context_window) == (30, 10, 0)
+    report({"last": {"totalTokens": 0}})
+    assert out.input_tokens == 30 and out.context_invalidated and out.context_tokens == 0
+    report({"total": {"inputTokens": 0}})
+    assert out.input_tokens == 7
+    runner = TurnRunner()
+    runner.outcome.thread_id = "next"
+    runner.turn_start_answered("second")
+    report(None, "next", "second")
+    assert (runner.outcome.input_tokens, runner.outcome.context_tokens) == (0, 0)
+
+
 def test_status_context_tracks_only_the_current_main_turn(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     Registry().put(AgentRecord(name="busy", thread_id="main"))

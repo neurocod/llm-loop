@@ -405,8 +405,9 @@ def test_initial_tail_without_deadline(monkeypatch, child):
 def test_drain_usage(late_total, sibling_total):
     from llm_loop import wire
 
-    def reading(total, tokens, window, name="first"):
-        usage = {"last": {"totalTokens": tokens}, "modelContextWindow": window}
+    def reading(total, tokens=None, window=None, name="first"):
+        usage = {} if tokens is None else {
+            "last": {"totalTokens": tokens}, "modelContextWindow": window}
         if total is not None:
             usage["total"] = {"inputTokens": total}
         return {"method": "thread/tokenUsage/updated", "params": {
@@ -416,18 +417,44 @@ def test_drain_usage(late_total, sibling_total):
     _, answer, verdict = server.events
     server.events.clear()
     buffered = [
-        answer, reading(23, 20, 100), verdict,
+        answer, reading(23, 20, 100), reading(None), verdict,
         turn("turn/started", "root", "auto"),
+        reading(23, 20, 100), reading(None), reading(23),
+        {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "root", "turnId": "first", "tokenUsage": None}},
         reading(23, 20, 100),
         reading(late_total, 10, 100), reading(late_total, 10, 100),
         reading(late_total, 10, 200), reading(17, 15, 100),
+        reading(23, 0, 200), reading(23, 0, 200),
+        reading(24), reading(24, 0, 200),
         reading(sibling_total, 16, 100, "auto"),
         turn("turn/completed", "root", "auto", status="completed"),
     ]
     events = list(providers._CodexAppProcess(server, buffered, "root", "first").stdout)
-    assert events[-1]["usage"]["input_tokens"] == max(23, sibling_total)
+    assert events[-1]["usage"]["input_tokens"] == max(24, sibling_total)
     assert [wire.codex_context_usage(e) for e in events if "tokenUsage" in e] == [
-        (20, 100), (10, 100), (10, 200)]
+        (20, 100), None, (10, 100), (10, 200), (0, 200), None]
+
+
+def test_stream_usage_survives_empty_updates_per_thread():
+    def stream(root):
+        return providers._CodexAppProcess(Server("timeout"), [], root, "first").stdout
+
+    def report(thread, usage):
+        reader.observe_usage({"method": "thread/tokenUsage/updated", "params": {
+            "threadId": thread, "tokenUsage": usage}})
+
+    reader = stream("root")
+    report("root", {"total": {"inputTokens": 23}})
+    report("child", {"total": {"inputTokens": 7}})
+    for empty in (None, {}, {"total": {}}, {"last": {"totalTokens": 5}}):
+        report("root", empty)
+        assert reader.aggregate_usage()["input_tokens"] == 30
+    report("root", {"total": {"inputTokens": 0}})
+    assert reader.aggregate_usage()["input_tokens"] == 7
+    reader = stream("next")
+    report("next", None)
+    assert reader.aggregate_usage() is None
 
 
 @pytest.mark.parametrize("phase", ["buffer", "overlap", "live", "failed", "follow"])

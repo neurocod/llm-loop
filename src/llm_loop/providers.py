@@ -140,7 +140,7 @@ class _CodexEventStream:
         # — the main thread's and every sub-agent's: the turn's usage is their
         # sum, so a review that delegated half its work bills that half too.
         self._usage_by_thread = {}
-        self._visible_context = (None, None)
+        self._visible_context = None
         self.progress = lambda event: None
         self.stop_requested = statusline.stream_stop_requested
         from llm_agents.codex.loop_wait import LoopWait
@@ -255,8 +255,9 @@ class _CodexEventStream:
         # Compare only with the last reading shown for the selected turn.
         event = wire.codex_app_event(message)
         context = wire.codex_context_usage(event)
-        changed = context != self._visible_context
-        self._visible_context = context
+        changed = context is not None and context != self._visible_context
+        if changed:
+            self._visible_context = context
         if late and not changed and (not usage or usage == prior):
             return None
         return event
