@@ -883,6 +883,7 @@ def _deny_reads(report, count):
     ("raAbBR", "r", b"final"), ("raAbBR", "empty", b""),
     ("rabABR", "late", b"final"),
     ("sSaAbBrR", "several", b"good"),
+    ("abABcCrR", "after-dispute", b"partial"),
     ("rabABR", "recover", b"partial"),
 ])
 def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, order, write, expected):
@@ -897,6 +898,9 @@ def test_writer_boundaries(held_turn, worker_report, write_on_start, reply, orde
         write_on_start("t-s", b"good")
         write_on_start("t-a", b"first draft")
         write_on_start("t-b", b"second draft")
+    elif write == "after-dispute":
+        write_on_start("t-b", b"disputed")
+        write_on_start("t-c", b"draft")
     elif write in ("late", "recover"):
         write_on_start("t-a", b"ambiguous")
         held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-b"),
@@ -1168,6 +1172,32 @@ def test_recover_after_missed_read(
         return
     _check_report(outcome, report, b"partial")
     assert not outcome.report_read_error
+
+
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("paused", [False, True])
+def test_failed_writer_without_checkpoint(
+        held_turn, worker_report, write_on_start, monkeypatch, paused, reply):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    failures, locked = _deny_reads(report, 2)
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-main1"),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    # The child's success supplies the first readable baseline. Neither
+    # the failed writer nor a silent resend can turn it into a checkpoint.
+    write_on_start("t-a", b"draft")
+    if paused:
+        scenario = "held-writers-double-" + _reply_order("rR", reply)
+        arrives = _turn_event(protocol.N_TURN_COMPLETED, "t-b")
+    else:
+        scenario = "held-writers-" + _reply_order("aArR", reply)
+        arrives = KID_ENDED
+    outcome = held_turn(scenario, arrives=arrives, sandbox=record.sandbox, role=record.role)
+    assert len(failures) == 2 and report.read_bytes() == b"draft"
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    assert outcome.report_source == "message" and outcome.text.startswith("partial report")
+    assert outcome.report_read_error == "PermissionError"
+    assert AgentStore("w").read_answer() == outcome.text
 
 
 @pytest.mark.parametrize("scenario", [

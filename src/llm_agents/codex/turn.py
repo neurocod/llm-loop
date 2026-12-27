@@ -437,7 +437,9 @@ class _HeldReport:
             self.clear_uncertainty(wait)
         elif wait.report_error:
             self.uncertain(wait, wait.report_error, current)
-        elif child_finished:
+        elif child_finished or self.checkpoint is None:
+            # Without a readable checkpoint a silent resend would otherwise
+            # publish this failed draft directly from the live path.
             self.uncertain(wait, wait.snapshot_error or "AmbiguousReportWriter", current)
         else:
             # The previous dispute belongs to different bytes. This draft
