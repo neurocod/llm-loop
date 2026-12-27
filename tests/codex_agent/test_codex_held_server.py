@@ -1134,6 +1134,49 @@ def test_late_writer_keeps_open_path(tmp_path, monkeypatch, worker_report, held_
         assert b"### Done\nfirst" in report.read_bytes()
 
 
+@pytest.mark.parametrize("scenario", ["sub-agent-mixed", "subrep-late"])
+def test_interrupt_automatic_after_child_report(
+        tmp_path, monkeypatch, worker_report, held_turn, scenario):
+    record, report = worker_report
+    peer = scenario == "sub-agent-mixed"
+    selected, child = ("t-main", "t-a") if peer else ("t-wrap", "t-late")
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, selected),
+                   lambda: report.write_bytes(b"selected report A"))
+    completed = _turn_event(protocol.N_TURN_COMPLETED, child)
+    original = TurnRunner.on_event
+
+    def wake(runner, message):
+        if completed(message):
+            report.write_bytes(b"child report B")
+        original(runner, message)
+        if completed(message):
+            # Both notifications arrive in the same pump before it returns
+            # to the idle wait. The automatic turn has written nothing.
+            original(runner, _event(protocol.N_TURN_STARTED, {
+                "threadId": "th-fake", "turn": {"id": "automatic"}}))
+
+    pump = steer.SteeringServer.pump
+
+    def interrupt(server, deadline, on_event):
+        runner = server._main
+        if runner.active_turn == "automatic":
+            assert not runner.done and bool(runner.subs.open_threads()) == peer
+            raise KeyboardInterrupt
+        pump(server, deadline, on_event)
+
+    monkeypatch.setattr(TurnRunner, "on_event", wake)
+    monkeypatch.setattr(steer.SteeringServer, "pump", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        wire.run_fake_turn(tmp_path, monkeypatch, scenario,
+                           sandbox=record.sandbox, role=record.role)
+    store = AgentStore("w")
+    assert store.read_answer().startswith("selected report A")
+    assert report.read_bytes() == b"child report B"
+    selection = next(m for m in store.events() if m.get("_meta") == events.REPORT_META)
+    assert selection["source"] == "file" and selection["read_error"] == "KeyboardInterrupt"
+    assert len(wire.turn_starts(tmp_path)) == (1 if peer else 2)
+
+
 @pytest.mark.parametrize("stage", ["wrapper", "partial", "missing", "close", "silent-close"])
 def test_report_interrupt_boundary(tmp_path, monkeypatch, worker_report, held_turn, stage):
     record, report = worker_report

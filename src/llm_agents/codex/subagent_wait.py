@@ -402,9 +402,10 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                                    planned.kind, timeout, report, wait):
                 return  # untold: their results are quoted under the answer
     except KeyboardInterrupt:
-        # A child's completion may already have been delivered, even if
-        # control never made it back from the pump to schedule the refresh.
-        if report is not None and attempt.done and wait.child_only and wait.started is not None:
+        # An automatic turn can wake after a child finishes its file.
+        # It clears attempt.done without setting the file aside. Only an
+        # explicit wrapper request clears child_only before it starts.
+        if report is not None and wait.child_only and wait.started is not None:
             wait.preserve_file = True
             wait.report_error = "KeyboardInterrupt"
         raise
