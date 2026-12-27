@@ -14,6 +14,7 @@ and it is the half that every plugin install actually runs.
 """
 
 import argparse
+import errno
 import importlib.util
 import json
 import os
@@ -366,13 +367,18 @@ with open(sys.argv[1], 'w+b') as stream:
         fcntl.flock(stream, fcntl.LOCK_EX)
     stream.write(b'ready')
     stream.flush()
+    print('child out', flush=True)
+    print('child err', file=sys.stderr, flush=True)
     open(sys.argv[3], 'w').close()
-    end = time.monotonic() + 30
+    end = time.monotonic() + float(sys.argv[4])
     while time.monotonic() < end and not os.path.exists(sys.argv[2]):
         time.sleep(0.05)
 """
-    command = [sys.executable, "-c", child, str(marker), str(release), str(ready)]
-    body = f"import subprocess, os, time; p = subprocess.Popen({command!r})"
+    # Outlive even a slow successful relay so natural exit cannot release the lock.
+    command = [sys.executable, "-c", child, str(marker), str(release), str(ready),
+               str(2 * SHORT_TIMEOUT)]
+    body = (f"import subprocess, os, sys, time; p = subprocess.Popen({command!r}, "
+            "stdout=sys.stdout, stderr=sys.stderr)")
     if kind == "early_exit":
         body += f"\nwhile not os.path.exists({str(ready)!r}): time.sleep(0.01)\nprint('done')"
     else:
@@ -383,6 +389,11 @@ with open(sys.argv[1], 'w+b') as stream:
 
     def wait_until_ready(process):
         nonlocal start
+        if kind == "early_exit":
+            # The relay itself waits for readiness. Time only cleanup after exit.
+            wait(process)
+            start = time.monotonic()
+            return
         deadline = time.monotonic() + SHORT_TIMEOUT
         while not ready.exists():
             assert time.monotonic() < deadline, f"no grandchild ready after {SHORT_TIMEOUT}s"
@@ -391,11 +402,13 @@ with open(sys.argv[1], 'w+b') as stream:
         return wait(process)
 
     monkeypatch.setattr(_PARITY, "_wait", wait_until_ready)
-    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 2)
+    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", SHORT_TIMEOUT if kind == "early_exit" else 2)
     try:
         if kind == "early_exit":
             result = _PARITY.launch(relay)
-            assert result is not None and result.returncode == 0 and result.stdout.strip() == b"done", result
+            assert result is not None and result.returncode == 0, result
+            assert result.stdout.splitlines() == [b"child out", b"done"], result
+            assert result.stderr.splitlines() == [b"child err"], result
         elif kind == "argv":
             code, text = _PARITY.argv_verdict(relay, ["--check", "ls"])
         else:
@@ -490,7 +503,8 @@ def test_posix_group_signal_precedes_reap(monkeypatch, event):
     assert calls == (["observe", "reap"] if event == "lost" else ["observe", "group", "reap"])
 
 
-@pytest.mark.parametrize("outcome", ["exit", "before_registration", "timeout"])
+@pytest.mark.parametrize("outcome", ["exit", "before_registration", "timeout",
+                                     errno.ESRCH, errno.EPERM, errno.ENOMEM])
 def test_kqueue_without_waitid(monkeypatch, outcome):
     import contextlib
     import select
@@ -500,33 +514,48 @@ def test_kqueue_without_waitid(monkeypatch, outcome):
         assert count == 1 and timeout == _PARITY.LAUNCH_TIMEOUT
         if outcome == "before_registration":
             raise ProcessLookupError
-        return [object()] if outcome == "exit" else []
+        if isinstance(outcome, int):
+            return [SimpleNamespace(flags=select.KQ_EV_ERROR, data=outcome)]
+        return [SimpleNamespace(flags=0, data=0)] if outcome == "exit" else []
 
     queue = SimpleNamespace(control=control)
-    monkeypatch.setattr(_PARITY, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(_PARITY, "os", SimpleNamespace(name="posix", strerror=os.strerror))
     for key, value in dict(kqueue=lambda: contextlib.nullcontext(queue),
                            kevent=lambda pid, filter, flags, fflags: (pid, filter, flags, fflags),
-                           KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_NOTE_EXIT=4).items():
+                           KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_NOTE_EXIT=4, KQ_EV_ERROR=8).items():
         monkeypatch.setattr(select, key, value, raising=False)
-    expected = pytest.raises(subprocess.TimeoutExpired) if outcome == "timeout" else contextlib.nullcontext()
-    with expected:
-        _PARITY._wait(SimpleNamespace(pid=42, args=["relay"]))
+    process = SimpleNamespace(pid=42, args=["relay"])
+    if outcome in (errno.EPERM, errno.ENOMEM):
+        with pytest.raises(OSError) as error:
+            _PARITY._wait(process)
+        assert error.value.errno == outcome
+    elif outcome == "timeout":
+        with pytest.raises(subprocess.TimeoutExpired):
+            _PARITY._wait(process)
+    else:
+        _PARITY._wait(process)
 
 
 def test_slow_reap_keeps_timeout_diagnostic(monkeypatch, capsys):
     wait = subprocess.Popen.wait
+    pending = []
 
     def slow(process, timeout=None):
         if timeout == _PARITY.REAP_TIMEOUT:
-            wait(process, timeout)
+            pending.append(process)
             raise subprocess.TimeoutExpired(process.args, timeout)
         return wait(process, timeout)
 
     monkeypatch.setattr(subprocess.Popen, "wait", slow)
     monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 0)
-    assert _PARITY.launch(SLEEPER) is None
-    diagnostic = capsys.readouterr().err
-    assert "still pending" in diagnostic and "parity timeout pid=" in diagnostic, diagnostic
+    try:
+        assert _PARITY.launch(SLEEPER) is None
+        diagnostic = capsys.readouterr().err
+        assert "still pending" in diagnostic and "parity timeout pid=" in diagnostic, diagnostic
+        assert "exit=None" in diagnostic, diagnostic
+    finally:
+        for process in pending:
+            wait(process, SHORT_TIMEOUT)
 
 
 def test_parallel_launches_keep_both_binary_streams():

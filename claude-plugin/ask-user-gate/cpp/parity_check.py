@@ -27,6 +27,7 @@ the source last changed (exit 2 otherwise, see newer_sources).
 import argparse
 import concurrent.futures
 import contextlib
+import errno
 import json
 import os
 import re
@@ -667,10 +668,15 @@ def _wait(process):
             event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
                                   flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
             try:
-                if queue.control([event], 1, LAUNCH_TIMEOUT):
-                    return
+                events = queue.control([event], 1, LAUNCH_TIMEOUT)
             except ProcessLookupError:
                 return  # already exited before registration
+            if events:
+                # kevent can deliver a registration failure in the result slot.
+                result = events[0]
+                if result.flags & select.KQ_EV_ERROR and result.data != errno.ESRCH:
+                    raise OSError(result.data, os.strerror(result.data))
+                return
     else:
         deadline = time.monotonic() + LAUNCH_TIMEOUT
         delay = 0.001
