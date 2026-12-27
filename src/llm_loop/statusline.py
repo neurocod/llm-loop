@@ -39,7 +39,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (Callable, Dict, List, NamedTuple, Optional, Sequence,
                     Tuple)
 
@@ -534,11 +534,7 @@ class Job:
 
     def snapshot(self) -> "Job":
         """A detached copy, so one painted row cannot mix two iterations."""
-        return Job(self.job_id, self.running, self.iteration, self.item,
-                   self.model, self.prompt, self.started_at,
-                   self.resolved_model, self.context_window,
-                   self.context_tokens, self.waiting_for_usage, self.progress,
-                   self.codex_thread)
+        return replace(self)
 
 
 # The row that describes the stream THIS thread is reading: the runners bind
