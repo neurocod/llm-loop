@@ -830,6 +830,34 @@ def _reply_order(order, reply):
     return "p" + order if reply == "before" else order + "p"
 
 
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("stop", ["failed", "unfinished", "success", "reverse"])
+@pytest.mark.parametrize("file", [False, True])
+def test_held_automatic_selection(
+        held_turn, worker_report, write_on_start, stop, reply, file):
+    record, report = worker_report
+    if file:
+        write_on_start("t-main1", b"partial file")
+        write_on_start("t-a", b"older file")
+        write_on_start("t-b", b"selected file")
+    scenario = f"held-writers-overlap-{stop}-" + _reply_order("rR", reply)
+    outcome = held_turn(scenario, arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-a"),
+                        sandbox=record.sandbox, role=record.role)
+    assert len(held_turn.servers) == (2 if stop == "unfinished" else 1)
+    # B superseded A at start. A cannot supply a fallback or replace B
+    # by finishing last, even though its verdict is successful.
+    selected = stop in ("success", "reverse")
+    if file:
+        _check_report(outcome, report, b"selected file" if selected else b"partial file")
+        assert not outcome.report_read_error
+    else:
+        assert outcome.status == "completed" and outcome.service_retries == 1
+        assert outcome.report_source == "message" and not report.exists()
+        assert outcome.text.startswith("selected answer" if selected else "partial report")
+        assert outcome.report_read_error == "FileNotFoundError"
+    assert AgentStore("w").read_answer() == outcome.text
+
+
 def _deny_reads(report, count):
     read = type(report).read_bytes
     failures = []

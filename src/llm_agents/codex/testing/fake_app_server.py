@@ -581,7 +581,22 @@ def held_child_turn():
                 spawn("th-fake", "th-peer", "/root/peer", "t-peer")
             root_says("partial report")
             fail(DROP_MESSAGE, "other", reconnect=True)
-            if "-double-" in SCENARIO:
+            if "-overlap-" in SCENARIO:
+                writer_child_done()
+                root_turn("t-a")
+                says_in("t-a", "older answer")
+                root_turn("t-b")
+                says_in("t-b", "selected answer")
+                if "-reverse-" in SCENARIO:
+                    root_done("t-b")
+                root_done("t-a")
+                if "-unfinished-" in SCENARIO:
+                    sys.exit(1)
+                if "-failed-" in SCENARIO:
+                    fail("automatic failed", "other", turn_id="t-b")
+                elif "-success-" in SCENARIO:
+                    root_done("t-b")
+            elif "-double-" in SCENARIO:
                 writer_child_done()
                 for name in ("t-a", "t-b"):
                     root_turn(name)
