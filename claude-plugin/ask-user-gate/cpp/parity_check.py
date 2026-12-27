@@ -660,35 +660,43 @@ def _posix_child(argv, **streams):
 def _wait(process):
     if os.name == "nt":
         process.wait(timeout=LAUNCH_TIMEOUT)
-        return
-    if not hasattr(os, "waitid") or not hasattr(os, "WNOWAIT"):
-        # Some macOS Python builds expose kqueue but not waitid.
-        import select
-        with select.kqueue() as queue:
-            event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
-                                  flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
-            try:
-                events = queue.control([event], 1, LAUNCH_TIMEOUT)
-            except ProcessLookupError:
-                return  # already exited before registration
-            if events:
-                # kevent can deliver a registration failure in the result slot.
-                result = events[0]
-                if result.flags & select.KQ_EV_ERROR and result.data != errno.ESRCH:
-                    raise OSError(result.data, os.strerror(result.data))
-                return
+    elif hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        _waitid(process)
     else:
-        deadline = time.monotonic() + LAUNCH_TIMEOUT
-        delay = 0.001
-        while True:
-            status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
-            if status and status.si_pid:
-                return
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            time.sleep(min(delay, left))
-            delay = min(2 * delay, 0.01)
+        # Some macOS Python builds expose kqueue but not waitid.
+        _wait_kqueue(process)
+
+
+def _wait_kqueue(process):
+    import select
+    with select.kqueue() as queue:
+        event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
+                              flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
+        try:
+            events = queue.control([event], 1, LAUNCH_TIMEOUT)
+        except ProcessLookupError:
+            return  # already exited before registration
+        if events:
+            # kevent can deliver a registration failure in the result slot.
+            result = events[0]
+            if result.flags & select.KQ_EV_ERROR and result.data != errno.ESRCH:
+                raise OSError(result.data, os.strerror(result.data))
+            return
+    raise subprocess.TimeoutExpired(process.args, LAUNCH_TIMEOUT)
+
+
+def _waitid(process):
+    deadline = time.monotonic() + LAUNCH_TIMEOUT
+    delay = 0.001
+    while True:
+        status = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        if status and status.si_pid:
+            return
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        time.sleep(min(delay, left))
+        delay = min(2 * delay, 0.01)
     raise subprocess.TimeoutExpired(process.args, LAUNCH_TIMEOUT)
 
 
@@ -716,11 +724,8 @@ class _Launches:
                     raise RuntimeError("the parity run was aborted")
                 yield process
             finally:
-                self.finish(process)
-
-    def finish(self, process: subprocess.Popen) -> None:
-        with self._lock:
-            self._live.discard(process)
+                with self._lock:
+                    self._live.discard(process)
 
     def abort(self) -> None:
         with self._lock:
