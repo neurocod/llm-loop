@@ -100,6 +100,13 @@ def network_clock(monkeypatch, network_clock_base):
 
     def timed_take(server, deadline, what):
         message = getattr(server, "_test_pending_message", None)
+        if deadline is not None and deadline <= now[0]:
+            # ready_for_resend drains only what is ready. An empty poll
+            # must time out immediately, and a stale deadline must not
+            # rewind the clock when a future event is pending.
+            deadline = now[0]
+            if message is None:
+                message = original_take(server, deadline, what)
         if message is None:
             # A virtual steer poll can be arbitrarily short. Give the real
             # pipe at least the startup budget, keeping longer request limits.

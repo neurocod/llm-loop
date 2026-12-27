@@ -70,6 +70,36 @@ from codex_wire_support import network_clock, network_clock_base, servers  # noq
 WRITERS = 6
 
 
+@pytest.mark.parametrize("overdue", [0, 1])
+def test_network_clock_drains_only_ready_events_without_waiting(network_clock, overdue):
+    inbox = queue.Queue()
+
+    def poll(timeout):
+        assert timeout == 0
+        return inbox.get_nowait()
+
+    server = SimpleNamespace(_inbox=SimpleNamespace(get=poll))
+    take = appserver.Connection.take
+    began = appserver.time.monotonic()
+    deadline = began - overdue
+    with pytest.raises(TimeoutError):
+        take(server, deadline, "turn")
+    ready = {"emittedAtMs": wire.NETWORK_WAIT_TIMES[0]}
+    later = {"emittedAtMs": wire.NETWORK_WAIT_TIMES[0] + 200}
+    inbox.put(ready)
+    inbox.put(later)
+    assert take(server, deadline, "turn") == ready
+    with pytest.raises(TimeoutError):
+        take(server, deadline, "turn")
+    inbox.put({"method": "next"})
+    with pytest.raises(TimeoutError):
+        take(server, deadline, "turn")
+    assert appserver.time.monotonic() == began
+    assert take(server, began + 1, "turn") == later
+    assert appserver.time.monotonic() - began == pytest.approx(0.2)
+    assert take(server, appserver.time.monotonic(), "turn") == {"method": "next"}
+
+
 @pytest.mark.parametrize("budget", [steer.STEER_POLL_S, protocol.THREAD_OPEN_TIMEOUT_S])
 def test_network_clock_fails_on_real_silence_without_spending_virtual_time(
         network_clock, budget):
