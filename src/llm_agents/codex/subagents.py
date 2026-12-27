@@ -768,8 +768,17 @@ class SubAgentTracker:
     a result stays owed until a main turn that answered had it in its prompt
     (`main_answered`), saw it end, or restarted the cut child."""
 
-    def __init__(self) -> None:
+    def __init__(self, earlier: Optional["SubAgentTracker"] = None) -> None:
         self._children: dict[ChildKey, _Child] = {}
+        # A follow-up inherits the bill but starts with a fresh child roster.
+        # Keep resolved verdicts, including those delivered without an ID.
+        self._ended_children: set[tuple[str, str]] = set()
+        if earlier:
+            self._ended_children.update(earlier._ended_children)
+            for child in earlier._children.values():
+                self._ended_children.update((child.thread, name) for name in child.ended)
+                if child.last:
+                    self._ended_children.add((child.thread, ""))
         # An item or parent record can identify a thread before turn/started
         # without claiming the spawn's messages or opening a turn.
         self._linked_threads: dict[str, str] = {}
@@ -1059,7 +1068,16 @@ class SubAgentTracker:
             return True
         return False
 
-    def on_child_message(self, message: dict) -> None:
+    def usage_late(self, thread: str, name: str) -> bool:
+        child = self._children.get(thread)
+        if child:
+            if not name:
+                return child.last is not None
+            if child.past(name):
+                return True
+        return (thread, name) in self._ended_children
+
+    def on_child_message(self, message: dict, *, replay: bool = False) -> None:
         """A notification already classified as a child's, including records
         of grandchildren on their parent's thread."""
         thread = codex_app_event_thread(message)
@@ -1077,7 +1095,10 @@ class SubAgentTracker:
             if thread and turn_id and item.get("type") in ("fileChange", "commandExecution"):
                 self._linked_threads.setdefault(turn_id, thread)
             self.on_record(item)
-            self.on_item(self._turn_key(thread, turn_id), turn_id, item)
+            # A replay can still link an anonymous turn to its thread.
+            key = self._turn_key(thread, turn_id)
+            if not replay:
+                self.on_item(key, turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED, N_ERROR):
             if not thread and not turn_id:
                 return

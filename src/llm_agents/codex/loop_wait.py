@@ -278,7 +278,9 @@ class LoopWait(MainAttempt):
         item = completed_item(message)
         if child:
             self.subs.on_child_message(message)
-            self.stream.observe_usage(message)
+            if method == wire.APP_TOKEN_USAGE_UPDATED:
+                thread = wire.codex_app_event_thread(message)
+                self.stream.observe_usage(message, late=self.subs.usage_late(thread, name))
             return None
         self.turns.request_event(name, method, params, item)
         # An untagged error belongs to the active main turn even though it

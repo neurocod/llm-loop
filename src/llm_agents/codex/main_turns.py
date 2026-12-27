@@ -169,6 +169,15 @@ class MainTurns:
         """A replay of this named turn can no longer start or finish work."""
         return self._activity.ended_named(turn_id)
 
+    def usage_late(self, name: str, *, resuming: bool, done: bool) -> bool:
+        """Overlapping turns can both reset billing. Only the latest owns context."""
+        name = name or self.active
+        turn = self._turns.get(name)
+        # A replayed message can create a record before any live start.
+        if turn and (turn.named or self.announced(name)):
+            return turn.ended
+        return bool(name) or resuming or done
+
     def started(self, turn_id: str) -> bool:
         """Accept each named announcement once, even across requests."""
         turn_id = turn_id or self.active

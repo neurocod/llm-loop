@@ -491,7 +491,7 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
     before it (`_keep_first_answer`, as for `_sub_agent_turn`) — a failed
     status would otherwise send a complete answer to
     `turn._retry_service_drops`. False then; the main thread may still be
-    running, which the settling's drain ignores."""
+    running, but the settling drain keeps the restored answer."""
     reason = _extra_main_turn(server, attempt, timeout, wait)
     if reason:
         _keep_first_answer(attempt, kept, "the main thread's own continuation",
@@ -546,8 +546,9 @@ def _interrupt(server: Server, attempt: Attempt, wait: SubAgentWait,
 def _cut_open(server: Server, attempt: Attempt, wait: SubAgentWait) -> None:
     """Interrupt every child still open, deadline or not, and pump for up to
     `SUB_AGENT_INTERRUPT_S` so what they do on the way out is counted. The
-    attempt's verdict is final: main-thread events are dropped
-    (`Attempt.on_sub_agent_event`). However this ends — answered or not, a
+    attempt's verdict, answer and context are final. The named worker still
+    counts new main-thread work and usage (`Attempt.on_sub_agent_event`).
+    However this ends — answered or not, a
     dead server, a log that cannot be written, a Ctrl+C — no child is left
     marked as running: the next prompt would tell the main thread to wait for
     it."""
@@ -575,7 +576,7 @@ def _cut_open(server: Server, attempt: Attempt, wait: SubAgentWait) -> None:
 def settle_sub_agents(server: Server, attempt: Attempt,
                       wait: SubAgentWait) -> None:
     """Interrupt whatever sub-agent is still open as the attempt ends (its
-    verdict is final: main-thread events are dropped), then record the
+    verdict stays final during `_cut_open`), then record the
     attempt's account of them and the `SUB_AGENTS_END` line. Runs from
     `finally` and never raises an OSError."""
     try:
