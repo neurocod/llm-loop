@@ -630,6 +630,10 @@ def held_child_turn():
         if early:
             request_id, PENDING_START = PENDING_START, None
         root_turn(turn_id)
+        if attempt == 2 and SCENARIO == "held-draft-network-failed":
+            NETWORK_FIXTURE["params"].update(threadId="th-fake", turnId=turn_id)
+            out(NETWORK_FIXTURE)
+            return
         if attempt == 2 and "-redrop-" in SCENARIO:
             if "-rehold-" in SCENARIO:
                 child_turn("th-kid", "t-kid2")
@@ -644,6 +648,27 @@ def held_child_turn():
             root_done(turn_id)
         return
     if attempt == 2:
+        if SCENARIO == "held-limit-early":
+            request_id, PENDING_START = PENDING_START, None
+            root_turn(turn_id)
+            fail("You've hit your usage limit.", "usageLimitExceeded")
+            PENDING_START = request_id
+            accept(turn_id)
+            return
+        if SCENARIO.startswith("held-child-resend-"):
+            request_id, PENDING_START = PENDING_START, None
+            child_done("th-kid", "t-kid", "the kid's result")
+            root_turn("t-self")
+            if SCENARIO.endswith("late"):
+                PENDING_START = request_id
+                accept(turn_id)
+            fail("automatic failed", "other", turn_id="t-self")
+            if SCENARIO.endswith("pending"):
+                PENDING_START = request_id
+                accept(turn_id)
+            root_turn(turn_id)
+            root_done(turn_id)
+            return
         if SCENARIO in ("held-always", "held-twice"):
             root_turn(turn_id)
             fail(DROP_MESSAGE, "other", reconnect=True)
@@ -732,6 +757,11 @@ def held_child_turn():
                 root_turn(turn_id)  # ours is announced before the reply too
             PENDING_START = request_id
             accept(turn_id)
+            if SCENARIO == "held-self-overlap-file":
+                root_turn(turn_id)
+                fail("automatic failed", "other", turn_id="t-self")
+                root_done(turn_id)
+                return
             if SCENARIO == "held-self-late":
                 root_done("t-self")
             elif SCENARIO in ("held-self-late-fail", "held-self-late-fail-file"):

@@ -648,7 +648,7 @@ def test_held_server_without_automatic_turn_keeps_child_file(held_turn, worker_r
 @pytest.mark.parametrize("mode", [
     "child-first-failed", "child-first-unfinished", "redrop-failed", "redrop-success",
     "redrop-rehold-failed", "redrop-rehold-success", "redrop-unchanged-failed",
-    "redrop-early-failed", "redrop-rehold-unchanged-failed",
+    "redrop-early-failed", "redrop-rehold-unchanged-failed", "timeout-failed", "network-failed",
     "pending", "late", "pending-replace", "late-replace"])
 @pytest.mark.parametrize("original", [None, b"partial"])
 def test_held_report_boundaries(held_turn, worker_report, mode, original):
@@ -663,6 +663,7 @@ def test_held_report_boundaries(held_turn, worker_report, mode, original):
     expected = original
     scenario = "held-draft-" + mode
     arrivals = [KID_ENDED]
+    write("t-self", b"draft")
     if mode.startswith("child-first"):
         # The child writes after the drop, before its verdict.
         held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
@@ -670,8 +671,22 @@ def test_held_report_boundaries(held_turn, worker_report, mode, original):
         arrivals[0] = _turn_event(protocol.N_TURN_STARTED, "t-self")
         expected = b"child file"
     else:
-        write("t-self", b"draft")
-        if mode.startswith("redrop"):
+        if mode == "network-failed":
+            expected = b"network partial"
+            write("t-main2", expected)
+            held_turn.when(lambda m: m.get("method") == protocol.N_ERROR
+                           and m["params"].get("turnId") == "t-main2",
+                           lambda: held_turn.clock.skip(
+                               turn.DEFAULT_TURN_TIMEOUT_S + service.NETWORK_WAIT_GAP_S + 1))
+        elif mode == "timeout-failed":
+            expected = b"timed out partial"
+
+            def timeout():
+                report.write_bytes(expected)
+                held_turn.clock.skip(turn.DEFAULT_TURN_TIMEOUT_S + 1)
+
+            held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"), timeout)
+        elif mode.startswith("redrop"):
             if "unchanged" not in mode:
                 write("t-main2", b"new partial")
                 expected = b"new partial"
@@ -689,13 +704,83 @@ def test_held_report_boundaries(held_turn, worker_report, mode, original):
                 expected = b"replacement"
     outcome = held_turn(scenario, arrives=lambda m: arrivals[-1](m),
                         sandbox=record.sandbox, role=record.role)
+    if mode == "timeout-failed":
+        assert outcome.status == "timeout" and report.read_bytes() == expected
+        return
     assert outcome.status == "completed"
-    assert outcome.service_retries == (2 if mode.startswith("redrop") else 1)
+    assert outcome.service_retries == (2 if mode.startswith(("redrop", "network")) else 1)
+    if mode == "network-failed":
+        assert len(held_turn.servers) == 2
     if expected is None:
         assert not report.exists() and outcome.report_source == "message"
     else:
         assert report.read_bytes() == expected
         assert outcome.report_source == "file" and outcome.text.startswith(expected.decode())
+
+
+@pytest.mark.parametrize("scenario", [
+    "held-self-restored", "held-self-overlap-file", "held-limit-early",
+    "held-child-resend-pending", "held-child-resend-late", "held-child-resend-write-late"])
+@pytest.mark.parametrize("original", [None, b"partial"])
+def test_file_before_sibling_failure(held_turn, worker_report, scenario, original):
+    record, report = worker_report
+    if original:
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main1"),
+                       lambda: report.write_bytes(original))
+    child = scenario.startswith("held-child-")
+    expected = b"child file" if child else b"resend file"
+    if child:
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       lambda: report.write_bytes(expected))
+    else:
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"),
+                       lambda: report.write_bytes(expected))
+    if scenario in ("held-self-overlap-file", "held-child-resend-write-late"):
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                       lambda: report.write_bytes(b"draft"))
+    outcome = held_turn(scenario, arrives=KID_ENDED if scenario.startswith("held-self-") else None,
+                        sandbox=record.sandbox, role=record.role)
+    assert report.read_bytes() == expected
+    if scenario == "held-limit-early":
+        assert outcome.error_kind == "usageLimitExceeded"
+    else:
+        assert outcome.status == "completed" and outcome.report_source == "file"
+        assert outcome.text.startswith(expected.decode())
+
+
+@pytest.mark.parametrize("transient", [True, False])
+def test_child_refresh_error_before_unfinished_turn(
+        monkeypatch, held_turn, worker_report, transient):
+    record, report = worker_report
+    read = type(report).read_bytes
+    failures = []
+
+    def locked(path):
+        if path == report and (not failures or not transient):
+            failures.append(path)
+            raise PermissionError
+        return read(path)
+
+    def start_draft():
+        monkeypatch.setattr(type(report), "read_bytes", read)
+        report.write_bytes(b"draft")
+
+    def finish_child():
+        if transient:
+            report.write_bytes(b"child file")
+        monkeypatch.setattr(type(report), "read_bytes", locked)
+
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main1"),
+                   lambda: report.write_bytes(b"partial"))
+    held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                   finish_child)
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-self"), start_draft)
+    outcome = held_turn("held-draft-child-first-unfinished",
+                        arrives=_turn_event(protocol.N_TURN_STARTED, "t-self"),
+                        sandbox=record.sandbox, role=record.role)
+    assert failures and outcome.status == "completed"
+    expected = b"child file" if transient else b"partial"
+    assert report.read_bytes() == expected and outcome.text.startswith(expected.decode())
 
 
 @pytest.mark.parametrize("prior", ["absent", "partial", "success"])
