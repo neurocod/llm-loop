@@ -1,0 +1,266 @@
+"""Worker report snapshots across attempts and concurrent writers."""
+
+from __future__ import annotations
+
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Optional
+
+# None in the data slot records confirmed absence. An optional snapshot
+# can also be missing entirely when the path could not be read.
+Snapshot = tuple[Path, Optional[bytes]]
+
+
+@dataclass(frozen=True)
+class OriginalReport:
+    """The entry left behind at the start of a chain of service retries."""
+
+    uncleared_report: Optional[Snapshot] = None
+    unlink_error: str = ""
+
+    @classmethod
+    def clear(cls, report: Path, log: Callable[[dict], None]) -> OriginalReport:
+        try:
+            report.unlink(missing_ok=True)
+        except OSError as exc:
+            error = type(exc).__name__
+            log({"_meta": "report_unlink_error", "path": str(report), "error": error})
+            # A previous restore may have failed. Compare with the actual
+            # entry even when we published a saved checkpoint.
+            try:
+                return cls((report, report.read_bytes()), error)
+            except FileNotFoundError:
+                return cls((report, None), error)
+            except OSError:
+                return cls(None, error)
+        return cls()
+
+
+@dataclass
+class AttemptReport:
+    """Only the original file baseline carries over into a retry."""
+
+    original: OriginalReport = OriginalReport()
+    saved_report: Optional[Snapshot] = None
+    report_error: str = ""
+
+    def restore(self) -> None:
+        if self.saved_report is not None:
+            _restore_report(*self.saved_report)
+
+    def read(self, report: Path) -> tuple[Optional[bytes], str]:
+        # Publication must survive a failed restore (e.g. a locked file).
+        if self.saved_report is None or self.saved_report[0] != report:
+            if self.report_error:
+                # Could not set the old file aside. A subsequent successful
+                # read cannot establish that the follow-up replaced it.
+                return None, self.report_error
+            try:
+                self.saved_report = report, report.read_bytes()
+            except FileNotFoundError:
+                self.saved_report = report, None
+            except OSError as exc:
+                return None, type(exc).__name__
+        data = self.saved_report[1]
+        if data is None:
+            return None, self.report_error or "FileNotFoundError"
+        original = self.original
+        if original.unlink_error and (original.uncleared_report is None or
+                                      original.uncleared_report == self.saved_report):
+            return None, original.unlink_error
+        return data, self.report_error
+
+
+@dataclass
+class ReportSnapshots:
+    """Snapshots shared by the turns of one app-server session."""
+
+    # The selected worker report before a continuation or child turn,
+    # as (path, bytes or None for "absent").
+    report_restore: Optional[Snapshot] = None
+    # A failed continuation can leave a draft at the shared path. Compare
+    # before accepting a successor's file. Never replace a live writer's entry.
+    failed_draft: Optional[Snapshot] = None
+    draft_error: str = ""
+    # The wrapper already selected the checkpoint. Its first resume must
+    # not snapshot a late child's write in progress as the wrapper's answer.
+    silent_wrapper: bool = False
+    # Snapshot errors expire on a confirmed read. A failed attempt to clear
+    # the file for a requested replacement can also taint that answer.
+    snapshot_error: str = ""
+    report_error: str = ""
+    # A failed refresh or automatic continuation can leave the only copy
+    # of a child's report on disk. Publish the checkpoint but leave the
+    # entry untouched: a draft at the same path is indistinguishable.
+    preserve_file: bool = False
+    final_report: Optional[Path] = None
+
+    def preserve_automatic_report(self, *, interrupted: bool) -> None:
+        self.preserve_file = True
+        if interrupted and not (self.report_error or self.snapshot_error):
+            self.report_error = "KeyboardInterrupt"
+
+    def selected_report(self) -> Optional[Snapshot]:
+        # Keep the previous snapshot during a failed read, but never
+        # publish it as the file of a newly selected answer.
+        return None if self.snapshot_error else self.report_restore
+
+    def save_report(self, report: Path) -> str:
+        """Replace the checkpoint only on a confirmed read or absence."""
+        try:
+            data = report.read_bytes()
+        except FileNotFoundError:
+            data = None
+        except OSError as exc:
+            return type(exc).__name__
+        if self.draft_error:
+            return self.draft_error
+        # Equality can reject a known draft. Different bytes alone cannot
+        # identify the author when several writers share the path.
+        if self.failed_draft == (report, data):
+            return self.snapshot_error or ("" if self.report_restore else "UnchangedDraft")
+        self.report_restore = report, data
+        self.failed_draft = None
+        return ""
+
+    def discard_draft(self) -> None:
+        if self.report_restore is None:
+            # Without a checkpoint we cannot distinguish the failed
+            # writer's file from a later silent success.
+            self.draft_error = self.snapshot_error
+            return
+        report, _ = self.report_restore
+        self.draft_error = ""
+        try:
+            self.failed_draft = report, report.read_bytes()
+        except FileNotFoundError:
+            self.failed_draft = report, None
+        except OSError as exc:
+            self.draft_error = type(exc).__name__
+
+    def refresh_report(self, report: Path) -> str:
+        """Protect a settled child's file until its snapshot is confirmed."""
+        self.preserve_file = True
+        try:
+            error = self.save_report(report)
+        except KeyboardInterrupt:
+            self.report_error = "KeyboardInterrupt"
+            raise
+        if not error:
+            self.preserve_file = False
+        return error
+
+    def finish_report(self) -> None:
+        """Read after close, keeping draft history across a sharing violation."""
+        report = self.final_report
+        if report is None:
+            return
+        error = self.refresh_report(report)
+        if error:
+            # Leave any earlier snapshot error in force until a confirmed
+            # replacement. A transient final error must not taint that read.
+            error = self.refresh_report(report)
+        self.snapshot_error = error
+
+    def restore_report(self, *, stopped: bool) -> None:
+        """Restore only after shutdown. A timed-out writer may still be live."""
+        if stopped:
+            # A failed replacement does not invalidate the kept answer.
+            selected = self.selected_report()
+            if (selected is not None and self.preserve_file
+                    and self.report_error in ("", "KeyboardInterrupt")):
+                # A silent wrapper left the path vacant. After shutdown we
+                # can restore it without displacing a possible child report.
+                try:
+                    selected[0].lstat()
+                except FileNotFoundError:
+                    self.preserve_file = False
+                except OSError:
+                    pass
+            if selected is not None and not self.preserve_file:
+                _restore_report(*selected)
+            self.preserve_file = False
+            self.final_report = None
+            self.silent_wrapper = False
+            self.report_restore = None
+            self.failed_draft = None
+            self.draft_error = ""
+            self.snapshot_error = ""
+            self.report_error = ""
+
+    def _set_report_aside(self, report: Optional[Path], refresh: bool) -> Optional[bytes]:
+        """Read and remove the worker's report before a turn that is asked for a
+        new one, as `turn._send_follow_up` clears it: an unchanged file must not
+        pass for the new answer. The bytes come back for `_restore_report`."""
+        if report is None:
+            return None
+        if not refresh and self.snapshot_error:
+            self.report_error = self.snapshot_error
+            return None
+        if refresh or self.report_restore is None:
+            self.report_error = self.refresh_report(report)
+            if self.report_error and self.report_restore:
+                self.report_error = self.refresh_report(report)
+            if self.report_error:
+                return None  # Keep the previous snapshot for failure recovery.
+            self.snapshot_error = ""
+        assert self.report_restore is not None
+        try:
+            report.unlink(missing_ok=True)
+        except OSError as exc:
+            self.report_error = type(exc).__name__
+        return self.report_restore[1]
+
+    def accept_wrapper(self, report: Optional[Path], saved: Optional[bytes]) -> bool:
+        """Return whether a silent wrapper should keep the previous answer's file."""
+        if report is not None and saved is not None:
+            # Windows may permit an in-place rewrite but deny deletion.
+            # Only changed bytes then establish a replacement.
+            current = None
+            try:
+                if self.report_error:
+                    current = report.read_bytes()
+                    missing = current == saved or self.failed_draft == (report, current)
+                else:
+                    report.stat()
+                    missing = False
+            except FileNotFoundError:
+                missing = True
+            except OSError as exc:
+                self.report_error = type(exc).__name__
+                self.report_restore = None
+                return False
+            self.report_error = ""
+            if missing:
+                # Keep the selected bytes in memory. Restoring here can
+                # displace a child that opened the path just after stat().
+                self.failed_draft = report, current
+                self.silent_wrapper = True
+                return True
+        self.report_restore = None
+        self.failed_draft = None
+        self.draft_error = ""
+        return False
+
+
+def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
+    if report is None:
+        return
+    try:
+        if data is None:
+            report.unlink(missing_ok=True)
+        else:
+            # A later turn may have replaced the scratch entry with a
+            # link. Never truncate another file through it.
+            target = tempfile.NamedTemporaryFile(dir=report.parent, delete=False)
+            staged = Path(target.name)
+            try:
+                with target:
+                    target.write(data)
+                staged.replace(report)
+            except BaseException:
+                staged.unlink(missing_ok=True)
+                raise
+    except OSError:
+        pass

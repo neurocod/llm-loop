@@ -21,9 +21,8 @@ The bounds are read at call time from `subagents` (`SUB_AGENT_GRACE_S`,
 
 from __future__ import annotations
 
-import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol
 
@@ -35,6 +34,7 @@ from .events import (
     SUB_AGENTS_WAITING,
 )
 from .protocol import M_TURN_INTERRUPT, M_TURN_START
+from .report_snapshots import ReportSnapshots
 from .service import NetworkWait
 from .subagent_report import SubAgentAccount, TurnFailure
 from .subagents import SubAgentTracker
@@ -129,27 +129,9 @@ class SubAgentWait:
     # When the waiting stopped being for the children: the turn sent about
     # them is the main thread's work, not a wait (0 while still waiting).
     stopped: float = 0.0
-    # The selected worker report before a continuation or child turn,
-    # as (path, bytes or None for "absent").
-    report_restore: Optional[tuple[Path, Optional[bytes]]] = None
-    # A failed continuation can leave a draft at the shared path. Compare
-    # before accepting a successor's file. Never replace a live writer's entry.
-    failed_draft: Optional[tuple[Path, Optional[bytes]]] = None
-    draft_error: str = ""
+    reports: ReportSnapshots = field(default_factory=ReportSnapshots)
     child_only: bool = False
     overlap_checkpoint: Optional[int] = None
-    # The wrapper already selected the checkpoint. Its first resume must
-    # not snapshot a late child's write in progress as the wrapper's answer.
-    silent_wrapper: bool = False
-    # Snapshot errors expire on a confirmed read. A failed attempt to clear
-    # the file for a requested replacement can also taint that answer.
-    snapshot_error: str = ""
-    report_error: str = ""
-    # A failed refresh or automatic continuation can leave the only copy
-    # of a child's report on disk. Publish the checkpoint but leave the
-    # entry untouched: a draft at the same path is indistinguishable.
-    preserve_file: bool = False
-    final_report: Optional[Path] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
     unread: frozenset[str] = frozenset()
@@ -181,60 +163,6 @@ class SubAgentWait:
             account.wait_s += (self.stopped or time.monotonic()) - self.started
             self.started = None
 
-    def preserve_automatic_report(self, *, interrupted: bool) -> None:
-        self.preserve_file = True
-        if interrupted and not (self.report_error or self.snapshot_error):
-            self.report_error = "KeyboardInterrupt"
-
-    def selected_report(self) -> Optional[tuple[Path, Optional[bytes]]]:
-        # Keep the previous snapshot during a failed read, but never
-        # publish it as the file of a newly selected answer.
-        return None if self.snapshot_error else self.report_restore
-
-    def save_report(self, report: Path) -> str:
-        """Replace the checkpoint only on a confirmed read or absence."""
-        try:
-            data = report.read_bytes()
-        except FileNotFoundError:
-            data = None
-        except OSError as exc:
-            return type(exc).__name__
-        if self.draft_error:
-            return self.draft_error
-        # Equality can reject a known draft. Different bytes alone cannot
-        # identify the author when several writers share the path.
-        if self.failed_draft == (report, data):
-            return self.snapshot_error or ("" if self.report_restore else "UnchangedDraft")
-        self.report_restore = report, data
-        self.failed_draft = None
-        return ""
-
-    def discard_draft(self) -> None:
-        if self.report_restore is None:
-            # Without a checkpoint we cannot distinguish the failed
-            # writer's file from a later silent success.
-            self.draft_error = self.snapshot_error
-            return
-        report, _ = self.report_restore
-        self.draft_error = ""
-        try:
-            self.failed_draft = report, report.read_bytes()
-        except FileNotFoundError:
-            self.failed_draft = report, None
-        except OSError as exc:
-            self.draft_error = type(exc).__name__
-
-    def refresh_report(self, report: Path) -> str:
-        """Protect a settled child's file until its snapshot is confirmed."""
-        self.preserve_file = True
-        try:
-            error = self.save_report(report)
-        except KeyboardInterrupt:
-            self.report_error = "KeyboardInterrupt"
-            raise
-        if not error:
-            self.preserve_file = False
-        return error
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
         # A natural failure is also "finished". Only a successful late
@@ -242,45 +170,6 @@ class SubAgentWait:
         return (self.child_only and kind == subagents.DONE_TURN
                 and all(f.status == "completed" and not f.error and f.state != "cut"
                         for f in subs.fates() if not f.told))
-
-    def finish_report(self) -> None:
-        """Read after close, keeping draft history across a sharing violation."""
-        report = self.final_report
-        if report is None:
-            return
-        error = self.refresh_report(report)
-        if error:
-            # Leave any earlier snapshot error in force until a confirmed
-            # replacement. A transient final error must not taint that read.
-            error = self.refresh_report(report)
-        self.snapshot_error = error
-
-    def restore_report(self, *, stopped: bool) -> None:
-        """Restore only after shutdown. A timed-out writer may still be live."""
-        if stopped:
-            # A failed replacement does not invalidate the kept answer.
-            selected = self.selected_report()
-            if (selected is not None and self.preserve_file
-                    and self.report_error in ("", "KeyboardInterrupt")):
-                # A silent wrapper left the path vacant. After shutdown we
-                # can restore it without displacing a possible child report.
-                try:
-                    selected[0].lstat()
-                except FileNotFoundError:
-                    self.preserve_file = False
-                except OSError:
-                    pass
-            if selected is not None and not self.preserve_file:
-                _restore_report(*selected)
-            self.preserve_file = False
-            self.final_report = None
-            self.overlap_checkpoint = None
-            self.silent_wrapper = False
-            self.report_restore = None
-            self.failed_draft = None
-            self.draft_error = ""
-            self.snapshot_error = ""
-            self.report_error = ""
 
 
 def _over(deadline: float) -> None:
@@ -389,11 +278,11 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
             if account.turn:
                 # No more requests to send. A child of the wrapper turn
                 # may itself have finished the report after that answer.
-                if (report is not None and not wait.report_error and not wait.draft_error
+                if (report is not None and not wait.reports.report_error and not wait.reports.draft_error
                         and wait.can_refresh(subs, account.turn)
-                        and (wait.report_restore or wait.snapshot_error)):
-                    wait.preserve_file = True
-                    wait.final_report = report
+                        and (wait.reports.report_restore or wait.reports.snapshot_error)):
+                    wait.reports.preserve_file = True
+                    wait.reports.final_report = report
                 return  # one turn per attempt; the rest is the block's
             clause = (f", and write that complete report to {report} again"
                       if report is not None else "")
@@ -413,7 +302,7 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
         # It clears attempt.done without setting the file aside. Only an
         # explicit wrapper request clears child_only before it starts.
         if report is not None and wait.child_only and wait.started is not None:
-            wait.preserve_automatic_report(interrupted=True)
+            wait.reports.preserve_automatic_report(interrupted=True)
         raise
     finally:
         wait.account_time(account)
@@ -536,53 +425,6 @@ def _pump_idle_main(server: Server, attempt: Attempt,
     return True
 
 
-def _set_report_aside(report: Optional[Path], wait: SubAgentWait,
-                      refresh: bool) -> Optional[bytes]:
-    """Read and remove the worker's report before a turn that is asked for a
-    new one, as `turn._send_follow_up` clears it: an unchanged file must not
-    pass for the new answer. The bytes come back for `_restore_report`."""
-    if report is None:
-        return None
-    if not refresh and wait.snapshot_error:
-        wait.report_error = wait.snapshot_error
-        return None
-    if refresh or wait.report_restore is None:
-        wait.report_error = wait.refresh_report(report)
-        if wait.report_error and wait.report_restore:
-            wait.report_error = wait.refresh_report(report)
-        if wait.report_error:
-            return None  # Keep the previous snapshot for failure recovery.
-        wait.snapshot_error = ""
-    assert wait.report_restore is not None
-    try:
-        report.unlink(missing_ok=True)
-    except OSError as exc:
-        wait.report_error = type(exc).__name__
-    return wait.report_restore[1]
-
-
-def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
-    if report is None:
-        return
-    try:
-        if data is None:
-            report.unlink(missing_ok=True)
-        else:
-            # A later turn may have replaced the scratch entry with a
-            # link. Never truncate another file through it.
-            target = tempfile.NamedTemporaryFile(dir=report.parent, delete=False)
-            staged = Path(target.name)
-            try:
-                with target:
-                    target.write(data)
-                staged.replace(report)
-            except BaseException:
-                staged.unlink(missing_ok=True)
-                raise
-    except OSError:
-        pass
-
-
 def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
                     text: str, kind: str, timeout: float,
                     report: Optional[Path], wait: SubAgentWait) -> bool:
@@ -592,7 +434,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
 
     A turn that is rejected, fails or times out does not fail the attempt:
     the complete first answer and its status are put back, the worker's
-    report too — once the server is stopped (`SubAgentWait.restore_report`),
+    report too — once the server is stopped (`ReportSnapshots.restore_report`),
     since a timed-out turn may still be writing it — and `sub_agents.note`
     says what was lost, so the gates still run and the exit code is the
     first answer's, as `turn._send_follow_up` keeps it. False then.
@@ -604,7 +446,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     message_before = attempt.message()
     # A child may have finished the report since the main answer.
     # Refresh only after normal settlement with no competing main writer.
-    saved = _set_report_aside(report, wait, wait.can_refresh(attempt.subs, kind))
+    saved = wait.reports._set_report_aside(report, wait.can_refresh(attempt.subs, kind))
     # The previous child wait remains on the accounting clock during
     # this request. Only the next selected answer can start a new wait.
     wait.child_only = False
@@ -615,35 +457,8 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
     if not reason:
-        if report is not None and saved is not None:
-            # Windows may permit an in-place rewrite but deny deletion.
-            # Only changed bytes then establish a replacement.
-            current = None
-            try:
-                if wait.report_error:
-                    current = report.read_bytes()
-                    missing = current == saved or wait.failed_draft == (report, current)
-                else:
-                    report.stat()
-                    missing = False
-            except FileNotFoundError:
-                missing = True
-            except OSError as exc:
-                wait.report_error = type(exc).__name__
-                wait.report_restore = None
-                return True
-            wait.report_error = ""
-            if missing:
-                # Keep the selected bytes in memory. Restoring here can
-                # displace a child that opened the path just after stat().
-                wait.failed_draft = report, current
-                wait.silent_wrapper = True
-                if attempt.message() != message_before:
-                    attempt.sub_agents.reply = attempt.message()
-                return True
-        wait.report_restore = None
-        wait.failed_draft = None
-        wait.draft_error = ""
+        if wait.reports.accept_wrapper(report, saved) and attempt.message() != message_before:
+            attempt.sub_agents.reply = attempt.message()
         return True
     _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
     return False
@@ -685,8 +500,8 @@ def _continuation(server: Server, attempt: Attempt, timeout: float,
     reason = _extra_main_turn(server, attempt, timeout, wait)
     if reason:
         # Overlapping turns are checked after the interrupt drain.
-        if wait.report_restore and wait.child_only:
-            wait.preserve_automatic_report(interrupted=False)
+        if wait.reports.report_restore and wait.child_only:
+            wait.reports.preserve_automatic_report(interrupted=False)
         _keep_first_answer(attempt, kept, "the main thread's own continuation",
                            reason)
     return not reason
