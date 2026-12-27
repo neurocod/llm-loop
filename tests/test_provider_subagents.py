@@ -614,6 +614,8 @@ def test_main_sibling_billing(order, total):
     from llm_agents.codex.turn import TurnRunner
 
     worker = TurnRunner()
+    records = []
+    worker.event_log = records.append
     worker.outcome.thread_id = "root"
     worker.turn_start_sent()
     server = Server("timeout")
@@ -642,6 +644,9 @@ def test_main_sibling_billing(order, total):
     expected = total if order in ("live", "continuation") else max(24, total)
     assert events[-1]["usage"]["input_tokens"] == expected
     assert worker.outcome.input_tokens == expected
+    assert worker.outcome.context_tokens == total
+    assert [(e["tokens"], e["window"]) for e in records
+            if e.get("_meta") == codex_events.CONTEXT_META] == [(24, 200), (total, 200)]
 
 
 def test_worker_overlap_bills_live_turn_without_changing_context():

@@ -643,7 +643,9 @@ class TurnRunner(MainAttempt):
         # Match the provider drain: reject a stale snapshot as a whole.
         # Live readings may explicitly reset individual counters to zero.
         if late and prior and counts and any(new < old for new, old in zip(counts, prior)):
-            return
+            # A running sibling still owns context after the selected
+            # verdict closes billing to resets. An ended turn owns neither.
+            counts = None
         if counts is not None:
             self._totals[thread] = counts
             self._sum_totals()
