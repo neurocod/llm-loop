@@ -67,6 +67,22 @@ def test_cli_worker_confirmed_then_follow_up_fails(tmp_path, monkeypatch, capsys
     assert capsys.readouterr().out == "first" and path.read_bytes() == b"first"
 
 
+def _assert_unphased_hidden(output, report, events_path):
+    for path in (events_path, report, report.parent):
+        output = output.replace(str(path), "<path>")
+    assert "unphased" not in output, "unphased worker message leaked"
+
+
+def test_unphased_check_ignores_only_worker_paths(tmp_path):
+    root = tmp_path / "unphased 1"
+    report = root / "scratch" / "report.md"
+    log = root / "w" / "events.jsonl"
+    output = f"scratch directory {report.parent}\nreport {report}\nlog {log}"
+    _assert_unphased_hidden(output, report, log)
+    with pytest.raises(AssertionError, match="unphased"):
+        _assert_unphased_hidden(f"{output} error: unphased 1 (preview)", report, log)
+
+
 @pytest.mark.parametrize("previous", [False, True])
 def test_cli_worker_unconfirmed_then_follow_up_fails(
         tmp_path, monkeypatch, capsys, worker_report, previous):
@@ -83,7 +99,7 @@ def test_cli_worker_unconfirmed_then_follow_up_fails(
     assert core_main(argv) == 1
     output = capsys.readouterr().out
     assert "[codex:w] failed" in output
-    assert f"unphased {2 if previous else 1}" not in output.splitlines()
+    _assert_unphased_hidden(output, path, AgentStore("w").events_path)
     assert len(wire.turn_starts(tmp_path)) == (3 if previous else 2)
     assert Registry().get("w").report_contract == "message-v2"
     store = AgentStore("w")
@@ -112,6 +128,8 @@ def test_unconfirmed_worker_gate_follow_up_fails(tmp_path, monkeypatch, worker_r
                               gates, commands=[command], record=record, expect="")
     assert [cmd for cmd, _ in gates.calls] == [command]
     assert outcome.status == "failed" and "## Wrapper gates" in outcome.text
+    assert "unphased" not in outcome.text
+    _assert_unphased_hidden(outcome.error, path, AgentStore("w").events_path)
     assert "gate follow-up failed: You've hit your usage limit." in outcome.error
     assert "No confirmed final worker message" in outcome.error
     assert "first answer is kept" not in outcome.error
@@ -125,8 +143,8 @@ def test_cli_worker_unphased_messages_are_visible_only_in_logs(
     assert core_main(["spawn", "w", "task", "--cwd", str(tmp_path), "--role", "worker"]) == 1
     output = capsys.readouterr().out
     assert "phase=final_answer" in output and "logs w --tail 0" in output
-    assert "unphased 1" not in output and "unphased 2" not in output
     store = AgentStore("w")
+    _assert_unphased_hidden(output, path, store.events_path)
     assert store.read_answer() is None and not path.exists()
     report, = [e for e in store.events() if e.get("_meta") == events.REPORT_META]
     assert "turnId" not in report and "threadId" not in report
@@ -513,6 +531,7 @@ def test_failed_turn_about_late_child(tmp_path, monkeypatch, worker_report, caps
     assert cli.print_outcome("w", outcome, quiet=True) == (0 if confirmed else 1)
     output = capsys.readouterr().out
     assert note in output and output.count("consider pausing the current task") == 1
+    _assert_unphased_hidden(output, path, AgentStore("w").events_path)
     stored = AgentStore("w").read_answer()
     if confirmed:
         assert not outcome.error and path.read_bytes() == b"first"
