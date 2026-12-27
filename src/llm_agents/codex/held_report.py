@@ -234,39 +234,42 @@ class _HeldReport:
                 break
             if isinstance(event, _HeldBytes):
                 self.matches_draft(event.snapshot)
-                continue
-            observed, owners = event.observed, event.owners
-            idle_child = event.turn is None
-            ours = not idle_child and event.turn is requested
-            self.selected = ours and event.success
-            current = observed.snapshot
-            if current is None:
-                self.missed_read(observed.error)
-                continue
-            if self.recover_draft(current):
-                continue
-            if current == self.checkpoint:
-                self.confirm_bytes(current)
-                continue
-            if current == self.reports.failed_draft:
-                self.reports.report_restore = self.checkpoint
-                continue
-            if observed.error:
-                self.reports.uncertain(observed.error, current)
-                continue
-            if idle_child and owners:
-                continue  # No change since the previous main verdict.
-            elif len(owners) > 1 or (not owners and not idle_child):
-                self.reports.uncertain("AmbiguousReportWriter", current)
-            elif ours and not event.success and owners == {event.name}:
-                continue  # Only the resend's own partial can survive a drop.
-            elif (idle_child or owners == {event.name}) and event.success:
-                self.confirm_bytes(current)
-            elif idle_child or owners == {event.name} or ours:
-                # The requested answer must not inherit a still-running
-                # sibling's draft, even when that sibling ends after the RPC.
-                self.failed(current, event.child_finished)
+            else:
+                self._apply_verdict(event, requested)
         self.pending.clear()
+
+    def _apply_verdict(self, event: _PendingVerdict, requested: Optional[MainTurn]) -> None:
+        observed, owners = event.observed, event.owners
+        idle_child = event.turn is None
+        ours = not idle_child and event.turn is requested
+        self.selected = ours and event.success
+        current = observed.snapshot
+        if current is None:
+            self.missed_read(observed.error)
+            return
+        if self.recover_draft(current):
+            return
+        if current == self.checkpoint:
+            self.confirm_bytes(current)
+            return
+        if current == self.reports.failed_draft:
+            self.reports.report_restore = self.checkpoint
+            return
+        if observed.error:
+            self.reports.uncertain(observed.error, current)
+            return
+        if idle_child and owners:
+            return  # No change since the previous main verdict.
+        elif len(owners) > 1 or (not owners and not idle_child):
+            self.reports.uncertain("AmbiguousReportWriter", current)
+        elif ours and not event.success and owners == {event.name}:
+            return  # Only the resend's own partial can survive a drop.
+        elif (idle_child or owners == {event.name}) and event.success:
+            self.confirm_bytes(current)
+        elif idle_child or owners == {event.name} or ours:
+            # The requested answer must not inherit a still-running
+            # sibling's draft, even when that sibling ends after the RPC.
+            self.failed(current, event.child_finished)
 
     def confirm_bytes(self, current: Snapshot) -> None:
         self.checkpoint = self.reports.report_restore = current

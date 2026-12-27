@@ -12,6 +12,14 @@ from typing import Callable, Optional
 Snapshot = tuple[Path, Optional[bytes]]
 
 
+def _read_snapshot(report: Path) -> Snapshot:
+    """Read once. Only a missing file establishes absence."""
+    try:
+        return report, report.read_bytes()
+    except FileNotFoundError:
+        return report, None
+
+
 @dataclass(frozen=True)
 class _HeldBytes:
     snapshot: Optional[Snapshot]
@@ -35,9 +43,7 @@ class OriginalReport:
             # A previous restore may have failed. Compare with the actual
             # entry even when we published a saved checkpoint.
             try:
-                return cls((report, report.read_bytes()), error)
-            except FileNotFoundError:
-                return cls((report, None), error)
+                return cls(_read_snapshot(report), error)
             except OSError:
                 return cls(None, error)
         return cls()
@@ -63,9 +69,7 @@ class AttemptReport:
                 # read cannot establish that the follow-up replaced it.
                 return None, self.report_error
             try:
-                self.saved_report = report, report.read_bytes()
-            except FileNotFoundError:
-                self.saved_report = report, None
+                self.saved_report = _read_snapshot(report)
             except OSError as exc:
                 return None, type(exc).__name__
         data = self.saved_report[1]
@@ -106,9 +110,7 @@ class ReportSnapshots:
     def capture(report: Path) -> _HeldBytes:
         for retry in (False, True):
             try:
-                return _HeldBytes((report, report.read_bytes()))
-            except FileNotFoundError:
-                return _HeldBytes((report, None))
+                return _HeldBytes(_read_snapshot(report))
             except OSError as exc:
                 if retry:
                     return _HeldBytes(None, type(exc).__name__)
@@ -145,18 +147,16 @@ class ReportSnapshots:
     def save_report(self, report: Path) -> str:
         """Replace the checkpoint only on a confirmed read or absence."""
         try:
-            data = report.read_bytes()
-        except FileNotFoundError:
-            data = None
+            current = _read_snapshot(report)
         except OSError as exc:
             return type(exc).__name__
         if self.draft_error:
             return self.draft_error
         # Equality can reject a known draft. Different bytes alone cannot
         # identify the author when several writers share the path.
-        if self.failed_draft == (report, data):
+        if self.failed_draft == current:
             return self.snapshot_error or ("" if self.report_restore else "UnchangedDraft")
-        self.report_restore = report, data
+        self.report_restore = current
         self.failed_draft = None
         return ""
 
@@ -169,9 +169,7 @@ class ReportSnapshots:
         report, _ = self.report_restore
         self.draft_error = ""
         try:
-            self.failed_draft = report, report.read_bytes()
-        except FileNotFoundError:
-            self.failed_draft = report, None
+            self.failed_draft = _read_snapshot(report)
         except OSError as exc:
             self.draft_error = type(exc).__name__
 
