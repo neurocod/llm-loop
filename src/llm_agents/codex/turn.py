@@ -309,6 +309,7 @@ class TurnRunner(MainAttempt):
         self.unlink_error = ""
         self.report_error = ""
         self._held_answer = None
+        self._held_checkpoint: Optional[tuple[Path, Optional[bytes]]] = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
@@ -435,6 +436,9 @@ class TurnRunner(MainAttempt):
             if method == N_TURN_STARTED:
                 if not self.turns.started(name):
                     return
+                if self._held_checkpoint is not None and self.servers is not None:
+                    self.servers.wait.report_restore = self._held_checkpoint
+                    self._held_checkpoint = None
                 self.main_started()
                 self._report()
         owner = self.turns.network_owner
@@ -502,6 +506,14 @@ class TurnRunner(MainAttempt):
         if reported and reported.ended and turn is not reported and self.turns.active:
             return
         self._report()
+        if (self._held_answer is not None and turn is reported and turn.ended
+                and self.servers is not None):
+            wait = self.servers.wait
+            if _completed(self.outcome):
+                if wait.report_restore is not None:
+                    wait.snapshot_error = wait.save_report(wait.report_restore[0])
+            else:
+                wait.discard_draft()
         if (turn is reported and turn.ended and not turn.named and self.turns.active
                 and self._saved_answer is not None and not _completed(self.outcome)):
             # A later automatic turn can still answer while the older one
@@ -1622,6 +1634,15 @@ def _run_turn_logged(record: AgentRecord, prompt: str, resume_thread: str,
                                       resume_main=lambda: runner.resume_main(wait, report))
             held = bool(hold and runner.done and _service_drop(runner.outcome)
                         and hold_sub_agents(runner, wait))
+            if held and report is not None:
+                # A child can wake the main thread during the pause. Keep
+                # the file before pumping its events, even if it never ends.
+                new_checkpoint = wait.report_restore is None
+                wait.snapshot_error = wait.save_report(report)
+                # Only arm a new rollback on a main start. A child alone
+                # can finish the file before its server exits.
+                if new_checkpoint:
+                    runner._held_checkpoint, wait.report_restore = wait.report_restore, None
         except TimeoutError as exc:
             runner.outcome.status = "timeout"
             runner.outcome.error = str(exc)

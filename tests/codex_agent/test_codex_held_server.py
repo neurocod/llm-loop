@@ -637,6 +637,49 @@ def test_silent_resend_after_held_draft(tmp_path, held_turn, stop):
         assert answer.startswith("partial report") and "discard me" not in answer
 
 
+def test_held_server_without_automatic_turn_keeps_child_file(held_turn, worker_report):
+    record, report = worker_report
+    ended = _turn_event(protocol.N_TURN_COMPLETED, "t-a")
+    held_turn.when(ended, lambda: report.write_bytes(b"child file"))
+    held_turn("held-die", arrives=ended, sandbox=record.sandbox, role=record.role)
+    assert report.read_bytes() == b"child file"
+
+
+@pytest.mark.parametrize("prior", ["absent", "partial", "success"])
+@pytest.mark.parametrize("stop", [
+    "failed", "unfinished", "silent", "success", "updated", "replacement"])
+def test_worker_report_after_held_draft(tmp_path, held_turn, worker_report, prior, stop):
+    record, report = worker_report
+
+    def write_on_start(name, data):
+        held_turn.when(_turn_event(protocol.N_TURN_STARTED, name),
+                       lambda: report.write_bytes(data))
+
+    if prior != "absent":
+        write_on_start("t-main1", b"partial file")
+    if prior == "success":
+        write_on_start("t-prior", b"prior file")
+    write_on_start("t-self", b"automatic file")
+    if stop == "updated":
+        write_on_start("t-silent", b"updated file")
+    if stop == "replacement":
+        write_on_start("t-main2", b"resend file")
+    scenario = "held-draft-" + ("prior-" if prior == "success" else "") + stop
+    outcome = held_turn(scenario, arrives=KID_ENDED, sandbox=record.sandbox, role=record.role)
+    assert outcome.status == "completed" and outcome.service_retries == 1
+    original = {"partial": b"partial file", "success": b"prior file"}.get(prior)
+    expected = {"success": b"automatic file", "updated": b"updated file",
+                "replacement": b"resend file"}.get(stop, original)
+    if expected is None:
+        assert not report.exists()
+        assert outcome.report_source == "message"
+    else:
+        assert report.read_bytes() == expected
+        assert outcome.report_source == "file"
+    for answer in (outcome.text, AgentStore("w").read_answer()):
+        assert answer.startswith(expected.decode() if expected else "partial report")
+
+
 def test_a_main_turn_of_its_own_that_never_ends_gives_up_the_held_server(
         tmp_path, monkeypatch, held_turn):
     real = subagent_wait._pump_held

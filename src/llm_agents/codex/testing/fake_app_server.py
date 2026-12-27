@@ -571,12 +571,21 @@ def held_child_turn():
             root_says("partial report")
         fail(DROP_MESSAGE, "other", reconnect=True)
         if SCENARIO.startswith("held-draft-"):
+            if "-prior-" in SCENARIO:
+                root_turn("t-prior")
+                root_says("successful message")
+                root_done("t-prior")
             root_turn("t-self")
-            root_says("discard me")
-            if SCENARIO == "held-draft-failed":
+            root_says("automatic answer" if SCENARIO.endswith("-success") else "discard me")
+            if SCENARIO.endswith("-success"):
+                root_done("t-self")
+            elif not SCENARIO.endswith("-unfinished"):
                 fail("automatic failed", "other", turn_id="t-self")
+                if SCENARIO.endswith(("-silent", "-updated")):
+                    root_turn("t-silent")
+                    root_done("t-silent")
             child_done("th-kid", "t-kid", "the kid's result")
-            if SCENARIO == "held-draft-unfinished":
+            if SCENARIO.endswith("-unfinished"):
                 sys.exit(1)
             return
         if SCENARIO == "held-die":
