@@ -1071,6 +1071,10 @@ class SubAgentTracker:
         tool = params.get("item") if message.get("method") == N_ITEM_STARTED else item
         if thread and turn_id and tool and tool.get("type") in ("fileChange", "commandExecution"):
             self._linked_threads.setdefault(turn_id, thread)
+            if item is None:
+                # A threadless start or verdict may already be waiting for
+                # this address. Completed items resolve it below.
+                self._turn_key(thread, turn_id)
         if item:
             self.on_record(item)
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)

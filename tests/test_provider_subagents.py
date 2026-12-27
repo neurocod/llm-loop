@@ -3461,6 +3461,19 @@ def test_child_edit_before_start(reader_name, nested, competing):
     assert not reader.subs.open_threads()
 
 
+def _tool_interrupts(reader, *, cut=False):
+    from llm_agents.codex import subagent_wait
+
+    calls = []
+    server = Server("timeout")
+    server.send_request = lambda method, params: calls.append((method, params))
+    wait = subagent_wait.SubAgentWait(lambda _: None, None)
+    for _ in range(2):
+        threads = reader.subs.interrupt_open(0) if cut else {}
+        subagent_wait._interrupt(server, reader, wait, threads)
+    return calls
+
+
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("method, kind", [
     ("item/started", "commandExecution"), ("item/completed", "commandExecution"),
@@ -3468,8 +3481,6 @@ def test_child_edit_before_start(reader_name, nested, competing):
 ])
 @pytest.mark.parametrize("scenario", ["finish", "competing", "interrupt"])
 def test_child_tool_before_start(reader_name, method, kind, scenario):
-    from llm_agents.codex import subagent_wait
-
     reader = _spawn_reader(reader_name)
     subs = reader.subs
     tool = {"method": method, "params": {
@@ -3486,12 +3497,7 @@ def test_child_tool_before_start(reader_name, method, kind, scenario):
             assert subs.open_threads() == {"kid": ""}
             reader.on_event(anonymous("turn/completed", "a", status="completed"))
 
-    calls = []
-    server = Server("timeout")
-    server.send_request = lambda method, params: calls.append((method, params))
-    wait = subagent_wait.SubAgentWait(lambda _: None, None)
-    for _ in range(2):
-        subagent_wait._interrupt(server, reader, wait, subs.interrupt_open(0))
+    calls = _tool_interrupts(reader, cut=True)
     if scenario == "interrupt":
         assert calls == [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
         return
@@ -3504,6 +3510,40 @@ def test_child_tool_before_start(reader_name, method, kind, scenario):
     subs.main_answered()
     assert all(f.told for f in subs.fates())
     assert subs.turn_prompt("", "w") is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("kind", ["commandExecution", "fileChange"])
+@pytest.mark.parametrize("scenario", ["finish", "drain", "verdict_only"])
+def test_child_tool_after_anonymous_turn(reader_name, kind, scenario):
+    reader = _spawn_reader(reader_name)
+    subs = reader.subs
+    tool = {"method": "item/started", "params": {
+        "threadId": "kid", "turnId": "b", "item": {"type": kind}}}
+    verdict = anonymous("turn/completed", "b", status="completed")
+    if scenario == "verdict_only":
+        reader.on_event(message("kid", "a", "answer A"))
+        reader.on_event(verdict)
+    else:
+        reader.on_event(anonymous("turn/started", "b"))
+        reader.on_event(anonymous_message("b", "answer B"))
+        if scenario == "drain":
+            subs.interrupt_open(0)
+            assert not subs.pending_interrupts()
+    reader.on_event(tool)
+    reader.on_event(tool)
+    if scenario == "verdict_only":
+        assert subs.open_threads() == {"kid": ""}
+        assert [(f.thread_id, f.answer) for f in subs.fates()] == [("kid", "")]
+        reader.on_event(anonymous("turn/completed", "a", status="completed"))
+        assert [f.answer for f in subs.fates()] == ["", "answer A"]
+    else:
+        assert subs.open_threads() == {"kid": "b"}
+        expected = [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
+        assert _tool_interrupts(reader) == (expected if scenario == "drain" else [])
+        reader.on_event(verdict)
+        assert [(f.thread_id, f.answer) for f in subs.fates()] == [("kid", "answer B")]
+    assert not subs.open_threads()
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
