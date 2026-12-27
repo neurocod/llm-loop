@@ -634,12 +634,13 @@ def test_network_child_identity_survives_held_resend():
     for thread in ("one", "two"):
         first.network.observe(turn("turn/started", thread, "shared"), 0, "", "root")
     first.network.observe(turn("turn/completed", "one", "shared"), 1, "")
-    # Exercise replacement separately: "shared" already started on "two",
-    # so a later retry on a different turn would retire "shared".
+    first.network.observe(network_retry("old", "two"), 2, "")
+    assert first.network.observe(network_retry("shared", "two"), 2, "")
     first.network.observe(network_retry("old", "three"), 2, "")
     first.network.observe(network_retry("new", "three"), 2, "")
     worker._next_attempt(attempts, "continue")
     resumed = attempts[-1].network
+    assert not resumed.observe(network_retry("old", "two"), 4, "", "root")
     assert not resumed.observe(network_retry("old", "three"), 4, "", "root")
     assert not resumed.pending
     retry = {"method": "error", "params": {
@@ -1842,7 +1843,7 @@ def test_network_unseen_verdict_during_announced_child_turn(monkeypatch, reader)
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-@pytest.mark.parametrize("prior", ["started", "recovered", "completed", "item"])
+@pytest.mark.parametrize("prior", ["started", "retry_before_start", "recovered", "completed", "item", "overlap"])
 @pytest.mark.parametrize("late", ["completion", "item", "retry"])
 def test_network_old_child_without_pending_wait(monkeypatch, reader, prior, late):
     now = 0.0
@@ -1855,8 +1856,15 @@ def test_network_old_child_without_pending_wait(monkeypatch, reader, prior, late
         wait.on_event(network_retry("T1", "A"))
         now = 5.0
         wait.on_event(old_item)
-    elif prior == "started":
+    elif prior in ("started", "retry_before_start"):
         wait.on_event(turn("turn/started", "A", "T1"))
+        if prior == "retry_before_start":
+            wait.on_event(network_retry("T2", "A"))
+        wait.on_event(turn("turn/started", "A", "T2"))
+    elif prior == "overlap":
+        wait.on_event(turn("turn/started", "A", "earlier"))
+        wait.on_event(old_item)
+        wait.on_event(turn("turn/completed", "A", "earlier", status="completed"))
     else:
         wait.on_event(old_end if prior == "completed" else old_item)
     assert not network.pending
@@ -1872,6 +1880,34 @@ def test_network_old_child_without_pending_wait(monkeypatch, reader, prior, late
     wait.on_event(turn("turn/completed", "A", "T2", status="completed"))
     assert not network.pending
     assert network.total_s == network.child_s == (395 if prior == "recovered" else 390)
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("recovery", ["completion", "item", "retry"])
+@pytest.mark.parametrize("order", ["start_first", "retry_first"])
+def test_network_announced_child_transport(monkeypatch, reader, recovery, order):
+    now = 0.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    wait = _named_reader(reader)
+    start = turn("turn/started", "A", "T1")
+    if order == "retry_first":
+        wait.on_event(network_retry("T1", "A"))
+    wait.on_event(start)
+    assert not wait.network.pending
+    now = 10.0
+    wait.on_event(network_retry("transport", "A"))
+    assert wait.network.pending == {"A": 10}
+    now = 20.0
+    if recovery == "retry":
+        wait.on_event(network_retry("T1", "A"))
+        assert wait.network.pending_turns == {"A": "T1"}
+        now = 30.0
+    if recovery == "item":
+        wait.on_event(message("A", "T1", "answer"))
+    else:
+        wait.on_event(turn("turn/completed", "A", "T1", status="completed"))
+    assert not wait.network.pending
+    assert wait.network.seconds(400) == wait.network.child_s == now - 10
 
 
 def test_network_worker_bare_transport_heartbeat(monkeypatch):
@@ -1922,11 +1958,16 @@ def test_network_child_retry_replacement(monkeypatch, reader, replay):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
-@pytest.mark.parametrize("method", ["turn/started", "item/started", "turn/completed", "error"])
-def test_network_child_progress_without_old_completion(monkeypatch, reader, method):
+@pytest.mark.parametrize("announced,method", [
+    (False, "turn/started"), (False, "item/started"), (False, "turn/completed"), (False, "error"),
+    (True, "turn/started"), (True, "item/started"), (True, "error"),
+])
+def test_network_child_progress_without_old_completion(monkeypatch, reader, announced, method):
     now = 0.0
     monkeypatch.setattr(time, "monotonic", lambda: now)
     wait = _named_reader(reader)
+    if announced:
+        wait.on_event(turn("turn/started", "A", "T1"))
     wait.on_event(network_retry("T1", "A"))
     now = 10.0
     if method.startswith("turn/"):

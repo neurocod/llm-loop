@@ -195,8 +195,8 @@ class NetworkWait:
     # A replay can outlive the wait. An empty binding means that multiple
     # children used this turn ID, even if only one is still reconnecting.
     child_threads: dict[str, str] = field(default_factory=dict)
-    # Thread -> (current turn, explicitly started).
-    current_child_turns: dict[str, tuple[str, bool]] = field(default_factory=dict)
+    # Thread -> (latest ID, explicitly started turn, if any).
+    current_child_turns: dict[str, tuple[str, str]] = field(default_factory=dict)
     superseded: set[tuple[str, str]] = field(default_factory=set)
     main_thread: str = ""
     child_s: float = 0.0
@@ -272,23 +272,24 @@ class NetworkWait:
         # Keep its place in the thread's history independently of credit.
         if (thread, turn) in self.superseded:
             return False
-        previous, announced = self.current_child_turns.get(thread, ("", False))
-        starting = method == "turn/started"
+        previous, announced = self.current_child_turns.get(thread, ("", ""))
         ending = method == "turn/completed"
-        if previous and previous != turn:
-            # An isolated verdict or item cannot displace an announced turn.
-            # Without a start, the wait may only have a transport ID.
-            if announced and not (starting or retry):
-                if ending:
-                    self.superseded.add((thread, turn))
-                return False
-            self.superseded.add((thread, previous))
-            announced = False
+        # A retry may name a transport. It replaces the previous retry but
+        # cannot retire an explicit start. Live progress can establish a
+        # successor even if its start was lost; an unseen verdict cannot.
+        if ending and announced and turn not in (previous, announced):
+            self.superseded.add((thread, turn))
+            return False
+        keep = announced if retry or turn == announced else ""
+        if method == "turn/started":
+            keep = turn
+        for retired in {previous, announced} - {"", turn, keep}:
+            self.superseded.add((thread, retired))
         if ending:
             self.superseded.add((thread, turn))
             self.current_child_turns.pop(thread, None)
         else:
-            self.current_child_turns[thread] = (turn, starting or announced)
+            self.current_child_turns[thread] = (turn, keep)
         return True
 
     def observe(self, message: dict, now: float, stamp: str,
