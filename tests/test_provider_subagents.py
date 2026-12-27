@@ -628,6 +628,7 @@ def test_network_child_identity_survives_held_resend():
 def _run_worker_stream(monkeypatch, server, initial):
     from types import SimpleNamespace
     from llm_agents.codex import turn as worker
+    from llm_agents.codex.registry import AgentRecord
 
     def request(method, params, *, on_event, on_poll):
         assert method == "turn/start"
@@ -646,8 +647,7 @@ def _run_worker_stream(monkeypatch, server, initial):
     server.send_request = lambda method, params: send({"method": method, "params": params})
     inbox = SimpleNamespace(for_thread=lambda *args: [])
     monkeypatch.setattr(worker, "SteerInbox", lambda name: inbox)
-    monkeypatch.setattr(worker.sandbox, "report_path", lambda record: None)
-    worker._run_turn_logged(SimpleNamespace(name="worker"), "prompt", "root",
+    worker._run_turn_logged(AgentRecord(name="worker", sandbox="read-only"), "prompt", "root",
                             worker.DEFAULT_TURN_TIMEOUT_S, "", None, wait.log, runner)
     return runner
 
