@@ -119,6 +119,10 @@ def test_resume_replay_cannot_sign_a_new_send(tmp_path, monkeypatch, worker_repo
     assert old["turnId"] == "t1"
     status = "failed" if scenario.endswith("refused") else "completed"
     assert outcome.status == new["status"] == store.last_turn().status == status
+    archive, = [e for e in store.events() if e.get("_meta") in ("report_previous", "report_disputed")]
+    assert archive["_meta"] == "report_previous"
+    copy, = path.parent.glob("report.disputed.*.md")
+    assert archive["path"] == str(copy) and copy.read_bytes() == b"first"
     if scenario == "message-replay":
         assert not outcome.error and outcome.text == "complete café"
         assert (new["threadId"], new["turnId"]) == ("th-fake", "t2")
