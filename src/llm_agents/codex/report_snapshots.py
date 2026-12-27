@@ -6,9 +6,10 @@ import logging
 import os
 import tempfile
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 # None in the data slot records confirmed absence. An optional snapshot
 # can also be missing entirely when the path could not be read.
@@ -387,23 +388,34 @@ def _remove_staged_report(staged: Path) -> None:
             raise
 
 
-def publish_message(report: Path, text: str, current: Optional[bytes]) -> None:
-    """Publish a complete UTF-8 file without truncating through a link."""
-    data = text.encode("utf-8")
+@contextmanager
+def _staged_report(report: Path, data: bytes, *, check_write: bool,
+                   consumed_on_success: bool = False) -> Iterator[Path]:
+    """Write beside the report so a replaced scratch link is never truncated."""
     target = tempfile.NamedTemporaryFile(dir=report.parent, delete=False)
     staged = Path(target.name)
     try:
         with target:
-            if target.write(data) != len(data):
+            written = target.write(data)
+            if check_write and written != len(data):
                 raise OSError("Short report write")
+        yield staged
+        if consumed_on_success:
+            staged = None
+    finally:
+        if staged is not None:
+            _remove_staged_report(staged)
+
+
+def publish_message(report: Path, text: str, current: Optional[bytes]) -> None:
+    """Publish a complete UTF-8 file without truncating through a link."""
+    with _staged_report(report, text.encode("utf-8"), check_write=True) as staged:
         if current is None:
             os.link(staged, report)
         elif report.read_bytes() == current:
             staged.replace(report)
         else:
             raise FileExistsError("Report changed after shutdown")
-    finally:
-        _remove_staged_report(staged)
 
 
 def _restore_report(report: Optional[Path], data: Optional[bytes], *,
@@ -415,13 +427,8 @@ def _restore_report(report: Optional[Path], data: Optional[bytes], *,
             if not only_if_missing:
                 report.unlink(missing_ok=True)
         else:
-            # A later turn may have replaced the scratch entry with a
-            # link. Never truncate another file through it.
-            target = tempfile.NamedTemporaryFile(dir=report.parent, delete=False)
-            staged = Path(target.name)
-            try:
-                with target:
-                    target.write(data)
+            with _staged_report(report, data, check_write=False,
+                                consumed_on_success=not only_if_missing) as staged:
                 if only_if_missing:
                     # A writer may have created the entry since the missing snapshot.
                     try:
@@ -430,10 +437,6 @@ def _restore_report(report: Optional[Path], data: Optional[bytes], *,
                         pass
                 else:
                     staged.replace(report)
-                    staged = None
-            finally:
-                if staged is not None:
-                    _remove_staged_report(staged)
     except OSError as exc:
         if only_if_missing:
             logging.getLogger(__name__).warning("Cannot restore missing report %s: %s", report, exc)

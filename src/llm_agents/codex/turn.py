@@ -443,15 +443,14 @@ class TurnRunner(MainAttempt):
 
     def on_event(self, message: dict) -> None:
         method = message.get("method")
-        if self.export and (method in (N_TURN_STARTED, N_TURN_COMPLETED)
-                            or completed_item(message)):
+        item = completed_item(message)
+        if self.export and (method in (N_TURN_STARTED, N_TURN_COMPLETED) or item):
             self.export.observe()
         name = event_turn_id(message.get("params"))
         if name is None:
             return
         params = message.get("params") or {}
         child = codex_app_from_sub_agent(message, self.outcome.thread_id)
-        item = completed_item(message)
         if not child:
             # A previous attempt may have retired this ID. Its replay still
             # brackets loose errors even when started() and heard() ignore it.
@@ -1091,8 +1090,9 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     proof = {"threadId": last.stored.thread_id, "turnId": last.stored.turn_id}
                 elif not last.confirmed and _completed(outcome):
                     outcome.error = (
-                        "No confirmed final worker message. Expected an agentMessage "
-                        "with phase=final_answer for the selected thread and turn. "
+                        "No confirmed final worker message. Expected a fresh turn ID from "
+                        "turn/start, a non-empty agentMessage with phase=final_answer "
+                        "and a turn/completed identifying the same thread and turn. "
                         f"See logs {record.name} --tail 0 for message previews "
                         f"and {store.events_path} for raw events.")
                 try:
@@ -1485,11 +1485,13 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         if not done.thread_id:
             break
         sent += 1
-        prompt = (EXPECT_FOLLOWUP_PROMPT.format(pattern=expect) if report is None
-                  else REPORT_FOLLOWUP_PROMPT.format(pattern=expect, report=report))
         if attempts[-1].export:
             prompt = (f"Your report does not match /{expect}/. {FINISH_TASK_CLAUSE}"
                       "put the COMPLETE replacement report in your final message.")
+        elif report is not None:
+            prompt = REPORT_FOLLOWUP_PROMPT.format(pattern=expect, report=report)
+        else:
+            prompt = EXPECT_FOLLOWUP_PROMPT.format(pattern=expect)
         ok = _send_follow_up(
             record=record, attempts=attempts, done=done, kind=FOLLOWUP_EXPECT,
             meta={"expect": expect, "report_source": done.report_source,

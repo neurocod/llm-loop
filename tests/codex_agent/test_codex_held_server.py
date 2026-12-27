@@ -1796,8 +1796,9 @@ def test_message_report_child_file_only(held_turn, worker_report, tagged):
     outcome = held_turn(scenario, arrives=KID_ENDED, sandbox=record.sandbox,
                         role=record.role, report_contract="message-v2")
     assert outcome.error == (
-        "No confirmed final worker message. Expected an agentMessage "
-        "with phase=final_answer for the selected thread and turn. "
+        "No confirmed final worker message. Expected a fresh turn ID from "
+        "turn/start, a non-empty agentMessage with phase=final_answer "
+        "and a turn/completed identifying the same thread and turn. "
         f"See logs w --tail 0 for message previews and {store.events_path} for raw events.")
     assert not outcome.text and store.read_answer() == "previous call"
     assert report.read_bytes() == b"child file"
