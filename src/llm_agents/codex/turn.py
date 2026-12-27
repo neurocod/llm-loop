@@ -495,6 +495,11 @@ class TurnRunner(MainAttempt):
         if reported and reported.ended and turn is not reported and self.turns.active:
             return
         self._report()
+        if (turn is reported and turn.ended and not turn.named and self.turns.active
+                and self._saved_answer is not None and not _completed(self.outcome)):
+            # A later automatic turn can still answer while the older one
+            # works. Keep this failure until then, without adopting its draft.
+            self.done = False
 
     def resume_main(self, wait: SubAgentWait, report: Optional[Path]) -> bool:
         # Only a new selected success can replace the checkpoint. The
@@ -517,7 +522,11 @@ class TurnRunner(MainAttempt):
         turn.closed = True
         if turn.generation is None:
             turn.generation = self.subs.answer_generation
-        if self.turns.active:
+        # A sibling that predates the answer is not a new generation
+        # capable of reading late child results. A held service drop still
+        # needs the busy marker to prevent a resend into a running turn.
+        if self.turns.active and (self._held_answer is not None or (
+                self._saved_answer is None and (turn.status != "completed" or turn.error))):
             self.main_started()
 
     def _report(self) -> None:

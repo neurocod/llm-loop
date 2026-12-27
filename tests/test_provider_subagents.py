@@ -608,7 +608,8 @@ def _run_worker_stream(monkeypatch, server, initial):
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
 @pytest.mark.parametrize("phase", [
-    "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt"])
+    "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt",
+    "failed-chain", "network", "near-end", "late-child"])
 def test_sibling_wait_boundary(monkeypatch, reader, phase):
     from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
 
@@ -629,8 +630,20 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
     start = _main_work("auto", "cmd")
     start["method"] = "item/started"
     work = _main_work("auto", "cmd")
-    timeout = phase in ("timeout", "chain")
-    drain = timeout or phase in ("live", "buffered")
+    timeout = phase in ("timeout", "chain", "network", "late-child")
+    drain = timeout or phase in ("live", "buffered", "failed-chain", "near-end")
+    end = DEFAULT_TURN_TIMEOUT_S + (100 if phase == "network" else 0)
+    cuts = []
+    if phase == "late-child":
+        server.events.append(child)
+        send = server.send_request
+
+        def interrupt(body):
+            cuts.append((now[0], body["params"]))
+            result = send(body)
+            server.events.rotate()
+            return result
+        server.send_request = interrupt
     if drain or phase == "interrupt":
         server.events.extend([
             message("root", "older", "hidden"), start,
@@ -638,10 +651,24 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
                 turn("turn/completed", "root", "auto", status="completed")]),
             work, work, _main_reading("auto", 35), _main_reading("older", 17),
             _main_work("older", "edit", "fileChange")])
-        if phase == "chain":
+        if phase == "network":
+            server.events.append({"method": "error", "params": {
+                "threadId": "root", "turnId": "older", "willRetry": True,
+                "error": {"message": "waiting for network",
+                          "codexErrorInfo": "responseStreamDisconnected"}}})
+        if phase in ("chain", "network", "near-end"):
             server.events.extend([turn("turn/started", "root", "brief"),
                                   turn("turn/completed", "root", "brief", status="completed")])
-        elif phase in ("live", "buffered"):
+        if phase == "failed-chain":
+            server.events.extend([
+                turn("turn/started", "root", "brief"),
+                message("root", "brief", "hidden"),
+                turn("turn/completed", "root", "brief", status="failed"),
+                _main_work("older", "after-failure"),
+                turn("turn/started", "root", "last"),
+                message("root", "last", "recovered"),
+                turn("turn/completed", "root", "last", status="completed")])
+        if phase in ("live", "buffered", "near-end", "failed-chain"):
             server.events.append(turn("turn/completed", "root", "older", status="failed"))
     sentinel = _main_work("older", "past-end")
     if phase != "interrupt":
@@ -650,12 +677,24 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
 
     def read(deadline, what):
         if not server.events or server.events[0] is sentinel:
-            assert timeout and now[0] < DEFAULT_TURN_TIMEOUT_S
-            now[0] = DEFAULT_TURN_TIMEOUT_S
+            assert timeout and now[0] < deadline <= end
+            now[0] = deadline
             raise TimeoutError(what)
+        pending = server.events[0]
+        name = pending["params"].get("turn", {}).get("id")
+        at = now[0]
+        if name == "brief" and phase != "failed-chain":
+            at = 100 if phase == "network" else end / 2
+        if phase == "near-end" and name == "older" and pending["method"] == "turn/completed":
+            at = end - 1
+        if pending is child and phase == "late-child":
+            at = 100
+        if deadline is not None and at >= deadline:
+            assert now[0] < deadline
+            now[0] = deadline
+            raise TimeoutError(what)
+        now[0] = at
         event = take(deadline, what)
-        if phase == "chain" and event["params"].get("turn", {}).get("id") == "brief":
-            now[0] = DEFAULT_TURN_TIMEOUT_S / 2
         return event
 
     server.take = read
@@ -670,20 +709,27 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
         events = list(proc.stdout)
         attempt = proc.stdout._wait
         assert "hidden" not in str(events)
-        assert [e["item"]["text"] for e in events
-                if e.get("item", {}).get("type") == "agent_message"][0] == "initial answer"
+        answers = [e["item"]["text"] for e in events
+                   if e.get("item", {}).get("type") == "agent_message"]
+        assert answers[0] == "initial answer"
+        if phase == "failed-chain":
+            assert answers[-1] == "recovered"
         assert events[-1]["type"] == ("turn.failed" if phase == "interrupt" else "turn.completed")
         items = [e["item"]["type"] for e in events if "item" in e]
         commands, edits = items.count("command_execution"), items.count("file_change")
         tokens = (_input_tokens(reader, attempt) if phase == "interrupt"
                   else events[-1]["usage"]["input_tokens"])
     assert list(server.events) == ([] if phase == "interrupt" else [sentinel])
-    assert len(server.calls) == int(phase == "interrupt")
-    assert now[0] == (DEFAULT_TURN_TIMEOUT_S if timeout else 0)
-    assert attempt.message() == "initial answer"
+    assert len(server.calls) == int(phase in ("interrupt", "late-child"))
+    if phase == "late-child":
+        assert cuts == [(100 + subagents.SUB_AGENT_GRACE_S,
+                         {"threadId": "child", "turnId": "child-turn"})]
+    assert now[0] == (end if timeout else end - 1 if phase == "near-end" else 0)
+    assert attempt.message() == ("recovered" if phase == "failed-chain" else "initial answer")
     assert bool(attempt.main_verdict()) == (phase == "interrupt")
     assert bool(attempt.sub_agents.failure) == timeout
-    assert (commands, edits, tokens) == (expected, expected, 35 if expected else 24)
+    assert (commands, edits, tokens) == (
+        expected + (phase == "failed-chain"), expected, 35 if expected else 24)
 
 
 def test_retired_follow_up_billing():
@@ -6548,7 +6594,8 @@ def test_overlap_settles_only_the_answering_generation(auto_done, reply, restart
     subs.on_turn_completed("early", {"id": "a"})
     worker.on_event(turn("turn/started", "root", "auto"))
     worker.on_event(turn("turn/completed", "root", "ours", status="completed"))
-    assert worker.done == (reply == "early") and subs.main_running
+    assert worker.done == (reply == "early") and subs.main_running == (reply != "early")
+    assert worker.active_turn == "auto"
     subs.on_turn_started("late", "b")
     subs.on_turn_completed("late", {"id": "b"})
     if restart_before_answer:
@@ -6557,7 +6604,8 @@ def test_overlap_settles_only_the_answering_generation(auto_done, reply, restart
         worker.on_event(turn("turn/completed", "root", "auto", status="failed"))
     if reply != "early":
         worker.turn_start_answered("ours")
-    assert worker.done and subs.main_running != auto_done
+    assert worker.done and not subs.main_running
+    assert worker.active_turn == ("" if auto_done else "auto")
     subs.main_answered()
     if not auto_done:
         if not restart_before_answer:

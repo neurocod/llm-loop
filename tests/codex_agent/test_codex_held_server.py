@@ -701,6 +701,8 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worke
                 return
             runner = server._main
             interrupted.append(runner)
+            limit = min(budget, subagents.SUB_AGENT_GRACE_S)
+            assert clock.began + limit <= deadline <= clock.monotonic() + limit
             if report is not None:
                 report.write_bytes(b"half-written")
                 if mode == "linked":
@@ -857,10 +859,28 @@ def test_a_main_turn_that_runs_on_after_ours_is_still_running():
     assert not runner.done and runner.active_turn == "t-own"
     tell(protocol.N_TURN_COMPLETED, "t-ours", status="completed")
     assert runner.done and runner.outcome.status == "completed"
-    assert runner.subs.main_running and runner.active_turn == "t-own"
+    assert not runner.subs.main_running and runner.active_turn == "t-own"
     tell(protocol.N_TURN_COMPLETED, "t-own", status="failed", error={"message": "its own"})
     assert runner.done and (runner.outcome.status, runner.outcome.error) == ("completed", "")
     assert not runner.subs.main_running and runner.active_turn == ""
+
+
+def test_held_overlap_stays_busy_until_the_last_turn_ends():
+    runner = TurnRunner()
+    runner.outcome.thread_id = "th-main"
+    runner.turn_start_sent()
+    runner.turn_start_answered("ours")
+    for method, name, fields in [
+            (protocol.N_TURN_STARTED, "older", {}),
+            (protocol.N_TURN_COMPLETED, "ours", {
+                "status": "failed", "error": LOGGED_DROP["params"]["error"]}),
+            (protocol.N_TURN_STARTED, "newer", {}),
+            (protocol.N_TURN_COMPLETED, "newer", {"status": "completed"}),
+            (protocol.N_TURN_COMPLETED, "older", {"status": "completed"})]:
+        receive = runner.on_held_event if turn._service_drop(runner.outcome) else runner.on_event
+        receive(_event(method, {"threadId": "th-main", "turn": {"id": name, **fields}}))
+        assert runner.subs.main_running == bool(runner.active_turn)
+    assert not runner.active_turn and turn._service_drop(runner.outcome)
 
 
 @pytest.mark.parametrize("module, name, calls_before", [

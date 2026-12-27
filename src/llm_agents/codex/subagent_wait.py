@@ -208,6 +208,9 @@ def _pump_main(server: Server, attempt: Attempt, deadline: float,
         # A completed answer already delivered before teardown wins the race
         # with the ceiling, even if another thread is still reconnecting.
         if not attempt.done:
+            if (not attempt.subs.main_running and wait.started is None
+                    and attempt.subs.open_threads(late_only=True)):
+                wait.begin(attempt.subs)
             attempt.network.deadline(deadline, baseline_s, time.monotonic())
 
 
@@ -255,7 +258,10 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
                 # A series of short automatic turns can keep handing us
                 # back the same unfinished sibling. Give the entire drain
                 # one turn budget, even if the selected answer changes.
+                # _pump_main adds credit earned during its own call. Keep
+                # credit from earlier calls on the same working-time clock.
                 now = time.monotonic()
+                now -= attempt.network.seconds(now)
                 if sibling_deadline is None:
                     sibling_deadline = now + timeout
                 if not _continuation(server, attempt, sibling_deadline - now, wait, kept):
