@@ -1178,10 +1178,15 @@ def test_recover_after_missed_read(
     outcome = held_turn(scenario, arrives=arrives, sandbox=record.sandbox, role=record.role)
     assert len(failures) == 2
     if mode == "disputed":
-        # Without k the child is still open when a fails.
+        # A's draft was disputed before B's locked verdict. Reading it
+        # again after the unanswered RPC cannot resolve the missed read.
         assert report.read_bytes() == b"draft"
+        assert outcome.status == "completed" and outcome.service_retries == 1
         assert outcome.report_source == "message" and outcome.text.startswith("partial report")
-        assert outcome.report_read_error == "AmbiguousReportWriter"
+        assert outcome.report_read_error == "PermissionError"
+        assert AgentStore("w").read_answer() == outcome.text
+        assert next(m for m in AgentStore("w").events()
+                    if m.get("_meta") == events.REPORT_META)["read_error"] == "PermissionError"
         return
     _check_report(outcome, report, b"partial")
     assert not outcome.report_read_error
