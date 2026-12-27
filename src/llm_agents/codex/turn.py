@@ -947,19 +947,18 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 runner.restore_answer(runner._saved_answer)
             if _completed(outcome) and not outcome.report_source and report is not None:
                 _read_report(runner, report)
-            # A failed nested expect has already kept the base answer by
-            # the time gates attach. Restoring it again strips their block.
-            if runner.follow_up_kind and not runner.gates_attached:
+            if runner.follow_up_kind:
                 base = attempts[-2]
                 if not _completed(outcome) or not outcome.text:
-                    # Keep the actual status of an unfinished follow-up.
-                    # Only its answer and provenance come from the base.
-                    _keep_answer(base.outcome, outcome)
-                    if runner.follow_up_kind == FOLLOWUP_GATES:
-                        _attach_gates(outcome, base.outcome.gates, 0)
-                        outcome.gate_note = "gate follow-up interrupted"
-                        outcome.text += "\n" + outcome.gate_note + "\n"
-                        runner.unfinished_gates = ""  # The full first pass is attached.
+                    # Attachment already kept the base text and added the
+                    # gate block. The failed writer can still own the file.
+                    if not runner.gates_attached:
+                        _keep_answer(base.outcome, outcome)
+                        if runner.follow_up_kind == FOLLOWUP_GATES:
+                            _attach_gates(outcome, base.outcome.gates, 0)
+                            outcome.gate_note = "gate follow-up interrupted"
+                            outcome.text += "\n" + outcome.gate_note + "\n"
+                            runner.unfinished_gates = ""
                     base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
                     _join_expect(base.outcome, outcome)
@@ -972,7 +971,16 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
         else:
             # Ctrl+C during the closing log writes must find the answer on disk.
             outcome = attempts[-1].outcome
-            outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
+            try:
+                account, text = _publish(attempts, record.name, store)
+            except KeyboardInterrupt as interrupt:
+                # The write may already have truncated the previous answer.
+                try:
+                    _publish(attempts, record.name, store)
+                except OSError as exc:
+                    raise interrupt from exc
+                raise
+            outcome.sub_agents, outcome.text = account, text
         finally:
             if attempts[-1].outcome.report_source:
                 outcome = attempts[-1].outcome
