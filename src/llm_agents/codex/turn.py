@@ -1204,8 +1204,7 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
         _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
                          on_thread, log, attempts[-1])
     finally:
-        # A close that failed is tried again, as for the first turn's server
-        # (`_run_owned_turn`); after one that did not, this does nothing.
+        # Retry shutdown or a pending dispute as in `_run_owned_turn`.
         attempts[-1].servers.end(attempts[-1])
     followed = attempts[-1].outcome
     followed.follow_ups = done.follow_ups
@@ -1431,10 +1430,10 @@ class _Servers:
         under a clean-looking report. Nested, because it pumps for up to
         `SUB_AGENT_INTERRUPT_S`: a second Ctrl+C in it must still not leave the
         app-server running, and neither must a third, in the close itself
-        (`_close`). So one call is enough, and another does nothing — unless
-        the close failed: the server is still ours then, and the outer guard's
-        call tries again."""
+        (`_close`). The outer guard retries a failed close. After a successful
+        close only an unfinished dispute copy or log can need another pass."""
         if self.session is None:
+            self.wait.retry_dispute()
             return
         server = self.session.server
         interrupt = sys.exc_info()[1]  # the one this is called on the way out of

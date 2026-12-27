@@ -128,7 +128,7 @@ class _WrapperCandidate:
     account: SubAgentAccount
     reply: str
     silent: bool = False
-    archived: bool = False
+    archived: Optional[dict] = None
 
     def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> str:
         """Return the reason to fall back, or an empty string to publish."""
@@ -166,6 +166,7 @@ class SubAgentWait:
     stopped: float = 0.0
     reports: ReportSnapshots = field(default_factory=ReportSnapshots)
     wrapper: Optional[_WrapperCandidate] = None
+    pending_dispute: Optional[_WrapperCandidate] = None
     child_only: bool = False
     overlap_checkpoint: Optional[int] = None
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
@@ -267,16 +268,30 @@ class SubAgentWait:
         # Even Ctrl+C inside the archive or log must find the saved
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
-        # A failed close runs settlement again. Retry a failed copy, but
-        # record a completed one before Ctrl+C can interrupt the log.
         if wrapper and not wrapper.archived and archive and report_text(archive[1]):
-            event = self.reports.archive_dispute(archive)
-            wrapper.archived = "path" in event
-            self.log(event)
+            self.pending_dispute = wrapper
+        self.retry_dispute()
         self.reports.restore_report(stopped=stopped)
         if stopped:
             self.wrapper = None
             self.overlap_checkpoint = None
+
+    def retry_dispute(self) -> None:
+        """Retry just the unfinished operation, even after server shutdown."""
+        wrapper = self.pending_dispute
+        if wrapper is None:
+            return
+        event = wrapper.archived
+        if event is None:
+            assert wrapper.candidate is not None
+            event = self.reports.archive_dispute(wrapper.candidate)
+            if "path" in event:
+                wrapper.archived = event
+        # A logger can be interrupted on either side of its write. Repeating
+        # the same path is safer than losing it or creating a second copy.
+        self.log(event)
+        if wrapper.archived is not None:
+            self.pending_dispute = None
 
     def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
         # A natural failure is also "finished". Only a successful late

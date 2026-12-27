@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -226,13 +227,32 @@ class ReportSnapshots:
         # candidate separately without ever replacing a writer's path.
         path, data = candidate
         assert data is not None
+        event = {"_meta": "report_disputed"}
+        staged = None
         try:
             with tempfile.NamedTemporaryFile(dir=path.parent, prefix="report.disputed.",
-                                             suffix=".md", delete=False) as copy:
-                copy.write(data)
-        except OSError as exc:
-            return {"_meta": "report_disputed", "error": type(exc).__name__}
-        return {"_meta": "report_disputed", "path": copy.name}
+                                             suffix=".tmp", delete=False) as copy:
+                staged = Path(copy.name)
+                if copy.write(data) != len(data):
+                    raise OSError("Short disputed report write")
+            # Only a successful flush and close may publish a Markdown file.
+            target = staged.with_suffix(".md")
+            if target.exists():
+                raise FileExistsError(target)
+            staged.rename(target)
+            event["path"] = str(target)
+        except BaseException as exc:
+            if staged is not None:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError as cleanup:
+                    event.update(partial_path=str(staged), cleanup_error=type(cleanup).__name__)
+                    if not isinstance(exc, OSError):
+                        warnings.warn(f"Cannot remove partial report {staged}: {cleanup}")
+            if not isinstance(exc, OSError):
+                raise
+            event["error"] = type(exc).__name__
+        return event
 
     def restore_report(self, *, stopped: bool) -> None:
         """Restore only after shutdown. A timed-out writer may still be live."""

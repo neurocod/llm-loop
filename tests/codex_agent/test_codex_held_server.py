@@ -2204,13 +2204,28 @@ def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_
     assert archived["path"] == str(disputed)
 
 
-@pytest.mark.parametrize("stage", ["create", "write", "log", "denied", "retry-denied", "retry-log"])
+@pytest.mark.parametrize("stage", [
+    "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
+    "retry-denied", "retry-partial", "retry-log", "retry-before",
+])
 def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage):
     record, report = worker_report
     original, read = TurnRunner.on_event, type(report).read_bytes
     create = report_snapshots.tempfile.NamedTemporaryFile
     stopped, rereads = [], []
+    copies, logs = [], []
     retry = stage.startswith("retry-")
+    failure = stage.removeprefix("retry-")
+    if failure == "cleanup":
+        unlink = type(report).unlink
+
+        def deny_cleanup(path, **kwargs):
+            if path.name.startswith("report.disputed."):
+                raise PermissionError
+            return unlink(path, **kwargs)
+
+        monkeypatch.setattr(type(report), "unlink", deny_cleanup)
+
     if retry:
         close = protocol.AppServer.close
         errors = [KeyboardInterrupt, OSError]
@@ -2224,7 +2239,7 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
 
     def interrupt(*args):
         stopped.append(stage)
-        if stage in ("denied", "retry-denied"):
+        if failure == "denied":
             raise PermissionError
         raise KeyboardInterrupt
 
@@ -2236,11 +2251,34 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     def archive(**kwargs):
         if kwargs.get("prefix") != "report.disputed.":
             return create(**kwargs)
-        if stage in ("create", "denied") or (stage == "retry-denied" and not stopped):
+        copies.append(stage)
+        if failure in ("create", "denied") and not stopped:
             interrupt()
         stream = create(**kwargs)
-        if stage == "write":
-            stream.write = interrupt
+        if not stopped and failure in ("write", "partial", "short", "cleanup", "close"):
+            write = stream.write
+
+            def partial(data):
+                count = write(data[:2])
+                if failure == "write":
+                    interrupt()
+                stopped.append(stage)
+                if failure == "short":
+                    return count
+                raise OSError
+
+            close_file = stream.file.close
+
+            def fail_flush():
+                stream.file.close = close_file
+                close_file()
+                stopped.append(stage)
+                raise OSError
+
+            if failure == "close":
+                stream.file.close = fail_flush
+            else:
+                stream.write = partial
         return stream
 
     def deliver(runner, message):
@@ -2248,13 +2286,15 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
             message["params"]["turn"]["status"] = "failed"
             if retry:
                 report.write_bytes(b"later draft")
-            if stage in ("log", "retry-log"):
+            if failure in ("log", "before"):
                 wait = runner.servers.wait
                 log = wait.log
 
                 def log_once(message):
-                    if stage == "log" and message.get("_meta") == "report_disputed":
-                        interrupt()
+                    if message.get("_meta") == "report_disputed":
+                        logs.append(message["path"])
+                        if stage != "retry-log" and not stopped:
+                            interrupt()
                     log(message)
                     if message.get("_meta") == "report_disputed" and not stopped:
                         interrupt()
@@ -2273,24 +2313,32 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
                                   sandbox=record.sandbox, role=record.role)
 
     store = AgentStore("w")
-    if stage == "denied":
+    if stage in ("denied", "partial", "short", "cleanup", "close"):
         assert run().text == store.read_answer()
-        archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
-        assert archived["error"] == "PermissionError"
     else:
         with pytest.raises(KeyboardInterrupt):
             run()
     assert stopped == [stage] and not rereads
-    if retry:
-        assert not errors and read(report) == b"later draft"
-        disputed, = report.parent.glob("report.disputed.*.md")
-        assert disputed.read_bytes() == b"rejected"
-        entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
-        if stage == "retry-denied":
-            assert entries.pop(0)["error"] == "PermissionError"
-        assert [m["path"] for m in entries] == [str(disputed)]
+    assert not retry or not errors
+    assert read(report) == (b"later draft" if retry else b"rejected")
+    disputed, = report.parent.glob("report.disputed.*.md")
+    assert disputed.read_bytes() == b"rejected"
+    entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
+    leftovers = list(report.parent.glob("report.disputed.*.tmp"))
+    if failure in ("log", "before"):
+        assert len(copies) == 1 and logs == [str(disputed)] * 2
     else:
-        assert read(report) == b"rejected"
+        assert len(copies) == 2
+    if failure in ("denied", "partial", "short", "cleanup", "close"):
+        error = entries.pop(0)
+        assert error["error"] == ("PermissionError" if failure == "denied" else "OSError")
+        if failure == "cleanup":
+            leftover, = leftovers
+            assert error["cleanup_error"] == "PermissionError"
+            assert error["partial_path"] == str(leftover)
+    if failure != "cleanup":
+        assert not leftovers
+    assert [m["path"] for m in entries] == [str(disputed)] * (2 if stage == "retry-log" else 1)
     assert store.read_answer().startswith("## Report\n### Done\nfirst")
     assert "waiting for the last report" in store.read_answer()
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
