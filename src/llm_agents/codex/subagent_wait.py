@@ -186,6 +186,9 @@ class SubAgentWait:
 
     def discard_draft(self) -> None:
         if self.report_restore is None:
+            # Without a checkpoint we cannot distinguish the failed
+            # writer's file from a later silent success.
+            self.draft_error = self.snapshot_error
             return
         report, _ = self.report_restore
         self.draft_error = ""
@@ -206,8 +209,8 @@ class SubAgentWait:
     def restore_report(self, *, stopped: bool) -> None:
         """Restore only after shutdown. A timed-out writer may still be live."""
         if stopped:
-            if self.report_restore is not None and not (
-                    self.draft_error or self.snapshot_error or self.report_error):
+            # A failed replacement does not invalidate the kept answer.
+            if self.report_restore is not None:
                 _restore_report(*self.report_restore)
             self.report_restore = None
             self.failed_draft = None

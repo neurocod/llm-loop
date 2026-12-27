@@ -512,13 +512,17 @@ class TurnRunner(MainAttempt):
         if self.turns.reported is not self._saved_turn:
             self._saved_turn = self.turns.reported
             self._saved_answer = self.answer()
-            blocked = wait.failed_draft is not None or bool(wait.draft_error)
-            wait.snapshot_error = ""
-            if not blocked:
-                wait.report_restore = None
+            # A new success supersedes the previous answer. If the failed
+            # draft was unreadable, its bytes cannot identify a replacement.
+            wait.snapshot_error = wait.draft_error or wait.report_error
+            previous = wait.report_restore
+            wait.report_restore = None
             wait.child_only = not self.turns.active
-            if report is not None and (blocked or self.turns.active or self.subs.open_threads()):
+            if report is not None and not wait.snapshot_error and (
+                    wait.failed_draft or self.turns.active or self.subs.open_threads()):
                 wait.snapshot_error = wait.save_report(report)
+                if not wait.snapshot_error and wait.failed_draft:
+                    wait.report_restore = previous  # unchanged failed draft
         if not self.turns.active:
             return False
         if wait.started is None and self.subs.open_threads(late_only=True):
@@ -845,14 +849,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # send must not inherit yesterday's report, but a service retry
             # must retain the file its interrupted attempt already wrote.
             if report is not None:
-                attempts[0].unlink_error = _clear_report(report, log)
-                if attempts[0].unlink_error:
-                    try:
-                        attempts[0].uncleared_report = report, report.read_bytes()
-                    except FileNotFoundError:
-                        attempts[0].uncleared_report = report, None
-                    except OSError:
-                        pass  # No trustworthy baseline for a replacement.
+                _clear_report(attempts[0], report, log)
             try:
                 _run_turn_logged(record, prompt,
                                  record.thread_id if resume else "",
@@ -1128,14 +1125,21 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     return text
 
 
-def _clear_report(report: Path, log: Callable[[dict], None]) -> str:
+def _clear_report(runner: TurnRunner, report: Path, log: Callable[[dict], None]) -> None:
     try:
         report.unlink(missing_ok=True)
     except OSError as exc:
         log({"_meta": "report_unlink_error", "path": str(report),
              "error": type(exc).__name__})
-        return type(exc).__name__
-    return ""
+        runner.unlink_error = type(exc).__name__
+        # A previous restore may have failed. Compare with the actual
+        # entry left in place, even when we published a saved checkpoint.
+        try:
+            runner.uncleared_report = report, report.read_bytes()
+        except FileNotFoundError:
+            runner.uncleared_report = report, None
+        except OSError:
+            pass  # No trustworthy baseline for a replacement.
 
 
 def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
@@ -1214,9 +1218,7 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     attempts.append(TurnRunner(attempts[-1]))
     attempts[-1].follow_up_kind = kind
     if report is not None:
-        attempts[-1].unlink_error = _clear_report(report, log)
-        if attempts[-1].unlink_error:
-            attempts[-1].uncleared_report = attempts[-2].saved_report
+        _clear_report(attempts[-1], report, log)
     try:
         _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
                          on_thread, log, attempts[-1])

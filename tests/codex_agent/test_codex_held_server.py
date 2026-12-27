@@ -772,9 +772,22 @@ def test_unfinished_sibling_after_answer(tmp_path, monkeypatch, held_turn, worke
 @pytest.mark.parametrize("before, after", [(b"complete", None), (None, None),
                                            (b"complete", b"replacement")])
 @pytest.mark.parametrize("interrupt", [True, False, "locked"])
+@pytest.mark.parametrize("read_error", [None, "snapshot", "draft", "success"])
 def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
-                             before, after, interrupt):
+                             before, after, interrupt, read_error):
     record, report = worker_report
+    read = type(report).read_bytes
+    denied = []
+
+    stage = "snapshot"
+
+    def transient(path):
+        if path == report and read_error == stage and not denied:
+            denied.append(path)
+            raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(type(report), "read_bytes", transient)
     if interrupt == "locked":
         replace, unlink = type(report).replace, type(report).unlink
 
@@ -800,6 +813,7 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
             on_event(_event(method, {"threadId": thread, "turn": {"id": name, **fields}}))
 
         def receive(message):
+            nonlocal stage
             on_event(message)
             if (events.completed_item(message) or {}).get("text") != "unfinished":
                 return
@@ -807,13 +821,20 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
             # A successor can open the path and start writing before the
             # preceding failure reaches the reader.
             prefix = after[:4] if after else b"partial"
-            report.write_bytes(prefix)
-            deliver(protocol.N_TURN_COMPLETED, "brief", status="failed")
-            assert report.read_bytes() == prefix
-            deliver(protocol.N_TURN_STARTED, "last")
-            if after is not None:
-                with report.open("ab") as writer:
+            stage = "draft"
+            with report.open("wb") as writer:
+                writer.write(prefix)
+                writer.flush()
+                deliver(protocol.N_TURN_COMPLETED, "brief", status="failed")
+                assert read(report) == prefix
+                if after is not None:
                     writer.write(after[len(prefix):])
+            stage = "success"
+            deliver(protocol.N_TURN_STARTED, "last")
+            if read_error:
+                on_event(_event(protocol.N_ITEM_COMPLETED, {
+                    "threadId": "th-fake", "turnId": "last",
+                    "item": {"type": "agentMessage", "text": "new answer"}}))
             if not interrupt:
                 deliver(protocol.N_TURN_COMPLETED, "t-kid", "th-kid", status="completed")
             deliver(protocol.N_TURN_COMPLETED, "last", status="completed")
@@ -835,7 +856,16 @@ def test_failed_chain_report(tmp_path, monkeypatch, held_turn, worker_report,
         with pytest.raises(KeyboardInterrupt):
             run()
     else:
-        assert run().status == "completed"
+        outcome = run()
+        assert outcome.status == "completed"
+    if read_error:
+        assert denied
+        assert AgentStore("w").read_answer().startswith("new answer")
+        assert report.read_bytes() == (after or b"partial")
+        if not interrupt:
+            assert outcome.report_read_error == "PermissionError"
+            assert outcome.report_source == "message"
+        return
     expected = after or before
     assert AgentStore("w").read_answer().startswith(
         expected.decode() if expected else "selected answer")
@@ -883,7 +913,8 @@ def test_unreadable_report_cannot_replace_child_reply(
     assert report.exists()
 
 
-def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report):
+@pytest.mark.parametrize("mode", ["once", "both", "unlink", "expect"])
+def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report, mode):
     record, report = worker_report
     read = type(report).read_bytes
     reads = []
@@ -891,15 +922,36 @@ def test_failed_refresh_keeps_checkpoint(tmp_path, monkeypatch, worker_report):
     def transient(path):
         if path == report:
             reads.append(path)
-            if len(reads) == 2:
+            if mode != "unlink" and (len(reads) == 2 or (mode != "once" and len(reads) == 3)):
                 raise PermissionError
         return read(path)
 
     monkeypatch.setattr(type(report), "read_bytes", transient)
+    unlink, replace = type(report).unlink, type(report).replace
+
+    def locked(path, **kwargs):
+        if path == report and path.exists():
+            raise PermissionError
+        return unlink(path, **kwargs)
+
+    def locked_replace(path, target):
+        if target == report:
+            raise PermissionError
+        return replace(path, target)
+
+    if mode in ("unlink", "expect"):
+        monkeypatch.setattr(type(report), "unlink", locked)
+    if mode == "expect":
+        monkeypatch.setattr(type(report), "replace", locked_replace)
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-fail",
+                                 expect="merged the kid" if mode == "expect" else "",
                                  sandbox=record.sandbox, role=record.role)
     assert len(reads) >= 2
     assert "### Done\nfirst" in outcome.text
+    if mode == "expect":
+        assert outcome.expect_met and "partial" not in outcome.text
+        assert b"partial" in report.read_bytes()
+        return
     assert outcome.text.startswith(report.read_text(encoding="utf-8"))
     assert b"### Done\nfirst" in report.read_bytes()
 

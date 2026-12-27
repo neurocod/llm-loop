@@ -392,7 +392,8 @@ def live_child_turn():
         elif SCENARIO == "sub-agent-done-fail":
             root_turn("t-wrap")
             fail("You've hit your usage limit.", "usageLimitExceeded")
-        elif SCENARIO in ("subrep-silent", "subrep-silent-gatefail"):
+        elif (SCENARIO in ("subrep-silent", "subrep-silent-gatefail")
+              or (SCENARIO == "subrep-fail" and attempt > 2)):
             # Completes, answering in the message only: no new report.
             wrapper_turn("merged the kid's result in the message only")
         elif SCENARIO == "subrep-late":
