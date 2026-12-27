@@ -133,10 +133,13 @@ class SubAgentWait:
     # as (path, bytes or None for "absent").
     report_restore: Optional[tuple[Path, Optional[bytes]]] = None
     # A failed continuation can leave a draft at the shared path. Compare
-    # before accepting a successor's file, even if Windows denies replacement.
-    # None in the tuple means even the draft was unreadable.
+    # before accepting a successor's file. Never replace a live writer's entry.
     failed_draft: Optional[tuple[Path, Optional[bytes]]] = None
+    draft_error: str = ""
     child_only: bool = False
+    # Snapshot errors expire on a new answer. A failed attempt to clear
+    # the file for a requested replacement can also taint that answer.
+    snapshot_error: str = ""
     report_error: str = ""
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
@@ -173,7 +176,9 @@ class SubAgentWait:
             data = None
         except OSError as exc:
             return type(exc).__name__
-        if self.failed_draft and self.failed_draft[1] in (None, data):
+        if self.draft_error:
+            return self.draft_error
+        if self.failed_draft == (report, data):
             return ""
         self.failed_draft = None
         self.report_restore = report, data
@@ -182,24 +187,33 @@ class SubAgentWait:
     def discard_draft(self) -> None:
         if self.report_restore is None:
             return
-        report, data = self.report_restore
-        if _restore_report(report, data):
-            self.failed_draft = None
-            return
+        report, _ = self.report_restore
+        self.draft_error = ""
         try:
             self.failed_draft = report, report.read_bytes()
-        except OSError:
+        except FileNotFoundError:
             self.failed_draft = report, None
+        except OSError as exc:
+            self.draft_error = type(exc).__name__
+
+    def can_refresh(self, subs: SubAgentTracker, kind: str) -> bool:
+        # A natural failure is also "finished". Only a successful late
+        # writer can replace the main answer's snapshot.
+        return (self.child_only and kind == subagents.DONE_TURN
+                and all(f.status == "completed" and not f.error and f.state != "cut"
+                        for f in subs.fates() if not f.told))
 
     def restore_report(self, *, stopped: bool) -> None:
-        """Put back the selected report.
-        Only once the server is stopped is that final: a turn that
-        timed out may still have been writing it until then."""
-        if self.report_restore is not None:
-            _restore_report(*self.report_restore)
-            if stopped:
-                self.report_restore = None
-                self.failed_draft = None
+        """Restore only after shutdown. A timed-out writer may still be live."""
+        if stopped:
+            if self.report_restore is not None and not (
+                    self.draft_error or self.snapshot_error or self.report_error):
+                _restore_report(*self.report_restore)
+            self.report_restore = None
+            self.failed_draft = None
+            self.draft_error = ""
+            self.snapshot_error = ""
+            self.report_error = ""
 
 
 def _over(deadline: float) -> None:
@@ -309,10 +323,14 @@ def await_main_and_sub_agents(server: Server, attempt: Attempt,
             if account.turn:
                 # No more requests to send. A child of the wrapper turn
                 # may itself have finished the report after that answer.
-                if (report is not None and wait.child_only and wait.report_restore
-                        and account.turn == subagents.DONE_TURN
-                        and all(f.state != "cut" for f in subs.fates())):
-                    wait.save_report(report)
+                if (report is not None and not wait.report_error and not wait.draft_error
+                        and wait.can_refresh(subs, account.turn)
+                        and (wait.report_restore or wait.snapshot_error)):
+                    # On a sharing violation leave the settled child's file
+                    # intact. _read_report retries after server shutdown.
+                    if wait.save_report(report):
+                        wait.report_restore = None
+                    wait.snapshot_error = ""
                 return  # one turn per attempt; the rest is the block's
             clause = (f", and write that complete report to {report} again"
                       if report is not None else "")
@@ -455,10 +473,16 @@ def _set_report_aside(report: Optional[Path], wait: SubAgentWait,
     pass for the new answer. The bytes come back for `_restore_report`."""
     if report is None:
         return None
+    if not refresh and wait.snapshot_error:
+        wait.report_error = wait.snapshot_error
+        return None
     if refresh or wait.report_restore is None:
         wait.report_error = wait.save_report(report)
+        if wait.report_error and wait.report_restore:
+            wait.report_error = wait.save_report(report)
         if wait.report_error:
             return None  # Keep the previous snapshot for failure recovery.
+        wait.snapshot_error = ""
     assert wait.report_restore is not None
     try:
         report.unlink(missing_ok=True)
@@ -467,9 +491,9 @@ def _set_report_aside(report: Optional[Path], wait: SubAgentWait,
     return wait.report_restore[1]
 
 
-def _restore_report(report: Optional[Path], data: Optional[bytes]) -> bool:
+def _restore_report(report: Optional[Path], data: Optional[bytes]) -> None:
     if report is None:
-        return True
+        return
     try:
         if data is None:
             report.unlink(missing_ok=True)
@@ -486,8 +510,7 @@ def _restore_report(report: Optional[Path], data: Optional[bytes]) -> bool:
                 staged.unlink(missing_ok=True)
                 raise
     except OSError:
-        return False
-    return True
+        pass
 
 
 def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
@@ -511,7 +534,7 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     message_before = attempt.message()
     # A child may have finished the report since the main answer.
     # Refresh only after normal settlement with no competing main writer.
-    saved = _set_report_aside(report, wait, wait.child_only and kind == subagents.DONE_TURN)
+    saved = _set_report_aside(report, wait, wait.can_refresh(attempt.subs, kind))
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.
     attempt.main_started()
@@ -522,20 +545,25 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
         if report is not None and saved is not None:
             # Windows may permit an in-place rewrite but deny deletion.
             # Only changed bytes then establish a replacement.
-            missing = not report.exists()
-            if wait.report_error and not missing:
-                try:
+            try:
+                if wait.report_error:
                     current = report.read_bytes()
-                    missing = (current == saved or wait.failed_draft in
-                               ((report, None), (report, current)))
-                except OSError:
-                    missing = True
+                    missing = current == saved or wait.failed_draft == (report, current)
+                else:
+                    report.stat()
+                    missing = False
+            except FileNotFoundError:
+                missing = True
+            except OSError as exc:
+                wait.report_error = type(exc).__name__
+                return True
             wait.report_error = ""
             if missing:
                 _restore_report(report, saved)
                 if attempt.message() != message_before:
                     attempt.sub_agents.reply = attempt.message()
         wait.failed_draft = None
+        wait.draft_error = ""
         return True
     _keep_first_answer(attempt, kept, f"sub-agent {kind} turn", reason)
     return False

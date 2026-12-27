@@ -512,12 +512,13 @@ class TurnRunner(MainAttempt):
         if self.turns.reported is not self._saved_turn:
             self._saved_turn = self.turns.reported
             self._saved_answer = self.answer()
-            blocked = wait.failed_draft is not None
+            blocked = wait.failed_draft is not None or bool(wait.draft_error)
+            wait.snapshot_error = ""
             if not blocked:
                 wait.report_restore = None
             wait.child_only = not self.turns.active
             if report is not None and (blocked or self.turns.active or self.subs.open_threads()):
-                wait.save_report(report)
+                wait.snapshot_error = wait.save_report(report)
         if not self.turns.active:
             return False
         if wait.started is None and self.subs.open_threads(late_only=True):
@@ -844,7 +845,14 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # send must not inherit yesterday's report, but a service retry
             # must retain the file its interrupted attempt already wrote.
             if report is not None:
-                _clear_report(report, log)
+                attempts[0].unlink_error = _clear_report(report, log)
+                if attempts[0].unlink_error:
+                    try:
+                        attempts[0].uncleared_report = report, report.read_bytes()
+                    except FileNotFoundError:
+                        attempts[0].uncleared_report = report, None
+                    except OSError:
+                        pass  # No trustworthy baseline for a replacement.
             try:
                 _run_turn_logged(record, prompt,
                                  record.thread_id if resume else "",
@@ -885,7 +893,9 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     # Only its answer and provenance come from the base.
                     _keep_answer(base.outcome, outcome)
                     if runner.follow_up_kind == FOLLOWUP_GATES:
-                        _attach_gates(outcome, base.outcome.gates, 1)
+                        _attach_gates(outcome, base.outcome.gates, 0)
+                        outcome.gate_note = "gate follow-up interrupted"
+                        outcome.text += "\n" + outcome.gate_note + "\n"
                     if base.saved_report is not None:
                         _restore_report(*base.saved_report)
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
@@ -1110,6 +1120,8 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
     ended.main_completed()
     text = resend_text(ended, ended.servers.wait, prompt)
     runner = TurnRunner(ended, resend_subs=ended.subs)
+    runner.unlink_error = ended.unlink_error
+    runner.uncleared_report = ended.uncleared_report
     runner.subs.begin_resend(held=ended.servers.session is not None)
     attempts.append(runner)
     ended.sub_agents.late = []
@@ -1453,8 +1465,7 @@ class _Servers:
                 self._close(server, interrupt)
             finally:
                 runner.saved_report = self.wait.report_restore
-                runner.report_error = self.wait.report_error
-                self.wait.report_error = ""
+                runner.report_error = self.wait.report_error or self.wait.snapshot_error
                 self.wait.restore_report(stopped=self.session is None)
                 if self.session is None:
                     runner.outcome.declined_edits.extend(
