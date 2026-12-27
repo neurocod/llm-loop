@@ -255,20 +255,29 @@ class SubAgentWait:
                 and subs.last_child_completion > checkpoint):
             self.reports.preserve_automatic_report(interrupted=interrupted)
         wrapper = self.wrapper
-        error = wrapper.disputed(subs, self.reports) if wrapper else ""
-        archive = None
-        if wrapper and error:
-            candidate = wrapper.candidate
-            if (candidate and report_text(candidate[1]) and not wrapper.contested
-                    and not subs.unconfirmed_writer_since(wrapper.boundary)):
-                # A failed refresh does not invalidate a confirmed answer.
-                self.reports.dispute_wrapper(candidate, error)
-            else:
-                self.reports.dispute_wrapper(wrapper.saved, error)
-                wrapper.account.reply = wrapper.reply
-                archive = candidate
+        error = None
 
-        def queue_dispute() -> None:
+        def publish_report() -> None:
+            nonlocal error
+            # Decide once against the original snapshots. dispute_wrapper
+            # changes the selection that disputed() examines.
+            if error is None:
+                error = wrapper.disputed(subs, self.reports) if wrapper else ""
+            archive = None
+            if wrapper and error:
+                candidate = wrapper.candidate
+                if (candidate and report_text(candidate[1]) and not wrapper.contested
+                        and not subs.unconfirmed_writer_since(wrapper.boundary)):
+                    # A failed refresh does not invalidate a confirmed answer.
+                    self.reports.dispute_wrapper(candidate, error)
+                else:
+                    self.reports.dispute_wrapper(wrapper.saved, error)
+                    wrapper.account.reply = wrapper.reply
+                    archive = candidate
+            self.reports.publish(attempt)
+            queue_dispute(archive)
+
+        def queue_dispute(archive: Optional[Snapshot]) -> None:
             if not wrapper or wrapper.archived is not None or not archive or not report_text(archive[1]):
                 return
             # Ctrl+C can leave the append committed but the marker unset.
@@ -284,11 +293,10 @@ class SubAgentWait:
         try:
             # Even Ctrl+C inside the archive or log must find the saved
             # answer. Otherwise interrupt recovery reads the live draft.
-            self.reports.publish(attempt)
-            queue_dispute()
+            publish_report()
         except KeyboardInterrupt:
             # After successful shutdown the outer retry only sees the queue.
-            queue_dispute()
+            publish_report()
             raise
         self.retry_dispute()
         self.reports.restore_report(stopped=stopped)

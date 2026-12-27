@@ -2770,8 +2770,8 @@ def test_terminal_log_failure(tmp_path, monkeypatch, worker_report, held_turn,
 
 
 @pytest.mark.parametrize("kind", ["expect", "gate"])
-@pytest.mark.parametrize("denials", [2, 3])
-def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, denials):
+@pytest.mark.parametrize("denials, replacement", [(2, b"B"), (3, b"B"), (2, b"A")])
+def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, denials, replacement):
     record, report = worker_report
     follow = turn._send_follow_up
     deliver = TurnRunner.on_event
@@ -2791,7 +2791,7 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
             if _turn_event(protocol.N_TURN_STARTED, "t-main")(message):
                 report.write_bytes(b"confirmed replacement")
         if _turn_event(protocol.N_TURN_STARTED, "t-late")(message):
-            report.write_bytes(b"B" if runner.follows else b"A")
+            report.write_bytes(replacement if runner.follows else b"A")
         if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
             message["params"]["turn"]["status"] = "failed"
         deliver(runner, message)
@@ -2813,9 +2813,9 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
     assert outcome.status == "completed" and not outcome.error
     assert outcome.text.startswith("confirmed replacement")
     assert AgentStore("w").read_answer() == outcome.text
-    assert copies == [b"A", b"A", b"A", b"B"] + ([b"A"] if denials == 3 else [])
+    assert copies == [b"A", b"A", b"A", replacement] + ([b"A"] if denials == 3 else [])
     files = list(report.parent.glob("report.disputed.*.md"))
-    assert sorted(p.read_bytes() for p in files) == [b"A", b"B"]
+    assert sorted(p.read_bytes() for p in files) == [b"A", replacement]
     paths = [m["path"] for m in AgentStore("w").events()
              if m.get("_meta") == "report_disputed" and "path" in m]
     assert sorted(paths) == sorted(map(str, files))
@@ -2825,7 +2825,7 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
     "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
     "retry-denied", "retry-partial", "retry-log", "retry-before",
     "rename", "renamed", "collision", "interrupt-cleanup", "log-error", "log-masked", "log-bug",
-    "marked", "before-append", "retry-appended",
+    "marked", "before-append", "retry-appended", "publish", "decision",
 ])
 def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage, caplog):
     record, report = worker_report
@@ -2888,6 +2888,17 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
         if failure == "denied":
             raise PermissionError
         raise KeyboardInterrupt
+
+    if stage in ("publish", "decision"):
+        method = "publish" if stage == "publish" else "dispute_wrapper"
+        original_method = getattr(report_snapshots.ReportSnapshots, method)
+
+        def interrupt_once(snapshots, *args):
+            if not stopped:
+                interrupt()
+            return original_method(snapshots, *args)
+
+        monkeypatch.setattr(report_snapshots.ReportSnapshots, method, interrupt_once)
 
     if stage == "marked":
         def mark(wrapper, name, value):
@@ -2994,6 +3005,8 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     else:
         with pytest.raises(KeyboardInterrupt):
             run()
+    if stage in ("publish", "decision"):
+        assert store.read_answer().startswith("## Report\n### Done\nfirst")
     assert stopped == [stage] and not rereads
     assert not retry or not errors
     assert read(report) == (b"later draft" if retry else b"rejected")
@@ -3001,7 +3014,8 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     assert disputed.read_bytes() == b"rejected"
     entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
     leftovers = list(report.parent.glob("report.disputed.*.tmp"))
-    one_copy = log_failure or failure in ("renamed", "marked", "before-append", "appended")
+    one_copy = log_failure or failure in (
+        "renamed", "marked", "before-append", "appended", "publish", "decision")
     assert len(copies) == (1 if one_copy else 2)
     if log_failure:
         assert logs == [str(disputed)] * 2
