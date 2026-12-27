@@ -2930,18 +2930,52 @@ def test_solo_wrapper_capture(tmp_path, monkeypatch, worker_report, held_turn, e
     assert denied and closed and read(report) == b"wrapper report"
 
 
-@pytest.mark.parametrize("locked", [False, True])
-def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, held_turn, locked):
+@pytest.mark.parametrize("replacement", [None, b" \n", "locked"])
+def test_solo_wrapper_refresh_fallback(tmp_path, monkeypatch, worker_report, held_turn, replacement):
+    record, report = worker_report
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap2"),
+                   lambda: report.write_bytes(b"wrapper report"))
+    read, close = type(report).read_bytes, protocol.AppServer.close
+
+    def deny(path):
+        if path == report:
+            raise PermissionError
+        return read(path)
+
+    def finish(server):
+        close(server)
+        assert read(report) == b"wrapper report"
+        if replacement == "locked":
+            monkeypatch.setattr(type(report), "read_bytes", deny)
+        elif replacement is None:
+            report.unlink()
+        else:
+            report.write_bytes(replacement)
+
+    monkeypatch.setattr(protocol.AppServer, "close", finish)
+    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-silent",
+                                 sandbox=record.sandbox, role=record.role)
+    assert outcome.text.startswith("wrapper report") and not outcome.sub_agents.reply
+    assert AgentStore("w").read_answer() == outcome.text
+    assert outcome.report_read_error == {None: "FileNotFoundError", b" \n": "EmptyReport",
+                                         "locked": "PermissionError"}[replacement]
+    assert not list(report.parent.glob("report.disputed.*.md"))
+
+
+@pytest.mark.parametrize("order", ["after", "locked", "before", "same", "unreadable", "interrupt"])
+def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, held_turn, order):
     record, report = worker_report
     original, pump = TurnRunner.on_event, steer.SteeringServer.pump
     read = type(report).read_bytes
 
     def deny(path):
         if path == report and read(path) == b"wrapper report":
+            if order == "interrupt":
+                raise KeyboardInterrupt
             raise PermissionError
         return read(path)
 
-    if locked:
+    if order == "locked":
         monkeypatch.setattr(type(report), "read_bytes", deny)
     held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-wrap2"),
                    lambda: report.write_bytes(b"wrapper report"))
@@ -2950,6 +2984,8 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
         if _turn_event(protocol.N_TURN_COMPLETED, "t-wrap2")(message):
             original(runner, _event(protocol.N_TURN_STARTED, {
                 "threadId": "th-fake", "turn": {"id": "automatic"}}))
+            if order == "before":
+                report.write_bytes(b"later draft")
         original(runner, message)
 
     def fail(server, deadline, on_event):
@@ -2957,21 +2993,46 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
             return pump(server, deadline, on_event)
         on_event(_event(protocol.N_TURN_STARTED, {
             "threadId": "th-new", "turn": {"id": "new"}}))
-        report.write_bytes(b"later draft")
+        if order in ("unreadable", "interrupt"):
+            monkeypatch.setattr(type(report), "read_bytes", deny)
+        elif order != "before":
+            report.write_bytes(b"wrapper report" if order == "same" else b"later draft")
         for thread, turn in [("th-new", "new"), ("th-fake", "automatic")]:
             on_event(_event(protocol.N_TURN_COMPLETED, {
                 "threadId": thread, "turn": {"id": turn, "status": "failed"}}))
 
     monkeypatch.setattr(TurnRunner, "on_event", overlap)
     monkeypatch.setattr(steer.SteeringServer, "pump", fail)
-    outcome = wire.run_fake_turn(tmp_path, monkeypatch, "subrep-silent",
-                                 sandbox=record.sandbox, role=record.role)
+
+    def run():
+        return wire.run_fake_turn(tmp_path, monkeypatch, "subrep-silent",
+                                  sandbox=record.sandbox, role=record.role)
+
+    if order == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            run()
+        store = AgentStore("w")
+        assert store.read_answer().startswith("## Report\n### Done\nfirst")
+        selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
+        assert selection["read_error"] == "KeyboardInterrupt"
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert disputed.read_bytes() == read(report) == b"wrapper report"
+        return
+    outcome = run()
     assert any(f.thread_id == "th-new" and f.status == "failed" for f in outcome.sub_agents.late)
     assert AgentStore("w").read_answer() == outcome.text
-    if locked:
+    if order == "locked":
         assert outcome.report_read_error == "PermissionError"
         assert outcome.text.startswith("## Report\n### Done\nfirst")
         assert read(report) == b"later draft"
+    elif order != "after":
+        expected = b"later draft" if order == "before" else b"wrapper report"
+        assert outcome.text.startswith("## Report\n### Done\nfirst")
+        assert "merged the kid's result" in outcome.text
+        assert outcome.report_read_error == (
+            "PermissionError" if order == "unreadable" else "AmbiguousReportWriter")
+        disputed, = report.parent.glob("report.disputed.*.md")
+        assert disputed.read_bytes() == read(report) == expected
     else:
         assert not outcome.report_read_error and outcome.text.startswith("wrapper report")
         assert read(report) == b"wrapper report"

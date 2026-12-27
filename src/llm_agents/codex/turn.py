@@ -1453,7 +1453,7 @@ class _Servers:
                         held = runner._held_checkpoint
                         if held and runner._held_answer is not None:
                             held.stopped()
-                        self.wait.reports.finish_report()
+                        self.wait.finish_report(runner.subs)
             finally:
                 self.wait.finish_attempt(runner.subs, runner.report,
                                          failed=bool(runner.sub_agents.failure),

@@ -128,6 +128,7 @@ class _WrapperCandidate:
     account: SubAgentAccount
     reply: str
     silent: bool = False
+    displaced: bool = False
 
     def disputed(self, subs: SubAgentTracker, reports: ReportSnapshots) -> str:
         """Return the reason to fall back, or an empty string to publish."""
@@ -135,15 +136,16 @@ class _WrapperCandidate:
         error = reports.snapshot_error or reports.report_error
         if not final or (not self.silent and not self.candidate and not reports.final_report):
             return error or "AmbiguousReportWriter"
-        # Later writers cannot invalidate a clean snapshot. They can
-        # still taint a replacement observed after close.
-        uncertain = (not self.silent and (self.contested or final != self.candidate)
-                     and subs.unconfirmed_writer_since(self.boundary))
+        uncertain = not self.silent and subs.unconfirmed_writer_since(self.boundary)
         if not report_text(final[1]):
             if error or uncertain:
                 return error or "AmbiguousReportWriter"
             return "FileNotFoundError" if final[1] is None else "EmptyReport"
         if not uncertain:
+            return ""
+        # A late start notification can follow the write. Only roll
+        # back a failed draft observed to replace the earlier snapshot.
+        if self.displaced and final == self.candidate:
             return ""
         # A failed sibling inside the wrapper cannot taint a later clean write.
         if (reports.final_report and not error and final != self.candidate
@@ -242,6 +244,20 @@ class SubAgentWait:
         self.overlap_checkpoint = None
         return saved
 
+    def finish_report(self, subs: SubAgentTracker) -> None:
+        """After shutdown, compare a late failed writer without selecting its file."""
+        reports, wrapper = self.reports, self.wrapper
+        if (not reports.final_report and wrapper and wrapper.candidate and not wrapper.contested
+                and subs.unconfirmed_writer_since(wrapper.boundary)):
+            try:
+                current = reports.read(wrapper.candidate[0])
+                wrapper.displaced = (current is not None and current[1] is not None
+                                     and current != wrapper.candidate)
+            except KeyboardInterrupt:
+                reports.uncertain("KeyboardInterrupt")
+                raise
+        reports.finish_report()
+
     def finish_attempt(self, subs: SubAgentTracker, attempt: AttemptReport, *,
                        failed: bool, interrupted: bool, stopped: bool) -> None:
         # An overlapping automatic turn shares the path with children.
@@ -253,14 +269,22 @@ class SubAgentWait:
             self.reports.preserve_automatic_report(interrupted=interrupted)
         wrapper = self.wrapper
         error = wrapper.disputed(subs, self.reports) if wrapper else ""
+        archive = None
         if wrapper and error:
-            self.reports.dispute_wrapper(wrapper.saved, error)
-            wrapper.account.reply = wrapper.reply
+            candidate = wrapper.candidate
+            if (candidate and report_text(candidate[1]) and not wrapper.contested
+                    and not subs.unconfirmed_writer_since(wrapper.boundary)):
+                # A failed refresh does not invalidate a confirmed answer.
+                self.reports.dispute_wrapper(candidate, error)
+            else:
+                self.reports.dispute_wrapper(wrapper.saved, error)
+                wrapper.account.reply = wrapper.reply
+                archive = candidate
         # Even Ctrl+C inside the archive or log must find the saved
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
-        if wrapper and error and wrapper.candidate and report_text(wrapper.candidate[1]):
-            self.reports.archive_dispute(wrapper.candidate, self.log)
+        if archive and report_text(archive[1]):
+            self.reports.archive_dispute(archive, self.log)
         self.reports.restore_report(stopped=stopped)
         if stopped:
             self.wrapper = None
