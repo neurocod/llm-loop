@@ -131,6 +131,8 @@ class SubAgentWait:
     # The selected worker report before a continuation or child turn,
     # as (path, bytes or None for "absent").
     report_restore: Optional[tuple[Path, Optional[bytes]]] = None
+    child_only: bool = False
+    report_error: str = ""
     # Threads the last `SUB_AGENTS_END` line called unread: once a resend has
     # delivered them, the line of its own end says so.
     unread: frozenset[str] = frozenset()
@@ -159,11 +161,13 @@ class SubAgentWait:
             self.started = None
 
     def save_report(self, report: Path) -> None:
+        self.report_error = ""
         try:
             data = report.read_bytes()
         except FileNotFoundError:
             data = None
-        except OSError:
+        except OSError as exc:
+            self.report_error = type(exc).__name__
             return  # An unreadable file is not ours to unlink as absent.
         self.report_restore = report, data
 
@@ -429,8 +433,8 @@ def _set_report_aside(report: Optional[Path], wait: SubAgentWait) -> Optional[by
         return None
     try:
         report.unlink(missing_ok=True)
-    except OSError:
-        pass
+    except OSError as exc:
+        wait.report_error = type(exc).__name__
     return wait.report_restore[1]
 
 
@@ -475,6 +479,10 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     (`sub_agents.reply`, `turn._read_report`)."""
     kept = attempt.answer()
     message_before = attempt.message()
+    # A child may have finished the report since the main answer.
+    # Refresh only after normal settlement with no competing main writer.
+    if wait.child_only and kind == subagents.DONE_TURN:
+        wait.report_restore = None
     saved = _set_report_aside(report, wait)
     # Before the request: its `turn/completed` may arrive while `request` is
     # still waiting for the reply.

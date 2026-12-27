@@ -33,7 +33,7 @@ from . import sandbox
 from .subagent_wait import (
     DRAIN_QUEUED_S, MainAttempt, SubAgentWait, await_main_and_sub_agents, enforce_deadlines,
     hold_sub_agents, pump_pause, ready_for_resend, record_sub_agents, resend_text,
-    settle_sub_agents,
+    settle_sub_agents, _restore_report,
 )
 from .main_turns import MainTurn, MainTurns
 from .subagent_report import SubAgentAccount, TurnFailure
@@ -304,7 +304,8 @@ class TurnRunner(MainAttempt):
         self._saved_turn: Optional[MainTurn] = None
         self._saved_answer: Optional[tuple] = None
         self.saved_report: Optional[tuple[Path, Optional[bytes]]] = None
-        self.expect_base: Optional[TurnOutcome] = None
+        self.follow_up_kind = ""
+        self.report_error = ""
         self._held_answer = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
@@ -508,6 +509,7 @@ class TurnRunner(MainAttempt):
             self._saved_turn = self.turns.reported
             self._saved_answer = self.answer()
             wait.report_restore = None
+            wait.child_only = not self.turns.active
             if report is not None and (self.turns.active or self.subs.open_threads()):
                 wait.save_report(report)
         if not self.turns.active:
@@ -868,11 +870,19 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             outcome = runner.outcome
             if runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
-            if _completed(outcome):
-                if not outcome.report_source and report is not None:
-                    _read_report(runner, report)
-                if runner.expect_base is not None:
-                    _join_expect(runner.expect_base, outcome)
+            if _completed(outcome) and not outcome.report_source and report is not None:
+                _read_report(runner, report)
+            if runner.follow_up_kind:
+                base = attempts[-2]
+                if not _completed(outcome) or not outcome.text:
+                    # Keep the actual status of an unfinished follow-up.
+                    # Only its answer and provenance come from the base.
+                    _keep_answer(base.outcome, outcome)
+                    if base.saved_report is not None:
+                        _restore_report(*base.saved_report)
+                elif runner.follow_up_kind == FOLLOWUP_EXPECT:
+                    _join_expect(base.outcome, outcome)
+            if _completed(outcome) or runner.follow_up_kind:
                 try:
                     _publish(attempts, record.name, store)
                 except OSError as exc:
@@ -1126,7 +1136,13 @@ def _read_report(runner: TurnRunner, report: Optional[Path]) -> None:
                 outcome.report_read_error = "FileNotFoundError"
                 return
         else:
+            if runner.report_error:
+                # Could not set the old file aside. A subsequent successful
+                # read cannot establish that the follow-up replaced it.
+                outcome.report_read_error = runner.report_error
+                return
             data = report.read_bytes()
+            runner.saved_report = report, data
     except OSError as exc:
         outcome.report_read_error = type(exc).__name__
         return
@@ -1165,11 +1181,10 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
     is kept and the error names `what` was lost."""
     log({"_meta": FOLLOWUP_META, "kind": kind, "name": record.name, **meta,
          "at": time.strftime("%Y-%m-%d %H:%M:%S")})
+    attempts.append(TurnRunner(attempts[-1]))
+    attempts[-1].follow_up_kind = kind
     if report is not None:
         _clear_report(report, log)
-    attempts.append(TurnRunner(attempts[-1]))
-    if kind == FOLLOWUP_EXPECT:
-        attempts[-1].expect_base = done
     try:
         _run_turn_logged(record, prompt, done.thread_id, timeout, effort,
                          on_thread, log, attempts[-1])
@@ -1188,6 +1203,8 @@ def _send_follow_up(*, record: AgentRecord, attempts: list[TurnRunner],
         return False
     if report is not None:
         _read_report(attempts[-1], report)
+    if kind != FOLLOWUP_EXPECT:
+        attempts[-1].follow_up_kind = ""
     return True
 
 
@@ -1239,7 +1256,7 @@ def _follow_up_on_missing(*, record: AgentRecord, attempts: list[TurnRunner],
         if not ok:
             return
         _join_expect(done, followed)
-        attempts[-1].expect_base = None
+        attempts[-1].follow_up_kind = ""
         done = followed
     verdict = expect_verdict(expect, done.text, completed=_completed(done))
     if verdict is not None:
@@ -1415,6 +1432,8 @@ class _Servers:
                 self._close(server, interrupt)
             finally:
                 runner.saved_report = self.wait.report_restore
+                runner.report_error = self.wait.report_error
+                self.wait.report_error = ""
                 self.wait.restore_report(stopped=self.session is None)
                 if self.session is None:
                     runner.outcome.declined_edits.extend(
