@@ -2114,13 +2114,20 @@ def test_snapshot_error_before_continuation(tmp_path, monkeypatch, worker_report
     assert failures and outcome.text.startswith("final report")
 
 
+def _assert_dispute(report, expected):
+    disputed, = report.parent.glob("report.disputed.*.md")
+    assert disputed.read_bytes() == expected
+    archived, = [m for m in AgentStore("w").events() if m.get("_meta") == "report_disputed"]
+    assert archived["path"] == str(disputed)
+
+
 @pytest.mark.parametrize("status", ["completed", "failed", "interrupted"])
-@pytest.mark.parametrize("wrapper", [True, False, "child"])
+@pytest.mark.parametrize("wrapper", ["wrapper", "silent", "child"])
 def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held_turn,
                                       status, wrapper):
     record, report = worker_report
     original = TurnRunner.on_event
-    ended = _turn_event(protocol.N_TURN_COMPLETED, "t-late" if wrapper else "t-kid")
+    ended = _turn_event(protocol.N_TURN_COMPLETED, "t-late" if wrapper != "silent" else "t-kid")
 
     def finish(runner, message):
         if ended(message):
@@ -2129,25 +2136,24 @@ def test_child_finishes_after_wrapper(tmp_path, monkeypatch, worker_report, held
         original(runner, message)
 
     monkeypatch.setattr(TurnRunner, "on_event", finish)
-    if wrapper:
+    if wrapper != "silent":
         # Either writer can leave exactly these bytes before the same
         # wrapper verdict. The next child write destroys the only copy.
         writer = "t-late" if wrapper == "child" else "t-wrap"
         held_turn.when(_turn_event(protocol.N_TURN_STARTED, writer),
                        lambda: report.write_bytes(b"wrapper report"))
-    scenario = "subrep-late" if wrapper else "subrep-silent"
+    scenario = "subrep-late" if wrapper != "silent" else "subrep-silent"
     outcome = wire.run_fake_turn(tmp_path, monkeypatch, scenario,
                                  sandbox=record.sandbox, role=record.role)
     assert len(wire.turn_starts(tmp_path)) == 2
     assert AgentStore("w").read_answer() == outcome.text
     assert outcome.report_source == "file"
-    if wrapper and status != "completed":
+    if wrapper != "silent" and status != "completed":
         assert outcome.report_read_error == "AmbiguousReportWriter"
         assert outcome.text.startswith("## Report\n### Done\nfirst")
         assert "waiting for the last report" in outcome.text
         assert report.read_bytes() == b"partial"
-        disputed, = report.parent.glob("report.disputed.*.md")
-        assert disputed.read_bytes() == b"wrapper report"
+        _assert_dispute(report, b"wrapper report")
         return
     expected = "## Report\n### Done\nfirst"
     if status == "completed":
@@ -2198,10 +2204,7 @@ def test_failed_child_inside_wrapper(tmp_path, monkeypatch, worker_report, held_
     assert store.read_answer() == outcome.text and report.read_bytes() == b"same"
     selection, = [m for m in store.events() if m.get("_meta") == events.REPORT_META]
     assert selection["read_error"] == "AmbiguousReportWriter"
-    disputed, = report.parent.glob("report.disputed.*.md")
-    assert disputed.read_bytes() == b"same"
-    archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
-    assert archived["path"] == str(disputed)
+    _assert_dispute(report, b"same")
 
 
 @pytest.mark.parametrize("stage", [
@@ -2448,8 +2451,7 @@ def test_successful_child_after_failed_writer(tmp_path, monkeypatch, worker_repo
         assert outcome.report_read_error == "AmbiguousReportWriter"
         assert outcome.text.startswith("## Report\n### Done\nfirst")
         assert "waiting for the last report" in outcome.text
-        disputed, = report.parent.glob("report.disputed.*.md")
-        assert disputed.read_bytes() == b"rejected"
+        _assert_dispute(report, b"rejected")
 
 
 def test_silent_restore_denied(tmp_path, monkeypatch, worker_report):
@@ -2962,8 +2964,7 @@ def test_late_child_removes_candidate(tmp_path, monkeypatch, worker_report, held
     assert outcome.report_read_error == ("FileNotFoundError" if data is None else "EmptyReport")
     assert outcome.text.startswith("## Report\n### Done\nfirst")
     assert AgentStore("w").read_answer() == outcome.text
-    disputed, = report.parent.glob("report.disputed.*.md")
-    assert disputed.read_bytes() == b"wrapper report"
+    _assert_dispute(report, b"wrapper report")
     assert (report.read_bytes() if report.exists() else None) == data
 
 
@@ -3126,10 +3127,7 @@ def test_solo_wrapper_before_failed_child(tmp_path, monkeypatch, worker_report, 
             "unreadable": b"wrapper report"}.get(order, b"later draft")
     assert (read(report) if report.exists() else None) == live
     if order != "locked":
-        disputed, = report.parent.glob("report.disputed.*.md")
-        assert disputed.read_bytes() == (b"later draft" if order == "before" else b"wrapper report")
-        archived, = [m for m in store.events() if m.get("_meta") == "report_disputed"]
-        assert archived["path"] == str(disputed)
+        _assert_dispute(report, b"later draft" if order == "before" else b"wrapper report")
 
 
 @pytest.mark.parametrize("writer", ["wrapper", "late"])
