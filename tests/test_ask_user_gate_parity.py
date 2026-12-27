@@ -311,7 +311,7 @@ SLEEPER = [sys.executable, "-c", "import time; time.sleep(30)"]
 
 @pytest.mark.parametrize("kind", ["check", "argv", "hook"])
 def test_a_launch_that_never_answers_is_a_verdict_naming_its_argv(
-        kind, monkeypatch, tmp_path):
+        kind, monkeypatch, tmp_path, capsys):
     """A hung half fails its case by name instead of hanging the suite.
 
     The hook launch hands the sleeper 1 MB it never reads: the timeout covers
@@ -336,11 +336,88 @@ def test_a_launch_that_never_answers_is_a_verdict_naming_its_argv(
         launched = SLEEPER
     # 2.4-3.7 s measured 2026-09-29; the sleeper's own 30 s is the failure.
     elapsed = time.monotonic() - start
-    assert elapsed < 20, f"the 2 s timeout took {elapsed:.1f} s"
+    diagnostic = capsys.readouterr().err
+    assert elapsed < 20, (f"{kind} took {elapsed:.3f}s with a 2s timeout, "
+                          f"{sys.version=} {sys.executable=} {code=} {text=} {diagnostic=}")
+    assert re.search(r"parity timeout pid=\d+ start=[\d.]+s wait=[\d.]+s "
+                     r"cleanup=[\d.]+s exit=-?\d+ argv=", diagnostic), diagnostic
     assert code == _PARITY.TIMED_OUT, text
     assert not isinstance(code, int), "a hang must not look like a return code"
     expected = re.escape(f"<no answer in 2 s from {ascii(launched)}>")
     assert re.fullmatch(expected.replace("PATH", "[^']+"), text), text
+
+
+@pytest.mark.parametrize("kind", ["argv", "hook"])
+def test_timeout_releases_inherited_handles(kind, monkeypatch, tmp_path):
+    # The grandchild holds a lock as well as both output handles. A prompt
+    # verdict alone would miss a change that left that process running.
+    marker = tmp_path / "locked"
+    release = tmp_path / "release"
+    child = """
+import os, sys, time
+with open(sys.argv[1], 'w+b') as stream:
+    if os.name == 'nt':
+        import msvcrt
+        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(stream, fcntl.LOCK_EX)
+    stream.write(b'ready')
+    stream.flush()
+    end = time.monotonic() + 30
+    while time.monotonic() < end and not os.path.exists(sys.argv[2]):
+        time.sleep(0.05)
+"""
+    command = [sys.executable, "-c", child, str(marker), str(release)]
+    relay = [sys.executable, "-c", f"import subprocess; subprocess.call({command!r})"]
+    # 0.51 s including a 0.5 s timeout on Windows 3.13.13, 2026-12-27.
+    monkeypatch.setattr(_PARITY, "LAUNCH_TIMEOUT", 5)
+    start = time.monotonic()
+    try:
+        if kind == "argv":
+            code, text = _PARITY.argv_verdict(relay, ["--check", "ls"])
+        else:
+            code, text = _PARITY.hook_verdict(relay, b"x" * (1 << 20))
+        elapsed = time.monotonic() - start
+        assert elapsed < 20, f"{kind} waited {elapsed:.3f}s for the grandchild"
+        assert code == _PARITY.TIMED_OUT, text
+        assert not _PARITY._LAUNCHES._live
+        with marker.open("r+b") as stream:
+            # The grandchild can finish releasing its lock after its parent.
+            deadline = time.monotonic() + _PARITY.REAP_TIMEOUT
+            while True:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            assert stream.read() == b"ready"
+    finally:
+        release.touch()  # also stop a survivor when testing a regression
+
+
+def test_parallel_launches_keep_both_binary_streams():
+    with _PARITY.launch_pool(4) as pool:
+        runs = []
+        for i in range(8):
+            payload = b"\x00\xff\r\n" * 50000 if i % 2 else None
+            command = [sys.executable, "-c",
+                       "import sys; data = sys.stdin.buffer.read(); "
+                       f"sys.stdout.buffer.write(data + bytes([{i}])*200000); "
+                       f"sys.stderr.buffer.write(bytes([{255-i}])*200000); sys.exit(7)"]
+            runs.append((pool.submit(_PARITY.launch, command, payload), payload))
+        for i, (run, payload) in enumerate(runs):
+            result = run.result()
+            assert result.returncode == 7
+            assert result.stdout == (payload or b"") + bytes([i]) * 200000
+            assert result.stderr == bytes([255-i]) * 200000
 
 
 # What _stub_main passes as --exe: any existing file will do, and naming one

@@ -30,10 +30,12 @@ import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.normpath(os.path.join(HERE, os.pardir))
@@ -537,6 +539,10 @@ LAUNCH_TIMEOUT = 120
 # must never compare equal to one.
 TIMED_OUT = "timeout"
 
+# Reaping after termination took <1 ms on Windows 3.13.13 (2026-12-27).
+# A failed kill must not buy another full launch timeout.
+REAP_TIMEOUT = 2
+
 
 def resolve_jobs(cli: "int | None", environ=os.environ) -> int:
     """Launches at a time: --jobs, else $PARITY_JOBS, else DEFAULT_JOBS capped
@@ -556,6 +562,69 @@ def resolve_jobs(cli: "int | None", environ=os.environ) -> int:
     return value
 
 
+@contextlib.contextmanager
+def _windows_child(argv, **streams):
+    """A private job per launch, including any interpreter redirector's child.
+
+    The plugin ships without llm_loop.win_job. Start suspended so even a
+    wrapper that immediately spawns the real gate cannot escape assignment.
+    Popen closes the primary thread handle, hence NtResumeProcess.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    resume = ctypes.WinDLL("ntdll").NtResumeProcess
+    resume.argtypes = [wintypes.HANDLE]
+    job = kernel.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        process = subprocess.Popen(argv, creationflags=0x00000004, **streams)  # CREATE_SUSPENDED
+        try:
+            if not kernel.AssignProcessToJobObject(job, int(process._handle)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if resume(int(process._handle)):
+                raise OSError("cannot resume the parity child")
+            yield process
+        finally:
+            try:
+                if not kernel.TerminateJobObject(job, 1):
+                    raise ctypes.WinError(ctypes.get_last_error())
+            finally:
+                if process.returncode is None:
+                    process.kill()  # also covers failure before assignment
+                    process.wait(timeout=REAP_TIMEOUT)
+    finally:
+        kernel.CloseHandle(job)
+
+
+def _stop(process):
+    if os.name == "nt":
+        process.kill()  # wakes wait(), then _windows_child ends the job
+    elif process.returncode is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@contextlib.contextmanager
+def _posix_child(argv, **streams):
+    # Popen.__exit__ would wait without a deadline even after a failed reap.
+    process = subprocess.Popen(argv, start_new_session=True, **streams)
+    try:
+        yield process
+    finally:
+        if process.returncode is None:
+            _stop(process)
+            process.wait(timeout=REAP_TIMEOUT)
+
+
 class _Launches:
     """The children in flight, so that a run stopped early -- an exception in
     a worker, Ctrl+C -- kills them rather than waiting each one out, and starts
@@ -566,19 +635,21 @@ class _Launches:
         self._live = set()
         self._aborted = False
 
-    def start(self, argv: "list[str]", stdin) -> subprocess.Popen:
+    @contextlib.contextmanager
+    def start(self, argv: "list[str]", **streams):
         if self._aborted:
             raise RuntimeError("the parity run was aborted")
-        process = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE)
-        with self._lock:
-            self._live.add(process)
-            aborted = self._aborted
-        # abort() ran between the check above and the add: it did not see this
-        # child, so it is killed here.
-        if aborted:
-            process.kill()
-        return process
+        child = _windows_child if os.name == "nt" else _posix_child
+        with child(argv, **streams) as process:
+            with self._lock:
+                self._live.add(process)
+                aborted = self._aborted
+            try:
+                if aborted:  # abort() missed this launch during Popen
+                    _stop(process)
+                yield process
+            finally:
+                self.finish(process)
 
     def finish(self, process: subprocess.Popen) -> None:
         with self._lock:
@@ -589,7 +660,7 @@ class _Launches:
             self._aborted = True
             live = list(self._live)
         for process in live:
-            process.kill()
+            _stop(process)
 
     def reopen(self) -> None:
         """Only once no worker is left: the next main() starts afresh."""
@@ -616,30 +687,36 @@ def launch(argv: "list[str]", payload: "bytes | None" = None
     reads a payload larger than the pipe buffer (HOOK_CASES has 200 KB ones)
     held the launch forever, timeout or not. The price: hook mode reads a file here and a pipe in a real
     session, which both halves' readers (json.load, fread) do not tell apart.
+
+    Capture both outputs in private files too. A second communicate() after
+    kill waits for EOF from every descendant that inherited a pipe. wait()
+    only needs the direct child, even if another writer still has a handle.
     """
-    stdin_file = None
-    try:
-        if payload is None:
-            stdin = subprocess.DEVNULL
-        else:
-            stdin = stdin_file = tempfile.TemporaryFile()
-            stdin_file.write(payload)
-            stdin_file.seek(0)
-        process = _LAUNCHES.start(argv, stdin)
-    finally:
-        if stdin_file is not None:
-            stdin_file.close()  # the child holds its own handle
-    try:
-        with process:
+    started = time.monotonic()
+    with contextlib.ExitStack() as files:
+        stdin = subprocess.DEVNULL
+        if payload is not None:
+            stdin = files.enter_context(tempfile.TemporaryFile())
+            stdin.write(payload)
+            stdin.seek(0)
+        stdout = files.enter_context(tempfile.TemporaryFile())
+        stderr = files.enter_context(tempfile.TemporaryFile())
+        with _LAUNCHES.start(argv, stdin=stdin, stdout=stdout, stderr=stderr) as process:
+            waiting = time.monotonic()
             try:
-                stdout, stderr = process.communicate(timeout=LAUNCH_TIMEOUT)
+                process.wait(timeout=LAUNCH_TIMEOUT)
             except subprocess.TimeoutExpired:
-                process.kill()
-                process.communicate()
-                return None
-    finally:
-        _LAUNCHES.finish(process)
-    return subprocess.CompletedProcess(argv, process.returncode, stdout, stderr)
+                expired = time.monotonic()
+            else:
+                expired = None
+        if expired is not None:
+            print(f"parity timeout pid={process.pid} start={waiting-started:.3f}s "
+                  f"wait={expired-waiting:.3f}s cleanup={time.monotonic()-expired:.3f}s "
+                  f"exit={process.returncode} argv={ascii(argv)}", file=sys.stderr)
+            return None
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(argv, process.returncode, stdout.read(), stderr.read())
 
 
 def timed_out(argv: "list[str]") -> "tuple[str, str]":
