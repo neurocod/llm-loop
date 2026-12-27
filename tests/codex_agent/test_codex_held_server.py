@@ -2695,6 +2695,8 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
             # The second pair of writers must have fresh thread IDs.
             message = json.loads(json.dumps(message).replace("th-kid", "th-kid2")
                                  .replace("th-late", "th-late2"))
+            if _turn_event(protocol.N_TURN_STARTED, "t-main")(message):
+                report.write_bytes(b"confirmed replacement")
         if _turn_event(protocol.N_TURN_STARTED, "t-late")(message):
             report.write_bytes(b"B" if runner.follows else b"A")
         if _turn_event(protocol.N_TURN_COMPLETED, "t-late")(message):
@@ -2716,7 +2718,7 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
                               commands=wire.GATES[:1] if kind == "gate" else [],
                               expect="^MISSING" if kind == "expect" else "")
     assert outcome.status == "completed" and not outcome.error
-    assert outcome.text.startswith("## Report\n### Done\nfirst")
+    assert outcome.text.startswith("confirmed replacement")
     assert AgentStore("w").read_answer() == outcome.text
     assert copies == [b"A", b"A", b"A", b"B"] + ([b"A"] if denials == 3 else [])
     files = list(report.parent.glob("report.disputed.*.md"))
@@ -2730,6 +2732,7 @@ def test_disputes_across_follow_up(tmp_path, monkeypatch, worker_report, kind, d
     "create", "write", "log", "denied", "partial", "short", "cleanup", "close",
     "retry-denied", "retry-partial", "retry-log", "retry-before",
     "rename", "renamed", "collision", "interrupt-cleanup", "log-error", "log-masked", "log-bug",
+    "marked",
 ])
 def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, stage, caplog):
     record, report = worker_report
@@ -2792,6 +2795,14 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
         if failure == "denied":
             raise PermissionError
         raise KeyboardInterrupt
+
+    if stage == "marked":
+        def mark(wrapper, name, value):
+            object.__setattr__(wrapper, name, value)
+            if name == "archived" and value is not None:
+                interrupt()
+
+        monkeypatch.setattr(subagent_wait._WrapperCandidate, "__setattr__", mark)
 
     def capture(path):
         if path == report and stopped:
@@ -2887,7 +2898,7 @@ def test_disputed_copy_failure(tmp_path, monkeypatch, worker_report, held_turn, 
     assert disputed.read_bytes() == b"rejected"
     entries = [m for m in store.events() if m.get("_meta") == "report_disputed"]
     leftovers = list(report.parent.glob("report.disputed.*.tmp"))
-    assert len(copies) == (1 if log_failure or stage == "renamed" else 2)
+    assert len(copies) == (1 if log_failure or stage in ("renamed", "marked") else 2)
     if log_failure:
         assert logs == [str(disputed)] * 2
     if copy_error:

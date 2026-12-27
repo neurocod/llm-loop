@@ -271,8 +271,10 @@ class SubAgentWait:
         # answer. Otherwise interrupt recovery reads the live draft.
         self.reports.publish(attempt)
         if wrapper and wrapper.archived is None and archive and report_text(archive[1]):
-            wrapper.archived = DisputeCopy(archive)
-            self.pending_disputes.append(wrapper.archived)
+            # Shutdown recovery may only see the queue after Ctrl+C.
+            dispute = DisputeCopy(archive)
+            self.pending_disputes.append(dispute)
+            wrapper.archived = dispute
         self.retry_dispute()
         self.reports.restore_report(stopped=stopped)
         if stopped:
