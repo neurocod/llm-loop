@@ -165,6 +165,44 @@ def test_store_failure_keeps_previous_export(tmp_path, monkeypatch, worker_repor
     assert report["read_error"] == "AnswerNotStored" and "turnId" not in report
 
 
+@pytest.mark.parametrize("error", [RuntimeError, OSError])
+@pytest.mark.parametrize("locked", [False, True])
+def test_gate_exception_after_confirmation(tmp_path, monkeypatch, worker_report, locked, error):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    store = AgentStore("w")
+    store.write_answer("previous")
+    failure = error("gate crashed")
+
+    def gate(*args):
+        path.write_bytes(b"disputed")
+        raise failure
+
+    def blocked(self, text):
+        raise PermissionError("locked store")
+
+    if locked:
+        monkeypatch.setattr(AgentStore, "write_answer", blocked)
+    with pytest.raises(error) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "message-replacement", gate, record=record)
+    assert caught.value is failure
+    report, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and report["_meta"] == events.REPORT_META
+    copy, = path.parent.glob("report.disputed.*.md")
+    assert copy.read_bytes() == b"disputed"
+    if locked:
+        assert report["read_error"] == "AnswerNotStored, AmbiguousReportWriter"
+        assert "turnId" not in report
+        assert isinstance(failure.__cause__, PermissionError)
+        assert store.read_answer() == "previous" and path.read_bytes() == b"disputed"
+    else:
+        assert report["read_error"] == "AmbiguousReportWriter"
+        assert report["turnId"] == "t1"
+        assert store.read_answer().startswith("first") and path.read_bytes() == b"first"
+        if error is OSError:
+            assert "Gates not finished" in store.read_answer()
+
+
 def test_failed_expect_restores_author(tmp_path, monkeypatch, worker_report):
     record, path = worker_report
     run = turn._run_turn_logged

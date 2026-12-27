@@ -1687,6 +1687,31 @@ def test_message_report_before_first_hold_observation(held_turn, worker_report, 
     assert archived["path"] == str(copy) and copy.read_bytes() == b"automatic file"
 
 
+def test_message_report_interrupted_confirmation(held_turn, worker_report, monkeypatch):
+    record, report = worker_report
+    assign = TurnRunner.__setattr__
+    stop = KeyboardInterrupt("during confirmation")
+
+    def interrupt(runner, name, value):
+        assign(runner, name, value)
+        if name == "confirmed" and value and value.turn_id == "t-self":
+            assert runner.outcome.text == "successful message"
+            raise stop
+
+    monkeypatch.setattr(TurnRunner, "__setattr__", interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        held_turn("held-draft-tagged-prior-success",
+                  arrives=_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                  sandbox=record.sandbox, role=record.role, report_contract="message-v2")
+    assert caught.value is stop
+    store = AgentStore("w")
+    assert store.read_answer().startswith("automatic answer")
+    assert report.read_bytes() == b"automatic answer"
+    selection, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and selection["_meta"] == events.REPORT_META
+    assert (selection["threadId"], selection["turnId"]) == ("th-fake", "t-self")
+
+
 @pytest.mark.parametrize("boundary", ["before-reply", "after-reply", "after-store"])
 def test_message_report_interrupted_resend(held_turn, worker_report, monkeypatch, boundary):
     record, report = worker_report

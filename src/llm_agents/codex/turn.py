@@ -906,7 +906,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             reason = str(failure) or type(failure).__name__
             runner.unfinished_gates = _gate_failure_note(
                 attempts, record.gates, reason=f"{command}: {reason}")
-            if isinstance(failure, KeyboardInterrupt):
+            if isinstance(failure, KeyboardInterrupt) or runner.export:
                 raise  # The outer handler publishes after recovering the answer.
             try:
                 _publish(attempts, record.name, store)
@@ -1004,6 +1004,16 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 except OSError as exc:
                     raise interrupt from exc
             raise
+        except Exception as failure:
+            # A retry log or gate can fail after the worker answered. Make
+            # one store attempt, preserving the original exception even if
+            # that write fails too. Normal publication is outside this try.
+            if attempts[-1].confirmed:
+                try:
+                    _publish(attempts, record.name, store)
+                except Exception as exc:
+                    raise failure from exc
+            raise
         else:
             # Ctrl+C during the closing log writes must find the answer on disk.
             outcome = attempts[-1].outcome
@@ -1034,7 +1044,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     else:
                         outcome.report_read_error = last.export.finish(last.stored)
                         if last.confirmed and not last.stored:
-                            outcome.report_read_error = "AnswerNotStored"
+                            outcome.report_read_error = ", ".join(filter(None, (
+                                "AnswerNotStored", outcome.report_read_error)))
                 except KeyboardInterrupt as exc:
                     interrupted = exc
                     outcome.report_read_error = "KeyboardInterrupt"
@@ -1078,8 +1089,9 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     if last.export and not last.confirmed:
         # Gate output alone must not replace a previous call's answer.
         return account, text
-    if last.confirmed and not text:
-        # A resend can be interrupted before its start reply and _carry_over.
+    if last.confirmed and (not text or last.outcome.message_text != last.confirmed.text):
+        # Ctrl+C can precede a resend reply or split confirmation from the
+        # update of _last_success. The held drain can then restore older text.
         text = last.outcome.text = last.outcome.message_text = last.confirmed.text
     # Interrupt recovery may have just restored a failed follow-up's base.
     if text:
