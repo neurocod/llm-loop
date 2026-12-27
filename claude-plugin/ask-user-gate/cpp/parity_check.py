@@ -669,7 +669,7 @@ def _wait(process):
 
 def _wait_kqueue(process):
     import select
-    with select.kqueue() as queue:
+    with contextlib.closing(select.kqueue()) as queue:
         event = select.kevent(process.pid, filter=select.KQ_FILTER_PROC,
                               flags=select.KQ_EV_ADD, fflags=select.KQ_NOTE_EXIT)
         try:

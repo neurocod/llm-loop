@@ -498,37 +498,44 @@ def test_posix_group_signal_precedes_reap(monkeypatch, event):
     assert calls == (["observe", "reap"] if event == "lost" else ["observe", "group", "reap"])
 
 
-@pytest.mark.parametrize("outcome", ["exit", "before_registration", "timeout",
-                                     errno.ESRCH, errno.EPERM, errno.ENOMEM])
-def test_kqueue_without_waitid(monkeypatch, outcome):
-    import contextlib
+@pytest.mark.parametrize(("outcome", "code"), [
+    ("exit", None), ("timeout", None),
+    ("exception", errno.ESRCH), ("exception", errno.EPERM), ("exception", errno.ENOMEM),
+    ("error_event", errno.ESRCH), ("error_event", errno.EPERM), ("error_event", errno.ENOMEM),
+])
+def test_kqueue_without_waitid(monkeypatch, outcome, code):
     import select
 
+    calls = []
+
     def control(events, count, timeout):
+        calls.append("control")
         assert events == [(42, 1, 2, 4)]
         assert count == 1 and timeout == _PARITY.LAUNCH_TIMEOUT
-        if outcome == "before_registration":
-            raise ProcessLookupError
-        if isinstance(outcome, int):
-            return [SimpleNamespace(flags=select.KQ_EV_ERROR, data=outcome)]
+        if outcome == "exception":
+            raise OSError(code, os.strerror(code))
+        if outcome == "error_event":
+            return [SimpleNamespace(flags=select.KQ_EV_ERROR, data=code)]
         return [SimpleNamespace(flags=0, data=0)] if outcome == "exit" else []
 
-    queue = SimpleNamespace(control=control)
+    # Like macOS Python 3.10, expose close() without a context manager.
+    queue = SimpleNamespace(control=control, close=lambda: calls.append("close"))
     monkeypatch.setattr(_PARITY, "os", SimpleNamespace(name="posix", strerror=os.strerror))
-    for key, value in dict(kqueue=lambda: contextlib.nullcontext(queue),
+    for key, value in dict(kqueue=lambda: queue,
                            kevent=lambda pid, filter, flags, fflags: (pid, filter, flags, fflags),
                            KQ_FILTER_PROC=1, KQ_EV_ADD=2, KQ_NOTE_EXIT=4, KQ_EV_ERROR=8).items():
         monkeypatch.setattr(select, key, value, raising=False)
     process = SimpleNamespace(pid=42, args=["relay"])
-    if outcome in (errno.EPERM, errno.ENOMEM):
+    if outcome in ("exception", "error_event") and code != errno.ESRCH:
         with pytest.raises(OSError) as error:
             _PARITY._wait(process)
-        assert error.value.errno == outcome
+        assert error.value.errno == code
     elif outcome == "timeout":
         with pytest.raises(subprocess.TimeoutExpired):
             _PARITY._wait(process)
     else:
         _PARITY._wait(process)
+    assert calls == ["control", "close"]
 
 
 def test_slow_reap_keeps_timeout_diagnostic(monkeypatch, capsys):
