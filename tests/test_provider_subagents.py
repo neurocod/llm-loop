@@ -588,10 +588,15 @@ def test_network_unknown_child_never_charges_main_or_resolves_ambiguous_wait():
                         "codexErrorInfo": "responseStreamDisconnected"}}
     assert not network.observe({"method": "error", "params": params}, 0, "", "root")
     assert not network.pending and network.seconds(10) == 0
-    for thread in ("one", "two"):
-        assert network.observe({"method": "error", "params": dict(params, threadId=thread)}, 10, "")
+    assert network.observe({"method": "error", "params": dict(params, threadId="one")}, 10, "")
+    assert network.observe({"method": "error", "params": params}, 12, "")
+    assert network.pending == {"one": 12}
+    assert network.observe({"method": "error", "params": dict(params, threadId="two")}, 14, "")
     assert not network.observe({"method": "turn/completed", "params": params}, 20, "")
     assert set(network.pending) == {"one", "two"}
+    assert network.observe(turn("turn/completed", "one", "shared"), 21, "")
+    assert not network.observe({"method": "turn/completed", "params": params}, 22, "")
+    assert network.pending == {"two": 14}
 
 
 def _run_worker_stream(monkeypatch, server, initial):
@@ -625,7 +630,7 @@ def _run_worker_stream(monkeypatch, server, initial):
 @pytest.mark.parametrize("phase", [
     "ordinary", "closed", "live", "buffered", "timeout", "chain", "interrupt",
     "failed-chain", "network", "child-network", "nested-child", "anonymous-child",
-    "threadless", "nested-threadless", "near-end", "late-child"])
+    "threadless", "nested-threadless", "child-replay", "near-end", "late-child"])
 def test_sibling_wait_boundary(monkeypatch, reader, phase):
     from llm_agents.codex.turn import DEFAULT_TURN_TIMEOUT_S
 
@@ -646,7 +651,8 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
     start = _main_work("auto", "cmd")
     start["method"] = "item/started"
     work = _main_work("auto", "cmd")
-    child_retry = phase in ("child-network", "nested-child", "threadless", "nested-threadless")
+    child_retry = phase in ("child-network", "nested-child", "threadless",
+                            "nested-threadless", "child-replay")
     reconnect = child_retry or phase in ("network", "anonymous-child")
     timeout = reconnect or phase in ("timeout", "chain", "late-child")
     drain = timeout or phase in ("live", "buffered", "failed-chain", "near-end")
@@ -680,11 +686,18 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
                 **identity, "turnId": name, "willRetry": True,
                 "error": {"message": "waiting for network",
                           "codexErrorInfo": "responseStreamDisconnected"}}})
+            if phase == "child-replay":
+                retry = server.events[-1]["params"]
+                server.events.append({"method": "error", "params": dict(retry, threadId="other")})
         if phase == "anonymous-child":
             server.events.append({"method": "turn/completed", "params": {"turn": {
                 "id": "anonymous", "rootTurnId": "first", "status": "completed"}}})
         if reconnect or phase in ("chain", "near-end"):
             server.events.append(turn("turn/started", "root", "brief"))
+            if phase == "child-replay":
+                server.events.append(turn("turn/completed", "other", "child-turn", status="completed"))
+                server.events.append({"method": "turn/completed", "params": {"turn": {
+                    "id": "child-turn", "rootTurnId": "first", "status": "completed"}}})
             if child_retry:
                 completion = turn("turn/completed", "child", "child-turn", status="completed")
                 if phase.endswith("threadless"):
@@ -718,7 +731,8 @@ def test_sibling_wait_boundary(monkeypatch, reader, phase):
         at = now[0]
         if name == "anonymous":
             at = 40
-        if name == "child-turn" and child_retry and pending["method"] == "turn/completed":
+        if (name == "child-turn" and child_retry and pending["method"] == "turn/completed"
+                and (phase != "child-replay" or pending["params"].get("threadId") == "child")):
             at = 150
         if name == "brief" and phase != "failed-chain" and pending["method"] == "turn/started":
             at = 100 if reconnect else end / 2

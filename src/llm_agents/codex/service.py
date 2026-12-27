@@ -192,6 +192,9 @@ class NetworkWait:
     since: str = ""
     pending: dict[str, float] = field(default_factory=dict)
     pending_turns: dict[str, str] = field(default_factory=dict)
+    # A replay can outlive the wait. An empty binding means that multiple
+    # children used this turn ID, even if only one is still reconnecting.
+    child_threads: dict[str, str] = field(default_factory=dict)
     main_thread: str = ""
     child_s: float = 0.0
     credited_at: Optional[float] = None
@@ -266,14 +269,14 @@ class NetworkWait:
         """Fold a run's event; return whether the visible state changed."""
         self.main_thread = main_thread or self.main_thread
         thread = codex_app_event_thread(message)
-        if not thread and codex_app_from_sub_agent(message, self.main_thread):
-            # rootTurnId alone cannot identify the recovering child.
-            turn = codex_app_event_turn(message.get("params"))
-            matches = [key for key, name in self.pending_turns.items()
-                       if turn and name == turn and key != self.main_thread]
-            if len(matches) != 1:
-                return False
-            thread = matches[0]
+        turn = codex_app_event_turn(message.get("params")) or ""
+        if codex_app_from_sub_agent(message, self.main_thread):
+            if not thread:
+                thread = self.child_threads.get(turn, "")
+                if not thread or thread == self.main_thread or self.pending_turns.get(thread) != turn:
+                    return False
+            elif turn and self.child_threads.setdefault(turn, thread) != thread:
+                self.child_threads[turn] = ""
         thread = thread or self.main_thread
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
@@ -287,7 +290,7 @@ class NetworkWait:
                 self.credited_at = now
             self.last = now
             self.pending[thread] = now
-            self.pending_turns[thread] = codex_app_event_turn(message.get("params")) or ""
+            self.pending_turns[thread] = turn
             self.tries += 1
             return True
         if thread in self.pending and (
