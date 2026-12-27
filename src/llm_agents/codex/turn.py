@@ -566,9 +566,8 @@ class TurnRunner(MainAttempt):
     def _on_sub_agent(self, message: dict, item: Optional[dict]) -> None:
         """A sub-agent's event: its work and its tokens count, nothing else.
 
-        Its errors are dropped too: a child that fails reports to the main
-        thread, which decides whether the turn fails — recording the child's
-        error here would fail a turn whose main thread then completes it.
+        Only the child tracker keeps its errors. The main thread decides
+        whether a child's failure should fail the parent turn.
 
         What it says about its own lifetime is kept, though — see `subs`: the
         main thread may answer before it is done. A grandchild's spawn is

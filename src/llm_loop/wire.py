@@ -844,12 +844,15 @@ def _codex_app_item(item: Any) -> dict:
     return normalised
 
 
-def codex_app_verdict(params: dict, *, prior_error: bool = False, child: bool = False) -> dict:
-    """A legacy completion may carry just a direct ID. Preserve any explicit
-    failure before defaulting that shorthand to success."""
+def codex_app_turn_payload(params: dict) -> dict:
+    """Legacy completions carry verdict fields directly, even without an ID.
+    The caller decides whether the notification belongs to its turn."""
     turn = params.get("turn")
-    if turn is None:
-        turn = params if params.get("turnId") else {}
+    return params if turn is None else turn
+
+
+def codex_app_verdict(params: dict, *, prior_error: bool = False, child: bool = False) -> dict:
+    turn = codex_app_turn_payload(params)
     # Child reports retain diagnostics alongside an explicit successful
     # status. Reclassifying them as failed can turn a finished child into a cut.
     if child and turn.get("status"):

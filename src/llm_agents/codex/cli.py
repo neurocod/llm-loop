@@ -18,7 +18,7 @@ from typing import Iterable, Optional
 from llm_loop.appserver import WRITE_TIMEOUT_S
 from llm_loop.wire import (
     codex_app_event_thread, codex_app_from_sub_agent, codex_app_learn_main_thread,
-    codex_app_parse_event_turn,
+    codex_app_parse_event_turn, codex_app_turn_payload,
 )
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
@@ -709,7 +709,7 @@ def _child_messages(store: AgentStore, path: str) -> int:
         if item is not None and item.get("type") == "agentMessage":
             texts.append(text_of(item))
         elif message.get("method") == N_TURN_COMPLETED:
-            texts += [text_of(done) for done in (params.get("turn") or {}).get(
+            texts += [text_of(done) for done in codex_app_turn_payload(params).get(
                 "items") or [] if isinstance(done, dict)
                 and done.get("type") == "agentMessage"]
         if texts:

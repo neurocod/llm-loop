@@ -1240,6 +1240,117 @@ def test_reply_boundary(tmp_path, order):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("fields, expected", [
+    ({"status": "interrupted"}, "interrupted"),
+    ({"error": {"message": "denied"}}, "failed"),
+])
+def test_untagged_failure(reader_name, fields, expected, tmp_path):
+    import json
+    from llm_loop import wire
+
+    reader = _spawn_reader(reader_name)
+    start = turn("turn/started", "root", "next")
+    end = {"method": "turn/completed", "params": {"threadId": "root", **fields}}
+    reader.on_event(start)
+    reader.on_event(end)
+    assert wire.codex_app_event(end) == {
+        "type": "turn.failed", "error": "denied" if "error" in fields else expected}
+    if reader_name == "worker":
+        assert reader.done and reader.outcome.status == expected
+    else:
+        assert not reader.done
+        reader.on_event(turn("turn/completed", "root", "next"))
+        assert reader.done and reader.main_verdict() is None
+    log = tmp_path / "events.jsonl"
+    log.write_text("\n".join(map(json.dumps, [{"_meta": codex_events.TURN_META}, start, end]))
+                   + "\n", encoding="utf-8")
+    assert codex_events.last_turn_trace(log).status == expected
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("tags, fields, expected", [
+    ({"turnId": "a"}, {}, ("failed", "lost", "serverOverloaded")),
+    ({}, {"status": "failed"}, ("failed", "lost", "serverOverloaded")),
+    ({"turnId": "a"}, {"status": "completed"}, ("completed", "lost", "serverOverloaded")),
+    ({"turnId": "a"}, {"error": {"message": "denied", "codexErrorInfo": "other"}},
+     ("failed", "denied", "other")),
+    ({"turnId": "a", "willRetry": True}, {}, ("completed", "", "")),
+    ({"turnId": "other"}, {}, ("completed", "", "")),
+    ({"turnId": "a", "turn": {"id": "other"}}, {}, ("completed", "", "")),
+])
+def test_child_diagnostic(reader_name, tags, fields, expected):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "root", "a"))
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", **tags,
+                     "error": {"message": "lost", "codexErrorInfo": "serverOverloaded"}}})
+    assert reader.subs.open_threads() == {"kid": "a"}
+    reader.on_event(turn("turn/completed", "kid", "a", **fields))
+    fate, = reader.subs.fates()
+    assert (fate.status, fate.error, fate.error_kind) == expected
+    reader.on_event(turn("turn/completed", "root", "a"))
+    assert reader.done and reader.main_verdict() is None
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("source", ["anonymous", "named", "untagged"])
+def test_early_child_diagnostic(reader_name, source):
+    reader = _spawn_reader(reader_name)
+    if source == "untagged":
+        reader.on_event(turn("turn/started", "kid", ""))
+        reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "lost"}})
+        end = {"method": "turn/completed", "params": {"threadId": "kid"}}
+    elif source == "anonymous":
+        event = anonymous("error", "a")
+        event["params"]["error"] = "lost"
+        reader.on_event(event)
+        end = turn("turn/completed", "kid", "a")
+    else:
+        reader.on_event({"method": "error", "params": {
+            "threadId": "kid", "turnId": "a", "error": "lost"}})
+        end = anonymous("turn/completed", "a")
+    reader.on_event(end)
+    fate, = reader.subs.fates()
+    assert (fate.thread_id, fate.status, fate.error) == ("kid", "failed", "lost")
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_late_child_diagnostic(reader_name):
+    reader = _spawn_reader(reader_name)
+    reader.on_event(turn("turn/started", "kid", "a"))
+    reader.on_event({"method": "error", "params": {"threadId": "kid", "error": "old"}})
+    reader.subs.interrupt_open(0)
+    reader.subs.write_off(0)
+    reader.on_event(turn("turn/started", "kid", "b"))
+    reader.on_event(turn("turn/completed", "kid", "a"))
+    assert reader.subs.open_threads() == {"kid": "b"}
+    reader.on_event({"method": "error", "params": {
+        "threadId": "kid", "turnId": "a", "error": "replay"}})
+    reader.on_event(turn("turn/completed", "kid", "b"))
+    assert [(f.status, f.error, f.state) for f in reader.subs.fates()] == [
+        ("failed", "old", "cut"), ("completed", "", "finished")]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+def test_direct_child_log(reader_name, capsys):
+    from types import SimpleNamespace
+    from llm_agents.codex import cli
+
+    reader = _spawn_reader(reader_name)
+    events = [link_record(), turn("turn/started", "kid", "a")]
+    for thread, text in (("root", "parent"), ("kid", "child")):
+        events.append({"method": "turn/completed", "params": {
+            "threadId": thread, "turnId": "a", "items": [
+                message(thread, "a", text)["params"]["item"]]}})
+    for event in events:
+        reader.on_event(event)
+    fate, = reader.subs.fates()
+    assert fate.answer == "child"
+    cli._child_messages(SimpleNamespace(events=lambda: iter(events), name="w"), "/root/kid")
+    assert capsys.readouterr().out.splitlines() == ["--- message of /root/kid:", fate.answer]
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 def test_direct_child_failure(reader_name):
     reader = _spawn_reader(reader_name)
     reader.on_event(turn("turn/started", "kid", "a"))

@@ -13,9 +13,9 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Collection, Iterator, Optional, Union
 
-from llm_loop.wire import codex_app_event_thread, codex_app_verdict
+from llm_loop.wire import codex_app_event_thread, codex_app_turn_payload, codex_app_verdict
 
-from .protocol import N_TURN_COMPLETED, N_TURN_STARTED
+from .protocol import N_ERROR, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
 from .events import text_of, changed_paths, completed_item, event_turn_id
 from .subagent_report import (
@@ -275,6 +275,9 @@ class _Child:
     # Only messages with an established owner are consumed. A delayed
     # identity can insert a boundary anywhere in the unassigned stream.
     early: dict[str, list[tuple[int, dict]]] = field(default_factory=dict)
+    # Named errors can precede a start or outlive a cut. An untagged
+    # error on a nameless start belongs only to that opening.
+    errors: dict[Union[str, int], object] = field(default_factory=dict)
     unassigned: list[tuple[int, dict]] = field(default_factory=list)
     openings: dict[int, int] = field(default_factory=dict)
     # A tagged spawn or displaced start can own a prefix before there
@@ -818,6 +821,7 @@ class SubAgentTracker:
                 self._restore_history(child, child.provisional, child.opened)
                 child.provisional = None
             child.ended.add(child.owner)
+            child.errors.pop(child.owner, None)
             child.early.pop(child.owner, None)
         # Even a sole message tag can be stale. Until a start is observed
         # the first name inherits the held spawn's clock. An active drain
@@ -956,14 +960,24 @@ class SubAgentTracker:
             if item.get("type") == "fileChange" and thread and turn_id:
                 self._linked_threads.setdefault(turn_id, thread)
             self.on_item(self._turn_key(thread, turn_id), turn_id, item)
-        elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED):
+        elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED, N_ERROR):
             if not thread and not turn_id:
                 return
+            if message["method"] == N_ERROR and params.get("willRetry"):
+                return
             key = self._turn_key(thread, turn_id)
-            if message["method"] == N_TURN_STARTED:
+            if message["method"] == N_ERROR:
+                child = self._child(key)
+                if not turn_id:
+                    if not child.running or not child.opened or child.pending_start:
+                        return
+                    turn_id = child.turn_id
+                if turn_id not in child.ended:
+                    child.errors.setdefault(turn_id or child.opened, params.get("error") or params)
+            elif message["method"] == N_TURN_STARTED:
                 self.on_turn_started(key, turn_id)
             else:
-                turn = codex_app_verdict(params, child=True)
+                turn = codex_app_turn_payload(params)
                 self.on_turn_completed(key, {**turn, "id": turn_id})
 
     def _turn_key(self, thread: str, turn_id: str) -> ChildKey:
@@ -975,7 +989,11 @@ class SubAgentTracker:
                 if (child.turn_id == turn_id or child.past(turn_id) or turn_id in child.early
                         or (turn_id and child.running and child.owner == turn_id)):
                     return key
-            return self._linked_threads.get(turn_id) or anonymous
+            linked = self._linked_threads.get(turn_id)
+            if linked:
+                return linked
+            candidates = [key for key, child in self._children.items() if turn_id in child.errors]
+            return candidates[0] if len(candidates) == 1 else anonymous
         if turn_id and anonymous in self._children:
             child = self._children.pop(anonymous)
             known = self._children.get(thread)
@@ -990,6 +1008,7 @@ class SubAgentTracker:
         """Only the thread address was missing. Keep the original result
         objects: an in-flight prompt may already refer to them."""
         known.files.extend(child.files)
+        known.errors.update(child.errors)
         # A verdict alone may have identified the spawn provisionally.
         # An earlier event gets first claim, just as if linked immediately.
         first = child.opened_at or (child.last.ended_at if child.last else 0)
@@ -1307,16 +1326,20 @@ class SubAgentTracker:
             result.ended_at = self._event_order
         if result.turn_id:
             child.ended.add(result.turn_id)
+        unnamed = child.errors.pop(result.opened, None)
+        prior = child.errors.pop(result.turn_id, None) or unnamed
+        verdict = codex_app_verdict({"turn": turn}, prior_error=bool(prior), child=True)
         error = turn.get("error")
         result.said.replay(turn.get("items") or [])
-        result.status = str(turn.get("status") or "completed")
+        result.status = str(verdict["status"])
         result.starts_seen = self._starts
         if result is child.last:
             result.close_pending()
         result.cut = result.cut and result.status != "completed"
-        result.error = str((error.get("message") if isinstance(error, dict)
-                            else error) or "")
-        result.error_kind = error_kind(error)
+        detail = error.get("message") if isinstance(error, dict) else error
+        fallback = prior.get("message") if isinstance(prior, dict) else prior
+        result.error = str(detail or fallback or "")
+        result.error_kind = error_kind(error) or error_kind(prior)
 
     def on_item(self, thread: ChildKey, turn_id: str, item: dict) -> None:
         """A completed item on a child's own thread (`turn_id` as the event
