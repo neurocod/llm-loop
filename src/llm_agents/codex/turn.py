@@ -17,7 +17,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 from llm_loop.wire import CACHED_INPUT_TOKENS, INPUT_TOKENS, OUTPUT_TOKENS
 from llm_loop.wire import codex_app_event_thread, codex_app_from_sub_agent, codex_app_total_counts
@@ -295,8 +295,8 @@ class _HeldReport:
     owners: frozenset[str] = frozenset()
     possible_children: frozenset[ChildWriter] = frozenset()
     child_finished: bool = False
-    pending: list[tuple[Optional[MainTurn], str, _HeldBytes, frozenset[str], bool, bool]] = field(
-        default_factory=list)
+    pending: list[Union[_HeldBytes, tuple[
+        Optional[MainTurn], str, _HeldBytes, frozenset[str], bool, bool]]] = field(default_factory=list)
     selected: bool = False
 
     @staticmethod
@@ -379,7 +379,13 @@ class _HeldReport:
         # Even the first start can follow an unreported write, for
         # example from a child cut without a terminal notification.
         if not self.selected:
-            self.observe(subs)
+            observed = self.observe(subs)
+            # A pending verdict can establish a draft before this start.
+            # Compare its bytes in event order even if the RPC replies late.
+            if self.pending:
+                self.pending.append(observed)
+            else:
+                self.matches_draft(wait, observed.snapshot)
         self.active.add(name)
 
     def missed_read(self, wait: SubAgentWait, error: str) -> None:
@@ -388,9 +394,21 @@ class _HeldReport:
             self.known_draft = wait.failed_draft
         self.uncertain(wait, error)
 
+    def matches_draft(self, wait: SubAgentWait,
+                      current: Optional[tuple[Path, Optional[bytes]]]) -> bool:
+        # A missed read leaves the draft possible. A readable change ends
+        # its lifetime, even if a later writer reproduces the same bytes.
+        if current is None or self.known_draft is None:
+            return False
+        if current == self.known_draft:
+            return True
+        if wait.failed_draft == self.known_draft:
+            wait.failed_draft = None
+        self.known_draft = None
+        return False
+
     def recover_draft(self, wait: SubAgentWait, current: tuple[Path, Optional[bytes]]) -> bool:
-        known, self.known_draft = self.known_draft, None
-        if current != known:
+        if not self.matches_draft(wait, current):
             return False
         self.clear_uncertainty(wait)
         wait.failed_draft = current
@@ -433,9 +451,13 @@ class _HeldReport:
             self.settled(wait, requested)
 
     def settled(self, wait: SubAgentWait, requested: Optional[MainTurn]) -> None:
-        for candidate, name, observed, owners, child, success in self.pending:
+        for event in self.pending:
             if self.selected:
                 break
+            if isinstance(event, _HeldBytes):
+                self.matches_draft(wait, event.snapshot)
+                continue
+            candidate, name, observed, owners, child, success = event
             idle_child = candidate is None
             ours = not idle_child and candidate is requested
             self.selected = ours and success
@@ -478,28 +500,30 @@ class _HeldReport:
         wait.snapshot_error = ""
         wait.preserve_file = False
 
-    @staticmethod
-    def confirm(wait: SubAgentWait, report: Path) -> bool:
+    def confirm(self, wait: SubAgentWait) -> bool:
         # Never turn a previously unreadable draft into a checkpoint
         # just because the path became readable at a later verdict.
         if wait.report_error:
-            current = _HeldReport.read(wait, report)
-            _HeldReport.uncertain(wait, wait.report_error, current)
+            current = self.read(wait, self.report)
+            if current and self.recover_draft(wait, current):
+                return True
+            self.uncertain(wait, wait.report_error, current)
             return False
-        error = wait.save_report(report)
+        error = wait.save_report(self.report)
         if error:
-            error = wait.save_report(report)
+            error = wait.save_report(self.report)
         if error:
             if not wait.failed_draft or error != wait.snapshot_error:
-                _HeldReport.uncertain(wait, error)
+                self.missed_read(wait, error)
             return False
+        self.known_draft = None
         wait.snapshot_error = ""
         wait.preserve_file = False
         return True
 
     def paused_verdict(self, wait: SubAgentWait, success: bool) -> None:
         if success:
-            if self.confirm(wait, self.report):
+            if self.confirm(wait):
                 assert wait.report_restore is not None
                 self.checkpoint = wait.report_restore
         else:
@@ -670,16 +694,16 @@ class TurnRunner(MainAttempt):
 
     def checkpoint_hold(self, report: Path, *, refresh: bool = False) -> None:
         wait = self.servers.wait
-        if not _HeldReport.confirm(wait, report):
-            # A failed child refresh leaves the paused checkpoint available
-            # for comparison, even when rollback has not been armed.
-            if not refresh:
-                self._held_checkpoint = _HeldReport(report, wait.report_restore)
+        previous = self._held_checkpoint
+        checkpoint = previous.checkpoint if refresh and previous else wait.report_restore
+        held = self._held_checkpoint = _HeldReport(
+            report, checkpoint, known_draft=previous.known_draft if previous else None)
+        if not held.confirm(wait):
             return
         # Keep a known draft quarantined. Otherwise only an automatic start
         # should arm rollback, even on the second hold of the same server.
         assert wait.report_restore is not None
-        self._held_checkpoint = _HeldReport(report, wait.report_restore)
+        held.checkpoint = wait.report_restore
         if not wait.failed_draft:
             wait.report_restore = None
 
@@ -1445,6 +1469,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
                 # If the pause ended under a lock, the first start may
                 # provide the first readable baseline for the resend.
                 runner._held_checkpoint.boundary = _HeldBytes(wait.failed_draft, error)
+                runner._held_checkpoint.matches_draft(wait, wait.failed_draft)
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
     runner.network.child_threads = dict(ended.network.child_threads)

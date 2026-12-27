@@ -585,7 +585,10 @@ def held_child_turn():
                 writer_child_done()
                 for name in ("t-a", "t-b"):
                     root_turn(name)
-                    fail("automatic failed", "other", turn_id=name)
+                    if name == "t-b" and "-success-" in SCENARIO:
+                        root_done(name)
+                    else:
+                        fail("automatic failed", "other", turn_id=name)
             elif "-known-" in SCENARIO:
                 writer_child_done()
                 root_turn("t-a")

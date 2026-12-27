@@ -996,7 +996,62 @@ def test_unchanged_after_locked_start(
     assert not outcome.report_read_error
 
 
-@pytest.mark.parametrize("mode", ["unanswered", "disputed", "pause", "child"])
+@pytest.mark.parametrize("reply", ["before", "after"])
+@pytest.mark.parametrize("mode", ["baseline", "start", "between", "verdict"])
+def test_reused_draft_after_change(
+        held_turn, worker_report, write_on_start, monkeypatch, mode, reply):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-a", b"draft")
+    if mode != "between":
+        write_on_start("t-b", b"other")
+    write_on_start("t-main2", b"draft")
+    count = 4 if mode == "start" else 2
+    failures, locked = _deny_reads(report, count)
+    reads = []
+
+    def read(path):
+        data = locked(path)
+        if path == report:
+            reads.append(data)
+            if mode == "between" and len(reads) == 1:
+                # The handoff still saw the draft. Only the start sees the change.
+                report.write_bytes(b"other")
+        return data
+
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-b"),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", read))
+    if mode == "verdict":
+        scenario = "held-writers-" + _reply_order("aAbBrR", reply)
+        arrives = KID_ENDED
+    else:
+        scenario = "held-writers-double-" + _reply_order("rR", reply)
+        arrives = _turn_event(protocol.N_TURN_COMPLETED, "t-b")
+    outcome = held_turn(scenario, arrives=arrives, sandbox=record.sandbox, role=record.role)
+    assert len(failures) == count
+    if mode == "between":
+        assert reads[:2] == [b"draft", b"other"]
+    _check_report(outcome, report, b"draft")
+    assert not outcome.report_read_error
+
+
+def test_known_draft_on_locked_redrop(held_turn, worker_report, write_on_start, monkeypatch):
+    record, report = worker_report
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-a", b"draft")
+    failures, locked = _deny_reads(report, 2)
+    arrivals = [KID_ENDED]
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-main2"),
+                   lambda: arrivals.append(_turn_event(protocol.N_TURN_COMPLETED, "t-new")))
+    held_turn.when(_turn_event(protocol.N_TURN_STARTED, "t-new"),
+                   lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
+    outcome = held_turn("held-writers-paArXDZ", arrives=lambda m: arrivals[-1](m),
+                        sandbox=record.sandbox, role=record.role)
+    assert len(failures) == 2
+    _check_report(outcome, report, b"partial", retries=2)
+
+
+@pytest.mark.parametrize("mode", ["unanswered", "disputed", "pause", "success", "child"])
 def test_recover_after_missed_read(
         held_turn, worker_report, write_on_start, monkeypatch, mode):
     record, report = worker_report
@@ -1013,8 +1068,8 @@ def test_recover_after_missed_read(
         write_on_start("t-a", b"draft")
         before = _turn_event(protocol.N_TURN_STARTED, "t-b")
         scenario = "held-writers-aAbBh" if mode == "disputed" else "held-writers-kaAbBh"
-        if mode == "pause":
-            scenario = "held-writers-double-prR"
+        if mode in ("pause", "success"):
+            scenario = f"held-writers-double-{mode}-prR"
             arrives = _turn_event(protocol.N_TURN_COMPLETED, "t-b")
     held_turn.when(before, lambda: monkeypatch.setattr(type(report), "read_bytes", locked))
     outcome = held_turn(scenario, arrives=arrives, sandbox=record.sandbox, role=record.role)
