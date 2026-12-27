@@ -635,6 +635,89 @@ def test_child_address_previous_turn(reader):
             else attempt.stream.aggregate_usage()["input_tokens"]) == 100
 
 
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+@pytest.mark.parametrize("link", ["completion", "edit", "usage", "parent", "stale"])
+def test_child_address_partial(reader, link):
+    from llm_agents.codex.turn import TurnRunner
+    from llm_loop import wire
+
+    attempt = _named_reader(reader)
+
+    def report(name, thread="", **total):
+        event = anonymous("thread/tokenUsage/updated", name)
+        if thread:
+            event["params"]["threadId"] = thread
+        event["params"]["tokenUsage"] = {"total": total}
+        attempt.on_event(event)
+
+    def counts():
+        if reader == "loop":
+            return wire.codex_token_counts({"usage": attempt.stream.aggregate_usage()})
+        out = attempt.outcome
+        return out.input_tokens, out.cached_input_tokens, out.output_tokens
+
+    report("previous", "child", inputTokens=40, cachedInputTokens=10, outputTokens=5)
+    attempt.on_event(anonymous("turn/started", "kid"))
+    if link == "stale":
+        report("kid", inputTokens=30, outputTokens=50)
+    else:
+        report("kid", inputTokens=100)
+    if link in ("completion", "stale"):
+        attempt.on_event(turn("turn/completed", "child", "kid", status="completed"))
+    elif link == "edit":
+        attempt.on_event(_child_edit("a"))
+    elif link == "parent":
+        record = link_record("kid")
+        record["params"]["item"]["agentThreadId"] = "child"
+        attempt.on_event(record)
+    else:
+        report("kid", "child", outputTokens=6)
+    expected = (40 if link == "stale" else 100, 10, 6 if link == "usage" else 5)
+    assert counts() == expected
+    if reader == "worker":
+        attempt = TurnRunner(attempt)
+        attempt.outcome.thread_id = "root"
+        assert counts() == expected
+    attempt.on_event(turn("turn/started", "child", "next"))
+    report("next", inputTokens=150)
+    assert counts() == (150, *expected[1:])
+
+
+def _check_child_logs(records, tmp_path, monkeypatch, capsys, expected):
+    import json
+    from types import SimpleNamespace
+    from llm_agents.codex import cli
+
+    path = tmp_path / "events.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+    assert codex_events.last_turn_trace(path).file_changes == expected
+    store = SimpleNamespace(has_events=lambda: True, events=lambda: iter(records))
+    monkeypatch.setattr(cli, "AgentStore", lambda name: store)
+    assert cli.cmd_logs(SimpleNamespace(name="w", child="", tail=0)) == 0
+    assert capsys.readouterr().out.count("~ ") == expected
+
+
+@pytest.mark.parametrize("reader", ["worker", "loop"])
+def test_child_collision(reader, tmp_path, monkeypatch, capsys):
+    attempt = _named_reader(reader)
+    records = [{"_meta": codex_events.TURN_META}, turn("turn/started", "root", "first")]
+    first = anonymous("item/completed", "kid")
+    first["params"]["item"] = _child_edit("a")["params"]["item"]
+    other = _child_edit("a")
+    other["params"].update(threadId="other")
+    other["params"]["item"]["changes"][0]["path"] = "b.py"
+    for event in (turn("turn/started", "child", "kid"), first,
+                  turn("turn/started", "other", "kid"), other, other):
+        attempt.on_event(event)
+        records.append(event)
+    if reader == "worker":
+        assert attempt.outcome.file_changes == 2
+    attempt.subs.interrupt_open(1)
+    attempt.subs.write_off(1)
+    assert sorted(path for fate in attempt.subs.fates() for path in fate.files) == ["a.py", "b.py"]
+    _check_child_logs(records, tmp_path, monkeypatch, capsys, 2)
+
+
 def test_inherited_spawn_usage():
     from llm_agents.codex.turn import TurnRunner
 
@@ -669,8 +752,7 @@ def _child_edit(key):
 
 @pytest.mark.parametrize("reader", ["worker", "loop"])
 @pytest.mark.parametrize("order", ["named", "anonymous-first", "anonymous-last"])
-def test_child_files_in_resend(reader, order, tmp_path):
-    import json
+def test_child_files_in_resend(reader, order, tmp_path, monkeypatch, capsys):
     from types import SimpleNamespace
     from llm_agents.codex.subagent_wait import SubAgentWait
     from llm_agents.codex.turn import _carry_over, _next_attempt
@@ -713,12 +795,7 @@ def test_child_files_in_resend(reader, order, tmp_path):
     assert fate.files == ["a.py", "a.py"]
     assert worker.subs.retry_prompt("retry", "worker", 1).text.count("a.py") == 2
 
-    def traced():
-        path = tmp_path / "events.jsonl"
-        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
-        return codex_events.last_turn_trace(path).file_changes
-
-    assert traced() == 2
+    _check_child_logs(records, tmp_path, monkeypatch, capsys, 2)
     other = _child_edit("a")
     other["params"]["threadId"] = "other"
     deliver(other)
@@ -729,7 +806,7 @@ def test_child_files_in_resend(reader, order, tmp_path):
     expected = 4 if order == "named" else 3
     if reader == "worker":
         assert worker.outcome.file_changes == expected
-    assert traced() == expected
+    _check_child_logs(records, tmp_path, monkeypatch, capsys, expected)
 
 
 def test_worker_child_replay_links_anonymous_start():

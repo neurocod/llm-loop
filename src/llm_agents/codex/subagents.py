@@ -13,11 +13,13 @@ from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import Collection, Iterator, Optional, Union
 
-from llm_loop.wire import codex_app_event_thread, codex_app_turn_payload, codex_app_verdict
+from llm_loop.wire import (
+    codex_app_event_thread, codex_app_token_usage, codex_app_turn_payload, codex_app_verdict,
+)
 
-from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
+from .protocol import N_ERROR, N_ITEM_STARTED, N_TOKEN_USAGE, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
-from .events import text_of, changed_paths, completed_item, event_turn_id
+from .events import CompletedWork, activity_turn, text_of, changed_paths, completed_item, event_turn_id
 from .subagent_report import (
     ANSWER_CHARS, PROMPT_CHARS, SubAgentFate, _capped, _verdict, full_text_hint,
 )
@@ -214,16 +216,6 @@ ChildKey = Union[str, tuple[str]]
 def _error_text(error: object) -> str:
     detail = error.get("message") if isinstance(error, dict) else error
     return str(detail or "")
-
-
-def activity_turn(item: dict) -> str:
-    """The child's turn, distinct from the parent turn carrying this item."""
-    if item.get("type") == "subAgentActivity" and item.get("kind") == "completed":
-        prefix = "subagent-completed-"
-        tag = str(item.get("id") or "")
-        if tag.startswith(prefix):
-            return tag[len(prefix):]
-    return ""
 
 
 @dataclass(frozen=True)
@@ -773,7 +765,8 @@ class SubAgentTracker:
         # A follow-up inherits the bill but starts with a fresh child roster.
         # Keep resolved verdicts, including those delivered without an ID.
         self._ended_children: set[tuple[str, str]] = set()
-        self._usage_threads: dict[str, str] = dict(earlier._usage_threads) if earlier else {}
+        self._child_work = earlier._child_work if earlier else CompletedWork()
+        self.usage: dict[ChildKey, dict] = dict(earlier.usage) if earlier else {}
         if earlier:
             self._ended_children.update(earlier._ended_children)
             for child in earlier._children.values():
@@ -1072,32 +1065,30 @@ class SubAgentTracker:
         return False
 
     def _note_thread(self, thread: str, name: str) -> None:
-        # An empty value marks conflicting addresses. Never choose between them.
-        if thread and name and self._usage_threads.setdefault(name, thread) != thread:
-            self._usage_threads[name] = ""
+        if self._child_work.note_thread(thread, name):
+            pending = self.usage.pop((name,), None)
+            if pending:
+                self._apply_usage(thread, pending, late=True)
 
-    def usage_key(self, thread: str, name: str, totals: dict) -> ChildKey:
-        """Keep an anonymous reading separate from the main thread's bill.
-        Move it to the unique named address before comparing the next snapshot."""
-        if not name:
-            return thread
-        known = self._usage_threads.get(name)
-        anonymous = (name,)
-        if not known:
-            return thread or anonymous
-        if anonymous in totals:
-            # A preceding turn may already have billed the named thread.
-            # Apply the late-snapshot rule to the whole anonymous reading.
-            reading = totals.pop(anonymous)
-            prior = totals.get(known)
-            # The worker stores tuples, the provider stores named counters.
-            keys = prior.keys() if isinstance(prior, dict) else range(len(reading))
-            if prior is None or all(reading[k] >= prior[k] for k in keys):
-                totals[known] = reading
-        return known
+    def _apply_usage(self, key: ChildKey, reading: dict, *, late: bool) -> None:
+        prior = self.usage.get(key, {})
+        if late and any(value < prior.get(field, 0) for field, value in reading.items()):
+            return
+        self.usage[key] = {**prior, **reading}
+
+    def observe_usage(self, message: dict, *, late: bool = False) -> None:
+        thread = codex_app_event_thread(message)
+        name = event_turn_id(message.get("params"))
+        if name is None:
+            return
+        self._note_thread(thread, name)
+        reading = codex_app_token_usage(message, sparse=True)
+        if reading:
+            key = thread or self._child_work.threads.get(name) or (name,)
+            self._apply_usage(key, reading, late=late or self.usage_late(thread, name))
 
     def usage_late(self, thread: str, name: str) -> bool:
-        thread = thread or self._usage_threads.get(name, "")
+        thread = thread or self._child_work.threads.get(name, "")
         child = self._children.get(thread)
         inherited = (thread, name) in self._ended_children
         if not name:
@@ -1109,7 +1100,7 @@ class SubAgentTracker:
             return True
         if child and child.running and child.turn_id == name:
             return False
-        if thread and self._usage_threads.get(name) == "":
+        if thread and self._child_work.threads.get(name) == "":
             return False
         # A reading can be the only event carrying the thread ID.
         # Consult the anonymous verdict without changing the roster.
@@ -1117,13 +1108,16 @@ class SubAgentTracker:
         return ("", name) in self._ended_children or (
             anonymous is not None and anonymous.past(name))
 
-    def on_child_message(self, message: dict, *, replay: bool = False) -> None:
+    def on_child_message(self, message: dict) -> bool:
         """A notification already classified as a child's, including records
-        of grandchildren on their parent's thread."""
+        of grandchildren on their parent's thread. Return whether work repeated."""
         thread = codex_app_event_thread(message)
         turn_id = event_turn_id(message.get("params"))
         if turn_id is None:
-            return
+            return False
+        if message.get("method") == N_TOKEN_USAGE:
+            self.observe_usage(message)
+            return False
         self._note_thread(thread, turn_id)
         params = message.get("params") or {}
         item = completed_item(message)
@@ -1138,19 +1132,20 @@ class SubAgentTracker:
             self.on_record(item)
             # A replay can still link an anonymous turn to its thread.
             key = self._turn_key(thread, turn_id)
-            if not replay:
-                self.on_item(key, turn_id, item)
+            if self._child_work.replay(message, item, child=True):
+                return True
+            self.on_item(key, turn_id, item)
         elif message.get("method") in (N_TURN_STARTED, N_TURN_COMPLETED, N_ERROR):
             if not thread and not turn_id:
-                return
+                return False
             if message["method"] == N_ERROR and params.get("willRetry"):
-                return
+                return False
             key = self._turn_key(thread, turn_id)
             if message["method"] == N_ERROR:
                 child = self._child(key)
                 if not turn_id:
                     if not child.running or not child.opened or child.pending_start:
-                        return
+                        return False
                     turn_id = child.turn_id
                 if turn_id not in child.ended:
                     self._event_order += 1
@@ -1161,12 +1156,15 @@ class SubAgentTracker:
             else:
                 turn = codex_app_turn_payload(params)
                 self.on_turn_completed(key, {**turn, "id": turn_id})
+        return False
 
     def _turn_key(self, thread: str, turn_id: str) -> ChildKey:
         # A spawn alone proves no association, even with only one open
         # spawn: the anonymous turn could be another child's restart.
         anonymous = (turn_id,)
         if not thread:
+            if self._child_work.threads.get(turn_id) == "":
+                return anonymous
             for key, child in self._children.items():
                 if (child.turn_id == turn_id or child.past(turn_id) or turn_id in child.early
                         or (turn_id and child.running and child.owner == turn_id)):
@@ -1176,7 +1174,7 @@ class SubAgentTracker:
                 return linked
             candidates = [key for key, child in self._children.items() if turn_id in child.errors]
             return candidates[0] if len(candidates) == 1 else anonymous
-        if turn_id and anonymous in self._children and self._usage_threads.get(turn_id) != "":
+        if turn_id and anonymous in self._children and self._child_work.threads.get(turn_id) != "":
             child = self._children.pop(anonymous)
             known = self._children.get(thread)
             if known is None:

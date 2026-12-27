@@ -157,12 +157,44 @@ def text_of(item: dict) -> str:
     return message if isinstance(message, str) else ""
 
 
+def activity_turn(item: dict) -> str:
+    """The child's turn, distinct from the parent turn carrying this item."""
+    if item.get("type") == "subAgentActivity" and item.get("kind") == "completed":
+        prefix = "subagent-completed-"
+        tag = str(item.get("id") or "")
+        if tag.startswith(prefix):
+            return tag[len(prefix):]
+    return ""
+
+
 class CompletedWork:
     """Work identities for one caller turn, including resends and follow-ups."""
 
     def __init__(self) -> None:
         self._seen: set[tuple[str, str, str]] = set()
-        self._child_threads: dict[tuple[str, str], set[str]] = {}
+        # Missing means unknown, "" means conflicting. An address belongs
+        # to the turn even if it has never delivered this particular item.
+        self.threads: dict[str, str] = {}
+        self._anonymous: dict[str, set[str]] = {}
+
+    def note_thread(self, thread: str, name: str) -> bool:
+        """True only on the first binding, when pending readings can move."""
+        if not thread or not name:
+            return False
+        if name in self.threads:
+            if self.threads[name] != thread:
+                self.threads[name] = ""
+            return False
+        self.threads[name] = thread
+        self._seen.update((thread, name, key) for key in self._anonymous.get(name, ()))
+        return True
+
+    def logged_replay(self, message: dict, item: Optional[dict], child: bool) -> bool:
+        if child:
+            self.note_thread(codex_app_event_thread(message), logged_turn_id(message) or "")
+        if item and (name := activity_turn(item)):
+            self.note_thread(str(item.get("agentThreadId") or ""), name)
+        return item is not None and self.replay(message, item, child=child)
 
     def replay(self, message: dict, item: dict, *, child: bool = False) -> bool:
         if item.get("type") not in ("commandExecution", "fileChange"):
@@ -174,15 +206,14 @@ class CompletedWork:
         if not name or not isinstance(item_id, str) or not item_id:
             return False
         thread = codex_app_event_thread(message)
-        if child:
-            # Only a child-marked delivery may change address. An anonymous
-            # item can match one named delivery, never two distinct threads.
-            threads = self._child_threads.setdefault((name, item_id), set())
-            if thread in threads:
+        if child and not thread:
+            seen = self._anonymous.setdefault(name, set())
+            if item_id in seen:
                 return True
-            alias = len(threads) == 1 and (not thread or "" in threads)
-            threads.add(thread)
-            return alias
+            seen.add(item_id)
+            thread = self.threads.get(name, "")
+            if not thread:
+                return False
         key = thread, name, item_id
         if key in self._seen:
             return True
@@ -732,8 +763,12 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
                 # Cut, or the turn about them sent: no longer waiting.
                 trace.waiting_sub_agents = 0
             continue
+        item = completed_item(message)
+        child = codex_app_from_sub_agent(message, main)
+        if work.logged_replay(message, item, child):
+            continue
         if message.get("method") == N_TURN_COMPLETED:
-            if codex_app_from_sub_agent(message, main):
+            if child:
                 # A sub-agent finishing is not this turn ending (it is still
                 # activity: its items below count like the main thread's).
                 continue
@@ -749,8 +784,7 @@ def last_turn_trace(path: Path) -> Optional[TurnTrace]:
             trace.status = "" if trace.sub_agent_phase else active.verdict(status)
             trace.ended = bool(trace.status)
             continue
-        item = completed_item(message)
-        if item is None or work.replay(message, item, child=codex_app_from_sub_agent(message, main)):
+        if item is None:
             continue
         commands, file_changes = item_work(item)
         trace.commands += commands

@@ -197,7 +197,8 @@ class _CodexEventStream:
         return None if self._owner.connection.resolve(item) else item
 
     def aggregate_usage(self):
-        return wire.codex_app_usage_sum(self._usage_by_thread.values())
+        return wire.codex_app_usage_sum(
+            [*self._usage_by_thread.values(), *self._wait.subs.usage.values()])
 
     def next_item(self, deadline=None):
         try:
@@ -242,8 +243,8 @@ class _CodexEventStream:
         """Update the thread's bill and return any selected usage event to publish."""
         thread = wire.codex_app_event_thread(message)
         if wire.codex_app_from_sub_agent(message, self.thread_id):
-            name = wire.codex_app_event_turn(message.get("params")) or ""
-            thread = self._wait.subs.usage_key(thread, name, self._usage_by_thread)
+            self._wait.subs.observe_usage(message, late=late)
+            return None
         prior = self._usage_by_thread.get(thread)
         usage = wire.codex_app_token_usage(message, prior)
         if usage is None:

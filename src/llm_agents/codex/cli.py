@@ -30,7 +30,7 @@ from .events import (
     STEER_META, SUB_AGENTS_CUT, SUB_AGENTS_FOLLOW_UP, SUB_AGENTS_META,
     SUB_AGENTS_WAITING, TURN_META, NETWORK_WAIT_META,
     CompletedWork, TurnTrace, capacity_retry_note, completed_item, edit_decision, ends_with_turn_close, follow_up_kind,
-    item_work, logged_turn_id, text_of,
+    TURN_REQUEST_META, activity_turn, item_work, logged_turn_id, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED
@@ -50,7 +50,6 @@ from .service import (
 )
 from .subagent_report import logged_fates, render_log_line
 from .subagents import (
-    activity_turn,
     DONE_TURN, RESTART_TURN, RETRY_TURN, SUB_AGENT_GRACE_S, SUB_AGENT_INTERRUPT_S,
 )
 from .turn import (
@@ -613,15 +612,18 @@ def cmd_logs(args: argparse.Namespace) -> int:
                 lines.append(f"--- ignored {message['method']}: {reason}")
                 continue
         main = codex_app_learn_main_thread(message, main)
+        if meta == TURN_REQUEST_META:
+            main = str(message.get("threadId") or main)
+        child = codex_app_from_sub_agent(message, main)
         note = capacity_retry_note(message)
-        if note and not codex_app_from_sub_agent(message, main):
+        if note and not child:
             lines.append(f"--- {note}")
             continue
         item = completed_item(message)
-        if item is None or work.replay(message, item):
+        if work.logged_replay(message, item, child) or item is None:
             continue
         mark = ""
-        if codex_app_from_sub_agent(message, main):
+        if child:
             mark = f"[{sub_paths.get(codex_app_event_thread(message), 'sub-agent')}] "
         kind = item.get("type")
         if kind == "commandExecution":

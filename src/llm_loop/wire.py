@@ -770,7 +770,8 @@ def codex_app_total_counts(total: dict, prior: Optional[tuple]) -> Optional[tupl
     return tuple(counts) if measured else None
 
 
-def codex_app_token_usage(message: dict, prior: Optional[dict] = None) -> Optional[dict]:
+def codex_app_token_usage(message: dict, prior: Optional[dict] = None, *,
+                          sparse: bool = False) -> Optional[dict]:
     """One thread's cumulative token counts so far (``tokenUsage.total``), in
     the normalized loop event shape; None for another notification, {}
     for one that carries no total.
@@ -786,10 +787,13 @@ def codex_app_token_usage(message: dict, prior: Optional[dict] = None) -> Option
         return {}
     params = message.get("params") or {}
     usage = (params.get("tokenUsage") or {}).get("total") or {}
-    counts = codex_app_total_counts(usage, _codex_counts(prior))
+    fields = (INPUT_TOKENS, CACHED_INPUT_TOKENS, OUTPUT_TOKENS)
+    # Preserve absence until an anonymous child's thread is known.
+    base = tuple((prior or {}).get(key) for key in fields) if sparse else _codex_counts(prior)
+    counts = codex_app_total_counts(usage, base)
     if counts is None:
         return {}
-    return dict(zip((INPUT_TOKENS, CACHED_INPUT_TOKENS, OUTPUT_TOKENS), counts))
+    return {key: value for key, value in zip(fields, counts) if value is not None}
 
 
 def codex_app_usage_sum(readings) -> Optional[dict]:
