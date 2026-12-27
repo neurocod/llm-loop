@@ -419,6 +419,7 @@ class MainTurnActivity:
 
     def __init__(self) -> None:
         self._open: dict[str, None] = {}
+        self._announced: set[str] = set()
         self._ended: dict[str, str] = {}
         self._requested = ""
         # None while awaiting a reply, "" for logs without request markers.
@@ -444,9 +445,16 @@ class MainTurnActivity:
         return name in self._ended
 
     def started(self, name: str) -> bool:
+        # A reply can activate a turn before its first start. Only an
+        # actual announcement makes a later named start a replay.
+        if name and name in self._announced:
+            return False
+        announced = name
         name = name or self.current
         if name and name in self._ended:
             return False
+        if announced:
+            self._announced.add(announced)
         if not name:
             # A server without turn IDs reuses the empty slot on every start.
             self._ended.pop("", None)
@@ -477,6 +485,7 @@ class MainTurnActivity:
             return
         current = self.current
         self._ended.setdefault(name, status)
+        self._announced.discard(name)
         self._open.pop(name, None)
         if name == current and self._requested in self._open:
             self._activate(self._requested)

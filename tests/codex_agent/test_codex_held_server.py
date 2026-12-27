@@ -577,7 +577,8 @@ def test_context_of_held_turn_spanning_reachability(tmp_path, monkeypatch, held_
     assert AgentStore("w").last_turn().context_tokens == outcome.context_tokens == 145000
 
 
-def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop():
+@pytest.mark.parametrize("reply", ["noted", ""])
+def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop(reply):
     """Its answer is kept for a resend that says nothing, but as the attempt's
     verdict it would end the retries with half a task."""
     runner = TurnRunner()
@@ -596,11 +597,17 @@ def test_a_main_turn_in_the_pause_is_tracked_but_the_verdict_stays_the_drop():
     verdict = runner.main_verdict()
     assert turn._service_drop(runner.outcome) and not runner.subs.main_running
     running = []
-    for message in main_turn("t-2", "noted", "completed"):
+    for message in main_turn("t-2", reply, "completed"):
+        if not reply and message["method"] == protocol.N_ITEM_COMPLETED:
+            continue
         runner.on_held_event(message)
         running.append(runner.subs.main_running)
         assert runner.main_verdict() == verdict and turn._service_drop(runner.outcome)
-    assert running == [True, True, False] and runner.outcome.text == "noted"
+    assert running == ([True, True, False] if reply else [True, False])
+    assert runner.outcome.text == runner.outcome.message_text == (reply or "half")
+    resent = TurnRunner()
+    turn._carry_over(runner.outcome, resent.outcome)
+    assert resent.outcome.text == (reply or "half")
 
 
 def test_a_main_turn_of_its_own_that_never_ends_gives_up_the_held_server(

@@ -288,6 +288,7 @@ class TurnRunner(MainAttempt):
         inherited likewise."""
         self.outcome = TurnOutcome()
         self._last_success = ""
+        self._held_answer = None
         # An earlier attempt has results the caller is owed, whatever becomes
         # of this one.
         self.follows = earlier is not None
@@ -371,12 +372,18 @@ class TurnRunner(MainAttempt):
         results of the children that ended inside that turn
         (`SubAgentTracker.main_answered`)."""
         outcome = self.outcome
+        # Keep the dropped attempt's partial report for a silent resend.
+        # Snapshot it once so a superseded held draft cannot replace it.
+        if self._held_answer is None:
+            self._held_answer = outcome.text, outcome.message_text
         verdict = outcome.status, outcome.error, outcome.error_kind
         outcome.status = outcome.error = outcome.error_kind = ""
         try:
             self.on_event(message)
         finally:
             outcome.status, outcome.error, outcome.error_kind = verdict
+            if not outcome.text:
+                outcome.text, outcome.message_text = self._held_answer
 
     def on_event(self, message: dict) -> None:
         method = message.get("method")

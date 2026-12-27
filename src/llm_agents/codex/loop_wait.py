@@ -51,7 +51,7 @@ class WaitStream(Protocol):
     def request(self, method: str, params: dict, *,
                 on_event: Callable, on_poll: Callable) -> dict: ...
     def send_request(self, method: str, params: dict | None = None) -> int: ...
-    def observe_usage(self, message: dict) -> None: ...
+    def observe_usage(self, message: dict, *, late: bool = False) -> bool: ...
     def aggregate_usage(self) -> dict: ...
     def progress(self, event: dict) -> None: ...
     def stop_requested(self) -> bool: ...
@@ -83,6 +83,7 @@ class LoopWait(MainAttempt):
         self.events = []
         self.last_success = ("", 0)
         self.early_messages = {}
+        self.completed_work = set()
         self.settling = False
         self.stopped = False
         self.stop_deadline = None
@@ -219,10 +220,18 @@ class LoopWait(MainAttempt):
                 wire.TURN_COMPLETED, wire.TURN_FAILED, wire.ERROR):
             self.events.append(event)
 
-    def _record_work(self, message, item, linked):
+    def _record_work(self, message, item, linked, name, *, late=False):
+        if name and item and item.get("type") != "agentMessage":
+            item_id = item.get("id")
+            if isinstance(item_id, str) and item_id:
+                key = name, item_id
+                if late and key in self.completed_work:
+                    return False
+                self.completed_work.add(key)
         self.stream.observe_usage(message)
         if item and not linked:
             self.subs.on_record(item)
+        return True
 
     def _observe_unselected(self, message, name, item, linked, continuing):
         method = message.get("method")
@@ -250,7 +259,7 @@ class LoopWait(MainAttempt):
         # its usage, work and spawn records without publishing its answer.
         if agent_message:
             item = None
-        self._record_work(message, item, linked)
+        self._record_work(message, item, linked, name)
         if item:
             return wire.codex_app_event(message, self.stream.aggregate_usage())
         return None
@@ -276,11 +285,15 @@ class LoopWait(MainAttempt):
         if self.turns.ended(name):
             # The verdict seals the answer and network account. Work can
             # still arrive for the selected turn while we drain children.
-            if name == self.turns.reported_id and (
-                    method == wire.APP_TOKEN_USAGE_UPDATED or
-                    (item and item.get("type") != "agentMessage")):
-                self._record_work(message, item, linked)
-                return wire.codex_app_event(message, self.stream.aggregate_usage())
+            if name != self.turns.reported_id:
+                return None
+            if method == wire.APP_TOKEN_USAGE_UPDATED:
+                if not self.stream.observe_usage(message, late=True):
+                    return None
+                return wire.codex_app_event(message)
+            if (item and item.get("type") != "agentMessage" and
+                    self._record_work(message, item, linked, name, late=True)):
+                return wire.codex_app_event(message)
             return None
         # Track every main start even when the stream stays on the requested
         # turn. Only the continuing reader can follow another turn's output.
@@ -302,7 +315,7 @@ class LoopWait(MainAttempt):
             self.main_started()
             for early in self.early_messages.pop(name, []):
                 self.on_event(early)
-        self._record_work(message, item, linked)
+        self._record_work(message, item, linked, name)
         if method == wire.APP_TURN_COMPLETED or (item and item.get("type") == "agentMessage"):
             # A follow-up may speak before its RPC reply. Keep the previous
             # answer through silent turns and ignore replays after completion.

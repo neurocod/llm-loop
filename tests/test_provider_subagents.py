@@ -333,15 +333,30 @@ def test_initial_buffer_wait_drains_work_before_follow_up(cut, expire, monkeypat
 def test_initial_tail_without_deadline(monkeypatch, child):
     server = Server("timeout")
     buffered = list(server.events)[0 if child else 1:]
+
+    def work(name, item_id):
+        return {"method": "item/completed", "params": {"threadId": "root", "turnId": name,
+                "item": {"type": "commandExecution", "id": item_id,
+                         "command": item_id, "exitCode": 0}}}
+
+    def usage(tokens):
+        return {"method": "thread/tokenUsage/updated", "params": {
+            "threadId": "root", "turnId": "first",
+            "tokenUsage": {"total": {"inputTokens": tokens}}}}
+
+    buffered[-1:-1] = [work("first", "before"), usage(10)]
     start = turn("turn/started", "root", "auto")
+    private = message("root", "auto", "private")
+    late = work("first", "late")
     buffered.extend([
         start,
-        message("root", "auto", "private"),
-        {"method": "item/completed", "params": {"threadId": "root", "turnId": "auto",
-            "item": {"type": "commandExecution", "command": "test", "exitCode": 0}}},
+        private,
+        work("auto", "late"),
         {"method": "thread/tokenUsage/updated", "params": {"threadId": "root", "turnId": "auto",
             "tokenUsage": {"total": {"inputTokens": 17}}}},
         turn("turn/completed", "root", "auto", status="failed"),
+        late, work("first", "before"), work("first", "late"),
+        usage(23), usage(23), usage(10),
     ])
     server.events.clear()
     proc = providers._CodexAppProcess(server, buffered, "root", "first")
@@ -355,11 +370,12 @@ def test_initial_tail_without_deadline(monkeypatch, child):
         observe(event)
         if child and event is start:
             now[0] = wait.subs.next_due()
-        if child and event is buffered[-4]:
+        if child and event is private:
             assert [call["method"] for call in server.calls] == ["turn/interrupt"]
             now[0] = wait.subs.next_due()
-        if event is buffered[-3]:
+        if event is late:
             assert not wait.subs.open_threads()
+            assert wait.stream.aggregate_usage()["input_tokens"] == 17
 
     def dispatch(*args, **kwargs):
         assert wait.turns.ended("auto") and not wait.turns.active
@@ -376,9 +392,12 @@ def test_initial_tail_without_deadline(monkeypatch, child):
     assert [call["method"] for call in server.calls] == (
         ["turn/interrupt", "turn/start"] if child else [])
     assert "private" not in str(events)
-    assert sum(e.get("item", {}).get("type") == "command_execution" for e in events) == 1
+    assert [e["item"]["command"] for e in events
+            if e.get("item", {}).get("type") == "command_execution"] == ["before", "late", "late"]
+    assert [e["tokenUsage"]["total"]["inputTokens"] for e in events
+            if "tokenUsage" in e] == [10, 23]
     assert events[-1]["type"] == "turn.completed"
-    assert events[-1]["usage"]["input_tokens"] == 17
+    assert events[-1]["usage"]["input_tokens"] == 23
 
 
 @pytest.mark.parametrize("phase", ["buffer", "overlap", "live", "failed", "follow"])
@@ -896,7 +915,8 @@ def test_worker_pre_reply_error_diagnostic():
 
 
 @pytest.mark.parametrize("old_before", [True, False])
-def test_selected_continuation(tmp_path, old_before):
+@pytest.mark.parametrize("replay", [False, True])
+def test_selected_continuation(tmp_path, old_before, replay):
     """The last closer is neither the requested turn nor its continuation."""
     import json
     from llm_agents.codex import steer
@@ -930,6 +950,8 @@ def test_selected_continuation(tmp_path, old_before):
     if not old_before:
         notify(old)
     notify(turn("turn/started", "root", "new"))
+    if replay:
+        notify(old)
     trace = notify(turn("turn/completed", "root", "new", status="failed", error="lost"))
     assert not trace.ended and not trace.status
     trace = notify(turn("turn/completed", "root", "old", status="completed"))
