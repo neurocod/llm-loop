@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from kit_support import GIT_NOSYSTEM, isolate_git_environment
+from kit_support import isolate_git_environment
 from llm_agents.codex.testing import redirected_fixture
 from llm_agents.git import worktree
 from pool_support import (
@@ -73,10 +73,19 @@ def test_a_copied_pool_is_the_one_git_builds_in_place(tmp_path, monkeypatch, poo
             assert not any(old in data for old in _spellings(pool_template)), path
 
 
-def test_bound_pool_git_ignores_system_settings(repos):
+def test_bound_pool_git_ignores_system_settings(repos, tmp_path):
+    main, _, _ = repos
+    system = tmp_path / "system.gitconfig"
+    system.write_text('[filter "fixture"]\n\tclean = cat\n', encoding="utf-8")
+    # Substitute the system file at launch, after the pin strips GIT_*.
     env = worktree.Pinned.environment()
-    assert env.get("GIT_CONFIG_NOSYSTEM") == "1"
-    assert env.get("GIT_ATTR_NOSYSTEM") == "1"
+    env["GIT_CONFIG_SYSTEM"] = str(system)
+    assert run(main, "config", "--default", "none", "filter.fixture.clean", env=env) == "none"
+    # Git reports the path without reading the attributes file.
+    assert "GIT_ATTR_SYSTEM=" not in run(main, "var", "-l", env=env)
+    assert "GIT_ATTR_SYSTEM=" in run(main, "var", "-l", env=dict(env, GIT_ATTR_NOSYSTEM="0"))
+    env["GIT_CONFIG_NOSYSTEM"] = "0"
+    assert run(main, "config", "filter.fixture.clean", env=env) == "cat"
 
 
 def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
@@ -99,10 +108,7 @@ def test_pool_setup_ignores_user_clean_filters(tmp_path, monkeypatch):
         run(tmp_path, "init", "-q", UPSTREAM)
         commit_file(repo, "a.txt", "one")
         assert run(repo, "show", "HEAD:a.txt") == "one"
-        pinned = {**worktree.Pinned.environment(), **GIT_NOSYSTEM}
-        assert pinned.get("GIT_CONFIG_NOSYSTEM") == "1"
-        assert pinned.get("GIT_ATTR_NOSYSTEM") == "1"
-        for env in (None, pinned):
+        for env in (None, worktree.Pinned.environment()):
             assert run(repo, "check-attr", "filter", "--", "a.txt", env=env) == "a.txt: filter: unspecified"
             assert run(repo, "config", "--default", "none", "filter.user.clean", env=env) == "none"
     assert Path(run(repo, "rev-parse", "--show-toplevel")).samefile(repo)

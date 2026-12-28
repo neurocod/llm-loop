@@ -457,6 +457,13 @@ if os.name == "posix":
         os._exit(1)
     threading.Thread(target=watch_owner, daemon=True).start()
 
+# The child inherits the pool's HOME but not its Python patch.
+sys.path.insert(0, sys.argv.pop(1))
+from pytest import MonkeyPatch
+from kit_support import isolate_pinned_git
+from pool_support import _ENVIRONMENT
+isolate_pinned_git(MonkeyPatch(), **_ENVIRONMENT)
+
 from llm_agents.git import live_workers, worktree
 barrier, pause, argv = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
 
@@ -497,8 +504,8 @@ class Contender:
         stdin_file.write_text(stdin, encoding="utf-8")
         with stdin_file.open("rb") as feed:
             self.proc = subprocess.Popen(
-                [sys.executable, "-c", CONTENDER, str(os.getpid()), str(self.barrier),
-                 pause, *argv], cwd=main,
+                [sys.executable, "-c", CONTENDER, str(os.getpid()), str(Path(__file__).parent),
+                 str(self.barrier), pause, *argv], cwd=main,
                 stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                 encoding="utf-8", env=kit_env())
 

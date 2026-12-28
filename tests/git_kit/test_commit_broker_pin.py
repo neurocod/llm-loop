@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from kit_support import isolate_git_home
 from llm_agents import gitlib
 from llm_agents.codex.testing import isolate_fixture_git, redirected_fixture
 from llm_agents.git import commit_broker
@@ -26,6 +27,7 @@ from llm_agents.git import commit_broker
 def repo(tmp_path, monkeypatch):
     """A repository with one commit and a modified file, git unpinned (the
     test pins it), and `marker` a file a planted program appends to."""
+    isolate_git_home(tmp_path, monkeypatch)
     isolate_fixture_git(tmp_path, monkeypatch)
     monkeypatch.setattr(gitlib, "_pinned", None)
     work = tmp_path / "repo"
@@ -41,12 +43,6 @@ def repo(tmp_path, monkeypatch):
     (work / "a.txt").write_text("modified\n", encoding="utf-8")
     records = tmp_path / "worker's records"
     records.mkdir()
-    # The pin strips the fixture's GIT_* overrides. Keep user config and
-    # attributes out of pinned calls while leaving local marker programs active.
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
     return work, records / "marker.txt"
 
 

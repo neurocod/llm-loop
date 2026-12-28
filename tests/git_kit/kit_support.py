@@ -7,11 +7,13 @@ import subprocess
 import sys
 from pathlib import Path
 
+from llm_agents.gitlib import Pinned
+
 SRC = Path(__file__).resolve().parents[2] / "src"
 GIT_NOSYSTEM = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1"}
 
 
-def isolate_git_home(tmp_path: Path, monkeypatch) -> None:
+def isolate_git_home(tmp_path: Path, monkeypatch, **pinned_settings: str) -> None:
     """Keep inherited templates, repository paths and filters out of fixtures.
 
     A hook can redirect even git add in another cwd to its own index.
@@ -23,6 +25,14 @@ def isolate_git_home(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
     isolate_git_environment(monkeypatch)
+    isolate_pinned_git(monkeypatch, **pinned_settings)
+
+
+def isolate_pinned_git(monkeypatch, **settings: str) -> None:
+    """Restore only fixture settings after the real pin strips all GIT_*."""
+    strip = Pinned.environment
+    monkeypatch.setattr(Pinned, "environment", staticmethod(
+        lambda base=None: {**strip(base), **GIT_NOSYSTEM, **settings}))
 
 
 def isolate_git_environment(monkeypatch) -> None:

@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from llm_agents.git import worktree
-from kit_support import GIT_NOSYSTEM, isolate_git_home
+from kit_support import isolate_git_home
 
 # What `copy_pool` and the tests take for granted about git, and what a user's
 # own settings or a later git's defaults may have otherwise.
@@ -61,7 +61,7 @@ def commit_file(repo, name, text):
 
 def set_git_config(monkeypatch, root):
     """`_ENVIRONMENT` for every git of the test, over the user's settings."""
-    isolate_git_home(root, monkeypatch)
+    isolate_git_home(root, monkeypatch, **_ENVIRONMENT)
     for name, value in _ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
 
@@ -187,11 +187,6 @@ def repos(tmp_path, monkeypatch, pool_template):
     base = run(tmp_path / UPSTREAM, "rev-parse", "HEAD")
     monkeypatch.setattr(worktree, "HOST", worktree.EMPTY)
     monkeypatch.setattr(worktree, "main_dir", lambda: main)
-    # The product's bound git strips every GIT_*; the test's settings come back
-    # without changing command arguments observed by binding tests.
-    strip = worktree.Pinned.environment
-    monkeypatch.setattr(worktree.Pinned, "environment", staticmethod(
-        lambda base=None: {**strip(base), **GIT_NOSYSTEM, **_ENVIRONMENT}))
     pool_slot = worktree.Slot(2, slot, "wt2", "", False)
     monkeypatch.setattr(worktree, "find_slot", lambda spec: pool_slot)
     return main, slot, base
