@@ -703,6 +703,23 @@ def test_a_green_gate_names_the_checks_it_ran_twice(repos, monkeypatch, capsys, 
     assert re.search(rf"wt2 {head[:10]} onto {base[:10]} {re.escape(verdict)} \d+ s", landing_log(main))
 
 
+@pytest.mark.parametrize("refusal", [None, "build failed"])
+def test_gate_report_adds_timings_only_to_the_journal(repos, monkeypatch, capsys, refusal):
+    main, slot, _ = repos
+    report = worktree.GateReport((refusal, [], ["build"]), "checks[lint\n build]")
+    monkeypatch.setattr(worktree, "HOST", gated_host(lambda *args: report))
+    commit_file(slot, "one.txt", "first")
+    if refusal:
+        with pytest.raises(worktree.Fail, match=refusal):
+            command("land", "wt2", "--no-push")
+        expected = r"red \d+ s checks\[lint build\]: build failed"
+    else:
+        land()
+        expected = r"green, run twice \(busy machine\): build \d+ s checks\[lint build\]"
+    assert re.search(expected + "$", landing_log(main).strip())
+    assert "checks[" not in capsys.readouterr().out
+
+
 def test_a_green_gate_whose_fast_forward_fails_logs_that_nothing_landed(repos, monkeypatch):
     main, slot, _ = repos
     monkeypatch.setattr(worktree, "HOST", gated_host(lambda tree, base, head: commit_file(main, "x.txt", "moved") and None))

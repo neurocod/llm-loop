@@ -127,7 +127,8 @@ class PoolHost:
     # names the checks that exited green having judged nothing, `repeated` the
     # ones that were run a second time because the machine was busy, and a
     # green land says both on its last line and in the landing log instead of
-    # a bare "green" (`gate_verdict`, `landing_verdict`).
+    # a bare "green" (`gate_verdict`, `landing_verdict`). Wrap any of these
+    # in GateReport to include host-specific timings in the journal.
     # None: no gate, `land` fast-forwards whatever the slot holds.
     landing_gate: Optional[Callable[[Path, str, str], object]] = None
 
@@ -1967,6 +1968,12 @@ def cmd_share(args: argparse.Namespace) -> int:
     return 0
 
 
+@dataclass(frozen=True)
+class GateReport:
+    verdict: object
+    timings: str
+
+
 LANDING_LOG = "landing-gate.log"    # .git/<LANDING_LOG>: one line per gated, refused or skipped land
 
 
@@ -2082,19 +2089,22 @@ def gate_landing(args: argparse.Namespace, slot: Slot, base: str) -> tuple[str, 
                    f"(or `land {slot.name} --skip-landing-gate \"<reason>\"`).")
     print(f"landing gate: {slot.name} {head[:10]} onto {main} {base[:10]}", flush=True)
     started = time.monotonic()
-    refusal, not_run, repeated = gate_verdict(HOST.landing_gate(slot.path, base, head))
+    result = HOST.landing_gate(slot.path, base, head)
+    report = result if isinstance(result, GateReport) else GateReport(result, "")
+    refusal, not_run, repeated = gate_verdict(report.verdict)
     seconds = f"{time.monotonic() - started:.0f} s"
+    note = seconds + (f" {report.timings}" if report.timings else "")
     now = git(["rev-parse", slot.branch], cwd=main_dir()).stdout.strip()
     if refusal is None and now != head:
         refusal = f"{slot.branch} moved from {head[:10]} to {now[:10]} while the gate ran; that commit was not judged"
     if refusal is not None:
-        log_landing(slot, head, base, "red", f"{seconds}: {refusal}")
+        log_landing(slot, head, base, "red", f"{note}: {refusal}")
         raise Fail(f"landing gate refused {slot.name} after {seconds}; {main} stays at {base[:10]}.\n"
                    f"{refusal.rstrip()}\n"
                    f"Fix it in the slot and land again, or land anyway: "
                    f"`land {slot.name} --skip-landing-gate \"<reason>\"`.")
     verdict = landing_verdict(not_run, repeated)
-    log_landing(slot, head, base, verdict, seconds)
+    log_landing(slot, head, base, verdict, note)
     return head, f"landing gate: {verdict} in {seconds}"
 
 

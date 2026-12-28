@@ -438,6 +438,16 @@ def test_bounded_waiter_does_not_inherit_the_fifo_heads_patience():
     assert result == (None, f"no grant within {limit:.0f} s")
 
 
+def test_gate_times_ordinary_grants_from_the_counter(monkeypatch, capsys):
+    monkeypatch.setenv("LLM_GATE_TIMINGS", "1")
+    lines = []
+    counter = FakeCounter({"op": "queued"}, _grant(1, waited_s=1.25))
+    granted, _ = cores.negotiate(counter, 2, 1, "tail", 30, say=lines.append, slot="", run="")
+    assert granted == 1
+    timing = capsys.readouterr().err.strip()
+    assert timing.startswith("cores: gate wait cores 1.25 ending ") and timing.endswith(" queued 1")
+
+
 def test_short_waiter_stays_connected_for_the_fifo_head():
     counter = FakeCounter({"op": "queued", "ahead": 1, "ahead_ms": 90_000}, None,
                           _grant(1, forced=True, waited_s=90))

@@ -516,6 +516,10 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
         if op != "grant" or not isinstance(cores, int) or isinstance(cores, bool) or cores < 1:
             return None, f"unexpected answer from the counter: {message!r}"
         total = message.get("total")
+        # The usual grant omits the wait from its human-readable summary.
+        # A landing may see several grants, including overlapping children.
+        if os.environ.get("LLM_GATE_TIMINGS") and type(message.get("waited_s")) in (int, float):
+            _say(f"gate wait cores {message['waited_s']} ending {time.monotonic()} queued {int(queued)}")
         if _drain is not None and message.get("shrink") is True:
             _drain.transport = transport
             _drain.held = cores
