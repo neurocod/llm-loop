@@ -182,11 +182,15 @@ def is_held(path: Union[str, Path], *, strict: bool = False) -> bool:
     Strict probes propagate locking errors other than contention."""
     path = Path(path)
     with _GUARD:
-        owner = _HELD.get(os.path.abspath(path))
-        if owner is not None and owner[0] == os.getpid():
-            return True
+        # A standalone status scan owns no locks. Avoid normalizing every
+        # path for an empty map, still under the same fork guard.
+        if _HELD:
+            owner = _HELD.get(os.path.abspath(path))
+            if owner is not None and owner[0] == os.getpid():
+                return True
         try:
-            stream = path.open("r+b")
+            # Like owned(), the probe needs only the raw descriptor.
+            stream = path.open("r+b", buffering=0)
         except FileNotFoundError:
             return False
         with stream:

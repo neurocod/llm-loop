@@ -3387,6 +3387,32 @@ def test_status_hides_agents_nobody_will_resume(tmp_path, monkeypatch, capsys):
     assert "ancient:" in printed and "fresh:" in printed and "idle" not in printed
 
 
+def test_status_reuses_the_loaded_registry_root(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    old = "2000-01-01 00:00:00"
+    Registry().path.write_text(json.dumps({
+        "legacy": {"lastTurn": old}, "opening": {"created": old}, "idle": {"created": old},
+    }), encoding="utf-8")
+    legacy = AgentStore("legacy")
+    legacy.append_events([{"_meta": events.TURN_META, "at": "today"}])
+    load = Registry.load
+
+    def switch_after_load(registry):
+        records = load(registry)
+        monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "other"))
+        return records
+
+    monkeypatch.setattr(Registry, "load", switch_after_load)
+    with AgentStore("opening").turn_lock() as held:
+        assert held
+        output = _cli(capsys, "status")
+    assert "legacy: thread" in output and "RUNNING since today" in output
+    assert "opening: thread" in output and "the wrapper holds the turn" in output
+    assert "(1 agent(s) idle for over" in output
+    # Ordinary stores still follow the override outside the listing.
+    assert legacy.dir == tmp_path / "other" / "legacy"
+
+
 def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(cli, "STATUS_IDLE_LIMIT", 2)

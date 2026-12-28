@@ -35,17 +35,17 @@ LOCK_FILE = "turn.lock"
 class AgentStore:
     """The artifacts of the agent `name` in the current state directory.
 
-    Holds no state of its own: every path is resolved on use, so a store made
-    before `CODEX_AGENTS_DIR` changes follows the change, as the free functions
-    it replaced did.
+    Paths follow changes to `CODEX_AGENTS_DIR` unless a listing supplies
+    the root of the registry it already loaded.
     """
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, *, root: Optional[Path] = None) -> None:
         self.name = name
+        self._dir = root / name if root is not None else None
 
     @property
     def dir(self) -> Path:
-        return state_dir() / self.name
+        return self._dir if self._dir is not None else state_dir() / self.name
 
     @property
     def events_path(self) -> Path:

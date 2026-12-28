@@ -936,7 +936,9 @@ def _status_line(name: str, record: AgentRecord, trace: Optional[TurnTrace], sta
 
 def cmd_status(args: argparse.Namespace) -> int:
     """List live agents and sample recent idle threads unless explicitly filtered."""
-    agents = Registry().load()
+    registry = Registry()
+    agents = registry.load()
+    root = registry.path.parent
     if not agents:
         sys.stdout.write("no codex agents\n")
         return 0
@@ -957,7 +959,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if record is None:
             sys.stdout.write(f"{name}: unknown\n")
             continue
-        store = AgentStore(name)
+        store = AgentStore(name, root=root)
         touched = stamps[name]
         check_only = args.running or (sample and selected_idle >= STATUS_IDLE_LIMIT)
         old = cutoff is not None and touched is not None and touched < cutoff

@@ -162,6 +162,27 @@ def test_a_contender_can_lose_the_race_to_pad_a_new_lock(tmp_path, monkeypatch):
     assert path.read_bytes() == b"0"
 
 
+def test_probe_only_builds_owner_keys_with_local_owners(tmp_path, monkeypatch):
+    path = tmp_path / "agent.lock"
+    path.write_bytes(b"0")
+    normalized = []
+    abspath = os.path.abspath
+
+    def track(candidate):
+        if candidate == path:
+            normalized.append(candidate)
+        return abspath(candidate)
+
+    monkeypatch.setattr(os.path, "abspath", track)
+    assert not ownership_lock.is_held(path, strict=True)
+    assert not normalized
+    with ownership_lock.owned(path) as held:
+        assert held
+        normalized.clear()
+        assert ownership_lock.is_held(path, strict=True)
+        assert normalized == [path]
+
+
 def test_the_fork_guard_covers_opening_the_lock_file(tmp_path, monkeypatch):
     path = tmp_path / "x.lock"
     real_open = Path.open
