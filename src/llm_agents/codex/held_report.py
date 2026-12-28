@@ -218,6 +218,7 @@ class _HeldReport:
     pending: list[Union[_Observation, _PendingVerdict]] = field(default_factory=list)
     history: _PendingSnapshots = field(default_factory=_PendingSnapshots)
     selected: bool = False
+    finished: bool = False
 
     @classmethod
     def from_checkpoint(cls, reports: ReportSnapshots, report: Path,
@@ -278,6 +279,11 @@ class _HeldReport:
 
     def child_completed(self, subs: SubAgentTracker, turns: MainTurns, *,
                         paused: bool, awaiting_reply: bool) -> None:
+        if self.finished:
+            # The interrupt drain can still deliver a child's write. No
+            # reply can settle another queue or authorize replacing it.
+            self.reports.preserve_file = True
+            return
         _, success, openings = subs.last_child_verdict
         if paused:
             if self.first is None:
@@ -415,7 +421,12 @@ class _HeldReport:
     def clear_pending(self) -> None:
         self.pending.clear()
         history, self.history = self.history, _PendingSnapshots()
-        history.close()
+        try:
+            history.close()
+        except KeyboardInterrupt:
+            # Unanswered shutdown has not compared the live path yet.
+            self.reports.uncertain("KeyboardInterrupt")
+            raise
 
     def _apply_verdict(self, event: _PendingVerdict, requested: Optional[MainTurn]) -> None:
         observed, owners = self.history.load(event.observed, self.report), event.owners
@@ -495,6 +506,7 @@ class _HeldReport:
     def finish_resend(reports: ReportSnapshots, held: Optional[_HeldReport], *,
                       awaiting_reply: bool) -> None:
         if held is not None and awaiting_reply:
+            held.finished = True
             if held.first is not None:
                 held.unanswered()
             else:

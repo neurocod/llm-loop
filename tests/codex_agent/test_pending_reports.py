@@ -22,13 +22,13 @@ def spill(tmp_path, monkeypatch):
 
     def opened(**kwargs):
         stream = create(dir=directory, **kwargs)
-        files.append(Mock(wraps=stream))
+        files.append(stream)
         return files[-1]
 
     monkeypatch.setattr(held_report, "_PENDING_BYTES", 0)
     monkeypatch.setattr(held_report, "TemporaryFile", opened)
     yield files
-    assert files and all(file._mock_wraps.closed for file in files)
+    assert files and all(file.closed for file in files)
     assert not list(directory.iterdir())
 
 
@@ -108,7 +108,7 @@ def test_budget_counts_shared_boundaries_once(small_budget, resend):
     verdict(2, b"new bytes")
     verdict(3, b"new bytes")
     assert len(small_budget) == 1
-    small_budget[0].write.assert_called_once_with(b"new bytes")
+    assert small_budget[0].tell() == len(b"new bytes")
     runner.turn_start_answered("2")
     assert held.reports.selected_report() == (held.report, b"new bytes")
 
@@ -118,21 +118,25 @@ def test_release_deferred_reports(small_budget, resend, monkeypatch, answered):
     runner, held, verdict = resend
     read = Path.read_bytes
     discarded = []
+    spilled = []
 
     class Payload(bytearray):
         """Track the lifetime of the actual read buffer without owning it."""
 
     def observe(path):
         data = read(path)
-        if path == held.report and data == b"discard":
+        if path == held.report and data in (b"discard", b"spilled report"):
+            tracked = discarded if data == b"discard" else spilled
             data = Payload(data)
-            discarded.append(weakref.ref(data))
+            tracked.append(weakref.ref(data))
         return data
 
     monkeypatch.setattr(Path, "read_bytes", observe)
     verdict(0, b"discard")
     verdict(1, b"spilled report")
     verdict(2, b"latest report")
+    gc.collect()
+    assert spilled and all(ref() is None for ref in spilled)
     assert discarded and any(ref() is not None for ref in discarded)
     if answered:
         runner.turn_start_answered("1")
@@ -143,7 +147,7 @@ def test_release_deferred_reports(small_budget, resend, monkeypatch, answered):
     gc.collect()
     assert not held.pending
     assert all(ref() is None for ref in discarded)
-    assert small_budget and all(file._mock_wraps.closed for file in small_budget)
+    assert small_budget and all(file.closed for file in small_budget)
     expected = b"spilled report" if answered else b"latest report"
     assert held.reports.selected_report() == (held.report, expected)
 
@@ -173,8 +177,8 @@ def test_storage_failure(spill, resend, fault, persistent, caplog):
     runner, held, verdict = resend
     verdict(0, b"first")
     stream = spill[0]
-    operation = stream.write if fault in ("short", "write") else stream.read
-    original = operation._mock_wraps
+    operation = "write" if fault in ("short", "write") else "read"
+    original = getattr(stream, operation)
     failures = []
 
     def fail(size_or_data):
@@ -187,7 +191,7 @@ def test_storage_failure(spill, resend, fault, persistent, caplog):
             return bytes(size_or_data)
         raise OSError("disk unavailable")
 
-    operation.side_effect = fail
+    setattr(stream, operation, fail)
     verdict(1, b"selected")
     verdict(2, b"last draft", "failed")
     runner.turn_start_answered("1")
@@ -209,10 +213,10 @@ def test_interrupt_cleans_up(spill, resend, stage):
     operation = getattr(spill[0], stage)
 
     def interrupt(*args):
-        operation.side_effect = None
+        setattr(spill[0], stage, operation)
         raise KeyboardInterrupt
 
-    operation.side_effect = interrupt
+    setattr(spill[0], stage, interrupt)
     with pytest.raises(KeyboardInterrupt):
         try:
             verdict(1, b"later")
@@ -221,6 +225,44 @@ def test_interrupt_cleans_up(spill, resend, stage):
             held.finish_resend(held.reports, held, awaiting_reply=runner._pending_usage is not None)
             held.reports.restore_report(stopped=True)
     assert held.report.read_bytes() == b"later"
+
+
+@pytest.mark.parametrize("answered", [False, True])
+def test_interrupted_close_preserves_unobserved_write(spill, resend, answered):
+    runner, held, verdict = resend
+    verdict(0, b"automatic")
+    held.report.write_bytes(b"unobserved")
+    close = spill[0].close
+
+    def interrupt():
+        spill[0].close = close
+        raise KeyboardInterrupt
+
+    spill[0].close = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        try:
+            if answered:
+                runner.turn_start_answered("0")
+        finally:
+            held.finish_resend(held.reports, held, awaiting_reply=True)
+    assert not held.pending and spill[0].closed
+    held.reports.restore_report(stopped=True)
+    assert held.report.read_bytes() == b"unobserved"
+
+
+def test_late_child_after_shutdown(spill, resend):
+    runner, held, verdict = resend
+    verdict(0, b"automatic")
+    held.finish_resend(held.reports, held, awaiting_reply=True)
+    assert not held.pending and spill[0].closed
+    held.report.write_bytes(b"late child")
+    before = runner.subs.last_child_verdict
+    runner.on_sub_agent_event({"method": protocol.N_TURN_COMPLETED, "params": {
+        "threadId": "kid", "turn": {"id": "late", "status": "completed"}}})
+    assert runner.subs.last_child_verdict != before
+    assert not held.pending and len(spill) == 1
+    held.reports.restore_report(stopped=True)
+    assert held.report.read_bytes() == b"late child"
 
 
 def test_child_only_close(spill, resend):
