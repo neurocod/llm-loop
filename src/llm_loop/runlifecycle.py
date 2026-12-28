@@ -763,8 +763,8 @@ def end_run(ctx: RunContext, result: RunResult, *,
     a usage query surviving.
 
     The ending is chosen before the housekeeping and the housekeeping does not
-    rewrite it (`exit_run`), with ONE exception here: a Ctrl+C pressed while
-    the run closes down gives up its waits (`close_run`) and does not let the
+    rewrite it (`exit_run`), with ONE exception here: a new Ctrl+C from the
+    reason write onward gives up its waits (`close_run`) and does not let the
     run RETURN. A returned result tells the caller to go on — a wrapper to
     start its next phase — which is the opposite of what the operator asked;
     an exiting ending needs no such exception, the process is leaving anyway.
@@ -848,10 +848,10 @@ class RunBoundary:
     The last two, and the `end` and `exit` doors, have a StopBudget of
     UNWIND_PUSH_DEADLINE_S, taken as the ending begins: nobody may be there.
     `interrupt` has none, its operator being there to press Ctrl+C again.
-    Every ending's code and reason
-    are chosen before its housekeeping and kept: a Ctrl+C pressed once it has begun gives up the exit push
-    (`close_run`) and nothing more — except that a RETURN turns into the
-    interrupt's exit (`end_run` says why).
+    On normal return, a Ctrl+C during ending callbacks or counts leaves the
+    exit push in place. A new press from the reason write onward gives up
+    the push and turns the return into an interrupt exit (`end_run`).
+    Other endings keep their chosen code and reason when giving up the push.
 
     What a run acquires as it goes, the boundary holds, and every ending
     releases it exactly once — the way a destructor would:
