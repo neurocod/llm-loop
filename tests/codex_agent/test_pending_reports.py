@@ -246,21 +246,38 @@ def test_interrupted_close_preserves_unobserved_write(spill, resend, answered):
         finally:
             held.finish_resend(held.reports, held, awaiting_reply=True)
     assert not held.pending and spill[0].closed
+    assert held.reports.snapshot_error == "KeyboardInterrupt"
     held.reports.restore_report(stopped=True)
     assert held.report.read_bytes() == b"unobserved"
 
 
-def test_late_child_after_shutdown(spill, resend):
+def test_interrupted_shutdown_read(spill, resend, monkeypatch):
+    _, held, verdict = resend
+    verdict(0, b"automatic")
+    held.report.write_bytes(b"unobserved")
+    monkeypatch.setattr(held.reports, "read", Mock(side_effect=KeyboardInterrupt))
+    with pytest.raises(KeyboardInterrupt):
+        held.finish_resend(held.reports, held, awaiting_reply=True)
+    held.reports.restore_report(stopped=True)
+    assert held.report.read_bytes() == b"unobserved"
+
+
+@pytest.mark.parametrize("locked", [False, True])
+def test_late_child_after_shutdown(spill, resend, monkeypatch, locked):
     runner, held, verdict = resend
     verdict(0, b"automatic")
     held.finish_resend(held.reports, held, awaiting_reply=True)
     assert not held.pending and spill[0].closed
     held.report.write_bytes(b"late child")
     before = runner.subs.last_child_verdict
-    runner.on_sub_agent_event({"method": protocol.N_TURN_COMPLETED, "params": {
-        "threadId": "kid", "turn": {"id": "late", "status": "completed"}}})
+    with monkeypatch.context() as lock:
+        if locked:
+            lock.setattr(Path, "read_bytes", Mock(side_effect=PermissionError))
+        runner.on_sub_agent_event({"method": protocol.N_TURN_COMPLETED, "params": {
+            "threadId": "kid", "turn": {"id": "late", "status": "completed"}}})
     assert runner.subs.last_child_verdict != before
     assert not held.pending and len(spill) == 1
+    assert held.reports.snapshot_error == ("PermissionError" if locked else "AmbiguousReportWriter")
     held.reports.restore_report(stopped=True)
     assert held.report.read_bytes() == b"late child"
 

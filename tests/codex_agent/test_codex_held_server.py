@@ -1578,6 +1578,51 @@ def test_settle_refused(held_turn, worker_report, held_draft):
     _check_report(outcome, report, held_draft)
 
 
+@pytest.mark.parametrize("status", ["completed", "interrupted"])
+@pytest.mark.parametrize("rewrite", [False, True])
+def test_late_child_before_silent_retry(
+        held_turn, worker_report, write_on_start, monkeypatch, status, rewrite):
+    record, report = worker_report
+    write_on_start("t-main1", b"checkpoint")
+    write_on_start("t-self", b"draft")
+    settle = turn.settle_sub_agents
+    open_server = turn._Servers.open
+    observed = []
+
+    def reopen(servers):
+        if observed:
+            observed.append(report.read_bytes())
+        return open_server(servers)
+
+    def drain(server, runner, wait):
+        if runner.unstarted:
+            observed.append(report.read_bytes())
+            runner.on_sub_agent_event(_event(protocol.N_TURN_STARTED, {
+                "threadId": "th-late", "turn": {"id": "t-late", "status": "inProgress"}}))
+            if rewrite:
+                report.write_bytes(b"late draft")
+            runner.on_sub_agent_event(_event(protocol.N_TURN_COMPLETED, {
+                "threadId": "th-late", "turn": {"id": "t-late", "status": status}}))
+            observed.append(report.read_bytes())
+        settle(server, runner, wait)
+
+    monkeypatch.setattr(turn, "settle_sub_agents", drain)
+    monkeypatch.setattr(turn._Servers, "open", reopen)
+    outcome = held_turn("held-self-failed-refused", arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    assert len(held_turn.servers) == 2
+    assert observed == [b"draft", b"late draft" if rewrite else b"draft",
+                        b"late draft" if rewrite else b"checkpoint"]
+    if rewrite:
+        assert report.read_bytes() == b"late draft"
+        assert outcome.report_read_error == "AmbiguousReportWriter"
+    else:
+        _check_report(outcome, report, b"checkpoint")
+        assert not outcome.report_read_error
+    assert "draft" not in outcome.text
+    assert "draft" not in AgentStore("w").read_answer()
+
+
 def test_settle_interrupted_request(held_turn, worker_report, held_draft):
     record, report = worker_report
 

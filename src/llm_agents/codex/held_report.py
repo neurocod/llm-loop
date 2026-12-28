@@ -282,7 +282,7 @@ class _HeldReport:
         if self.finished:
             # The interrupt drain can still deliver a child's write. No
             # reply can settle another queue or authorize replacing it.
-            self.reports.preserve_file = True
+            self._check_live_report(self.reports.report_restore)
             return
         _, success, openings = subs.last_child_verdict
         if paused:
@@ -520,7 +520,15 @@ class _HeldReport:
         # A failed candidate is a draft whichever turn the reply would
         # have named. Preserve any subsequent write, including on Ctrl+C.
         self.settled(None)
-        current = self.reports.read(self.report)
-        if (current and not self.recover_draft(current)
-                and current != self.checkpoint and current != self.reports.failed_draft):
-            self.reports.uncertain("AmbiguousReportWriter", current)
+        self._check_live_report(self.checkpoint)
+
+    def _check_live_report(self, checkpoint: Optional[Snapshot]) -> None:
+        try:
+            current = self.reports.read(self.report)
+            if (current and not self.recover_draft(current)
+                    and current != checkpoint and current != self.reports.failed_draft):
+                # Carry the dispute into a silent retry on a fresh server.
+                self.reports.uncertain("AmbiguousReportWriter", current)
+        except KeyboardInterrupt:
+            self.reports.uncertain("KeyboardInterrupt")
+            raise
