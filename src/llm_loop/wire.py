@@ -781,7 +781,7 @@ def codex_app_total_usage(params: dict, prior: Optional[dict], *, late: bool,
         value = total.get(field)
         if type(value) is int and value >= 0:
             reading[key] = value
-    if not reading or (sparse and not prior):
+    if not reading:
         return reading
     base = prior or {}
     if not sparse:
