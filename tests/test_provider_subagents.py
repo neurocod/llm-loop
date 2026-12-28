@@ -2027,6 +2027,32 @@ def test_network_isolated_before_delayed_start(clock, reader):
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("sequence", ["WXZ", "XWZ", "XZW", "WXZW", "XWZW"])
+@pytest.mark.parametrize("owner", ["X", "Z"])
+def test_network_isolated_first_observation(clock, reader, sequence, owner):
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    for name in sequence:
+        wait.on_event(message("A", "W", "item") if name == "W" else network_retry(name, "A"))
+    clock.now = 10.0
+    wait.on_event(turn("turn/started", "A", owner))
+    wait.on_event(network_retry(owner, "A"))
+    clock.now = 20.0
+    wait.on_event(turn("turn/started", "A", "W"))
+    if sequence.index("W") < sequence.index(owner):
+        assert wait.network.pending_turns == {"A": owner}
+    else:
+        assert not wait.network.pending
+        owner = "W"
+    clock.now = 30.0
+    wait.on_event(network_retry(owner, "A"))
+    assert wait.network.pending == {"A": clock.now}
+    clock.now = 40.0
+    wait.on_event(turn("turn/completed", "A", owner, status="completed"))
+    assert not wait.network.pending and wait.network.child_s == (30 if owner == "W" else 40)
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
 def test_network_successor_after_delayed_start(clock, reader):
     wait = _named_reader(reader)
     wait.on_event(network_retry("X", "A"))

@@ -183,7 +183,8 @@ class _ChildTurnHistory:
     transport: str = ""
     seen_starts: set[str] = field(default_factory=set)
     isolated: set[str] = field(default_factory=set)
-    displaced: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    displaced: set[str] = field(default_factory=set)
+    observed: OrderedDict[str, None] = field(default_factory=OrderedDict)
     superseded: set[str] = field(default_factory=set)
 
     def _start(self, turn: str) -> bool:
@@ -191,20 +192,16 @@ class _ChildTurnHistory:
         if turn in self.seen_starts:
             return False
         self.seen_starts.add(turn)
-        # A delayed start confirms only its predecessors in displacement
-        # order. Leave later IDs eligible for their own first start.
-        for name in (self.announced, self.active, self.transport):
-            if name and name != turn:
-                self.displaced[name] = None
-        while self.displaced:
-            name, _ = self.displaced.popitem(last=False)
-            if name == turn:
-                break
+        self.displaced.update(name for name in (self.active, self.transport) if name)
+        # A retry can be seen before an isolated item but displaced after
+        # it. Only IDs first observed before this turn are predecessors.
+        while next(iter(self.observed)) != turn:
+            name, _ = self.observed.popitem(last=False)
             self.superseded.add(name)
-        # An isolated completion has no evidence of later activity.
+            self.displaced.discard(name)
+            self.isolated.discard(name)
+        self.displaced.discard(turn)
         self.isolated.discard(turn)
-        self.superseded.update(self.isolated)
-        self.isolated.clear()
         self.announced = self.active = turn
         self.transport = ""
         return True
@@ -213,9 +210,9 @@ class _ChildTurnHistory:
         # A transport survives recovery on its owner, but a different
         # retry replaces it. A retry alone never replaces a known start.
         if self.transport and self.transport not in (turn, self.announced):
-            self.displaced[self.transport] = None
+            self.displaced.add(self.transport)
         if self.active and self.active not in (turn, self.announced):
-            self.displaced[self.active] = None
+            self.displaced.add(self.active)
             self.active = ""
         self.transport = turn
         return True
@@ -223,6 +220,7 @@ class _ChildTurnHistory:
     def _child_progress(self, turn: str, method: str, retry: bool) -> bool:
         if turn in self.superseded:
             return False
+        self.observed[turn] = None
         if method == "turn/started":
             return self._start(turn)
         ending = method == "turn/completed"
@@ -250,10 +248,10 @@ class _ChildTurnHistory:
         if self.transport == turn:
             self.transport = ""
         elif self.transport and turn != self.announced:
-            self.displaced[self.transport] = None
+            self.displaced.add(self.transport)
             self.transport = ""
         if self.active and self.active != turn:
-            self.displaced[self.active] = None
+            self.displaced.add(self.active)
         if self.announced != turn or ending:
             self.announced = ""
         self.active = "" if ending else turn
