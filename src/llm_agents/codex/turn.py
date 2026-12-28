@@ -1003,7 +1003,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     check.failed(failure)
                 if legacy_error:
                     try:
-                        _publish(attempts, record.name, store, check.failure_note)
+                        _publish(attempts, record.name, store, check.publication_note)
                     except OSError as error:
                         raise failure from error
                 raise
@@ -1012,9 +1012,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             render_interrupt = None
             runner = attempts[-1]
             outcome = runner.outcome
-            if check.attached_text is not None:
-                outcome.text = check.attached_text
-            elif runner._saved_answer is not None and not _completed(outcome):
+            attached = check.restore_attachment(outcome)
+            if not attached and runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
             if _completed(outcome) and not runner.report.selection_complete and report is not None:
                 # Ctrl+C can split _keep_answer after text but before provenance.
@@ -1031,7 +1030,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 if not _completed(outcome) or not outcome.text:
                     # Attachment already kept the base text and added the
                     # gate block. The failed writer can still own the file.
-                    if check.attached_text is None:
+                    if not attached:
                         # Even an empty selection has its own read diagnostic.
                         if not runner.report.selection_complete:
                             _keep_answer(base, runner)
@@ -1042,8 +1041,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                                 # Finish restoring and publishing the kept answer
                                 # before propagating the second interrupt.
                                 render_interrupt = rendering
-                                if check.attached_text is not None:
-                                    outcome.text = check.attached_text
+                                check.restore_attachment(outcome)
                     if not _completed(outcome):
                         base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
@@ -1051,8 +1049,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             if _completed(outcome) or runner.follow_up_kind or runner.confirmed:
                 try:
                     outcome.sub_agents, outcome.text = _publish(
-                        attempts, record.name, store,
-                        check.failure_note if check.attached_text is None else "")
+                        attempts, record.name, store, check.publication_note)
                 except OSError as exc:
                     raise (render_interrupt or interrupt) from exc
             if render_interrupt is not None:
@@ -1064,7 +1061,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # that write fails too. Normal publication is outside this try.
             if attempts[-1].confirmed:
                 try:
-                    _publish(attempts, record.name, store, check.failure_note)
+                    _publish(attempts, record.name, store, check.publication_note)
                 except Exception as exc:
                     raise failure from exc
             raise

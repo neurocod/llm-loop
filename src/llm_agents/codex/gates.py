@@ -24,11 +24,14 @@ import time
 from dataclasses import dataclass
 from enum import Enum, auto
 from pathlib import Path
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 from ..host_policy import active as host_policy
 from .events import GATE_META
 from llm_loop.procend import end_unless_exited
+
+if TYPE_CHECKING:
+    from .turn import TurnOutcome
 
 # A heading named Gates, at any level; the section runs to the next heading of
 # the same level or higher. Trailing words are allowed ("## Gates (all green
@@ -344,6 +347,18 @@ class GateCheck:
         self.attached_text = (text.rstrip() + "\n\n" if text else "") + block + "\n"
         self.failure_note = ""
         return self.attached_text
+
+    def restore_attachment(self, outcome: TurnOutcome) -> bool:
+        if self.attached_text is None:
+            return False
+        outcome.text = self.attached_text
+        return True
+
+    @property
+    def publication_note(self) -> str:
+        # A second Ctrl+C can split attach() between committing the full
+        # answer and clearing the fallback. The full answer wins.
+        return self.failure_note if self.attached_text is None else ""
 
 
 def tail(output: str, lines: int = GATE_TAIL_LINES) -> str:
