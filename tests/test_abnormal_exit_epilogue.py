@@ -37,7 +37,7 @@ import pytest
 
 from llm_loop import (ctrlc, cyclecore, exitlog, gitpush, limits, operator,
                       ownership, parallel, projectroot, providers,
-                      runlifecycle, statusline, stopchannel, streamrender,
+                      runlifecycle, statusline, stopchannel, stopclock, streamrender,
                       usage)
 from llm_loop.agentwork import ClaudeCommand, Driver, LoopStop
 from llm_loop.drivers import StateFileDriver
@@ -651,6 +651,68 @@ def test_what_the_boundary_holds_is_released_once_last_first(capsys, ending):
 class _CountingProgress:
     def record_counts(self, iterations, completed):
         return dict(iterations=iterations, completed=completed)
+
+
+@pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "ctrl-c"])
+def test_normal_end_shares_one_budget_through_teardown(
+        monkeypatch, capsys, interrupt):
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(runlifecycle, "UNWIND_PUSH_DEADLINE_S", 1.0)
+    signal = ctrlc.Interrupt()
+    monkeypatch.setattr(ctrlc, "current", lambda: signal)
+    abort = gitpush.PushAbort()
+    closes = []
+    snapshots = []
+    reasons = []
+    monkeypatch.setattr(exitlog, "set_reason",
+                        lambda reason, **counts: reasons.append(reason))
+
+    class Pusher:
+        thread = object()
+
+        def close(self, timeout=None, final=None):
+            nonlocal now
+            closes.append((timeout, final is not None, stopclock.left()))
+            assert len(closes) <= 3, "wait continued past the deadline"
+            now += timeout
+            return False
+
+    def release():
+        nonlocal now
+        snapshots.append(stopclock.left())
+        now += 0.875
+        if interrupt:
+            signal.press()
+
+    monkeypatch.setattr(operator, "report_undelivered_notes",
+                        lambda mailbox: snapshots.append(stopclock.left()))
+    ctx = runlifecycle.RunContext(
+        provider="claude", spec=None, dry_run=False, progress=_CountingProgress(),
+        settings=runlifecycle.RunSettings(), registry=None, status_enabled=False)
+    boundary = runlifecycle.RunBoundary(ctx, counts=lambda: (0, 0),
+                                        pusher=Pusher(), push_abort=abort)
+    result = stopchannel.RunResult(stopchannel.RunStopReason.NO_WORK)
+    with pytest.raises(SystemExit) if interrupt else contextlib.nullcontext() as exc:
+        with boundary:
+            boundary.on_ending(release)
+            assert boundary.end(result) is result
+    assert snapshots == [1.0, 0.0]
+    assert abort.is_set()
+    assert stopclock.left() is None
+    out, err = capsys.readouterr()
+    if interrupt:
+        assert exc.value.code == 130
+        assert reasons[-1] == ctrlc.INTERRUPTED_REASON
+        assert runlifecycle.ABANDONED_PUSH in out
+        assert "did not finish within" not in err
+        assert closes == [(0.125, False, 0.125), (0, False, 0)]
+    else:
+        assert err.count("the exit push did not finish within 1 s") == 1
+        assert reasons == [stopchannel.STOP_REASON_TEXT[result.reason]]
+        assert "what is still local stays local" in err
+        assert runlifecycle.ABANDONED_PUSH not in out
+        assert closes == [(0, True, 0.125), (0.125, False, 0.125), (0, False, 0)]
 
 
 class _ClosingPusher:

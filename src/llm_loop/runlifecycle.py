@@ -496,7 +496,7 @@ def _close_run(ctx: RunContext, *, usages, ending, mailbox, pusher,
     # The EFFECTIVE deadline, not `budget` alone: `close_run` published the
     # smaller of its own and any outer ending's (`stopclock.ending`), so an
     # inner close_run with no budget, or a longer one, cannot outwait an
-    # outer ending; a normal `end` with none waits unbounded.
+    # outer ending.
     elif abandoned() or stopclock.spent():
         # Closed so its own clock starts no further check; a git call it has
         # in flight finishes on its own as a daemon, and `abort` keeps
@@ -662,10 +662,8 @@ def _wait_for_exit_push(pusher: OwnerThread, push,
                   f"push before the run goes on leaving…")
 
 
-# The StopBudget of an ending nobody may be watching: one no runner wrote — an
-# exception or an exit unwinding the run past its doors (`RunBoundary.unwind`)
-# — and the runner's own `RunBoundary.exit` (the driver stopping the run, five
-# provider errors in a row: endings of a run left going overnight). It bounds
+# Normal returns, explicit exits and unwinds can all happen unattended.
+# A stuck push on a normal return would stall the next batch phase. This bounds
 # the whole ending — the console's drain, the exit push, the closing usage
 # snapshots and the quota server's close (`close_run`, `stopclock`), all but
 # a child's process tree `procend` could not own (`procend.end_process_tree`); the push is
@@ -747,6 +745,8 @@ def end_needs_human(boundary, driver,
 
 def end_run(ctx: RunContext, result: RunResult, *,
             usages: Iterable[Optional[RunUsage]],
+            budget: Optional[StopBudget] = None,
+            heard: Optional[int] = None,
             local_counts: Optional[Tuple[int, int]] = None,
             mailbox=None,
             pusher: Optional[OwnerThread] = None,
@@ -770,18 +770,20 @@ def end_run(ctx: RunContext, result: RunResult, *,
     an exiting ending needs no such exception, the process is leaving anyway.
     It ends as the interrupt instead (`_exit_interrupted`).
     """
+    if budget is None:
+        budget = StopBudget(UNWIND_PUSH_DEADLINE_S)
+    interrupt = ctrlc.current()
+    mark = interrupt.presses if heard is None else heard
     reason = result.reason
     # A parallel RunResult counts cap reservations; a started turn interrupted
     # by Ctrl+C returns that reservation but still belongs to the run total.
     iterations, completed = (local_counts if local_counts is not None else
                              (result.attempted, result.completed))
     counts = ctx.progress.record_counts(iterations, completed)
-    interrupt = ctrlc.current()
-    mark = interrupt.presses
     exitlog.set_reason(stopchannel.STOP_REASON_TEXT.get(reason, reason.value),
                        **counts)
     close_run(ctx, usages=usages, mailbox=mailbox, pusher=pusher,
-              push_abort=push_abort, heard=mark)
+              push_abort=push_abort, budget=budget, heard=mark)
     if interrupt.since(mark):
         _exit_interrupted(**counts)
     return result
@@ -840,10 +842,10 @@ class RunBoundary:
         record. An exception the housekeeping raises itself is reported on
         stderr, never put in the original's place.
 
-    The last two, and the `exit` door, have a StopBudget of
+    The last two, and the `end` and `exit` doors, have a StopBudget of
     UNWIND_PUSH_DEADLINE_S, taken as the ending begins: nobody may be there.
-    `interrupt` has none, its operator being there to press Ctrl+C again,
-    and neither has `end` (a normal ending). Every ending's code and reason
+    `interrupt` has none, its operator being there to press Ctrl+C again.
+    Every ending's code and reason
     are chosen before its housekeeping and kept: a Ctrl+C pressed once it has begun gives up the exit push
     (`close_run`) and nothing more — except that a RETURN turns into the
     interrupt's exit (`end_run` says why).
@@ -916,10 +918,7 @@ class RunBoundary:
         self.closed = False
         # The budget of the ending under way, kept on the boundary so the
         # steps after the door — the releases and the last pusher close in
-        # `__exit__`, reached by the door's own SystemExit — spend the same
-        # one: set by `_door` (the `exit` door, an unwound SystemExit) or by
-        # `__exit__` for an ending that unwinds the block; `unwind` spends it
-        # rather than starting anew. None for `end` and `interrupt`.
+        # `__exit__` — spend the same one on return and on SystemExit alike.
         self._ending_budget: Optional[StopBudget] = None
 
     def __enter__(self) -> "RunBoundary":
@@ -1041,11 +1040,16 @@ class RunBoundary:
         """The normal ending: `end_run` — or `interrupt`, once Ctrl+C was
         pressed. A run asks its Interrupt at its boundaries, and this is the
         last of them: a press since the one before is the run's ending."""
-        if ctrlc.current().requested:
+        # Count a Ctrl+C during on_ending callbacks as part of shutdown.
+        heard = ctrlc.current().presses
+        if heard:
             self.interrupt()
-        self._begin_ending()
-        return end_run(self.ctx, result, local_counts=self.counts(),
-                       **self._close_kwargs())
+        self._ending_budget = StopBudget(UNWIND_PUSH_DEADLINE_S)
+        with stopclock.ending(self._ending_budget.deadline):
+            self._begin_ending()
+            return end_run(self.ctx, result, local_counts=self.counts(),
+                           budget=self._ending_budget, heard=heard,
+                           **self._close_kwargs())
 
     def exit(self, code, *, ending: str, reason: str) -> NoReturn:
         """An ending the runner exits from: `reason` recorded, then `exit_run`
