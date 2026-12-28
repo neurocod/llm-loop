@@ -279,12 +279,15 @@ class PipeTransport:
             import _winapi
             import msvcrt
 
-            _winapi.SetNamedPipeHandleState(msvcrt.get_osfhandle(self._handle.fileno()), 1, None, None)
+            handle = msvcrt.get_osfhandle(self._handle.fileno())
+            _winapi.SetNamedPipeHandleState(handle, 1, None, None)
             # A zero-buffer server may still be posting its next read
             # after a shrink. Allow two polling intervals for each write.
             deadline = time.monotonic() + 2 * POLL_S
             while data:
-                written = self._handle.write(data)
+                # Read the native count. Some CRT versions surface a
+                # zero-byte nonblocking write as ENOSPC through FileIO.
+                written, _ = _winapi.WriteFile(handle, data)
                 if written:
                     data = data[written:]
                 if data:
@@ -462,7 +465,7 @@ class PhaseGrant:
                 self._transport.send({"op": "shrink", "cores": target})
             else:
                 # Local pipe round trip up to 57 ms measured 2026-12-29.
-                # Budget 0.5 s including two bounded writes (grow and rollback).
+                # About 0.55 s including both writes and one final poll interval.
                 answer = _ask(self._transport, {"op": "grow", "cores": target}, timeout=0.3)
                 added = answer.get("added") if answer and answer.get("op") == "grow" else None
                 if type(added) is not int or not 0 <= added <= target - before:

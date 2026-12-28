@@ -158,6 +158,66 @@ def test_phase_legacy_and_inherited(wire, monkeypatch):
 
 
 @windows_only
+def test_phase_retries_zero_and_partial_writes_on_a_delayed_reader(wire, monkeypatch):
+    import _winapi
+    import json
+    import threading
+    import uuid
+
+    name = rf"\\.\pipe\phase-{uuid.uuid4().hex}"
+    server = _winapi.CreateNamedPipe(name, _winapi.PIPE_ACCESS_DUPLEX, _winapi.PIPE_WAIT,
+                                     1, 0, 0, 0, _winapi.NULL)
+    pipe = cores.PipeTransport(open(name, "r+b", buffering=0))
+    phase = cores.PhaseGrant()
+    first_write = threading.Event()
+    counts = []
+    received = bytearray()
+    write = _winapi.WriteFile
+
+    def record(handle, data):
+        result = write(handle, data)
+        counts.append(result[0])
+        first_write.set()
+        return result
+
+    def read_request():
+        first_write.wait()
+        time.sleep(0.02)
+        try:
+            while not received.endswith(b"\n"):
+                chunk, _ = _winapi.ReadFile(server, 5)
+                if not chunk:
+                    return
+                received.extend(chunk)
+            write(server, b'{"op":"grow","added":3}\n')
+        except OSError:
+            pass  # Client closed on failure. The assertions below diagnose it.
+
+    class Delayed(FakeCounter):
+        def send(self, message):
+            if message["op"] != "lease":
+                pipe.send(message)
+
+        def poll(self):
+            return super().poll() if self.answers else pipe.poll()
+
+    monkeypatch.setattr(_winapi, "WriteFile", record)
+    reader = threading.Thread(target=read_request, daemon=True)
+    reader.start()
+    try:
+        counter = Delayed(_grant(2, shrink=True, grow=True))
+        with cores.lease(8, phase=phase, **wire["options"](counter)):
+            assert phase.resize(8) == 5 and phase.available
+        assert counts[0] == 0 and counts.count(5) >= 2
+        assert json.loads(received) == {"op": "grow", "cores": 8}
+    finally:
+        first_write.set()
+        pipe.close()
+        reader.join(2)  # 0.03 s measured 2026-12-29 for a delayed, fragmented read.
+        _winapi.CloseHandle(server)
+
+
+@windows_only
 @pytest.mark.parametrize("blocked", ["grow", "rollback", "shrink"])
 def test_phase_writes_are_bounded_on_a_stalled_pipe(wire, blocked):
     import _winapi
