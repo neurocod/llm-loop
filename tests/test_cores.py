@@ -158,6 +158,35 @@ def test_phase_legacy_and_inherited(wire, monkeypatch):
 
 
 @windows_only
+def test_phase_retries_within_production_write_budget(monkeypatch, tmp_path):
+    import _winapi
+    import json
+    from types import SimpleNamespace
+
+    now = 0.0
+    chunks = []
+    counts = iter([0, 5, 100])
+
+    def write(handle, data):
+        chunks.append(data[:next(counts)])
+        return len(chunks[-1]), 0
+
+    def resume(seconds):
+        nonlocal now
+        # The peer posts its first read 80 ms into the production window.
+        now += 0.08 if not now else seconds
+
+    monkeypatch.setattr(cores, "time", SimpleNamespace(monotonic=lambda: now, sleep=resume))
+    monkeypatch.setattr(_winapi, "SetNamedPipeHandleState", lambda *args: None)
+    monkeypatch.setattr(_winapi, "WriteFile", write)
+    message = {"op": "grow", "cores": 8}
+    with (tmp_path / "handle").open("w+b") as handle:
+        cores.PipeTransport(handle).send(message)
+    assert chunks[0] == b"" and len(chunks[1]) == 5
+    assert b"".join(chunks) == json.dumps(message).encode() + b"\n"
+
+
+@windows_only
 def test_phase_retries_zero_and_partial_writes_on_a_delayed_reader(wire, monkeypatch):
     import _winapi
     import json
