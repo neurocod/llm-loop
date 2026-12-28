@@ -773,14 +773,16 @@ def end_run(ctx: RunContext, result: RunResult, *,
     """
     if budget is None:
         budget = StopBudget(UNWIND_PUSH_DEADLINE_S)
-    interrupt = ctrlc.current()
-    mark = interrupt.presses if heard is None else heard
     reason = result.reason
     # A parallel RunResult counts cap reservations; a started turn interrupted
     # by Ctrl+C returns that reservation but still belongs to the run total.
     iterations, completed = (local_counts if local_counts is not None else
                              (result.attempted, result.completed))
     counts = ctx.progress.record_counts(iterations, completed)
+    # The sequential attempt report spends the budget but keeps the chosen
+    # result. Only a new press from the reason write onward cancels a return.
+    interrupt = ctrlc.current()
+    mark = interrupt.presses if heard is None else heard
     exitlog.set_reason(stopchannel.STOP_REASON_TEXT.get(reason, reason.value),
                        **counts)
     close_run(ctx, usages=usages, mailbox=mailbox, pusher=pusher,
@@ -1041,16 +1043,13 @@ class RunBoundary:
         """The normal ending: `end_run` — or `interrupt`, once Ctrl+C was
         pressed. A run asks its Interrupt at its boundaries, and this is the
         last of them: a press since the one before is the run's ending."""
-        # Count a Ctrl+C during on_ending callbacks as part of shutdown.
-        heard = ctrlc.current().presses
-        if heard:
+        if ctrlc.current().requested:
             self.interrupt()
         self._ending_budget = StopBudget(UNWIND_PUSH_DEADLINE_S)
         with stopclock.ending(self._ending_budget.deadline):
             self._begin_ending()
             return end_run(self.ctx, result, local_counts=self.counts(),
-                           budget=self._ending_budget, heard=heard,
-                           **self._close_kwargs())
+                           budget=self._ending_budget, **self._close_kwargs())
 
     def exit(self, code, *, ending: str, reason: str) -> NoReturn:
         """An ending the runner exits from: `reason` recorded, then `exit_run`

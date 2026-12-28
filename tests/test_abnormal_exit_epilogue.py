@@ -653,9 +653,10 @@ class _CountingProgress:
         return dict(iterations=iterations, completed=completed)
 
 
-@pytest.mark.parametrize("interrupt", [False, True], ids=["deadline", "ctrl-c"])
+@pytest.mark.parametrize("press_at", ["never", "release", "reason"])
 def test_normal_end_shares_one_budget_through_teardown(
-        monkeypatch, capsys, interrupt):
+        monkeypatch, capsys, press_at):
+    interrupt = press_at == "reason"
     now = 100.0
     monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(runlifecycle, "UNWIND_PUSH_DEADLINE_S", 1.0)
@@ -665,8 +666,13 @@ def test_normal_end_shares_one_budget_through_teardown(
     closes = []
     snapshots = []
     reasons = []
-    monkeypatch.setattr(exitlog, "set_reason",
-                        lambda reason, **counts: reasons.append(reason))
+
+    def record(reason, **counts):
+        reasons.append(reason)
+        if interrupt and len(reasons) == 1:
+            signal.press()
+
+    monkeypatch.setattr(exitlog, "set_reason", record)
 
     class Pusher:
         thread = object()
@@ -682,7 +688,7 @@ def test_normal_end_shares_one_budget_through_teardown(
         nonlocal now
         snapshots.append(stopclock.left())
         now += 0.875
-        if interrupt:
+        if press_at == "release":
             signal.press()
 
     monkeypatch.setattr(operator, "report_undelivered_notes",
