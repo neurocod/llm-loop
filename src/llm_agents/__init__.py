@@ -12,6 +12,7 @@ without one the bridges run with the empty policy and say so.
 
 The modules beside the two bridges are what both share: `host_policy`,
 `answer_contract` (the `## Coverage` contract and its follow-up),
+`status` (the status window and idle sampling defaults),
 `child_job` (a Windows Job Object that ends a child's tree with its owner),
 `ownership_lock` (the one-writer lock the OS releases with its holder),
 `agent_counter` (the client of an optional on-screen counter) and `gitlib`

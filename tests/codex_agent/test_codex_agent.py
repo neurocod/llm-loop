@@ -3444,6 +3444,10 @@ def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
         assert "/root/alpha/child" in _cli(capsys, "status", "alpha")
         # Even a display suffix on every idle row must not change selection.
         monkeypatch.setattr(cli, "_progress_suffix", lambda state, trace: " · note")
+        annotated = _cli(capsys, "status")
+        names = [line.partition(":")[0] for line in annotated.splitlines() if ": thread " in line]
+        assert names == ["live", "busy", "killed", "zulu", "middle"]
+        assert "(2 idle agent(s) not listed" in annotated
         assert _cli(capsys, "status", "--running").count(": thread ") == 3
 
 

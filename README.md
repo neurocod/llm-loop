@@ -267,6 +267,7 @@ src/llm_agents/      the bridges and what they share:
   git/               the worktree pool and the commit helper  — git/README.md
   host_policy.py     what a project adds, handed over explicitly
   answer_contract.py the `## Coverage` contract and its follow-up
+  status.py          the shared status window and idle sampling defaults
   child_job.py       a Windows Job Object that ends a child's tree with its owner
   agent_counter.py   the client of the optional counter
   gitlib.py          the git runner the kit and the bridges share

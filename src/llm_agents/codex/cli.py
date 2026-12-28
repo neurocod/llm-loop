@@ -922,6 +922,7 @@ def _status_line(name: str, record: AgentRecord, trace: Optional[TurnTrace], sta
     # opening. Do not attribute the previous reading to it.
     if trace and trace.context_tokens and not (trace.wrapper_closed and state):
         progress += f" · ctx {_context_share(trace)}"
+    # Keep this warning until the next turn because the tree may still hold the cut children's edits.
     if trace is not None and trace.cut_sub_agents:
         progress += (f" · last turn cut {len(trace.cut_sub_agents)} "
                      f"sub-agent(s): {', '.join(trace.cut_sub_agents)}")
