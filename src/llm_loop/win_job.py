@@ -3,7 +3,7 @@
 `llm_agents.git.live_workers.WorkerJob`. A leaf of `llm_loop` — standard
 library only — so `llm_agents` imports it without `llm_loop` importing back.
 
-The one step all three need the same way is getting a child INTO the job:
+The shared step is getting a child INTO the job:
 `start` (or `adopt`, for a caller that runs its own `Popen`) creates it
 SUSPENDED, assigns it, and only then resumes it, so not even a grandchild
 spawned in the child's first instruction can begin outside the job. A
@@ -190,6 +190,34 @@ def create(name: Optional[str], flags: int) -> int:
         k32.CloseHandle(handle)
         raise
     return handle
+
+
+class ObservingJob:
+    """Track descendants without taking responsibility for ending them.
+
+    A build may leave reusable workers behind. Allow explicit breakaway and
+    never set KILL_ON_JOB_CLOSE, even temporarily. Close after the last query
+    or when abandoning observation, including after a refused start.
+    """
+
+    def __init__(self):
+        self._handle = create(None, BREAKAWAY_OK)
+
+    def _open_handle(self) -> int:
+        if not self._handle:
+            raise ValueError("observation job is closed")
+        return self._handle
+
+    def start(self, argv: Sequence[str], **options):
+        return start(self._open_handle(), argv, **options)
+
+    def empty(self) -> bool:
+        return empty(self._open_handle())
+
+    def close(self) -> None:
+        if self._handle:
+            handle, self._handle = self._handle, 0
+            kernel32().CloseHandle(handle)
 
 
 def _operation_error(operation: str, code: int) -> OSError:

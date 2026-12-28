@@ -1,4 +1,4 @@
-"""`win_job`'s suspended start, through each job that uses it: a grandchild
+"""`win_job`'s suspended start, through each kill-on-close job: a grandchild
 the child spawns in its very first statement is still inside the job, so
 closing the job ends it too.
 
@@ -128,6 +128,45 @@ _WINDOW_S = 1.5
 # 2026-09-08); 10 s. A child start under load: 30 s.
 _EXIT_TIMEOUT_MS = 10_000
 _START_TIMEOUT_S = 30.0
+
+
+def test_observation_close_leaves_worker_running():
+    job = win_job.ObservingJob()
+    try:
+        assert job.empty()
+        with job.start([sys.executable, "-c", "print(input())"], stdin=subprocess.PIPE,
+                       stdout=subprocess.PIPE, text=True) as child:
+            assert not job.empty()
+            job.close()
+            output, _ = child.communicate("still here\n", timeout=_START_TIMEOUT_S)
+            assert child.returncode == 0 and output == "still here\n"
+    finally:
+        job.close()
+
+
+def test_refused_observation_closes_once(monkeypatch):
+    from unittest.mock import Mock
+
+    kernel = Mock()
+    create = Mock(return_value=123)
+    refusal = OSError()
+    refusal.job_refused = True
+    monkeypatch.setattr(win_job, "kernel32", lambda: kernel)
+    monkeypatch.setattr(win_job, "create", create)
+    monkeypatch.setattr(win_job, "start", Mock(side_effect=refusal))
+    job = win_job.ObservingJob()
+    create.assert_called_once_with(None, win_job.BREAKAWAY_OK)
+    with pytest.raises(OSError) as caught:
+        job.start(["unused"])
+    assert caught.value is refusal
+    job.close()
+    job.close()
+    kernel.CloseHandle.assert_called_once_with(123)
+    kernel.TerminateJobObject.assert_not_called()
+    with pytest.raises(ValueError):
+        job.empty()
+    with pytest.raises(ValueError):
+        job.start(["unused"])
 
 
 def _slow_popen(argv, **options):
