@@ -4695,7 +4695,8 @@ def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, ki
     assert report.read_text(encoding="utf-8") == answer
 
 
-def test_interrupt_render_during_gate_follow_up_recovery(tmp_path, monkeypatch, worker_report):
+@pytest.mark.parametrize("boundary", ["render", "attached"])
+def test_interrupt_render_during_gate_follow_up_recovery(tmp_path, monkeypatch, worker_report, boundary):
     record, report = worker_report
     command = wire.GATES[0]
     store = AgentStore("w")
@@ -4713,15 +4714,36 @@ def test_interrupt_render_during_gate_follow_up_recovery(tmp_path, monkeypatch, 
         raise rendering
 
     monkeypatch.setattr(TurnRunner, "on_event", stop_follow_up)
-    monkeypatch.setattr(turn.gates_module, "render", stop_render)
+    if boundary == "render":
+        monkeypatch.setattr(turn.gates_module, "render", stop_render)
+    else:
+        assign = turn.gates_module.GateCheck.__setattr__
+
+        def stop_after_assignment(check, name, value):
+            assign(check, name, value)
+            if name == "attached_text" and value is not None:
+                # The fallback note still exists until the next assignment.
+                assert "Gates not rerun" in check.failure_note
+                raise rendering
+
+        monkeypatch.setattr(turn.gates_module.GateCheck, "__setattr__", stop_after_assignment)
     with pytest.raises(KeyboardInterrupt) as caught:
         wire.gated_turn(tmp_path, monkeypatch, "report-partial",
                         wire.GateRunner({command: [1]}), commands=[command], record=record)
     assert caught.value is rendering
     assert rendering.__context__ is follow_up
     answer = "## Report\n### Done\nEdited café."
-    assert store.read_answer() == (
-        f"{answer}\n\nGates not rerun: KeyboardInterrupt\nPreviously failed: {command}\n")
+    saved = store.read_answer()
+    if boundary == "render":
+        assert saved == (
+            f"{answer}\n\nGates not rerun: KeyboardInterrupt\nPreviously failed: {command}\n")
+    else:
+        assert saved.startswith(answer + "\n\n## Wrapper gates (0/1 green)")
+        assert saved.count("## Wrapper gates") == 1
+        assert saved.count(f"- FAIL `{command}`") == 1
+        assert saved.count("gate follow-up interrupted") == 1
+        assert "Gates not rerun" not in saved
+        assert "Previously failed:" not in saved
     assert report.read_text(encoding="utf-8") == answer
 
 

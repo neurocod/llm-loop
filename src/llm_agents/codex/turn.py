@@ -1043,9 +1043,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                                 # Finish restoring and publishing the kept answer
                                 # before propagating the second interrupt.
                                 render_interrupt = rendering
-                                if check.attached_text is None:
-                                    check.failed(rendering, recovering=True)
-                                else:
+                                if check.attached_text is not None:
                                     outcome.text = check.attached_text
                     if not _completed(outcome):
                         base.report.restore()
