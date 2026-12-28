@@ -1291,10 +1291,13 @@ void selfTestRunLabels(const QString& base) {
 		check(waitFor([&] { return big.cores().leased == 1; }), "disconnect tests the one-core ceiling");
 		big.meterStep(0.5, 2.0);
 		use.accountedMs = big.m_clock.elapsed() - 1500;
-		use.jobSeconds -= 1.5;
+		const auto since = use.accountedMs;
+		use.jobSeconds -= 6.0;
 		holder8->abort();
 		check(waitFor([&] { return big.cores().leased == 0; }), "the 8-core lease returns");
-		check(qAbs(big.m_departedSeconds - 1.5) < 1e-6, "disconnect credits the entire late stretch");
+		const double elapsed = (big.m_clock.elapsed() - since) / 1000.0;
+		check(big.m_departedSeconds >= 1.5 && big.m_departedSeconds <= elapsed,
+		      "disconnect credits the entire late stretch within the one-core ceiling");
 		CloseHandle(job);
 	}
 #endif

@@ -84,7 +84,7 @@ def test_phase_owner_keeps_one_lease(wire):
         assert phase.resize(16) == 2
         assert phase.resize(16) == 6
         assert not counter.closed
-    assert counter.closed and not phase.available
+    assert counter.closed and not phase.available and phase.resize(8) is None
     assert counter.sent[1:] == [{"op": "shrink", "cores": 2},
                                 {"op": "grow", "cores": 16}, {"op": "grow", "cores": 16}]
 
@@ -108,6 +108,7 @@ def test_phase_late_growth_is_undone_and_never_reused(wire, monkeypatch, interru
     phase = cores.PhaseGrant()
 
     def stalled(transport, request, *, timeout):
+        assert timeout == 0.3
         transport.send(request)
         if interrupt:
             raise KeyboardInterrupt
@@ -149,10 +150,56 @@ def test_phase_legacy_and_inherited(wire, monkeypatch):
     phase = cores.PhaseGrant()
     for outer in (False, True):
         if outer:
-            monkeypatch.setenv(cores.LEASE_ENV, "4")
+            monkeypatch.setenv(cores.LEASE_ENV, "3")
         with cores.lease(8, phase=phase, **wire["options"](counter)) as held:
-            assert held == phase.resize(8) == 4 and not phase.available
+            assert held == phase.resize(8) == (3 if outer else 4) and not phase.available
+        assert phase.resize(8) is None
     assert len(counter.sent) == 1
+
+
+@windows_only
+@pytest.mark.parametrize("blocked", ["grow", "rollback", "shrink"])
+def test_phase_writes_are_bounded_on_a_stalled_pipe(wire, blocked):
+    import _winapi
+    import threading
+    import uuid
+
+    name = rf"\\.\pipe\phase-{uuid.uuid4().hex}"
+    server = _winapi.CreateNamedPipe(name, _winapi.PIPE_ACCESS_DUPLEX, _winapi.PIPE_WAIT,
+                                     1, 0, 0, 0, _winapi.NULL)
+    client = open(name, "r+b", buffering=0)
+    pipe = cores.PipeTransport(client)
+    phase = cores.PhaseGrant()
+
+    class Stalled(FakeCounter):
+        def send(self, message):
+            super().send(message)
+            if message["op"] == "lease" or (blocked == "rollback" and message["op"] == "grow"):
+                return
+            pipe.send(message)
+
+    counter = Stalled(_grant(2, shrink=True, grow=True))
+    # Rescue a blocking regression. A silent reply and a blocked rollback
+    # took 0.41 s on 2026-12-29.
+    def close_server():
+        nonlocal server
+        if server is not None:
+            _winapi.CloseHandle(server)
+            server = None
+
+    rescue = threading.Timer(3, close_server)
+    try:
+        rescue.start()
+        started = time.monotonic()
+        with cores.lease(8, phase=phase, **wire["options"](counter)):
+            assert phase.resize(1 if blocked == "shrink" else 8) == (1 if blocked == "shrink" else 2)
+            assert not phase.available and counter.sent[-1]["op"] == "shrink"
+        assert time.monotonic() - started < 2
+    finally:
+        rescue.cancel()
+        rescue.join()
+        client.close()
+        close_server()
 
 
 @windows_only

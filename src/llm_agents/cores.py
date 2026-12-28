@@ -271,7 +271,28 @@ class PipeTransport:
         self._pending = b""
 
     def send(self, message: dict) -> None:
-        self._handle.write(json.dumps(message).encode("utf-8") + b"\n")
+        data = json.dumps(message).encode("utf-8") + b"\n"
+        if message.get("op") in ("grow", "shrink"):
+            # This pipe now belongs to a granted lease. A stalled reader
+            # must not block a phase transition (including rollback) or
+            # drain. PIPE_NOWAIT on a byte pipe permits short writes.
+            import _winapi
+            import msvcrt
+
+            _winapi.SetNamedPipeHandleState(msvcrt.get_osfhandle(self._handle.fileno()), 1, None, None)
+            # A zero-buffer server may still be posting its next read
+            # after a shrink. Allow two polling intervals for each write.
+            deadline = time.monotonic() + 2 * POLL_S
+            while data:
+                written = self._handle.write(data)
+                if written:
+                    data = data[written:]
+                if data:
+                    if time.monotonic() >= deadline:
+                        raise Closed("counter did not accept a complete resize request")
+                    time.sleep(0.001)
+            return
+        self._handle.write(data)
 
     def _available(self) -> int:
         import ctypes
@@ -441,8 +462,8 @@ class PhaseGrant:
                 self._transport.send({"op": "shrink", "cores": target})
             else:
                 # Local pipe round trip up to 57 ms measured 2026-12-29.
-                # An owner may hold a lock, so bound even a silent peer.
-                answer = _ask(self._transport, {"op": "grow", "cores": target}, timeout=0.5)
+                # Budget 0.5 s including two bounded writes (grow and rollback).
+                answer = _ask(self._transport, {"op": "grow", "cores": target}, timeout=0.3)
                 added = answer.get("added") if answer and answer.get("op") == "grow" else None
                 if type(added) is not int or not 0 <= added <= target - before:
                     raise ValueError(f"invalid growth reply: {answer!r}")
@@ -662,7 +683,11 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
             f"(inner runs side by side share it)")
         if phase is not None:
             phase.held = cores
-        yield cores
+        try:
+            yield cores
+        finally:
+            if phase is not None:
+                phase.held = None
         return
 
     def unleased(reason: str) -> None:
@@ -735,6 +760,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         # Returning the lease is this close and nothing else.
         if phase is not None:
             phase._transport = None
+            phase.held = None
         if transport is not None:
             transport.close()
 
