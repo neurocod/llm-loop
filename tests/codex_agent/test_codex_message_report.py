@@ -793,6 +793,8 @@ def test_failed_expect_gate_interrupt_keeps_confirmed_export(
     else:
         assert writes == [saved] * (2 if boundary == "published" else 1)
         assert saved.count("## Wrapper gates (2/2 green, after 1 gate follow-up)") == 1
+        for command in (first, second):
+            assert saved.count(f"- PASS `{command}`") == 1
         assert "KeyboardInterrupt" not in saved
 
 
