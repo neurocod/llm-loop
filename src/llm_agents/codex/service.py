@@ -193,8 +193,7 @@ class _ChildTurnHistory:
             return False
         self.seen_starts.add(turn)
         self.displaced.update(name for name in (self.active, self.transport) if name)
-        # A retry can be seen before an isolated item but displaced after
-        # it. Only IDs first observed before this turn are predecessors.
+        # A delayed start retires only IDs preceding it in the history.
         while next(iter(self.observed)) != turn:
             name, _ = self.observed.popitem(last=False)
             self.superseded.add(name)
@@ -239,9 +238,13 @@ class _ChildTurnHistory:
             if not ending:
                 self.isolated.add(turn)
             return False
-        if turn in self.isolated and (retry or completion):
-            return False
-        self.isolated.discard(turn)
+        if turn in self.isolated:
+            if retry or completion:
+                return False
+            # Live work establishes the turn after any intervening retries.
+            # Its earlier isolated completion no longer determines its order.
+            self.isolated.remove(turn)
+            self.observed.move_to_end(turn)
         if retry:
             return self._retry(turn)
 

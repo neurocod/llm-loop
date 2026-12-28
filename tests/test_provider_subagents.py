@@ -2037,6 +2037,7 @@ def test_network_isolated_first_observation(clock, reader, sequence, owner):
     clock.now = 10.0
     wait.on_event(turn("turn/started", "A", owner))
     wait.on_event(network_retry(owner, "A"))
+    assert wait.network.pending_turns == {"A": owner}
     clock.now = 20.0
     wait.on_event(turn("turn/started", "A", "W"))
     if sequence.index("W") < sequence.index(owner):
@@ -2050,6 +2051,43 @@ def test_network_isolated_first_observation(clock, reader, sequence, owner):
     clock.now = 40.0
     wait.on_event(turn("turn/completed", "A", owner, status="completed"))
     assert not wait.network.pending and wait.network.child_s == (30 if owner == "W" else 40)
+
+
+@pytest.mark.parametrize("reader", ["loop", "worker"])
+@pytest.mark.parametrize("method", ["item/started", "item/agentMessage/delta"])
+@pytest.mark.parametrize("starts", ["XW", "WX"])
+@pytest.mark.parametrize("retry_at", ["before_item", "between", "after_live"])
+def test_network_isolated_turn_becomes_active(clock, reader, method, starts, retry_at):
+    wait = _named_reader(reader)
+    wait.on_event(turn("turn/started", "A", "T1"))
+    if retry_at == "before_item":
+        wait.on_event(network_retry("X", "A"))
+    wait.on_event(message("A", "W", "item"))
+    if retry_at == "between":
+        wait.on_event(network_retry("X", "A"))
+    clock.now = 10.0
+    wait.on_event({"method": method, "params": {
+        "threadId": "A", "turnId": "W", "delta": "work",
+        "item": {"type": "commandExecution", "id": "work"}}})
+    assert not wait.network.pending
+    if retry_at == "after_live":
+        wait.on_event(network_retry("X", "A"))
+
+    first, second = starts
+    clock.now = 20.0
+    wait.on_event(turn("turn/started", "A", first))
+    wait.on_event(network_retry(first, "A"))
+    assert wait.network.pending_turns == {"A": first}
+    clock.now = 30.0
+    wait.on_event(turn("turn/started", "A", second))
+    owner = "X" if retry_at == "after_live" else "W"
+    assert wait.network.pending_turns == ({} if second == owner else {"A": owner})
+    wait.on_event(network_retry(owner, "A"))
+    assert wait.network.pending_turns == {"A": owner}
+    assert wait.network.pending == {"A": clock.now}
+    clock.now = 40.0
+    wait.on_event(turn("turn/completed", "A", owner, status="completed"))
+    assert not wait.network.pending and wait.network.child_s == 30
 
 
 @pytest.mark.parametrize("reader", ["loop", "worker"])
