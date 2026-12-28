@@ -282,18 +282,45 @@ def test_late_child_after_shutdown(spill, resend, monkeypatch, locked):
     assert held.report.read_bytes() == b"late child"
 
 
-def test_child_only_close(spill, resend):
+@pytest.mark.parametrize("disarmed", [False, True])
+def test_child_only_close(storage, resend, disarmed):
     runner, held, _ = resend
+    if disarmed:
+        held.checkpoint_hold()
+        assert held.reports.report_restore is None
     held.report.write_bytes(b"child")
     runner.subs.last_child_verdict = ("kid", True, frozenset())
     held.child_completed(runner.subs, runner.turns, paused=False, awaiting_reply=True)
-    held.finish_resend(held.reports, held, awaiting_reply=True)
-    # The final refresh captured the child after the original checkpoint.
     assert held.checkpoint == (held.report, b"checkpoint")
+    held.finish_resend(held.reports, held, awaiting_reply=True)
     assert held.reports.report_restore == (held.report, b"child")
     held.check_shutdown_report()
     assert held.reports.selected_report() == (held.report, b"child")
     assert held.report.read_bytes() == b"child"
+
+
+@pytest.mark.parametrize("replacement", [None, "before_close", "after_close"])
+def test_child_only_close_after_failed_sibling(storage, resend, replacement):
+    runner, held, _ = resend
+    held.checkpoint_hold()
+    for name, success in (("child", True), ("draft", False)):
+        held.report.write_bytes(name.encode())
+        runner.subs.last_child_verdict = (name, success, frozenset())
+        held.child_completed(runner.subs, runner.turns, paused=False, awaiting_reply=True)
+    if replacement == "before_close":
+        held.report.write_bytes(b"unannounced")
+    held.finish_resend(held.reports, held, awaiting_reply=True)
+    if replacement == "after_close":
+        held.report.write_bytes(b"unannounced")
+    held.check_shutdown_report()
+    assert not held.pending
+    if replacement:
+        assert held.reports.snapshot_error == "AmbiguousReportWriter"
+        assert held.reports.selected_report() is None
+    else:
+        assert held.reports.selected_report() == (held.report, b"child")
+    held.reports.restore_report(stopped=True)
+    assert held.report.read_bytes() == (b"unannounced" if replacement else b"child")
 
 
 def test_unreadable_boundary_survives_spill(spill, monkeypatch, resend):

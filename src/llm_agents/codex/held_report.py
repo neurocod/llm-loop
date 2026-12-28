@@ -515,10 +515,9 @@ class _HeldReport:
                       awaiting_reply: bool) -> None:
         if held is not None and awaiting_reply:
             held.finished = True
-            if held.first is not None:
-                held.unanswered()
-            else:
-                held.clear_pending()
+            # A child can finish before any main turn starts. Replay its
+            # verdict before checking for writes that nobody confirmed.
+            held.unanswered()
         reports.finish_resend()
 
     def unanswered(self) -> None:

@@ -1579,14 +1579,22 @@ def test_settle_refused(held_turn, worker_report, held_draft):
 
 
 @pytest.mark.parametrize("initial", [b"partial", None])
-def test_refused_without_automatic_turn(held_turn, worker_report, write_on_start, initial):
+@pytest.mark.parametrize("child", [False, True])
+def test_refused_without_automatic_turn(held_turn, worker_report, write_on_start, initial, child):
     record, report = worker_report
     if initial:
         write_on_start("t-main1", initial)
-    outcome = held_turn("held-refuse-file", sandbox=record.sandbox, role=record.role)
+    scenario = "held-refuse-file"
+    expected = initial
+    if child:
+        scenario += "-child"
+        expected = b"child file"
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       lambda: report.write_bytes(expected))
+    outcome = held_turn(scenario, sandbox=record.sandbox, role=record.role)
     assert len(held_turn.servers) == 2
-    _check_report(outcome, report, initial)
-    assert outcome.report_read_error == ("" if initial else "FileNotFoundError")
+    _check_report(outcome, report, expected)
+    assert outcome.report_read_error == ("" if expected else "FileNotFoundError")
 
 
 @pytest.mark.parametrize("status", ["completed", "interrupted"])

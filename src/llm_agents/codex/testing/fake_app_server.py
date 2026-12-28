@@ -644,7 +644,7 @@ def held_child_turn():
             return
         if (SCENARIO.startswith(("held-draft-", "held-self-overlap"))
                 or SCENARIO in ("held-self-fail-file", "held-self-late-fail-file",
-                                "held-self-failed-refused", "held-refuse-file")):
+                                "held-self-failed-refused", "held-refuse-file", "held-refuse-file-child")):
             root_says("partial report")
         fail(DROP_MESSAGE, "other", reconnect=True)
         if SCENARIO.startswith("held-draft-"):
@@ -954,7 +954,7 @@ def held_child_turn():
             root_says("## Findings\nthe resend's own answer")
             root_done(turn_id)
             return
-    elif SCENARIO in ("held-self-failed-refused", "held-refuse-file"):
+    elif SCENARIO in ("held-self-failed-refused", "held-refuse-file", "held-refuse-file-child"):
         root_turn(turn_id)
         root_done(turn_id)
         return
@@ -979,7 +979,9 @@ def held_start_refused(request_id):
         return False
     if SCENARIO == "held-exit":
         sys.exit(1)
-    if SCENARIO in ("held-refuse", "held-refuse-file"):
+    if SCENARIO in ("held-refuse", "held-refuse-file", "held-refuse-file-child"):
+        if SCENARIO == "held-refuse-file-child":
+            child_done("th-kid", "t-kid", "the kid's result")
         refuse_start(request_id)
         return True
     if SCENARIO == "held-slow-start":
