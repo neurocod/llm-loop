@@ -102,12 +102,15 @@ def _darwin_group_empty(pgid):
     saved = ctypes.set_errno(0)
     try:
         size = listpids(proc_pgrp_only, pgid, members, ctypes.sizeof(members))
-        return size == 0 and ctypes.get_errno() == 0
+        error = ctypes.get_errno()
+        if size == 0 and error:
+            raise OSError(error, f"proc_listpids failed for pgid={pgid}")
+        return size == 0
     finally:
         ctypes.set_errno(saved)
 
 
-def _end_posix_group(process):
+def _end_posix_group(process, *, check_empty):
     if process.returncode is not None:
         return
     # Signal exactly once while the unreaped leader still reserves its PID.
@@ -118,12 +121,12 @@ def _end_posix_group(process):
         pass
     except BaseException as error:
         try:
-            # Darwin can deny SIGKILL after NOTE_EXIT but before waitpid
-            # can collect the status. A single poll misses that interval.
+            # Darwin can deny SIGKILL before waitpid can collect the status.
+            # Exit can also race the launch timeout, without a NOTE_EXIT.
+            # Require both a collected status and an empty group.
             _reap(process)
-            if (isinstance(error, PermissionError) and error.errno == errno.EPERM
+            if (check_empty and isinstance(error, PermissionError) and error.errno == errno.EPERM
                     and sys.platform == "darwin"
-                    and getattr(process, "_parity_exited", False)
                     and process.returncode is not None and _darwin_group_empty(process.pid)):
                 return
         except Exception as secondary:
@@ -145,24 +148,23 @@ def _posix_child(argv, **streams):
                 # Another waiter consumed this PID. Never signal its number.
                 _reap(process)
             else:
-                _end_posix_group(process)
+                # Keep the denial as a diagnostic alongside the primary error.
+                _end_posix_group(process, check_empty=False)
         except Exception as secondary:
             print(f"parity cleanup pid={process.pid}: {secondary}", file=sys.stderr)
         raise
     else:
-        _end_posix_group(process)
+        _end_posix_group(process, check_empty=True)
 
 
 def _wait(process):
     if os.name == "nt":
         process.wait(timeout=LAUNCH_TIMEOUT)
-        return
-    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+    elif hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
         _waitid(process)
     else:
         # Some macOS Python builds expose kqueue but not waitid.
         _wait_kqueue(process)
-    process._parity_exited = True
 
 
 def _wait_kqueue(process):

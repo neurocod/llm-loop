@@ -226,13 +226,28 @@ def test_posix_group_signal_precedes_reap(monkeypatch, event):
         assert calls == ["observe", "group", "reap"]
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="native libproc process group query")
+def test_darwin_group_empty():
+    # EOF ends only our private session leader, without signalling any PID.
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                          stdin=subprocess.PIPE, start_new_session=True) as child:
+        assert not processes._darwin_group_empty(child.pid)
+        child.stdin.close()
+        assert child.wait(timeout=SHORT_TIMEOUT) == 0
+        assert processes._darwin_group_empty(child.pid)
+
+
 @pytest.mark.parametrize("case", [
-    "delayed", "descendant", "unavailable", "query_error", "pending", "timeout",
+    "delayed", "descendant", "unavailable", "query_error", "pending",
     "wait_error", "reap_error", "other_os", "access", "interrupt",
+    "timeout_delayed", "timeout_descendant", "timeout_unavailable", "timeout_query_error",
+    "timeout_pending", "timeout_reap_error",
 ])
 def test_denied_group_signal(monkeypatch, capsys, case):
     import ctypes
 
+    timed_out = case.startswith("timeout_")
+    case = case.removeprefix("timeout_")
     calls = []
     denied = PermissionError(errno.EACCES if case == "access" else errno.EPERM, "denied")
     primary = OSError(errno.ENOMEM, "wait failed")
@@ -258,7 +273,7 @@ def test_denied_group_signal(monkeypatch, capsys, case):
         calls.append("observe")
         if case == "wait_error":
             raise primary
-        if case == "timeout":
+        if timed_out:
             raise subprocess.TimeoutExpired(process.args, processes.LAUNCH_TIMEOUT)
 
     def killpg(pid, sig):
@@ -281,8 +296,11 @@ def test_denied_group_signal(monkeypatch, capsys, case):
             return ctypes.sizeof(ctypes.c_int)
         return 0
 
-    monkeypatch.setattr(ctypes, "CDLL",
-                        lambda path, use_errno: SimpleNamespace(proc_listpids=listpids))
+    def load_libproc(path, *, use_errno):
+        assert use_errno is True
+        return SimpleNamespace(proc_listpids=listpids)
+
+    monkeypatch.setattr(ctypes, "CDLL", load_libproc)
     monkeypatch.setattr(processes, "sys", SimpleNamespace(
         platform="linux" if case == "other_os" else "darwin", stderr=sys.stderr))
     monkeypatch.setattr(processes, "os", SimpleNamespace(name="posix", killpg=killpg))
@@ -290,7 +308,9 @@ def test_denied_group_signal(monkeypatch, capsys, case):
         SIGKILL=9, SIGCHLD=17, SIG_IGN=1, getsignal=lambda sig: 0))
     monkeypatch.setattr(processes, "_wait_kqueue", observe)
     _use_popen(monkeypatch, lambda *args, **kwargs: child)
-    if case == "delayed":
+    if case == "delayed" and timed_out:
+        assert processes.launch(child.args) is None
+    elif case == "delayed":
         assert processes.launch(child.args).returncode == 7
     elif case == "interrupt":
         with pytest.raises(KeyboardInterrupt):
@@ -304,10 +324,14 @@ def test_denied_group_signal(monkeypatch, capsys, case):
     diagnostic = capsys.readouterr().err
     if case == "wait_error":
         assert "denied" in diagnostic
-    if case == "timeout":
+    if timed_out:
         assert "parity timeout pid=42" in diagnostic
+        assert "argv=['relay']" in diagnostic
+        assert f"exit={child.returncode}" in diagnostic
     if case == "pending":
         assert "still pending" in diagnostic
+    if case == "unavailable":
+        assert "proc_listpids failed for pgid=42" in diagnostic
     if case in ("reap_error", "query_error"):
         assert case.split("_")[0] + " failed" in diagnostic
 
