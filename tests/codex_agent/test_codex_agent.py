@@ -3387,12 +3387,15 @@ def test_status_hides_agents_nobody_will_resume(tmp_path, monkeypatch, capsys):
     assert "ancient:" in printed and "fresh:" in printed and "idle" not in printed
 
 
-def test_status_reuses_the_loaded_registry_root(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("mode", ["workspace-write", "danger-full-access"])
+def test_status_reuses_the_loaded_registry_root(tmp_path, monkeypatch, capsys, mode):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     old = "2000-01-01 00:00:00"
     Registry().path.write_text(json.dumps({
-        "legacy": {"lastTurn": old}, "opening": {"created": old}, "idle": {"created": old},
+        "legacy": {"lastTurn": old}, "idle": {"created": old},
+        "opening": {"created": old, "role": "worker", "sandbox": mode},
     }), encoding="utf-8")
+    report = paths.scratch_dir("opening") / "report.md"
     legacy = AgentStore("legacy")
     legacy.append_events([{"_meta": events.TURN_META, "at": "today"}])
     load = Registry.load
@@ -3408,6 +3411,7 @@ def test_status_reuses_the_loaded_registry_root(tmp_path, monkeypatch, capsys):
         output = _cli(capsys, "status")
     assert "legacy: thread" in output and "RUNNING since today" in output
     assert "opening: thread" in output and "the wrapper holds the turn" in output
+    assert f"report={report}" in output
     assert "(1 agent(s) idle for over" in output
     # Ordinary stores still follow the override outside the listing.
     assert legacy.dir == tmp_path / "other" / "legacy"

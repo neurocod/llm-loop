@@ -150,7 +150,7 @@ def state_dir() -> Path:
     return Path(override) if override else host_root() / STATE_DIR_NAME
 
 
-def scratch_dir(name: str) -> Path:
+def scratch_dir(name: str, *, registry_root: Optional[Path] = None) -> Path:
     """The workspace handed to a `scratch-write` agent — see `sandbox.thread_params`
     — and the second writable root of a `workspace-write` one (`sandbox.scratch_root`).
 
@@ -172,7 +172,8 @@ def scratch_dir(name: str) -> Path:
         once already (see the `--sandbox` flag), and one we could no longer
         delete would break it again.
     """
+    root = registry_root if registry_root is not None else state_dir()
     registry_key = hashlib.blake2s(
-        str(state_dir().resolve()).casefold().encode("utf-8"),
+        str(root.resolve()).casefold().encode("utf-8"),
         digest_size=4).hexdigest()
     return Path(tempfile.gettempdir()) / "codex_agent" / f"{name}-{registry_key}"

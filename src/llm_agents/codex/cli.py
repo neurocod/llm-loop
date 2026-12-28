@@ -905,7 +905,8 @@ def _may_still_run(store: AgentStore) -> bool:
         return False
 
 
-def _status_line(name: str, record: AgentRecord, trace: Optional[TurnTrace], state: str) -> str:
+def _status_line(name: str, record: AgentRecord, trace: Optional[TurnTrace], state: str,
+                 *, registry_root: Path) -> str:
     progress = _progress_suffix(state, trace)
     # The sandbox shown is the one the agent will actually get, from the
     # record itself rather than from the request the turn builds: reading it
@@ -926,7 +927,7 @@ def _status_line(name: str, record: AgentRecord, trace: Optional[TurnTrace], sta
     if trace is not None and trace.cut_sub_agents:
         progress += (f" · last turn cut {len(trace.cut_sub_agents)} "
                      f"sub-agent(s): {', '.join(trace.cut_sub_agents)}")
-    report = report_path(record)
+    report = report_path(record, registry_root=registry_root)
     report_token = f" · report={report}" if report is not None else ""
     return (
         f"{name}: thread {record.thread_id or '?'} · {record.turns} turns · "
@@ -984,7 +985,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         if check_only and not state:
             idle += 1
             continue
-        line = _status_line(name, record, trace, state)
+        line = _status_line(name, record, trace, state, registry_root=root)
         if sample and not state:
             selected_idle += 1
             recent_lines.append(line)

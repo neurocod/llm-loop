@@ -129,7 +129,7 @@ def worker_report(tmp_path, monkeypatch):
     scratch under it, and the path its report file goes to handed to the
     stand-in as FAKE_REPORT_PATH."""
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
-    monkeypatch.setattr(sandbox, "scratch_dir", lambda name: tmp_path / "scratch")
+    monkeypatch.setattr(sandbox, "scratch_dir", lambda name, *, registry_root=None: tmp_path / "scratch")
     record = AgentRecord(name="w", cwd=str(tmp_path),
                          sandbox="workspace-write", role="worker")
     report = sandbox.report_path(record)

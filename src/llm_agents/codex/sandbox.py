@@ -83,7 +83,7 @@ def workspace_of(record: AgentRecord) -> Path:
     return Path(record.cwd or host_root())
 
 
-def scratch_root(record: AgentRecord) -> Optional[Path]:
+def scratch_root(record: AgentRecord, *, registry_root: Optional[Path] = None) -> Optional[Path]:
     """A writable directory OUTSIDE the tree for a `workspace-write` agent.
 
     Measured 2026-09-13, two workers in their first hour: an agent whose only
@@ -111,14 +111,18 @@ def scratch_root(record: AgentRecord) -> Optional[Path]:
     default worker of a host whose `worker_sandbox` is full access.
     """
     if record.effective_sandbox == "workspace-write" or unsandboxed_worker(record):
+        if registry_root is not None:
+            return scratch_dir(record.name, registry_root=registry_root)
         return scratch_dir(record.name)
     return None
 
 
-def report_path(record: AgentRecord) -> Optional[Path]:
+def report_path(record: AgentRecord, *, registry_root: Optional[Path] = None) -> Optional[Path]:
     """Public worker export, also the input for legacy threads (report_input)."""
-    scratch = scratch_root(record)
-    return scratch / "report.md" if record.role == "worker" and scratch else None
+    if record.role != "worker":
+        return None
+    scratch = scratch_root(record, registry_root=registry_root)
+    return scratch / "report.md" if scratch else None
 
 
 def report_input(record: AgentRecord) -> Optional[Path]:
