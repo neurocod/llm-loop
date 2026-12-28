@@ -663,9 +663,10 @@ def _wait_for_exit_push(pusher: OwnerThread, push,
 
 
 # Normal returns, explicit exits and unwinds can all happen unattended.
-# A stuck push on a normal return would stall the next batch phase. This bounds
-# the whole ending — the console's drain, the exit push, the closing usage
-# snapshots and the quota server's close (`close_run`, `stopclock`), all but
+# On normal returns both runners release held resources before RunBoundary.end
+# starts this budget, so the parallel console drains under its own timeout.
+# Explicit exits and unwinds include that drain. All three paths budget the
+# exit push, closing usage snapshots and quota server close, except for
 # a child's process tree `procend` could not own (`procend.end_process_tree`); the push is
 # what spends it in practice. Bounded because
 # nobody may be there to press Ctrl+C: a batch run unwinding an exception
