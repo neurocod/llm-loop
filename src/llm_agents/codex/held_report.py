@@ -518,6 +518,9 @@ class _HeldReport:
             # A child can finish before any main turn starts. Replay its
             # verdict before checking for writes that nobody confirmed.
             held.unanswered()
+            # A refresh here could promote a write made after the check
+            # to the checkpoint used by the final shutdown comparison.
+            return
         reports.finish_resend()
 
     def unanswered(self) -> None:

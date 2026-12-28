@@ -1597,6 +1597,40 @@ def test_refused_without_automatic_turn(held_turn, worker_report, write_on_start
     assert outcome.report_read_error == ("" if expected else "FileNotFoundError")
 
 
+@pytest.mark.parametrize("child_only", [False, True])
+def test_refused_write_between_reads(held_turn, worker_report, write_on_start, monkeypatch, child_only):
+    record, report = worker_report
+    write_on_start("t-main1", b"checkpoint")
+    if child_only:
+        scenario = "held-refuse-file-child"
+        held_turn.when(lambda m: (events.completed_item(m) or {}).get("text") == "the kid's result",
+                       lambda: report.write_bytes(b"child file"))
+    else:
+        scenario = "held-self-failed-refused"
+        write_on_start("t-self", b"draft")
+
+    read = report_snapshots.ReportSnapshots.read
+    observed = []
+    replacement = b"unconfirmed concurrent write"
+
+    def replace_after_read(reports, path):
+        current = read(reports, path)
+        if path == report:
+            observed.append(current)
+            if len(observed) == 1:
+                report.write_bytes(replacement)
+        return current
+
+    monkeypatch.setattr(report_snapshots.ReportSnapshots, "read", replace_after_read)
+    outcome = held_turn(scenario, arrives=None if child_only else KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    assert observed[0] == (report, b"child file" if child_only else b"draft")
+    assert (report, replacement) in observed[1:]
+    assert report.read_bytes() == replacement
+    _check_partial_message(outcome, "AmbiguousReportWriter")
+    assert replacement.decode() not in outcome.text
+
+
 @pytest.mark.parametrize("status", ["completed", "interrupted"])
 @pytest.mark.parametrize("rewrite", [False, True, "unannounced"])
 def test_late_child_before_silent_retry(
