@@ -674,6 +674,14 @@ def normalise(text: str) -> str:
     return "\n".join(lines)
 
 
+def _compare_cli(py_result, cpp_result):
+    py_code, py_text = py_result
+    cpp_code, cpp_text = cpp_result
+    python = py_code, normalise(py_text)
+    cpp = cpp_code, normalise(cpp_text)
+    return python == cpp, python, cpp
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--exe", default=default_exe(),
@@ -732,30 +740,28 @@ def main() -> int:
 
         for command, shell, tool, newline, (py_run, cpp_run) in check_runs:
             compared += 1
-            py_code, py_text = py_run.result()
-            cpp_code, cpp_text = cpp_run.result()
+            match, (py_code, py_text), (cpp_code, cpp_text) = _compare_cli(
+                py_run.result(), cpp_run.result())
             shown = command if len(command) < 50 else command[:47] + "..."
             shown = shown.replace("\n", "\\n").replace("\v", "\\v")
             tag = f"{shell}/{tool}" + ("/crlf" if newline else "")
-            if (py_code == cpp_code
-                    and normalise(py_text) == normalise(cpp_text)):
+            if match:
                 if options.verbose:
                     print(f"ok   [{tag}] {shown!r} -> "
                           f"{'denied' if py_code else 'allowed'}")
                 continue
             failures += 1
             print(f"DIFF [{tag}] {shown!r}", file=sys.stderr)
-            print(f"  python (exit {py_code}):\n{normalise(py_text)}",
+            print(f"  python (exit {py_code}):\n{py_text}",
                   file=sys.stderr)
-            print(f"  c++    (exit {cpp_code}):\n{normalise(cpp_text)}",
+            print(f"  c++    (exit {cpp_code}):\n{cpp_text}",
                   file=sys.stderr)
 
         for arguments, (py_run, cpp_run) in argv_runs:
             compared += 1
-            py_code, py_text = py_run.result()
-            cpp_code, cpp_text = cpp_run.result()
-            if (py_code == cpp_code
-                    and normalise(py_text) == normalise(cpp_text)):
+            match, (py_code, py_text), (cpp_code, cpp_text) = _compare_cli(
+                py_run.result(), cpp_run.result())
+            if match:
                 # ascii(), not repr(): a case carries a non-ASCII digit, and a
                 # cp1252 console raises on it mid-report.
                 if options.verbose:
@@ -763,8 +769,8 @@ def main() -> int:
                 continue
             failures += 1
             print(f"DIFF [argv] {ascii(arguments)}\n"
-                  f"  python (exit {py_code}):\n{normalise(py_text)}\n"
-                  f"  c++    (exit {cpp_code}):\n{normalise(cpp_text)}",
+                  f"  python (exit {py_code}):\n{py_text}\n"
+                  f"  c++    (exit {cpp_code}):\n{cpp_text}",
                   file=sys.stderr)
 
         for label, (py_run, cpp_run) in hook_runs:

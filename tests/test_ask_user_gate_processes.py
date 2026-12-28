@@ -26,13 +26,7 @@ SHORT_TIMEOUT = 60
 SLEEPER = [sys.executable, "-c", "import time; time.sleep(30)"]
 
 
-@pytest.mark.parametrize("kind", ["argv", "hook", "early_exit", "abort"])
-def test_timeout_releases_inherited_handles(kind, monkeypatch, tmp_path):
-    # The grandchild holds a lock as well as both output handles. A prompt
-    # verdict alone would miss a change that left that process running.
-    marker = tmp_path / "locked"
-    ready = tmp_path / "ready"
-    release = tmp_path / "release"
+def _relay_command(marker, ready, release, *, early_exit):
     child = """
 import os, sys, time
 with open(sys.argv[1], 'w+b') as stream:
@@ -56,11 +50,41 @@ with open(sys.argv[1], 'w+b') as stream:
                str(2 * SHORT_TIMEOUT)]
     body = (f"import subprocess, os, sys, time; p = subprocess.Popen({command!r}, "
             "stdout=sys.stdout, stderr=sys.stderr)")
-    if kind == "early_exit":
+    if early_exit:
         body += f"\nwhile not os.path.exists({str(ready)!r}): time.sleep(0.01)\nprint('done')"
     else:
         body += "; p.wait()"
-    relay = [sys.executable, "-c", body]
+    return [sys.executable, "-c", body]
+
+
+def _assert_lock_released(marker, kind):
+    with marker.open("r+b") as stream:
+        # The grandchild can finish releasing its lock after its parent.
+        deadline = time.monotonic() + processes.REAP_TIMEOUT
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    pytest.fail(f"{kind}: grandchild still holds {marker} after cleanup")
+                time.sleep(0.05)
+        assert stream.read() == b"ready"
+
+
+@pytest.mark.parametrize("kind", ["argv", "hook", "early_exit", "abort"])
+def test_timeout_releases_inherited_handles(kind, monkeypatch, tmp_path):
+    # The grandchild holds a lock as well as both output handles. A prompt
+    # verdict alone would miss a change that left that process running.
+    marker = tmp_path / "locked"
+    ready = tmp_path / "ready"
+    release = tmp_path / "release"
+    relay = _relay_command(marker, ready, release, early_exit=kind == "early_exit")
     wait = processes._wait
     start = None
     waiting = threading.Event()
@@ -99,23 +123,7 @@ with open(sys.argv[1], 'w+b') as stream:
         elapsed = time.monotonic() - start
         assert elapsed < 20, f"{kind} waited {elapsed:.3f}s for the grandchild"
         assert not processes._LAUNCHES._live
-        with marker.open("r+b") as stream:
-            # The grandchild can finish releasing its lock after its parent.
-            deadline = time.monotonic() + processes.REAP_TIMEOUT
-            while True:
-                try:
-                    if os.name == "nt":
-                        import msvcrt
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        pytest.fail(f"{kind}: grandchild still holds {marker} after cleanup")
-                    time.sleep(0.05)
-            assert stream.read() == b"ready"
+        _assert_lock_released(marker, kind)
     finally:
         release.touch()  # also stop a survivor when testing a regression
 
