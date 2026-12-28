@@ -310,7 +310,10 @@ class _ChildNetworkHistory:
         progress = method == "error" or method.startswith(("item/", "turn/"))
         retry = method == "error" and is_network_wait(message.get("params") or {})
         if child and turn and progress:
-            history = self.current_child_turns.setdefault(thread, _ChildTurnHistory())
+            history = self.current_child_turns.get(thread)
+            if history is None:
+                history = _ChildTurnHistory()
+                self.current_child_turns[thread] = history
             if not history._child_progress(turn, method, retry):
                 return None
         return _NetworkEvent(thread, turn, progress, retry)
