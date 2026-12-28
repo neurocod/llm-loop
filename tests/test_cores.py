@@ -98,7 +98,49 @@ def test_phase_bad_reply_disables_further_requests(wire, reply):
     with cores.lease(8, phase=phase, **wire["options"](counter)):
         assert phase.resize(8) == 2 and not phase.available
         assert phase.resize(8) == 2 and not counter.closed
-    assert len(counter.sent) == 2
+    assert counter.sent[1:] == [{"op": "grow", "cores": 8}, {"op": "shrink", "cores": 2}]
+
+
+@windows_only
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_phase_late_growth_is_undone_and_never_reused(wire, monkeypatch, interrupt):
+    counter = FakeCounter(_grant(2, shrink=True, grow=True), {"op": "grow", "added": 6})
+    phase = cores.PhaseGrant()
+
+    def stalled(transport, request, *, timeout):
+        transport.send(request)
+        if interrupt:
+            raise KeyboardInterrupt
+        return None
+
+    with cores.lease(8, phase=phase, **wire["options"](counter)):
+        with monkeypatch.context() as patch:
+            patch.setattr(cores, "_ask", stalled)
+            if interrupt:
+                with pytest.raises(KeyboardInterrupt):
+                    phase.resize(8)
+            else:
+                assert phase.resize(8) == 2
+        assert not phase.available and not counter.closed
+        assert phase.resize(1) == phase.resize(8) == 2
+        assert counter.answers == [{"op": "grow", "added": 6}]
+        assert counter.sent[1:] == [{"op": "grow", "cores": 8}, {"op": "shrink", "cores": 2}]
+
+
+@windows_only
+def test_phase_failed_grant_is_unavailable(wire):
+    counter = FakeCounter(_grant(4, shrink=True, grow=True))
+    phase = cores.PhaseGrant()
+    options = wire["options"](counter)
+
+    def fail_once(line):
+        if not counter.closed:
+            raise BrokenPipeError
+
+    options["say"] = fail_once
+    with cores.lease(8, phase=phase, **options) as held:
+        assert held is None and not phase.available and phase.resize(8) is None
+    assert counter.closed and len(counter.sent) == 1
 
 
 @windows_only
@@ -109,7 +151,7 @@ def test_phase_legacy_and_inherited(wire, monkeypatch):
         if outer:
             monkeypatch.setenv(cores.LEASE_ENV, "4")
         with cores.lease(8, phase=phase, **wire["options"](counter)) as held:
-            assert held == 4 and not phase.available
+            assert held == phase.resize(8) == 4 and not phase.available
     assert len(counter.sent) == 1
 
 

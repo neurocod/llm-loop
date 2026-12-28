@@ -721,7 +721,11 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 //   -> {"op":"lease","want":8,"min":2,"label":"npm test","wait_s":300}
 //   <- {"op":"queued","ahead":1,"ahead_ms":90000,"free":1,"total":16}   only when it must wait
 //   <- {"op":"grant","cores":8,"total":16,"free":11,"foreign":2.5,
-//       "forced":false,"waited_s":0.0,"measured":true,"reserve":false}
+//       "forced":false,"waited_s":0.0,"measured":true,"reserve":false,"shrink":true,"grow":true}
+// On that connection, only when advertised in the grant:
+//   -> {"op":"shrink","cores":2}   lower the ceiling, no reply
+//   -> {"op":"grow","cores":8}     ask for up to eight in total
+//   <- {"op":"grow","added":3}     increment only, zero if refused
 // `want` is required, `min` defaults to 1, `wait_s` to kDefaultWaitS; both
 // counts are clamped to the machine (a min above it could never be served).
 // `job` (optional) names the client's job object holding the leased child:

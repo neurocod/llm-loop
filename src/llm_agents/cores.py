@@ -422,13 +422,15 @@ class PhaseGrant:
 
     def __init__(self):
         self._transport = None
-        self.held = 0
+        self.held: Optional[int] = None
+        self._supported = False
 
     @property
     def available(self) -> bool:
         return self._transport is not None
 
-    def resize(self, target: int) -> int:
+    def resize(self, target: int) -> Optional[int]:
+        """Return the usable grant, unchanged when unsupported, None without a lease."""
         if not self.available or type(target) is not int or target < 1 or target == self.held:
             return self.held
         before = self.held
@@ -438,14 +440,27 @@ class PhaseGrant:
                 self.held = target
                 self._transport.send({"op": "shrink", "cores": target})
             else:
-                answer = _ask(self._transport, {"op": "grow", "cores": target})
+                # Local pipe round trip up to 57 ms measured 2026-12-29.
+                # An owner may hold a lock, so bound even a silent peer.
+                answer = _ask(self._transport, {"op": "grow", "cores": target}, timeout=0.5)
                 added = answer.get("added") if answer and answer.get("op") == "grow" else None
                 if type(added) is not int or not 0 <= added <= target - before:
                     raise ValueError(f"invalid growth reply: {answer!r}")
                 self.held += added
-        except (Closed, OSError, ValueError) as exc:
-            # Never consume a late reply as the next phase's increment.
+        except BaseException as exc:
+            # Even if the caller catches an interrupt, never consume a
+            # late reply as the next phase's increment. Undo an unconfirmed
+            # grow on the same ordered stream before abandoning it.
+            transport = self._transport
             self._transport = None
+            if target > before:
+                self.held = before
+                try:
+                    transport.send({"op": "shrink", "cores": before})
+                except Exception:  # best effort, the pipe may already be closed
+                    pass
+            if not isinstance(exc, (Closed, OSError, ValueError)):
+                raise
             self._say(f"cannot resize lease ({exc}), keeping {self.held}")
         return self.held
 
@@ -562,9 +577,7 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
             _drain.transport = transport
             _drain.held = cores
         elif _phase is not None and message.get("shrink") is True and message.get("grow") is True:
-            _phase.held = cores
-            _phase._say = say
-            _phase._transport = transport
+            _phase._supported = True
         # A forced minimum exceeds the reported free cores. Before the first
         # meter sample the broker reports zero free.
         unmeasured = ("; its load is not measured (the counter could not open its job)"
@@ -637,11 +650,18 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     is a grant, and an outer lease is never refused.
     """
     label = (label or "lease")[:agent_counter.MAX_LABEL_CHARS]
+    if phase is not None:
+        if phase.available:
+            raise ValueError("phase control already in use")
+        phase.held = None
+        phase._supported = False
     outer = _inherited()
     if outer is not None:
         cores = min(want, outer)
         say(f"inside a lease of {outer}: {label} takes {cores} of it without a new one "
             f"(inner runs side by side share it)")
+        if phase is not None:
+            phase.held = cores
         yield cores
         return
 
@@ -705,6 +725,11 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         if not declined:
             unleased(why)
     try:
+        if phase is not None:
+            phase.held = cores
+            if cores is not None and phase._supported:
+                phase._say = say
+                phase._transport = transport
         yield cores
     finally:
         # Returning the lease is this close and nothing else.

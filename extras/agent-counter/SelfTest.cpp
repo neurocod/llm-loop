@@ -1285,8 +1285,10 @@ void selfTestRunLabels(const QString& base) {
 		check(growth.value(QStringLiteral("op")) == QLatin1String("grow")
 		          && growth.value(QStringLiteral("added")).toInt() == 7 && big.cores().leased == 8,
 		      "the same pipe can recover returned cores");
-		check(big.m_departedSeconds >= 1.5 && big.m_departedSeconds < 2.0,
+		check(use.settledS >= 1.5 && qAbs(big.m_departedSeconds - std::min(6.0, use.settledS)) < 1e-6,
 		      "growth credits the previous phase under the reduced ceiling");
+		say(holder8.get(), R"({"op":"shrink","cores":1})");
+		check(waitFor([&] { return big.cores().leased == 1; }), "disconnect tests the one-core ceiling");
 		big.meterStep(0.5, 2.0);
 		use.accountedMs = big.m_clock.elapsed() - 1500;
 		use.jobSeconds -= 1.5;
