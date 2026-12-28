@@ -237,10 +237,19 @@ def test_darwin_group_empty():
             assert not processes._darwin_group_empty(child.pid)
         assert child.wait(timeout=SHORT_TIMEOUT) == 0
         assert processes._darwin_group_empty(child.pid)
-    finally:
-        if child.poll() is None:
-            child.kill()
+    except BaseException:
+        # Exit can race kill(). Still reap after a denial and keep the
+        # original query failure or timeout as the test failure.
+        try:
+            if child.poll() is None:
+                child.kill()
+        except BaseException as error:
+            print(f"Darwin test kill pid={child.pid}: {error}", file=sys.stderr)
+        try:
             child.wait(timeout=SHORT_TIMEOUT)
+        except BaseException as error:
+            print(f"Darwin test reap pid={child.pid}: {error}", file=sys.stderr)
+        raise
 
 
 @pytest.mark.parametrize("case", [
