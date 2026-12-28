@@ -282,7 +282,7 @@ class _HeldReport:
         if self.finished:
             # The interrupt drain can still deliver a child's write. No
             # reply can settle another queue or authorize replacing it.
-            self._check_live_report(self.reports.report_restore)
+            self.check_shutdown_report()
             return
         _, success, openings = subs.last_child_verdict
         if paused:
@@ -504,6 +504,11 @@ class _HeldReport:
     def stopped(self) -> None:
         if self.first is not None and self.child_finished:
             self.paused_verdict(False)
+
+    def check_shutdown_report(self) -> None:
+        # A hold disarms rollback until an automatic turn starts, but
+        # retains the confirmed bytes (including confirmed absence).
+        self._check_live_report(self.reports.report_restore or self.checkpoint)
 
     @staticmethod
     def finish_resend(reports: ReportSnapshots, held: Optional[_HeldReport], *,

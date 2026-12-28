@@ -1746,6 +1746,10 @@ class _Servers:
                         if held and runner._held_answer is not None:
                             held.stopped()
                         self.wait.reports.finish_report()
+                        if held and held.finished:
+                            # Another child can write after the last drain
+                            # event and stop without a terminal notification.
+                            held.check_shutdown_report()
             finally:
                 self.wait.finish_attempt(runner.subs, runner.report,
                                          failed=bool(runner.sub_agents.failure),

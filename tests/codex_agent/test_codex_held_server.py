@@ -1578,8 +1578,19 @@ def test_settle_refused(held_turn, worker_report, held_draft):
     _check_report(outcome, report, held_draft)
 
 
+@pytest.mark.parametrize("initial", [b"partial", None])
+def test_refused_without_automatic_turn(held_turn, worker_report, write_on_start, initial):
+    record, report = worker_report
+    if initial:
+        write_on_start("t-main1", initial)
+    outcome = held_turn("held-refuse-file", sandbox=record.sandbox, role=record.role)
+    assert len(held_turn.servers) == 2
+    _check_report(outcome, report, initial)
+    assert outcome.report_read_error == ("" if initial else "FileNotFoundError")
+
+
 @pytest.mark.parametrize("status", ["completed", "interrupted"])
-@pytest.mark.parametrize("rewrite", [False, True])
+@pytest.mark.parametrize("rewrite", [False, True, "unannounced"])
 def test_late_child_before_silent_retry(
         held_turn, worker_report, write_on_start, monkeypatch, status, rewrite):
     record, report = worker_report
@@ -1599,23 +1610,26 @@ def test_late_child_before_silent_retry(
             observed.append(report.read_bytes())
             runner.on_sub_agent_event(_event(protocol.N_TURN_STARTED, {
                 "threadId": "th-late", "turn": {"id": "t-late", "status": "inProgress"}}))
-            if rewrite:
+            if rewrite is True:
                 report.write_bytes(b"late draft")
             runner.on_sub_agent_event(_event(protocol.N_TURN_COMPLETED, {
                 "threadId": "th-late", "turn": {"id": "t-late", "status": status}}))
             observed.append(report.read_bytes())
         settle(server, runner, wait)
+        if runner.unstarted and rewrite == "unannounced":
+            # A second writer leaves bytes but no terminal notification.
+            report.write_bytes(b"late draft")
 
     monkeypatch.setattr(turn, "settle_sub_agents", drain)
     monkeypatch.setattr(turn._Servers, "open", reopen)
     outcome = held_turn("held-self-failed-refused", arrives=KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
     assert len(held_turn.servers) == 2
-    assert observed == [b"draft", b"late draft" if rewrite else b"draft",
+    assert observed == [b"draft", b"late draft" if rewrite is True else b"draft",
                         b"late draft" if rewrite else b"checkpoint"]
     if rewrite:
         assert report.read_bytes() == b"late draft"
-        assert outcome.report_read_error == "AmbiguousReportWriter"
+        _check_partial_message(outcome, "AmbiguousReportWriter")
     else:
         _check_report(outcome, report, b"checkpoint")
         assert not outcome.report_read_error

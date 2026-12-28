@@ -288,6 +288,11 @@ def test_child_only_close(spill, resend):
     runner.subs.last_child_verdict = ("kid", True, frozenset())
     held.child_completed(runner.subs, runner.turns, paused=False, awaiting_reply=True)
     held.finish_resend(held.reports, held, awaiting_reply=True)
+    # The final refresh captured the child after the original checkpoint.
+    assert held.checkpoint == (held.report, b"checkpoint")
+    assert held.reports.report_restore == (held.report, b"child")
+    held.check_shutdown_report()
+    assert held.reports.selected_report() == (held.report, b"child")
     assert held.report.read_bytes() == b"child"
 
 
