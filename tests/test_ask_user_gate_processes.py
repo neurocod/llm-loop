@@ -228,13 +228,19 @@ def test_posix_group_signal_precedes_reap(monkeypatch, event):
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native libproc process group query")
 def test_darwin_group_empty():
-    # EOF ends only our private session leader, without signalling any PID.
-    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-                          stdin=subprocess.PIPE, start_new_session=True) as child:
-        assert not processes._darwin_group_empty(child.pid)
-        child.stdin.close()
+    # Popen.__exit__ would wait indefinitely after a timeout. Close only
+    # stdin to request a normal exit and bound the fallback reap too.
+    child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+                             stdin=subprocess.PIPE, start_new_session=True)
+    try:
+        with child.stdin:
+            assert not processes._darwin_group_empty(child.pid)
         assert child.wait(timeout=SHORT_TIMEOUT) == 0
         assert processes._darwin_group_empty(child.pid)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=SHORT_TIMEOUT)
 
 
 @pytest.mark.parametrize("case", [
