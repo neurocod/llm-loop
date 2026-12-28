@@ -25,7 +25,7 @@ from llm_agents import cores, agent_counter
 
 # Never discover or contact a real broker. The disposable server inherits
 # the probe's output so communicate waits for its EOF acknowledgement.
-_pytest_lease._host = lambda: ((), None)
+_pytest_lease._host = lambda: (None, (), None)
 agent_counter._open_or_start = lambda complain: sys.exit("unexpected broker discovery")
 broker = '''
 import json, sys

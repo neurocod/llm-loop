@@ -87,7 +87,9 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     pytester.makeconftest(Path(__file__).with_name("conftest.py").read_text(encoding="utf-8"))
     monkeypatch.setattr(_pytest_lease, "_active", False)
     measurement = Mock(return_value="suite-job")
-    host = Mock(return_value=(("bin/counter.exe",), "sample"))
+    root = (pytester.path / "host").resolve()
+    paths = (str(pytester.path / "main/counter.exe"), "bin/counter.exe")
+    host = Mock(return_value=(root, paths, "sample"))
     if outcome == "broken":
         host.side_effect = ValueError("bad settings")
     if outcome == "unmeasured":
@@ -103,7 +105,8 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     discovered = []
 
     def connect(complain):
-        discovered.append(host_policy.active().counter_exes)
+        discovered.append((host_policy.root(), host_policy.active().counter_exes,
+                           host_policy.counter_paths()))
         return object()
 
     options["connect"] = connect
@@ -157,7 +160,10 @@ def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):
     if outcome in ("outer", "unbuilt"):
         assert not counter.sent
     else:
-        assert discovered == [() if outcome == "broken" else ("bin/counter.exe",)]
+        if outcome == "broken":
+            assert discovered == [(None, (), [])]
+        else:
+            assert discovered == [(root, paths, [Path(paths[0]), root / "bin/counter.exe"])]
         assert counter.closed
         message = dict(op="lease", want=1, min=1, wait_s=cores.DEFAULT_WAIT_S,
                        label="llm-loop pytest")
@@ -178,18 +184,20 @@ def test_pytest_host_only_runs_the_superproject_adapter(repos, monkeypatch):
     # Both a worktree and a submodule have a .git file.
     monkeypatch.setattr(_pytest_lease, "__file__", str(slot / "tests" / "_pytest_lease.py"))
     (slot.parent / "llm_loop_pytest.py").write_text("raise AssertionError", encoding="utf-8")
-    assert _pytest_lease._host() == ((), None)
+    assert _pytest_lease._host() == (None, (), None)
 
     monkeypatch.setattr(_pytest_lease, "__file__", str(slot / "sub/tests/_pytest_lease.py"))
     (slot / "llm_loop_pytest.py").write_text("""
 import json, sys
+from pathlib import Path
 assert sys.flags.isolated
 sys.path.insert(0, "host-only")
 sys.modules["host_only"] = None
-print(json.dumps({"counter_exes": ["first", "second"], "slot": "sample"}))
+print(json.dumps({"root": str(Path(__file__).parent), "counter_exes": ["first", "second"],
+                  "slot": "sample"}))
 """, encoding="utf-8")
     before = sys.path.copy()
-    assert _pytest_lease._host() == (("first", "second"), "sample")
+    assert _pytest_lease._host() == (slot.resolve(), ("first", "second"), "sample")
     assert sys.path == before
     assert "host_only" not in sys.modules
 

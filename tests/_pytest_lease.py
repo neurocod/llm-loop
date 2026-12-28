@@ -28,8 +28,11 @@ def _host():
             # Host imports can install their own search paths and modules.
             settings = json.loads(subprocess.check_output(
                 [sys.executable, "-I", str(adapter)], cwd=root))
-            return tuple(settings["counter_exes"]), settings["slot"]
-    return (), None
+            host_root = Path(settings["root"])
+            if not host_root.is_absolute():
+                raise ValueError("expected an absolute host root")
+            return host_root, tuple(settings["counter_exes"]), settings["slot"]
+    return None, (), None
 
 
 def _measurement(stack):
@@ -58,14 +61,14 @@ def pytest_sessionstart(session):
     patch = stack.enter_context(pytest.MonkeyPatch.context())
     patch.setattr(sys.modules[__name__], "_active", True)
     try:
-        paths, slot = _host()
+        host_root, paths, slot = _host()
     except Exception as exc:
         cores._say(f"cannot load pytest counter settings ({exc})")
-        paths, slot = (), None
+        host_root, paths, slot = None, (), None
 
     # Only discovery needs the host paths. Tests exercise the empty policy
     # and supply their own counters, including in a nested pytester run.
-    with host_policy.installed(host_policy.HostPolicy(counter_exes=paths), Path.cwd()):
+    with host_policy.installed(host_policy.HostPolicy(counter_exes=paths), host_root):
         # 21.1 CPU seconds in 51.8 s with Git and agent children, 2026-12-26.
         grant = stack.enter_context(cores.lease(
             1, label="llm-loop pytest", job=_measurement(stack), extend_wait=False,
