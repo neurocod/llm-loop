@@ -24,7 +24,7 @@ from .events import (
     CompletedWork, activity_turn, changed_paths, completed_item, event_turn_id, select_answer, text_of,
 )
 from .subagent_report import (
-    ANSWER_CHARS, PROMPT_CHARS, SubAgentFate, _capped, _verdict, full_text_hint,
+    ANSWER_CHARS as ANSWER_CHARS, SubAgentFate, capped_answer, format_verdict, full_text_hint,
 )
 
 # How long the wrapper keeps the app-server open after the MAIN thread's turn
@@ -58,6 +58,12 @@ SUB_AGENT_GRACE_S = 600.0
 # its stdin closes (rust-v0.164.0), so waiting longer buys nothing. A child
 # that ignores the interrupt costs exactly this, once per cut.
 SUB_AGENT_INTERRUPT_S = 10.0
+
+# Total quote budget for one follow-up. Codex rejects a `turn/start` above
+# 1 048 576 characters (`MAX_USER_INPUT_TEXT_CHARS`, rust-v0.164.0), losing
+# the results it carried (`subagent_wait._sub_agent_turn` keeps the first
+# answer). Leave a fivefold margin for the surrounding prompt.
+PROMPT_CHARS = 200_000
 
 # The `kind` of the `SUB_AGENTS_FOLLOW_UP` line of a dropped turn's resend that
 # speaks of its children (`SubAgentTracker.retry_prompt`). The caller's task
@@ -718,8 +724,9 @@ class _Report:
     @cached_property
     def end_told(self) -> bool:
         sent, _ = self.delivery
-        return (sent is not None and sent.cut == self.result.cut
-                and (sent.cut or sent.verdict == _verdict(self.result)))
+        result = self.result
+        return (sent is not None and sent.cut == result.cut
+                and (sent.cut or sent.verdict == format_verdict(result.status, result.error)))
 
     @cached_property
     def text_told(self) -> bool:
@@ -1966,12 +1973,12 @@ class SubAgentTracker:
             result = report.result
             child = result.child
             files = ", ".join(child.files) if child.files else "none"
-            verdict = "" if result.cut else _verdict(result)
+            verdict = "" if result.cut else format_verdict(result.status, result.error)
             since = "" if result is child.last else " (it was given another turn since)"
             if result.cut and report.end_told:
                 since += " (you were told of this; its message is what you were not sent)"
             message = report.message
-            quote = _capped(message, ANSWER_CHARS, agent, child.path) or "(no message)"
+            quote = capped_answer(message, agent, child.path) or "(no message)"
             fits = agent is None or len(quote) <= room
             if fits:
                 room -= len(quote)

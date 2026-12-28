@@ -11,16 +11,9 @@ from ..answer_contract import LIMIT_ADVICE
 from .paths import bridge_command
 from .service import usage_limited
 
-# How much of one child's message the turn about it (and the account under
-# the answer) quotes, and how much all of them together may take. Codex
-# rejects a `turn/start` whose text exceeds 1 048 576 characters
-# (`MAX_USER_INPUT_TEXT_CHARS`, rust-v0.164.0), and a rejected turn loses the
-# results it carried (`subagent_wait._sub_agent_turn` keeps the first answer); 20 000
-# characters is several pages of findings, and the total leaves the limit a
-# fivefold margin for the prompt around them. The rest is printed by
-# `full_text_command`.
+# Both the follow-up prompt and the account under the answer quote several
+# pages of findings per child. `full_text_command` prints the rest.
 ANSWER_CHARS = 20_000
-PROMPT_CHARS = 200_000
 
 # Heading of the account under the answer (`render_block`); worded to hold
 # when there is no answer above it at all.
@@ -240,20 +233,20 @@ def full_text_hint(agent: str, path: str, what: str) -> str:
     return f"{full_text_command(agent, path)} prints {what}"
 
 
-def _capped(text: str, limit: int, agent: str, path: str) -> str:
+def capped_answer(text: str, agent: Optional[str], path: str) -> str:
     text = text.strip()
     # Loop runs have no named-worker transcript store. Keep their text whole.
-    if agent is None or len(text) <= limit:
+    if agent is None or len(text) <= ANSWER_CHARS:
         return text
-    return (text[:limit] + f"\n[... {len(text) - limit} more characters: "
+    return (text[:ANSWER_CHARS] + f"\n[... {len(text) - ANSWER_CHARS} more characters: "
             f"{full_text_hint(agent, path, 'them')}]")
 
 
-def _verdict(child) -> str:
+def format_verdict(status: str, error: str) -> str:
     """How a child's last turn ended, for a heading: "" when it completed."""
-    if child.status in ("", "completed"):
+    if status in ("", "completed"):
         return ""
-    return f" ({child.status}" + (f": {child.error}" if child.error else "") + ")"
+    return f" ({status}" + (f": {error}" if error else "") + ")"
 
 
 _MAYBE_READ = "ended inside a later main turn, which may have read its result"
@@ -319,7 +312,7 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
                 how += ", UNREAD by the main thread"
             if fate.restarted:
                 how = "restarted by the main thread after its cut, " + how
-            verdict = _verdict(fate)
+            verdict = format_verdict(fate.status, fate.error)
             line = f"- {fate.path}: {how}{verdict}{touched}."
             if case in (_Case.UNREAD, _Case.MAYBE_READ):
                 if verdict and verdicts is not None:
@@ -329,8 +322,7 @@ def render_block(fates: list[SubAgentFate], note: str, agent: str, *,
             lines.append(line)
         if fate.answer.strip():
             lines += ["  > " + line for line in
-                      _capped(fate.answer, ANSWER_CHARS, agent,
-                              fate.path).splitlines()]
+                      capped_answer(fate.answer, agent, fate.path).splitlines()]
     if note:
         lines.append(f"Note: {note}")
     return "\n".join(lines) + "\n"
