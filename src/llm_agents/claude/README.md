@@ -19,8 +19,9 @@ python -m llm_agents.claude status --all --json
 python -m llm_agents.claude interrupt_agent review-name
 ```
 
-`status` and `list_agents` show the last three days in text. Use `--all` or
-`--days 0` for the full history. A named lookup ignores age. The JSON array
+`status` and `list_agents` sample the newest idle agents in text. Use
+`--days 3` for the full three-day window and `--all` (or `--days 0`)
+for the full history. A named lookup ignores age. The JSON array
 retains the full history by default and accepts the same filters. Use
 `--running` to see only queued, running or still owned agents, including
 interruptions awaiting worker cleanup. These agents remain visible at any age.

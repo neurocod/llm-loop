@@ -24,6 +24,7 @@ from .worker import entered, entry_point, launch, work
 DEFAULT_MODEL = "opus"
 
 STATUS_RECENT_DAYS = 3
+STATUS_IDLE_LIMIT = 10
 
 # User-requested progress reminder, not a task deadline: long read-only reviews
 # may leave the working tree unchanged. The waiter and worker keep running.
@@ -136,10 +137,10 @@ def build_parser() -> argparse.ArgumentParser:
                          help="List recent and active agents and recover abandoned workers")
     cmd.set_defaults(action="status")
     cmd.add_argument("name", nargs="?", help="Look up one agent regardless of age")
-    cmd.add_argument("--all", action="store_true", help="Disable the age limit")
+    cmd.add_argument("--all", action="store_true", help="Show the full history")
     cmd.add_argument("--days", type=float,
-                     help=f"Show idle agents updated within N days (text default {STATUS_RECENT_DAYS}, "
-                          "0 disables the limit)")
+                     help="Show all idle agents updated within N days (0 for all history, "
+                          f"text default: newest {STATUS_IDLE_LIMIT} from {STATUS_RECENT_DAYS} days)")
     cmd.add_argument("--running", action="store_true",
                      help="Only queued, running or still owned agents")
     cmd.add_argument("--json", action="store_true",
@@ -172,32 +173,43 @@ def show_status(store: Store, args) -> None:
     days = args.days if args.days is not None else (0 if args.json else STATUS_RECENT_DAYS)
     cutoff = None if args.name or args.all or days <= 0 else time.time() - days * 86400
     hidden = idle = 0
+    sample = not (args.name or args.all or args.running or args.json or args.days is not None)
+    recent = 0
 
     def active(row):
         # Even an interrupted turn can still have an owner awaiting recovery.
         # Only the worker's OS lock can establish liveness, never the timestamp.
         return row["status"] in {"queued", "running"} or bool(row["owner"])
 
+    def order_key(row):
+        updated = row["updated"]
+        # Undated idle records fill any remaining slots after dated ones.
+        stamp = updated if isinstance(updated, (int, float)) and updated > 0 else 0
+        return (not active(row), -stamp)
+
     def include(row):
-        nonlocal hidden, idle
+        nonlocal hidden, idle, recent
         if active(row):
             return True
         if args.running:
             idle += 1
             return False
         updated = row["updated"]
-        # Keep records of unknown age visible, including legacy placeholders.
+        # Unknown age alone never excludes a legacy placeholder.
         if (cutoff is not None and isinstance(updated, (int, float))
                 and 0 < updated < cutoff):
             hidden += 1
             return False
+        if sample:
+            recent += 1
+            return recent <= STATUS_IDLE_LIMIT
         return True
 
     if args.name:
         agent = store.get(args.name)
         agents = [agent] if include(agent) else []
     else:
-        agents = store.list(include=include)
+        agents = store.list(include=include, order_key=order_key if sample else None)
     for agent in agents:
         if active(agent):
             launch(store, agent["name"])
@@ -205,6 +217,9 @@ def show_status(store: Store, args) -> None:
     if not args.json:
         if idle:
             print(f"({idle} idle agent(s) not listed)")
+        if recent > STATUS_IDLE_LIMIT:
+            print(f"({recent - STATUS_IDLE_LIMIT} more idle agent(s) not listed. "
+                  f"Use status --days {days:g} for the full window or status --all for all history.)")
         if hidden:
             print(f"({hidden} agent(s) idle for over {days:g} day(s) not listed. "
                   "Use status --all to see them.)")

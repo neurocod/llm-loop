@@ -3387,6 +3387,30 @@ def test_status_hides_agents_nobody_will_resume(tmp_path, monkeypatch, capsys):
     assert "ancient:" in printed and "fresh:" in printed and "idle" not in printed
 
 
+def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(cli, "STATUS_IDLE_LIMIT", 2)
+    registry = Registry()
+    now = time.time()
+    for age, name in [(0, "live"), (1, "zulu"), (2, "middle"), (3, "alpha"),
+                      (4, "busy"), (5, "beta"), (100, "old")]:
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - age * 3600))
+        registry.put(AgentRecord(name=name, touched=stamp))
+    with AgentStore("live").turn_lock() as live, AgentStore("busy").turn_lock() as busy:
+        assert live and busy
+        output = _cli(capsys, "status")
+        assert output.count("RUNNING") == 2
+        assert output.count(": thread ") == 4
+        assert output.index("zulu:") < output.index("middle:")
+        assert "(2 idle agent(s) not listed" in output
+        assert "(1 agent(s) idle for over" in output
+        assert "status --days 3" in output and "status --all" in output
+        assert _cli(capsys, "status", "--days", "3").count(": thread ") == 6
+        assert _cli(capsys, "status", "--all").count(": thread ") == 7
+        assert _cli(capsys, "status", "--running").count(": thread ") == 2
+        assert "alpha:" in _cli(capsys, "status", "alpha")
+
+
 @pytest.mark.parametrize("age, window", [(30, []), (1, ["--days", "0.5"])])
 def test_status_keeps_live_turns_past_the_window(tmp_path, monkeypatch, capsys, age, window):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
@@ -3567,7 +3591,7 @@ def test_status_running_lists_only_turns_in_progress(tmp_path, monkeypatch, caps
     printed = capsys.readouterr().out
     assert "busy: " in printed and "RUNNING since" in printed
     assert "done: " not in printed and "quiet: " not in printed
-    assert "(2 idle agent(s) not listed; `status` shows them)" in printed
+    assert "(2 idle agent(s) not listed; use `status --all` for all history)" in printed
 
     # Without the flag the same three are all there, unchanged.
     cli.cmd_status(cli.build_parser().parse_args(["status"]))

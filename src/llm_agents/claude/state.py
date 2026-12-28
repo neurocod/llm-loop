@@ -160,10 +160,12 @@ class Store:
         with self._transaction(write=False) as db:
             return self._get(db, name)
 
-    def list(self, *, include=None) -> list[dict]:
+    def list(self, *, include=None, order_key=None) -> list[dict]:
         """Filter on registry metadata before loading answers and context."""
         with self._transaction(write=False) as db:
             rows = db.execute("SELECT name, status, owner, updated FROM agents ORDER BY name")
+            if order_key is not None:
+                rows = sorted(rows, key=order_key)
             return [self._get(db, row["name"]) for row in rows
                     if include is None or include(row)]
 

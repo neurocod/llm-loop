@@ -77,6 +77,7 @@ CONTEXT_PRESSURE_SHARE = 0.6
 # Days of recent activity shown alongside live turns by default:
 # a review thread older than this is one nobody resumes (see `cmd_status`).
 STATUS_RECENT_DAYS = 3
+STATUS_IDLE_LIMIT = 10
 
 
 def _context_share(outcome: ContextUsage) -> str:
@@ -905,24 +906,23 @@ def _may_still_run(store: AgentStore) -> bool:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    """List live agents and those touched in the last `--days`.
-
-    The registry is append-only in practice (names are reused, never dropped),
-    so after two weeks of reviews a bare `status` printed 116 lines, all but
-    two of them agents whose threads nobody would ever `send` to again
-    (measured 2026-09-12). The caller is usually a model, and those lines are
-    context spent on nothing; the hidden count and `--all` keep the full list
-    one flag away. A record with no date is shown: unknown age is not old age.
-    """
+    """List live agents and sample recent idle threads unless explicitly filtered."""
     agents = Registry().load()
     if not agents:
         sys.stdout.write("no codex agents\n")
         return 0
     names: Iterable[str] = [args.name] if args.name else sorted(agents)
+    sample = not (args.name or args.all or args.running or args.days is not None)
+    days = STATUS_RECENT_DAYS if args.days is None else args.days
+    stamps = {name: _touched_at(agents[name]) for name in names if name in agents}
+    if sample:
+        # Preserve name order for ties and put undated records last.
+        names = sorted(names, key=lambda name: (stamps[name] is None, -(stamps[name] or 0)))
+    recent_lines = []
     # `--days 0` would hide every dated agent (nothing is newer than now), so
     # zero means "no window" — the same as `--all`.
-    cutoff = (None if args.name or args.all or args.days <= 0
-              else time.time() - args.days * 86400)
+    cutoff = (None if args.name or args.all or days <= 0
+              else time.time() - days * 86400)
     hidden = 0
     idle = 0
     for name in names:
@@ -931,7 +931,8 @@ def cmd_status(args: argparse.Namespace) -> int:
             sys.stdout.write(f"{name}: unknown\n")
             continue
         store = AgentStore(name)
-        touched = _touched_at(record)
+        touched = stamps[name]
+        check_only = args.running or (sample and len(recent_lines) >= STATUS_IDLE_LIMIT)
         old = cutoff is not None and touched is not None and touched < cutoff
         try:
             if old and not _may_still_run(store):
@@ -939,7 +940,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 continue
             # A held wrapper can still be opening the next turn. Keep the
             # full trace then, including any cut children shown by status.
-            if (args.running and ends_with_turn_close(store.events_path)
+            if (check_only and ends_with_turn_close(store.events_path)
                     and not store.turn_running(strict=True)):
                 trace, progress = None, ""
             else:
@@ -951,13 +952,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         if old and not progress:
             hidden += 1
             continue
-        if args.running and not progress:
-            # An orchestrator polling three workers read 25 lines per poll, 22
-            # of them yesterday's reviewers inside the recent window (measured
-            # 2026-09-13); the window is about what may be resumed, this flag
-            # is about what is happening now.
+        if check_only and not progress:
             idle += 1
             continue
+        # Context and cut-child annotations below do not make a turn live.
+        defer_idle = sample and not progress
         # The sandbox shown is the one the agent will actually get, from the
         # record itself rather than from the request the turn builds: reading it
         # back out of `thread_params(record)["sandbox"]` was right but made a
@@ -981,15 +980,20 @@ def cmd_status(args: argparse.Namespace) -> int:
                          f"sub-agent(s): {', '.join(trace.cut_sub_agents)}")
         report = report_path(record)
         report_token = f" · report={report}" if report is not None else ""
-        sys.stdout.write(
+        line = (
             f"{name}: thread {record.thread_id or '?'} · {record.turns} turns · "
             f"{record.effective_sandbox}{widened}{role} · last {record.last_turn or '-'}"
             f"{progress}{report_token}\n")
+        if defer_idle:
+            recent_lines.append(line)
+        else:
+            sys.stdout.write(line)
+    sys.stdout.writelines(recent_lines)
     if idle:
-        sys.stdout.write(f"({idle} idle agent(s) not listed; `status` shows "
-                         f"them)\n")
+        hint = f"`status --days {days:g}` for the full window or " if sample else ""
+        sys.stdout.write(f"({idle} idle agent(s) not listed; use {hint}`status --all` for all history)\n")
     if hidden:
-        sys.stdout.write(f"({hidden} agent(s) idle for over {args.days:g} day(s) "
+        sys.stdout.write(f"({hidden} agent(s) idle for over {days:g} day(s) "
                          f"not listed; `status --all` shows them)\n")
     return 0
 
@@ -1260,9 +1264,9 @@ def build_parser() -> argparse.ArgumentParser:
     status.add_argument("name", nargs="?")
     status.add_argument("--all", action="store_true",
                         help="list every agent, not only the recently active")
-    status.add_argument("--days", type=float, default=STATUS_RECENT_DAYS,
-                        help=f"days of activity to show alongside live turns "
-                             f"(default {STATUS_RECENT_DAYS}; 0 = no window)")
+    status.add_argument("--days", type=float,
+                        help="show all activity within N days (0 for all history, "
+                             f"default: newest {STATUS_IDLE_LIMIT} idle agents from {STATUS_RECENT_DAYS} days)")
     status.add_argument("--running", action="store_true",
                         help="only agents with a turn in progress (or one "
                              "whose process looks killed)")

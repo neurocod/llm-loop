@@ -1154,6 +1154,37 @@ class CliWorkerTests(unittest.TestCase):
             rows = json.loads(self.invoke("status", "--json", "--days", "3")[1])
             self.assertEqual([row["name"] for row in rows], ["recent"])
 
+    def test_status_samples_only_idle_agents(self):
+        now = 2_000_000_000
+        with patch.object(cli.time, "time", return_value=now - 4 * 86400):
+            self.spawn("old")
+            self.store.interrupt("old")
+            self.spawn("stopping")
+            self.store.claim("stopping", "owner")
+            self.store.next_turn("stopping", "owner")
+            self.store.interrupt("stopping")
+        for age, name in enumerate(["zulu", "middle", "alpha", "beta"], 1):
+            with patch.object(cli.time, "time", return_value=now - age):
+                self.spawn(name)
+                self.store.interrupt(name)
+        self.launch.reset_mock()
+        with patch.object(cli.time, "time", return_value=now), patch.object(cli, "STATUS_IDLE_LIMIT", 2):
+            with patch.object(cli, "brief", wraps=cli.brief) as brief:
+                output = self.invoke("list_agents")[1]
+                self.assertEqual(brief.call_count, 3)
+            self.assertEqual([call.args[1] for call in self.launch.call_args_list], ["stopping"])
+            self.assertIn("[claude:stopping]", output)
+            self.assertLess(output.index("[claude:zulu]"), output.index("[claude:middle]"))
+            self.assertIn("(2 more idle agent(s)", output)
+            self.assertIn("(1 agent(s) idle for over", output)
+            self.assertIn("status --days 3", output)
+            self.assertIn("status --all", output)
+            for flags, count in [(("--days", "3"), 5), (("--all",), 6), (("--running",), 1)]:
+                self.assertEqual(self.invoke("status", *flags)[1].count("[claude:"), count)
+            self.assertIn("[claude:alpha]", self.invoke("status", "alpha")[1])
+            rows = json.loads(self.invoke("status", "--json")[1])
+            self.assertEqual([r["name"] for r in rows], ["alpha", "beta", "middle", "old", "stopping", "zulu"])
+
     def test_status_running_keeps_recovery_until_interrupt_releases_owner(self):
         with patch.object(cli.time, "time", return_value=100):
             for name in ["queued", "running", "stopping", "stopped"]:

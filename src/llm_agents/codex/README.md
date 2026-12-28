@@ -91,6 +91,9 @@ python -m llm_agents.codex send review-name --prompt "Review the follow-up commi
 ```
 
 While a turn runs, `status` shows progress and main-thread `ctx` when available.
+It also samples the newest idle agents. Use `status --days 3` for the full
+three-day window, `status --all` for all history or `status --running` to
+omit idle agents.
 Use `logs <name>` for details and `result <name>` after completion.
 Sub-agents still alive when the main thread answers are waited for up to
 `subagents.SUB_AGENT_GRACE_S`, then the main thread gets one more turn about
