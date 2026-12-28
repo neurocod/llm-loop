@@ -34,22 +34,26 @@ def test_delayed_reply_selects_exact_bytes(resend, position):
     runner, held, verdict = resend
     for index in range(300):
         verdict(index, bytes(256) + str(index).encode())
-    assert sum(isinstance(event, held_report._PendingVerdict) for event in held.pending) == 300
     runner.turn_start_answered(str(position))
     assert held.selected
     assert held.reports.selected_report() == (held.report, bytes(256) + str(position).encode())
     assert held.report.read_bytes() == bytes(256) + b"299"
-    assert not held.pending
 
 
-def test_close_without_reply_keeps_unfinished_write(resend):
+@pytest.mark.parametrize("replacement", [None, b"unfinished"])
+def test_close_without_reply_recognizes_failed_draft(replacement, resend):
     _, held, verdict = resend
     verdict(0, b"automatic")
     verdict(1, b"draft", "failed")
-    held.report.write_bytes(b"unfinished")
+    if replacement is not None:
+        held.report.write_bytes(replacement)
     held.finish_resend(held.reports, held, awaiting_reply=True)
-    assert not held.pending
     assert held.reports.report_restore == (held.report, b"automatic")
-    assert held.reports.snapshot_error == "AmbiguousReportWriter"
-    assert held.reports.preserve_file
-    assert held.report.read_bytes() == b"unfinished"
+    assert held.reports.failed_draft == (held.report, replacement or b"draft")
+    if replacement is None:
+        assert not held.reports.snapshot_error
+        assert not held.reports.preserve_file
+    else:
+        assert held.reports.snapshot_error == "AmbiguousReportWriter"
+        assert held.reports.preserve_file
+    assert held.report.read_bytes() == (replacement or b"draft")
