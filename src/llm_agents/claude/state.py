@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import time
+from typing import NamedTuple
 import uuid
 
 
@@ -59,6 +60,11 @@ def validate_name(name: str) -> str:
 
 class UnknownAgent(KeyError):
     """The registry has no agent with this name."""
+
+
+class WorkerTarget(NamedTuple):
+    name: str
+    cwd: str
 
 
 class Store:
@@ -328,6 +334,12 @@ class Store:
             db.execute("UPDATE agents SET updated = ? WHERE name = ?", (time.time(), name))
 
     def result(self, name, turn: int | None = None, *, include_session=False) -> dict:
+        result, _ = self.turn_snapshot(name, turn, include_session=include_session)
+        return result
+
+    def turn_snapshot(self, name, turn: int | None = None, *,
+                      include_session=False) -> tuple[dict, WorkerTarget]:
+        """Read the turn and canonical launch target in one transaction."""
         with self._transaction(write=False) as db:
             agent = self._get(db, name)
             turn = agent["turn"] if turn is None else turn
@@ -341,6 +353,4 @@ class Store:
                     result["context"] = agent["context"]
             if row["outcome"]:
                 result.update(json.loads(row["outcome"]))
-            if include_session:
-                result["_worker"] = (agent["name"], agent["cwd"])
-            return result
+            return result, WorkerTarget(agent["name"], agent["cwd"])

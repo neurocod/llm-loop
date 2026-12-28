@@ -33,6 +33,14 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.store.get("REVIEW")["name"], "review")
         self.assertEqual(len(self.store.list()), 1)
 
+    def test_session_result_keeps_launch_target_separate(self):
+        result, target = self.store.turn_snapshot("REVIEW", include_session=True)
+        self.assertEqual(target.name, "review")
+        self.assertEqual(target.cwd, str(self.root))
+        self.assertEqual(result, self.store.result("review", include_session=True))
+        self.assertEqual(result, self.store.result("review") | {
+            "session_id": self.store.get("review")["session_id"], "context": None})
+
     def test_exclusive_claim_across_independent_connections(self):
         def claim(number):
             return Store(self.root).claim("review", f"worker-{number}")

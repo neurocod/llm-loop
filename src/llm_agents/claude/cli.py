@@ -17,7 +17,7 @@ from ..answer_contract import (
 
 from . import activity, denials, protocol
 from .protocol import invocation_root
-from .state import Store, UnknownAgent, is_busy, registry_deadline
+from .state import Store, UnknownAgent, WorkerTarget, is_busy, registry_deadline
 from .worker import entered, entry_point, launch, work
 
 # The model a spawned Claude runs on when `--model` names none (see the flag).
@@ -210,13 +210,10 @@ def show_status(store: Store, args) -> None:
                   "Use status --all to see them.)")
 
 
-def turn_result(store: Store, name: str, turn: int | None = None, *, launch_worker=False) -> dict:
-    result = store.result(name, turn, include_session=True)
-    canonical, cwd = result.pop("_worker")
-    if launch_worker:
-        launch(store, canonical, cwd=cwd)
+def turn_result(store: Store, name: str, turn: int | None = None) -> tuple[dict, WorkerTarget]:
+    result, target = store.turn_snapshot(name, turn, include_session=True)
     result.pop("prompt", None)
-    return _with_defaults(store, result)
+    return _with_defaults(store, result), target
 
 
 def _with_defaults(store, result):
@@ -242,7 +239,9 @@ def _wait_and_emit(store, agent, turn, args):
 
 def _wait_result(store, name, turn, started, deadline, *, queued=False):
     try:
-        result = turn_result(store, name, turn, launch_worker=not queued)
+        result, target = turn_result(store, name, turn)
+        if not queued:
+            launch(store, target.name, cwd=target.cwd)
     except sqlite3.OperationalError as exc:
         # Only a successful create/enqueue proves this exact turn exists.
         if not queued or not is_busy(exc):
@@ -253,7 +252,7 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
     while result["status"] in {"queued", "running"} and (deadline is None or time.monotonic() < deadline):
         time.sleep(1 if deadline is None else min(0.1, max(0, deadline - time.monotonic())))
         try:
-            result = turn_result(store, name, result["turn"])
+            result, _ = turn_result(store, name, result["turn"])
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
@@ -457,7 +456,7 @@ def _run(args, review_hint=None) -> int:
                 value["status"] = "interrupt_requested"
             emit(value, args.json)
         elif args.action in {"result", "logs"}:
-            result = turn_result(store, args.name, args.turn)
+            result, _ = turn_result(store, args.name, args.turn)
             if args.action != "logs":
                 return emit_result(store, result, args.json, waiting=False)
             directory = store.root / result["name"] / f"turn-{result['turn']:04d}"

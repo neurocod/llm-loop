@@ -459,7 +459,8 @@ class CliWorkerTests(unittest.TestCase):
     def test_wait_poll_keeps_the_turn_on_busy_and_reports_hard_errors(self):
         self.spawn()
         pending = cli.turn_result(self.store, "review")
-        done = pending | {"status": "completed", "answer": "Done"}
+        result, target = pending
+        done = (result | {"status": "completed", "answer": "Done"}, target)
         busy = sqlite3.OperationalError("database is locked")
         fatal = sqlite3.OperationalError("disk I/O error")
         with patch.object(cli.time, "sleep"), patch.object(
@@ -485,8 +486,8 @@ class CliWorkerTests(unittest.TestCase):
 
             for action, method, number, budget in (
                     ("spawn", "create", 1, "0"), ("send", "enqueue", 2, "0"),
-                    ("send", "enqueue", 3, "0.15"), ("wait", "result", 4, "0"),
-                    ("wait", "result", 5, "0.15")):
+                    ("send", "enqueue", 3, "0.15"), ("wait", "turn_snapshot", 4, "0"),
+                    ("wait", "turn_snapshot", 5, "0.15")):
                 original = getattr(Store, method)
 
                 def contested(*args, **kwargs):
@@ -549,7 +550,8 @@ class CliWorkerTests(unittest.TestCase):
     def test_until_done_reminds_every_thirty_minutes_without_polluting_json(self):
         self.spawn()
         pending = cli.turn_result(self.store, "review")
-        completed = pending | {"status": "completed", "answer": "Done"}
+        result, target = pending
+        completed = (result | {"status": "completed", "answer": "Done"}, target)
         clock = [0.0]
         jumps = iter([1799, 1, 1800, 1800])
 
