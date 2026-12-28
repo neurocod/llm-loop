@@ -3391,24 +3391,42 @@ def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(cli, "STATUS_IDLE_LIMIT", 2)
     registry = Registry()
-    now = time.time()
+    # Keep the hourly timestamps away from a repeated local hour at DST end.
+    now = time.mktime((2026, 1, 15, 12, 0, 0, 0, 0, -1))
+    monkeypatch.setattr(time, "time", lambda: now)
     for age, name in [(0, "live"), (1, "zulu"), (2, "middle"), (3, "alpha"),
-                      (4, "busy"), (5, "beta"), (100, "old")]:
+                      (4, "busy"), (5, "killed"), (100, "old")]:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(now - age * 3600))
         registry.put(AgentRecord(name=name, touched=stamp))
+    registry.put(AgentRecord(name="undated"))
+    # After both idle slots fill, only the unlocked closed log can be skipped.
+    for name in ("alpha", "busy"):
+        AgentStore(name).append_events([
+            {"_meta": events.TURN_META, "owned": True},
+            {"_meta": events.SUB_AGENTS_META, "phase": events.SUB_AGENTS_END,
+             "cut": [{"path": f"/root/{name}/child"}]},
+            {"_meta": events.END_META, "status": "failed"}])
+    AgentStore("killed").append_events([{"_meta": events.TURN_META, "owned": True, "at": "today"}])
     with AgentStore("live").turn_lock() as live, AgentStore("busy").turn_lock() as busy:
         assert live and busy
         output = _cli(capsys, "status")
         assert output.count("RUNNING") == 2
-        assert output.count(": thread ") == 4
+        assert "turn started today never ended" in output
+        assert "/root/busy/child" in output and "/root/alpha/child" not in output
+        assert output.count(": thread ") == 5
+        for name in ("live", "busy", "killed"):
+            assert output.index(f"{name}:") < output.index("zulu:")
         assert output.index("zulu:") < output.index("middle:")
+        assert "undated:" not in output
         assert "(2 idle agent(s) not listed" in output
         assert "(1 agent(s) idle for over" in output
         assert "status --days 3" in output and "status --all" in output
-        assert _cli(capsys, "status", "--days", "3").count(": thread ") == 6
-        assert _cli(capsys, "status", "--all").count(": thread ") == 7
-        assert _cli(capsys, "status", "--running").count(": thread ") == 2
-        assert "alpha:" in _cli(capsys, "status", "alpha")
+        window = _cli(capsys, "status", "--days", "3")
+        assert window.count(": thread ") == 7 and "undated:" in window
+        assert "/root/alpha/child" in window
+        assert _cli(capsys, "status", "--all").count(": thread ") == 8
+        assert _cli(capsys, "status", "--running").count(": thread ") == 3
+        assert "/root/alpha/child" in _cli(capsys, "status", "alpha")
 
 
 @pytest.mark.parametrize("age, window", [(30, []), (1, ["--days", "0.5"])])

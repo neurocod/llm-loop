@@ -100,7 +100,9 @@ Sub-agents still alive when the main thread answers are waited for up to
 them (their results, or a request to restart the interrupted ones); the worst
 case of one attempt is spelled out at `turn.DEFAULT_TURN_TIMEOUT_S`. The
 summary, `status` and `logs` name the interrupted ones — for a worker, those
-are edits in the tree its report does not cover.
+are edits in the tree its report does not cover. Default `status` can omit
+cut-child warnings for idle agents outside the sample. Use `status <name>`
+to check a specific worker or `status --all` to see every worker's last turn.
 
 **`send` starts a turn, `steer` adds to the running one.** A turn holds the
 agent's lock (`store.AgentStore.turn_lock`) from `spawn`/`send` to its last

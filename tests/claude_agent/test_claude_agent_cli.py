@@ -1163,8 +1163,8 @@ class CliWorkerTests(unittest.TestCase):
             self.store.claim("stopping", "owner")
             self.store.next_turn("stopping", "owner")
             self.store.interrupt("stopping")
-        for age, name in enumerate(["zulu", "middle", "alpha", "beta"], 1):
-            with patch.object(cli.time, "time", return_value=now - age):
+        for updated, name in [(now - 1, "zulu"), (now - 2, "middle"), (now - 3, "alpha"), (0, "undated")]:
+            with patch.object(cli.time, "time", return_value=updated):
                 self.spawn(name)
                 self.store.interrupt(name)
         self.launch.reset_mock()
@@ -1173,7 +1173,7 @@ class CliWorkerTests(unittest.TestCase):
                 output = self.invoke("list_agents")[1]
                 self.assertEqual(brief.call_count, 3)
             self.assertEqual([call.args[1] for call in self.launch.call_args_list], ["stopping"])
-            self.assertIn("[claude:stopping]", output)
+            self.assertLess(output.index("[claude:stopping]"), output.index("[claude:zulu]"))
             self.assertLess(output.index("[claude:zulu]"), output.index("[claude:middle]"))
             self.assertIn("(2 more idle agent(s)", output)
             self.assertIn("(1 agent(s) idle for over", output)
@@ -1183,7 +1183,8 @@ class CliWorkerTests(unittest.TestCase):
                 self.assertEqual(self.invoke("status", *flags)[1].count("[claude:"), count)
             self.assertIn("[claude:alpha]", self.invoke("status", "alpha")[1])
             rows = json.loads(self.invoke("status", "--json")[1])
-            self.assertEqual([r["name"] for r in rows], ["alpha", "beta", "middle", "old", "stopping", "zulu"])
+            self.assertEqual([r["name"] for r in rows],
+                             ["alpha", "middle", "old", "stopping", "undated", "zulu"])
 
     def test_status_running_keeps_recovery_until_interrupt_releases_owner(self):
         with patch.object(cli.time, "time", return_value=100):
