@@ -170,6 +170,7 @@ def test_phase_retries_zero_and_partial_writes_on_a_delayed_reader(wire, monkeyp
     pipe = cores.PipeTransport(open(name, "r+b", buffering=0))
     phase = cores.PhaseGrant()
     first_write = threading.Event()
+    rescued = threading.Event()
     counts = []
     received = bytearray()
     write = _winapi.WriteFile
@@ -181,8 +182,12 @@ def test_phase_retries_zero_and_partial_writes_on_a_delayed_reader(wire, monkeyp
         return result
 
     def read_request():
-        first_write.wait()
-        time.sleep(0.02)
+        # Start only after the zero-byte write. A blocking regression
+        # cannot set the event, so release its writer independently.
+        if not first_write.wait(3):  # first write under 1 ms measured 2026-12-29
+            rescued.set()
+            _winapi.CloseHandle(server)
+            return
         try:
             while not received.endswith(b"\n"):
                 chunk, _ = _winapi.ReadFile(server, 5)
@@ -202,19 +207,27 @@ def test_phase_retries_zero_and_partial_writes_on_a_delayed_reader(wire, monkeyp
             return super().poll() if self.answers else pipe.poll()
 
     monkeypatch.setattr(_winapi, "WriteFile", record)
+    # Exercise fragmentation independently of scheduling and timer
+    # resolution. The stalled-pipe cases use the production deadlines.
+    # 0.08 s measured for the entire exchange on 2026-12-29.
+    monkeypatch.setattr(cores, "RESIZE_WRITE_S", 2)
+    monkeypatch.setattr(cores, "RESIZE_REPLY_S", 2)
     reader = threading.Thread(target=read_request, daemon=True)
     reader.start()
     try:
         counter = Delayed(_grant(2, shrink=True, grow=True))
         with cores.lease(8, phase=phase, **wire["options"](counter)):
-            assert phase.resize(8) == 5 and phase.available
+            held = phase.resize(8)
+            assert not rescued.is_set(), "first write blocked waiting for the reader"
+            assert held == 5 and phase.available
         assert counts[0] == 0 and counts.count(5) >= 2
         assert json.loads(received) == {"op": "grow", "cores": 8}
     finally:
         first_write.set()
         pipe.close()
         reader.join(2)  # 0.03 s measured 2026-12-29 for a delayed, fragmented read.
-        _winapi.CloseHandle(server)
+        if not rescued.is_set():
+            _winapi.CloseHandle(server)
 
 
 @windows_only

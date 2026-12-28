@@ -157,6 +157,8 @@ DEFAULT_WAIT_S = 300.0
 # never a wait for ever.
 ANSWER_SLACK_S = 15.0
 POLL_S = 0.05
+RESIZE_WRITE_S = 2 * POLL_S
+RESIZE_REPLY_S = 0.3
 
 WIN_ERROR_BROKEN_PIPE = 109
 
@@ -283,7 +285,7 @@ class PipeTransport:
             _winapi.SetNamedPipeHandleState(handle, 1, None, None)
             # A zero-buffer server may still be posting its next read
             # after a shrink. Allow two polling intervals for each write.
-            deadline = time.monotonic() + 2 * POLL_S
+            deadline = time.monotonic() + RESIZE_WRITE_S
             while data:
                 # Read the native count. Some CRT versions surface a
                 # zero-byte nonblocking write as ENOSPC through FileIO.
@@ -466,7 +468,7 @@ class PhaseGrant:
             else:
                 # Local pipe round trip up to 57 ms measured 2026-12-29.
                 # About 0.55 s including both writes and one final poll interval.
-                answer = _ask(self._transport, {"op": "grow", "cores": target}, timeout=0.3)
+                answer = _ask(self._transport, {"op": "grow", "cores": target}, timeout=RESIZE_REPLY_S)
                 added = answer.get("added") if answer and answer.get("op") == "grow" else None
                 if type(added) is not int or not 0 <= added <= target - before:
                     raise ValueError(f"invalid growth reply: {answer!r}")
