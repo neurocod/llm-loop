@@ -1169,14 +1169,13 @@ class SubAgentTracker:
         self._note_thread(thread, turn_id)
         params = message.get("params") or {}
         item = completed_item(message)
-        if thread and turn_id and message.get("method") == N_ITEM_STARTED:
-            # The envelope gives the address even before a long MCP call
-            # returns. Only join an existing turn, never claim a message.
+        if thread and turn_id and (item or message.get("method") == N_ITEM_STARTED):
+            # Either envelope can be the first address we see. Remember it
+            # for a threadless start without claiming the spawn's messages.
             self._linked_threads.setdefault(turn_id, thread)
-            self._turn_key(thread, turn_id)
+            if not item:
+                self._turn_key(thread, turn_id)
         if item:
-            if thread and turn_id and item.get("type") in ("fileChange", "commandExecution"):
-                self._linked_threads.setdefault(turn_id, thread)
             self.on_record(item)
             # A replay can still link an anonymous turn to its thread.
             key = self._turn_key(thread, turn_id)

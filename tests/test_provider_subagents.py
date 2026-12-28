@@ -5070,6 +5070,7 @@ def _tool_interrupts(reader, *, cut=False):
     ("item/started", "commandExecution"), ("item/completed", "commandExecution"),
     ("item/started", "fileChange"), ("item/started", "mcpToolCall"),
     ("item/started", "agentMessage"), ("item/started", "reasoning"),
+    ("item/completed", "mcpToolCall"), ("item/completed", "reasoning"),
 ])
 @pytest.mark.parametrize("scenario", ["finish", "competing", "interrupt"])
 def test_child_tool_before_start(reader_name, method, kind, scenario):
@@ -5092,10 +5093,18 @@ def test_child_tool_before_start(reader_name, method, kind, scenario):
     calls = _tool_interrupts(reader, cut=True)
     if scenario == "interrupt":
         assert calls == [("turn/interrupt", {"threadId": "kid", "turnId": "b"})]
-        return
-    assert not calls and not subs.open_threads()
+        reader.on_event(anonymous("turn/completed", "b", status="completed"))
+    else:
+        assert not calls
+    assert not subs.open_threads()
+    finished = subs.fates()
     expected = [("kid", "")] + ([("kid", "answer A")] if scenario == "competing" else [])
-    assert [(f.thread_id, f.answer) for f in subs.fates()] == expected
+    assert [(f.thread_id, f.answer) for f in finished] == expected
+    assert all(f.status == "completed" for f in finished)
+    for replay in (tool, anonymous("turn/started", "b")):
+        reader.on_event(replay)
+        assert not subs.open_threads() and not _tool_interrupts(reader, cut=True)
+        assert subs.fates() == finished
     assert subs.turn_prompt("", "w").kind == subagents.DONE_TURN
     subs.main_started()
     subs.main_completed()
