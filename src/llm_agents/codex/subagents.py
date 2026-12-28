@@ -1805,9 +1805,9 @@ class SubAgentTracker:
 
     # --- deadlines
 
-    def interrupt_overdue(self, now: float, cut_by: float) -> dict[ChildKey, str]:
-        """Mark the open children past their deadline as interrupted; return
-        them (thread -> open turn id) for `turn/interrupt`. Each is cut when
+    def interrupt_overdue(self, now: float, cut_by: float) -> list[ChildKey]:
+        """Mark overdue children and return newly marked keys in tracker order
+        for the log. See `pending_interrupts` for RPC addresses. Each is cut when
         its turn ends other than `completed` (`on_turn_completed`; one that
         completed meanwhile finished by itself), or when it is written off.
 
@@ -1817,7 +1817,7 @@ class SubAgentTracker:
         not extend it. Those a LATER main turn leaves running past the window
         get a drain of their own, so there is at most one per window and main
         turn that ended."""
-        overdue = {}
+        overdue = []
         for thread, child in self._children.items():
             if (child.running and child.cut_by is None
                     and child.deadline is not None and now >= child.deadline):
@@ -1835,15 +1835,16 @@ class SubAgentTracker:
                             (clock.deadline, clock.late_since), cut_by)
                         clock.cut_after = self._ends
                 child.begin_drain(deadline, self._ends)
-                overdue[thread] = child.turn_id
+                overdue.append(thread)
         return overdue
 
-    def interrupt_open(self, cut_by: float) -> dict[ChildKey, str]:
+    def interrupt_open(self, cut_by: float) -> list[ChildKey]:
         """`interrupt_overdue` for every open child, deadline or not."""
-        threads = {thread: child.turn_id for thread, child in self._children.items()
-                   if child.running and child.cut_by is None}
-        for thread in threads:
-            self._children[thread].begin_drain(cut_by, self._ends)
+        threads = []
+        for thread, child in self._children.items():
+            if child.running and child.cut_by is None:
+                child.begin_drain(cut_by, self._ends)
+                threads.append(thread)
         return threads
 
     def being_cut(self) -> bool:

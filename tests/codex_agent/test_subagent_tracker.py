@@ -275,7 +275,8 @@ def test_restart_window_across_main_turns(case, linked):
     tracker.main_completed()
     tracker.main_answered()
     tracker.open_window(100)
-    assert tracker.interrupt_overdue(100, 110) == {"kid": "a"}
+    assert tracker.interrupt_overdue(100, 110) == ["kid"]
+    assert tracker.pending_interrupts() == {"kid": "a"}
     tracker.on_turn_started("kid", "")
     thread = "" if linked else "kid"
     if case == "tagged":
@@ -302,7 +303,7 @@ def test_restart_window_across_main_turns(case, linked):
         assert fate.late and fate.maybe_read
     elif case in ("requested", "retry"):
         assert tracker.next_due() is None
-        assert tracker.interrupt_overdue(110, 120) == {}
+        assert tracker.interrupt_overdue(110, 120) == []
         _ended(tracker, "b", "whole")
         tracker.main_completed()
         tracker.main_answered()
@@ -311,7 +312,8 @@ def test_restart_window_across_main_turns(case, linked):
         assert [f.state for f in tracker.fates()] == ["finished"]
     else:
         assert tracker.next_due() == 100
-        assert tracker.interrupt_overdue(110, 120) == {"kid": "b"}
+        assert tracker.interrupt_overdue(110, 120) == ["kid"]
+        assert tracker.pending_interrupts() == {"kid": "b"}
         assert tracker.next_due() == 110
 
 
@@ -425,6 +427,24 @@ def test_a_child_written_off_before_its_first_turn_was_announced_is_not_cut_twic
     assert prompt.cut == [] and "still running: /root/kid" in prompt.text
 
 
+@pytest.mark.parametrize("final", [False, True])
+def test_cut_keys_precede_address_confirmation(final):
+    tracker = subagents.SubAgentTracker()
+    tracker.on_record({"type": "subAgentActivity", "kind": "started", "agentThreadId": "kid"})
+    tracker.on_turn_started("alpha", "b")
+    tracker.open_window(5)
+    assert (tracker.interrupt_open(10) if final else tracker.interrupt_overdue(5, 10)) == [
+        "kid", "alpha"]
+    assert tracker.pending_interrupts() == {"alpha": "b"}
+    tracker.mark_interrupted("alpha")
+    tracker.write_off(9)
+    tracker.on_turn_started("kid", "a")
+    assert (tracker.interrupt_open(15) if final else tracker.interrupt_overdue(10, 15)) == []
+    assert tracker.pending_interrupts() == {"kid": "a"}
+    tracker.write_off(10)
+    assert not tracker.open_threads()
+
+
 def test_each_child_keeps_the_deadline_of_the_window_it_became_late_in():
     tracker = subagents.SubAgentTracker()
     tracker.main_started()
@@ -436,12 +456,13 @@ def test_each_child_keeps_the_deadline_of_the_window_it_became_late_in():
     tracker.main_started()
     tracker.on_turn_started("new", "t-new")
     assert tracker.next_due() == 100.0
-    assert tracker.interrupt_overdue(99.0, 109.0) == {}
+    assert tracker.interrupt_overdue(99.0, 109.0) == []
     tracker.main_completed()
     tracker.open_window(700.0)
     assert [tracker.time_left(thread, 0.0) for thread in tracker.open_threads()] == [
         100.0, 100.0, 700.0]
-    assert tracker.interrupt_overdue(100.0, 110.0) == {
+    assert tracker.interrupt_overdue(100.0, 110.0) == ["held", "grandchild"]
+    assert tracker.pending_interrupts() == {
         "held": "t-held", "grandchild": "t-grand"}
     tracker.on_turn_completed("held", {"id": "t-held", "status": "completed"})
     assert tracker.next_due() == 110.0
@@ -460,17 +481,20 @@ def test_a_child_late_after_the_windows_drain_gets_a_drain_of_its_own():
     tracker.on_turn_started("kid", "t-1")
     tracker.main_completed()
     tracker.open_window(100.0)
-    assert tracker.interrupt_overdue(100.0, 110.0) == {"kid": "t-1"}
+    assert tracker.interrupt_overdue(100.0, 110.0) == ["kid"]
+    assert tracker.pending_interrupts() == {"kid": "t-1"}
     tracker.write_off(110.0)
     tracker.main_started()
     tracker.on_turn_started("new", "t-2")
     tracker.main_completed()
-    assert tracker.interrupt_overdue(200.0, 210.0) == {"new": "t-2"}
+    assert tracker.interrupt_overdue(200.0, 210.0) == ["new"]
+    assert tracker.pending_interrupts() == {"new": "t-2"}
     tracker.write_off(200.0)
     assert tracker.open_threads() == {"new": "t-2"} and tracker.next_due() == 210.0
     for now, name in ((205.0, "grand"), (212.0, "last")):
         tracker.on_turn_started(name, f"t-{name}")
-        assert tracker.interrupt_overdue(now, now + 10.0) == {name: f"t-{name}"}
+        assert tracker.interrupt_overdue(now, now + 10.0) == [name]
+        assert tracker.pending_interrupts()[name] == f"t-{name}"
         assert tracker.next_due() == 210.0
     tracker.write_off(212.0)
     assert tracker.open_threads() == {}

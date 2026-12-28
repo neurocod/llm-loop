@@ -3295,15 +3295,16 @@ def test_split_clock(reader_name, stage):
     reader.on_event(anonymous("turn/completed", "a"))
     linked_first = stage in ("linked_first", "dispatched")
     if not linked_first:
-        assert subs.interrupt_overdue(1, 2) == {"kid": ""}
+        assert subs.interrupt_overdue(1, 2) == ["kid"]
+        assert subs.pending_interrupts() == {}
     subs.begin_resend(held=True)
     subs.main_started()
     reader.on_event(anonymous("turn/started", "b"))
     reader.on_event(link_record("b"))
     if linked_first:
-        assert subs.interrupt_overdue(1, 2) == {"kid": "b"}
-    if stage == "dispatched":
+        assert subs.interrupt_overdue(1, 2) == ["kid"]
         assert subs.pending_interrupts() == {"kid": "b"}
+    if stage == "dispatched":
         subs.mark_interrupted("kid")
     if stage != "live":
         subs.write_off(2)
@@ -3313,7 +3314,7 @@ def test_split_clock(reader_name, stage):
         subs.begin_resend(held=True)
         subs.main_started()
     reader.on_event(link_record())
-    assert subs.interrupt_overdue(3, 4) == {}
+    assert subs.interrupt_overdue(3, 4) == []
     if stage == "dispatched":
         assert not subs.open_threads()
         assert subs.fates()[-1].state == "cut"
@@ -3329,7 +3330,8 @@ def test_split_clock(reader_name, stage):
         subs.main_completed()
         subs.open_window(9)
     assert subs.next_due() == 9
-    assert subs.interrupt_overdue(9, 10) == {"kid": "b"}
+    assert subs.interrupt_overdue(9, 10) == ["kid"]
+    assert subs.pending_interrupts() == {"kid": "b"}
     subs.write_off(10)
     assert not subs.open_threads()
 
@@ -4149,7 +4151,8 @@ def _restart_fates(prompt, tagged, link, predecessor_at):
     if prompt == "restart":
         subs.main_answered()
     subs.open_window(100)
-    assert subs.interrupt_overdue(100, 110) == {"kid": "a"}
+    assert subs.interrupt_overdue(100, 110) == ["kid"]
+    assert subs.pending_interrupts() == {"kid": "a"}
     runner.on_event(turn("turn/started", "kid", ""))
     if tagged:
         subs.on_child_message(anonymous_message("b", "early", phase="final_answer"))
@@ -4406,7 +4409,8 @@ def test_requested_restart_has_fresh_deadline(reader_name, delayed):
     subs.main_answered()
     receive(turn("turn/started", "kid", "a"))
     subs.open_window(100)
-    assert subs.interrupt_overdue(100, 110) == {"kid": "a"}
+    assert subs.interrupt_overdue(100, 110) == ["kid"]
+    assert subs.pending_interrupts() == {"kid": "a"}
     receive(turn("turn/started", "kid", ""))
     subs.write_off(110)
     assert subs.turn_prompt("", "w").kind == subagents.RESTART_TURN
@@ -5120,7 +5124,7 @@ def _tool_interrupts(reader, *, cut=False):
     server.send_request = lambda method, params: calls.append((method, params))
     wait = subagent_wait.SubAgentWait(lambda _: None, None)
     for _ in range(2):
-        threads = reader.subs.interrupt_open(0) if cut else {}
+        threads = reader.subs.interrupt_open(0) if cut else []
         subagent_wait._interrupt(server, reader, wait, threads)
     return calls
 
@@ -6288,7 +6292,8 @@ def test_threadless_start_before_ambiguous_start(reader_name, successor):
         assert _results(reader) == [("finished", "completed", "")]
     else:
         assert subs.next_due() == 1
-        assert subs.interrupt_overdue(1, 2) == {"kid": ""}
+        assert subs.interrupt_overdue(1, 2) == ["kid"]
+        assert subs.pending_interrupts() == {}
         subs.write_off(2)
         assert _results(reader) == [("cut", "", "")]
     assert not subs.open_threads()
@@ -6795,7 +6800,8 @@ def test_unstarted_verdict_during_restart_prompt(reader_name, linked, started, c
     if started != "absent":
         reader.on_event(turn("turn/started", "kid", address))
     reader.on_event(message("kid", "a", "partial A"))
-    assert subs.interrupt_open(0) == {"kid": address}
+    assert subs.interrupt_open(0) == ["kid"]
+    assert subs.pending_interrupts() == ({"kid": address} if address else {})
     subs.write_off(0)
     assert "partial A" in subs.turn_prompt("", "w").text
     subs.main_started()
@@ -6867,7 +6873,8 @@ def test_confirmed_interruption_after_nameless_start(reader_name, linked, writte
 def test_spawn_identified_by_verdict(reader_name, linked, stage):
     reader = _spawn_reader(reader_name)
     subs = reader.subs
-    assert subs.interrupt_open(0) == {"kid": ""}
+    assert subs.interrupt_open(0) == ["kid"]
+    assert subs.pending_interrupts() == {}
     if stage != "draining":
         subs.write_off(0)
     if stage != "late":
@@ -7299,27 +7306,41 @@ def test_spawn_write_off_both_carried():
     assert tracker.turn_prompt("", "w") is None
 
 
-def test_address_at_drain_deadline(monkeypatch):
-    from types import SimpleNamespace
-    from llm_agents.codex import subagent_wait, turn as worker
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("final", [False, True])
+def test_address_at_drain_deadline(reader_name, final, monkeypatch):
+    from llm_agents.codex import events, subagent_wait
 
     now = 5
-    monkeypatch.setattr(subagent_wait, "time",
-                        SimpleNamespace(monotonic=lambda: now, strftime=time.strftime))
-    runner = worker.TurnRunner()
-    server = Server("timeout")
-    calls = []
-    server.send_request = lambda method, params: calls.append(params)
-    wait = subagent_wait.SubAgentWait(lambda _: None, None)
-    runner.subs.on_record(dict(link_record()["params"]["item"], kind="started"))
-    runner.subs.open_window(now)
-    subagent_wait.enforce_deadlines(server, runner, wait)
-    assert not calls
-    now += subagents.SUB_AGENT_INTERRUPT_S
-    runner.subs.on_turn_started("kid", "a")
-    subagent_wait.enforce_deadlines(server, runner, wait)
-    assert calls == [{"threadId": "kid", "turnId": "a"}]
-    assert not runner.subs.open_threads()
+    end = now + subagents.SUB_AGENT_INTERRUPT_S
+    reader, server, calls = _deadline_reader(reader_name, monkeypatch, monotonic=lambda: now)
+    spawn = link_record("b")
+    spawn["params"]["item"].update(kind="started", agentThreadId="alpha", agentPath="/root/alpha")
+    reader.on_event(spawn)
+    reader.on_event(turn("turn/started", "alpha", "b"))
+    logged = []
+    wait = subagent_wait.SubAgentWait(logged.append, None)
+    first = ("turn/interrupt", {"threadId": "alpha", "turnId": "b"})
+
+    def confirm(due, receive):
+        nonlocal now
+        assert now < due == end
+        assert calls == [first]
+        now = end
+        receive(turn("turn/started", "kid", "a"))
+
+    if final:
+        server.pump = confirm
+        subagent_wait._cut_open(server, reader, wait)
+    else:
+        reader.subs.open_window(now)
+        subagent_wait.enforce_deadlines(server, reader, wait)
+        confirm(reader.subs.next_due(), reader.on_event)
+        subagent_wait.enforce_deadlines(server, reader, wait)
+    assert calls == [first, ("turn/interrupt", {"threadId": "kid", "turnId": "a"})]
+    assert [line["cut"] for line in logged if line["phase"] == events.SUB_AGENTS_CUT] == [
+        ["/root/kid", "/root/alpha"]]
+    assert not reader.subs.open_threads()
 
 
 @pytest.mark.parametrize("spawn", ["none", "start", "link", "ambiguous"])
