@@ -1010,6 +1010,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 raise
         except KeyboardInterrupt as interrupt:
             check.failed(interrupt, recovering=True)
+            render_interrupt = None
             runner = attempts[-1]
             outcome = runner.outcome
             if check.attached_text is not None:
@@ -1036,7 +1037,16 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                         if not runner.report.selection_complete:
                             _keep_answer(base, runner)
                         if runner.follow_up_kind == FOLLOWUP_GATES:
-                            _attach_gates(outcome, check, interrupted=True)
+                            try:
+                                _attach_gates(outcome, check, interrupted=True)
+                            except KeyboardInterrupt as rendering:
+                                # Finish restoring and publishing the kept answer
+                                # before propagating the second interrupt.
+                                render_interrupt = rendering
+                                if check.attached_text is None:
+                                    check.failed(rendering, recovering=True)
+                                else:
+                                    outcome.text = check.attached_text
                     if not _completed(outcome):
                         base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
@@ -1044,9 +1054,12 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             if _completed(outcome) or runner.follow_up_kind or runner.confirmed:
                 try:
                     outcome.sub_agents, outcome.text = _publish(
-                        attempts, record.name, store, check.failure_note)
+                        attempts, record.name, store,
+                        check.failure_note if check.attached_text is None else "")
                 except OSError as exc:
-                    raise interrupt from exc
+                    raise (render_interrupt or interrupt) from exc
+            if render_interrupt is not None:
+                raise render_interrupt
             raise
         except Exception as failure:
             # A retry log or gate can fail after the worker answered. Make

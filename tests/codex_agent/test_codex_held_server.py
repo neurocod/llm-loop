@@ -4695,6 +4695,36 @@ def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, ki
     assert report.read_text(encoding="utf-8") == answer
 
 
+def test_interrupt_render_during_gate_follow_up_recovery(tmp_path, monkeypatch, worker_report):
+    record, report = worker_report
+    command = wire.GATES[0]
+    store = AgentStore("w")
+    store.write_answer("previous turn")
+    deliver = TurnRunner.on_event
+    follow_up = KeyboardInterrupt("follow-up")
+    rendering = KeyboardInterrupt("render")
+
+    def stop_follow_up(runner, message):
+        deliver(runner, message)
+        if runner.follow_up_kind == events.FOLLOWUP_GATES and events.completed_item(message):
+            raise follow_up
+
+    def stop_render(results, follow_ups):
+        raise rendering
+
+    monkeypatch.setattr(TurnRunner, "on_event", stop_follow_up)
+    monkeypatch.setattr(turn.gates_module, "render", stop_render)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "report-partial",
+                        wire.GateRunner({command: [1]}), commands=[command], record=record)
+    assert caught.value is rendering
+    assert rendering.__context__ is follow_up
+    answer = "## Report\n### Done\nEdited café."
+    assert store.read_answer() == (
+        f"{answer}\n\nGates not rerun: KeyboardInterrupt\nPreviously failed: {command}\n")
+    assert report.read_text(encoding="utf-8") == answer
+
+
 def test_a_network_timeout_with_a_live_child_goes_to_a_fresh_server(
         tmp_path, monkeypatch, network_clock, servers):
     """Its main turn is still open on the server, so the server is not held:
