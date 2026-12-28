@@ -31,7 +31,8 @@ def test_equalize_fetches_an_unpushed_gitlink_from_the_main_clone(repos, capsys)
     assert command("equalize", "wt2", "--no-push", "--no-install") == 0
     assert run(slot / "sub", "rev-parse", "HEAD") == landed
     assert run(slot, "status", "--porcelain") == ""
-    assert f"fetched {landed[:9]} from the main checkout's clone" in capsys.readouterr().out
+    # A local fetch says nothing about whether origin also has the commit.
+    assert f"sub: fetched {landed[:9]} from the main checkout's clone" in capsys.readouterr().out.splitlines()
 
 
 @pytest.mark.parametrize("operation", ["equalize", "land"])

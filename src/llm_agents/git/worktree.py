@@ -1531,7 +1531,7 @@ def fetch_unpushed_gitlinks(path: Path, bound: Mapping[str, Pinned], rev: str = 
             continue
         failures: list[str] = []
         if fetch_commit(repo, sha, [str(source)], failures, pinned):
-            print(f"{sub}: fetched {sha[:9]} from the main checkout's clone (not on its origin yet)")
+            print(f"{sub}: fetched {sha[:9]} from the main checkout's clone")
             continue
         why = "; ".join(failures) or "the fetch reported success, yet the commit is missing"
         print(f"warning: {sub}: cannot fetch {sha[:9]} from the main checkout's clone ({why}). "
