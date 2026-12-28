@@ -315,11 +315,8 @@ class _HeldReport:
                 and (current is not previous or openings & self.possible_children)
                 and not current.error):
             self.boundary = current = _HeldBytes(current.snapshot, "AmbiguousReportWriter")
-        self.pending.append(_PendingVerdict(
-            None, "", self.history.keep(current) if awaiting_reply else current,
-            self.owners, child_finished=False, success=success))
-        if not awaiting_reply:
-            self.settled(None)
+        self._record_verdict(None, "", current, success, awaiting_reply=awaiting_reply,
+                             requested=None)
 
     def started(self, name: str, automatic: bool, subs: SubAgentTracker) -> None:
         if automatic:
@@ -389,11 +386,17 @@ class _HeldReport:
             return
         current = self.observe(subs)
         self.active.remove(name)
+        self._record_verdict(turn, name, current, success, awaiting_reply=awaiting_reply,
+                             requested=requested)
+
+    def _record_verdict(self, turn: Optional[MainTurn], name: str, current: _HeldBytes,
+                        success: bool, *, awaiting_reply: bool, requested: Optional[MainTurn]) -> None:
+        main = turn is not None
         self.pending.append(_PendingVerdict(
             turn, name, self.history.keep(current) if awaiting_reply else current,
-            self.owners, self.child_finished, success,
-            child_open=bool(self.possible_children) or self.child_at_change))
-        if not self.active:
+            self.owners, main and self.child_finished, success,
+            child_open=main and (bool(self.possible_children) or self.child_at_change)))
+        if main and not self.active:
             self.child_finished = False
         if not awaiting_reply:
             self.settled(requested)
