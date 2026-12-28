@@ -53,6 +53,8 @@ def main(case):
                 close = ctrlc._SignalWakeup.close
                 join = threading.Thread.join
                 injected = []
+                interruption = KeyboardInterrupt('injected join interruption')
+                joined = False
                 def injected_close(wakeup):
                     result = close(wakeup)
                     if case == 'shutdown_signals':
@@ -61,20 +63,31 @@ def main(case):
                         signal.raise_signal(signal.SIGINT)
                     return result
                 def injected_join(thread, *args, **kwargs):
+                    nonlocal joined
                     if thread.name == 'ctrlc-wakeup' and not injected:
                         injected.append(True)
                         if case == 'interrupted_join':
-                            raise KeyboardInterrupt('injected join interruption')
+                            raise interruption
                         signal.raise_signal(signal.SIGINT)
-                    return join(thread, *args, **kwargs)
+                    result = join(thread, *args, **kwargs)
+                    if thread.name == 'ctrlc-wakeup':
+                        joined = True
+                    return result
                 with patch.object(ctrlc._SignalWakeup, 'close', injected_close), \
                         patch.object(threading.Thread, 'join', injected_join):
                     try:
                         with capture() as interrupt:
                             pass
-                    except KeyboardInterrupt:
-                        if case != 'interrupted_join':
+                    except KeyboardInterrupt as exc:
+                        if exc is not interruption:
                             raise
+                        if not joined:
+                            raise AssertionError('interrupt propagated before join completed')
+                    else:
+                        if case == 'interrupted_join':
+                            if not injected:
+                                raise AssertionError('wakeup join was never interrupted')
+                            raise AssertionError('wakeup close swallowed the join interrupt')
                 if case == 'shutdown_signals':
                     check_equal(interrupt.presses, 2)
             elif case in ('foreign_owner', 'replacement'):
