@@ -248,6 +248,8 @@ void brokerRules() {
 		broker.request(coreRequest(3, 1, 1, t0));
 		check(!broker.shrink(2, 1) && !broker.shrink(1, 0) && broker.shrink(1, 5) == 3
 		          && broker.settle(t0).isEmpty(), "a partial return respects the FIFO head");
+		check(!broker.tryGrow(1, 8).added && broker.leased() == 5 && broker.queue().size() == 2,
+		      "an owner cannot jump the queue or join it while holding a lock");
 		check(!broker.shrink(1, 5) && !broker.shrink(1, 8) && broker.shrink(1, 4) == 1,
 		      "only a smaller positive ceiling returns cores");
 		const auto grants = broker.settle(t0);
@@ -256,6 +258,18 @@ void brokerRules() {
 		broker.release(1);
 		broker.release(1);
 		check(!broker.shrink(1, 1) && broker.leased() == 4, "disconnect returns only the remainder");
+	}
+	{
+		CoreBroker broker(16);
+		broker.addSample(0.75, 0);
+		broker.request(coreRequest(1, 2, 2, t0));
+		broker.settle(t0);
+		broker.setBudget(7);
+		check(!broker.tryGrow(2, 16).added && broker.tryGrow(1, 16).added == 5 && broker.leased() == 7,
+		      "only the owner grows, up to the live budget");
+		broker.setBudget(0);
+		check(broker.tryGrow(1, 9).added == 2 && broker.tryGrow(1, 16).added == 3 && broker.leased() == 12,
+		      "growth respects both the requested ceiling and foreign load");
 	}
 	{
 		// Only the head is decided: a follower that asked for no patience at
@@ -432,6 +446,11 @@ void selfTestLeases(const QString& base) {
 	      "below its min it is told it waits, and why");
 	check(answer.value(QStringLiteral("ahead_ms")).toInteger(-1) == 0,
 	      "the head has no earlier deadline to wait for");
+	say(first.get(), R"({"op":"grow","cores":8})");
+	answer = readLine(first.get(), firstLines, "the owner receives a decision while the head is blocked");
+	check(answer.value(QStringLiteral("added")).toInt(-1) == 0 && registry.cores().leased == 6
+	          && registry.m_broker.queue().size() == 1,
+	      "a refused owner retains the grant and stays outside the queue");
 
 	for (int middleSeconds : {30, 90}) {
 		QByteArray middleLines, tailLines;
@@ -1229,6 +1248,7 @@ void selfTestRunLabels(const QString& base) {
 		const auto grant = readLine(holder8.get(), lines, "an 8-core job lease is answered");
 		check(grant.value(QStringLiteral("measured")).toBool(), "the 8-core lease is measured");
 		check(grant.value(QStringLiteral("shrink")).toBool(), "the grant advertises lease reduction");
+		check(grant.value(QStringLiteral("grow")).toBool(), "the grant advertises growth");
 		auto idleOf = [&big] {
 			return big.coreStatus().value(QStringLiteral("leases")).toArray().first().toObject();
 		};
@@ -1258,6 +1278,16 @@ void selfTestRunLabels(const QString& base) {
 		big.meterStep(0.5, 2.0);
 		const double foreign = big.m_broker.foreignCores() * CoreBroker::kWindowSamples;
 		check(foreign >= 1.75 && foreign <= 2.0, "a shrink credits each stretch under its own ceiling");
+		use.accountedMs = big.m_clock.elapsed() - 1500;
+		use.jobSeconds -= 6.0;
+		say(holder8.get(), R"({"op":"grow","cores":8})");
+		const auto growth = readLine(holder8.get(), lines, "growth is answered");
+		check(growth.value(QStringLiteral("op")) == QLatin1String("grow")
+		          && growth.value(QStringLiteral("added")).toInt() == 7 && big.cores().leased == 8,
+		      "the same pipe can recover returned cores");
+		check(big.m_departedSeconds >= 1.5 && big.m_departedSeconds < 2.0,
+		      "growth credits the previous phase under the reduced ceiling");
+		big.meterStep(0.5, 2.0);
 		use.accountedMs = big.m_clock.elapsed() - 1500;
 		use.jobSeconds -= 1.5;
 		holder8->abort();

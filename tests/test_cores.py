@@ -74,6 +74,46 @@ def _grant(cores_, total=16, **extra):
 
 
 @windows_only
+def test_phase_owner_keeps_one_lease(wire):
+    counter = FakeCounter(_grant(8, shrink=True, grow=True),
+                          {"op": "grow", "added": 0}, {"op": "grow", "added": 4})
+    phase = cores.PhaseGrant()
+    with cores.lease(16, phase=phase, **wire["options"](counter)) as initial:
+        assert initial == 8 and phase.available
+        assert phase.resize(2) == 2
+        assert phase.resize(16) == 2
+        assert phase.resize(16) == 6
+        assert not counter.closed
+    assert counter.closed and not phase.available
+    assert counter.sent[1:] == [{"op": "shrink", "cores": 2},
+                                {"op": "grow", "cores": 16}, {"op": "grow", "cores": 16}]
+
+
+@windows_only
+@pytest.mark.parametrize("reply", [cores.Closed, {"op": "grow", "added": 7},
+                                   {"op": "grow", "added": True}, {"op": "grant", "added": 1}])
+def test_phase_bad_reply_disables_further_requests(wire, reply):
+    counter = FakeCounter(_grant(2, shrink=True, grow=True), reply, {"op": "grow", "added": 1})
+    phase = cores.PhaseGrant()
+    with cores.lease(8, phase=phase, **wire["options"](counter)):
+        assert phase.resize(8) == 2 and not phase.available
+        assert phase.resize(8) == 2 and not counter.closed
+    assert len(counter.sent) == 2
+
+
+@windows_only
+def test_phase_legacy_and_inherited(wire, monkeypatch):
+    counter = FakeCounter(_grant(4, shrink=True))
+    phase = cores.PhaseGrant()
+    for outer in (False, True):
+        if outer:
+            monkeypatch.setenv(cores.LEASE_ENV, "4")
+        with cores.lease(8, phase=phase, **wire["options"](counter)) as held:
+            assert held == 4 and not phase.available
+    assert len(counter.sent) == 1
+
+
+@windows_only
 @pytest.mark.parametrize("outcome", ["pass", "fail", "interrupt", "unbuilt", "outer", "broken",
                                      "malformed", "unmeasured"])
 def test_pytest_session_lease(pytester, monkeypatch, wire, outcome):

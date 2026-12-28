@@ -413,7 +413,45 @@ def labelled_run(run: str, *, env=None,
                 env[name] = value
 
 
+class PhaseGrant:
+    """Pass a fresh instance to lease(). Resize only between child runs.
+
+    A reduction is voluntary and immediate. Recovering those cores is
+    best-effort: never wait for capacity while holding another resource.
+    """
+
+    def __init__(self):
+        self._transport = None
+        self.held = 0
+
+    @property
+    def available(self) -> bool:
+        return self._transport is not None
+
+    def resize(self, target: int) -> int:
+        if not self.available or type(target) is not int or target < 1 or target == self.held:
+            return self.held
+        before = self.held
+        try:
+            if target < before:
+                # Even a failed write might have delivered the reduction.
+                self.held = target
+                self._transport.send({"op": "shrink", "cores": target})
+            else:
+                answer = _ask(self._transport, {"op": "grow", "cores": target})
+                added = answer.get("added") if answer and answer.get("op") == "grow" else None
+                if type(added) is not int or not 0 <= added <= target - before:
+                    raise ValueError(f"invalid growth reply: {answer!r}")
+                self.held += added
+        except (Closed, OSError, ValueError) as exc:
+            # Never consume a late reply as the next phase's increment.
+            self._transport = None
+            self._say(f"cannot resize lease ({exc}), keeping {self.held}")
+        return self.held
+
+
 def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
+              _phase: Optional[PhaseGrant] = None,
               _drain: Optional[_Drain] = None,
               extend_wait: bool = True,
               job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
@@ -523,6 +561,10 @@ def negotiate(transport, want: int, minimum: int, label: str, wait_s: float, *,
         if _drain is not None and message.get("shrink") is True:
             _drain.transport = transport
             _drain.held = cores
+        elif _phase is not None and message.get("shrink") is True and message.get("grow") is True:
+            _phase.held = cores
+            _phase._say = say
+            _phase._transport = transport
         # A forced minimum exceeds the reported free cores. Before the first
         # meter sample the broker reports zero free.
         unmeasured = ("; its load is not measured (the counter could not open its job)"
@@ -550,6 +592,7 @@ def _inherited() -> Optional[int]:
 
 @contextmanager
 def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_WAIT_S, *,
+          phase: Optional[PhaseGrant] = None,
           _drain: Optional[_Drain] = None,
           extend_wait: bool = True,
           job: Optional[str] = None, reserve: bool = False, try_only: bool = False, now: bool = False,
@@ -570,6 +613,9 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
 
     With `extend_wait=False` a longer queue cannot extend the local wait
     past `wait_s` plus answer slack. The request is unchanged.
+
+    `phase`: optional owner control. Check `phase.available` inside the
+    block. Inherited shares and older brokers keep the original grant.
 
     `job`: the job object the block's work runs in (`Job.name`), so the
     broker measures its load; without one the lease is assumed to burn all
@@ -630,7 +676,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         else:
             transport = transport_of(handle)
             cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
-                                    _drain=_drain,
+                                    _drain=_drain, _phase=phase,
                                     extend_wait=extend_wait,
                                     reserve=reserve, try_only=try_only, now=now, slot=slot, run=run,
                                     run_started=run_started, run_pid=run_pid, say=say)
@@ -662,6 +708,8 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
         yield cores
     finally:
         # Returning the lease is this close and nothing else.
+        if phase is not None:
+            phase._transport = None
         if transport is not None:
             transport.close()
 

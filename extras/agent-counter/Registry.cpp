@@ -671,23 +671,30 @@ void Registry::handleLine(QLocalSocket* socket, const QByteArray& line) {
 		                                               {QStringLiteral("reason"),
 		                                                QStringLiteral("this counter has no badge")}});
 		socket->disconnectFromServer();
-	} else if (op == QLatin1String("shrink")) {
-		// One-way absolute ceiling on this connection's grant. A repeated
-		// or stale update cannot give cores back twice or reclaim them.
+	} else if (op == QLatin1String("shrink") || op == QLatin1String("grow")) {
+		// Shrink remains one-way for existing clients. Growth requires
+		// an explicit request and an acknowledgement on the owning pipe.
 		const quint64 id = m_clients[socket].leaseId;
-		const int keep = positiveInt(obj.value(QStringLiteral("cores"))).value_or(0);
-		const int returned = m_broker.shrink(id, keep);
-		if (returned > 0) {
+		const int target = positiveInt(obj.value(QStringLiteral("cores"))).value_or(0);
+		const bool grow = op == QLatin1String("grow");
+		const auto growth = grow ? m_broker.tryGrow(id, target) : CoreBroker::Growth{};
+		const int delta = grow ? growth.added : -m_broker.shrink(id, target);
+		if (delta != 0) {
+			const int held = grow ? growth.before + delta : target;
 			// Only an accepted change splits the reading. Charge the elapsed
 			// part under the old ceiling before settling the waiting queue.
 			LeaseUse& use = m_leaseUse[id];
 			const double elapsed = (m_clock.elapsed() - use.accountedMs) / 1000.0;
-			m_departedSeconds += accountLease(id, keep + returned, elapsed);
+			m_departedSeconds += accountLease(id, held - delta, elapsed);
 			use.settledS += elapsed;
-			logEvent(QStringLiteral("shrink id=%1 cores=%2 returned=%3").arg(id).arg(keep).arg(returned));
+			logEvent((grow ? QStringLiteral("grow id=%1 cores=%2 added=%3")
+			               : QStringLiteral("shrink id=%1 cores=%2 returned=%3"))
+			             .arg(id).arg(held).arg(std::abs(delta)));
 			settleLeases();
 			emit changed();
 		}
+		if (grow)
+			reply(socket, {{QStringLiteral("op"), op}, {QStringLiteral("added"), delta}});
 	} else if (op == QLatin1String("lease")) {
 		handleLease(socket, obj);
 	} else if (op == QLatin1String("budget")) {
@@ -919,6 +926,7 @@ QJsonObject Registry::grantReply(const CoreGrant& grant, const LeaseUse& use) co
 	QJsonObject answer{{QStringLiteral("op"), QStringLiteral("grant")},
 	                   {QStringLiteral("cores"), grant.cores},
 	                   {QStringLiteral("shrink"), true},
+	                   {QStringLiteral("grow"), true},
 	                   {QStringLiteral("total"), m_broker.total()},
 	                   {QStringLiteral("free"), grant.freeBefore},
 	                   {QStringLiteral("foreign"), std::round(m_broker.foreignCores() * 10) / 10},
