@@ -228,8 +228,9 @@ _NESTED = ("import ctypes, os, sys, time\n"
            " wintypes.DWORD]\n"
            "parent = k.OpenProcess(0x0040, False, os.getppid())\n"  # PROCESS_DUP_HANDLE
            "held = wintypes.HANDLE()\n"
-           "assert k.DuplicateHandle(k.GetCurrentProcess(), procend._trees[proc]._handle,"
-           " parent, ctypes.byref(held), 0, False, 2)\n"
+           "if not k.DuplicateHandle(k.GetCurrentProcess(), procend._trees[proc]._handle,"
+           " parent, ctypes.byref(held), 0, False, 2):\n"
+           "    raise ctypes.WinError(ctypes.get_last_error())\n"
            "print('held', held.value, flush=True)\n"
            "time.sleep(60)\n")
 

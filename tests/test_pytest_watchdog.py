@@ -246,7 +246,8 @@ def delay():
 import signal, sys
 signal.alarm(30)
 eof = sys.stdin.readline()
-assert eof == ""
+if eof != "":
+    sys.exit("expected EOF on the owner pipe")
 print("owner pipe closed", flush=True)
 '''], stdin=subprocess.PIPE, start_new_session=True,
             stdout=int(os.environ["ORIGINAL_OUT"]))

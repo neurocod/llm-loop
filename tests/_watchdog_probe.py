@@ -31,7 +31,8 @@ broker = '''
 import json, sys
 from pathlib import Path
 request = json.loads(sys.stdin.readline())
-assert request["op"] == "lease"
+if request["op"] != "lease":
+    sys.exit("expected a lease request")
 if sys.argv[1] in ("startup", "session", "waiting"):
     # Deliberately outlast the short test deadline before granting.
     import time
@@ -41,7 +42,8 @@ if sys.argv[1] == "waiting":
     print("acquired", flush=True)
 else:
     print(json.dumps(dict(op="grant", cores=request["want"])), flush=True)
-assert sys.stdin.read() == ""
+if sys.stdin.read() != "":
+    sys.exit("unexpected data after lease request")
 Path("released").touch()
 '''
 original = os.dup(1)
@@ -60,7 +62,8 @@ class Counter:
     def poll(self):
         if phase == "waiting":
             ack = self.proc.stdout.readline()
-            assert ack.strip() == "acquired"
+            if ack.strip() != "acquired":
+                raise RuntimeError(f"expected acquisition acknowledgement, got {ack!r}")
             arm_pending()
         grant = json.loads(self.proc.stdout.readline())
         Path("granted").touch()
@@ -85,9 +88,11 @@ if phase == "setup" and os.name == "nt" and len(sys.argv) == 3:
     outer.send({"op": "lease", "want": 3})
     os.environ["LLM_CORES"] = str(outer.poll()["cores"])
     status = subprocess.call([sys.executable, *sys.argv, "inherited"])
-    assert outer.proc.poll() is None
+    if outer.proc.poll() is not None:
+        sys.exit("broker exited before the owner closed its connection")
     outer.close()
-    assert outer.proc.wait() == 0
+    if outer.proc.wait() != 0:
+        sys.exit("broker failed on release")
     sys.exit(status)
 if phase == "setup" and os.name != "nt":
     os.environ["LLM_CORES"] = "3"
@@ -149,12 +154,14 @@ Path("survived").touch()
 """, str(os.getpid())], start_new_session=True, stdout=original)
 
             def ready(proc):
-                assert proc.stdout.readline().strip() == "ready"
+                if proc.stdout.readline().strip() != "ready":
+                    raise RuntimeError("owned probe did not confirm its lock")
                 arm_pending("owned probe", limit=2)
 
             run_probe([sys.executable, "-c", """
 import fcntl, os, time
-assert os.getsid(0) == os.getpgrp() == os.getppid()
+if not os.getsid(0) == os.getpgrp() == os.getppid():
+    raise RuntimeError("expected the parent's private process group and session")
 lock = open("owned", "w")
 fcntl.flock(lock, fcntl.LOCK_EX)
 print("ready", flush=True)
@@ -162,7 +169,8 @@ time.sleep(60)
 """], timeout=60, before_wait=ready)
         if phase in ("startup", "session"):
             if os.name == "nt":
-                assert Path("granted").exists()
+                if not Path("granted").exists():
+                    raise RuntimeError("missing core grant before session start")
             arm_pending()
             time.sleep(60)
 
