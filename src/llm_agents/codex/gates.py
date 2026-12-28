@@ -22,6 +22,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
+from enum import Enum, auto
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -259,6 +260,88 @@ def run_gates(commands: list[str], project: Path, budget: float,
     return results
 
 
+class _Phase(Enum):
+    IDLE = auto()
+    FIRST = auto()
+    FOLLOW_UP = auto()
+    INTERRUPTED_FOLLOW_UP = auto()
+    RERUN = auto()
+
+
+class GateCheck:
+    """One wrapper check, independent of the number of worker attempts."""
+
+    def __init__(self, commands: list[str], runner: GateRunner):
+        self.commands = commands
+        self._runner = runner
+        self._first: list[GateRun] = []
+        self._rerun: list[GateRun] = []
+        self._phase = _Phase.IDLE
+        self.failed_command: Optional[str] = None
+        self.failure_note = ""
+        self.attached_text: Optional[str] = None
+
+    def begin_follow_up(self) -> None:
+        # Include the opening log, the replacement and any nested expect turn.
+        self._phase = _Phase.FOLLOW_UP
+
+    @property
+    def results(self) -> list[GateRun]:
+        # A failed follow-up still attaches the first pass.
+        return self._rerun if self._phase is _Phase.RERUN else self._first
+
+    @property
+    def follow_ups(self) -> int:
+        return int(self._phase in (_Phase.FOLLOW_UP, _Phase.RERUN))
+
+    @property
+    def gate_note(self) -> str:
+        return "gate follow-up interrupted" if self._phase is _Phase.INTERRUPTED_FOLLOW_UP else ""
+
+    def run_pass(self, project: Path, budget: float, log: Callable[[dict], None]) -> list[GateRun]:
+        self._phase = _Phase.RERUN if self._phase is _Phase.FOLLOW_UP else _Phase.FIRST
+        return run_gates(self.commands, project, budget, self._run_command, log,
+                         results=self.results)
+
+    def _run_command(self, command: str, cwd: Path, timeout: float) -> GateRun:
+        try:
+            return self._runner(command, cwd, timeout)
+        except (Exception, KeyboardInterrupt):
+            self.failed_command = command
+            raise
+
+    def failed(self, failure: BaseException) -> None:
+        if self._phase is _Phase.IDLE or self.attached_text is not None:
+            return
+        if self.failed_command is None and isinstance(failure, KeyboardInterrupt):
+            reason = "KeyboardInterrupt"
+        else:
+            reason = str(failure) or type(failure).__name__
+            if self.failed_command is not None:
+                reason = f"{self.failed_command}: {reason}"
+        current = [] if self._phase is _Phase.FOLLOW_UP else self.results
+        previous = [] if self._phase is _Phase.FIRST else self._first
+        if self._phase is _Phase.FOLLOW_UP:
+            remaining = []
+            headline = "Gates not rerun"
+        else:
+            remaining = self.commands[len(current):]
+            headline = "Gates not finished" if remaining else "Gate results not attached"
+        self.failure_note = _render_failure(headline, reason, current, previous, remaining)
+
+    def attach(self, text: str, interrupted: bool) -> str:
+        if interrupted:
+            self._phase = _Phase.INTERRUPTED_FOLLOW_UP
+        block = render(self.results, self.follow_ups)
+        if self.gate_note:
+            block += "\n\n" + self.gate_note
+        # Commit the entire formatted answer in one assignment. Ctrl+C may
+        # arrive before the caller has copied it to the final outcome.
+        self.attached_text = (text.rstrip() + "\n\n" if text else "") + block + "\n"
+        self.failure_note = ""
+        return self.attached_text
+
+
 def tail(output: str, lines: int = GATE_TAIL_LINES) -> str:
     return "\n".join(output.rstrip().splitlines()[-lines:])
 
@@ -309,3 +392,23 @@ def render(results: list[GateRun], follow_ups: int) -> str:
         lines.append("")
         lines.append(details)
     return "\n".join(lines)
+
+
+def _render_failure(headline: str, reason: str, current: list[GateRun],
+                    previous: list[GateRun], remaining: list[str]) -> str:
+    lines = [f"{headline}: {reason}"]
+    for results, labels in (
+        (current, ("Passed this pass", "Failed this pass", "Skipped this pass")),
+        (previous, ("Previously passed", "Previously failed", "Previously skipped")),
+    ):
+        groups = (
+            [gate.command for gate in results if gate.passed],
+            [gate.command for gate in results if not gate.passed and not gate.skipped],
+            [gate.command for gate in results if gate.skipped],
+        )
+        for label, group in zip(labels, groups):
+            if group:
+                lines.append(f"{label}: " + ", ".join(group))
+    if remaining:
+        lines.append("No result: " + ", ".join(remaining))
+    return "\n\n" + "\n".join(lines) + "\n"

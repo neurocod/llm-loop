@@ -731,7 +731,7 @@ def test_gate_exception_after_confirmation(tmp_path, monkeypatch, worker_report,
         assert f"No result: {second}, {third}\n" in saved
 
 
-@pytest.mark.parametrize("boundary", ["rerun", "published"])
+@pytest.mark.parametrize("boundary", ["rerun", "attached", "published"])
 def test_failed_expect_gate_interrupt_keeps_confirmed_export(
         tmp_path, monkeypatch, worker_report, boundary):
     record, path = worker_report
@@ -762,6 +762,14 @@ def test_failed_expect_gate_interrupt_keeps_confirmed_export(
 
     monkeypatch.setattr(turn.TurnRunner, "on_event", fail_expect)
     monkeypatch.setattr(AgentStore, "write_answer", publish)
+    if boundary == "attached":
+        attach = turn.gates_module.GateCheck.attach
+
+        def after_attach(check, text, interrupted):
+            attach(check, text, interrupted)
+            raise stop  # Before the outcome receives the formatted text.
+
+        monkeypatch.setattr(turn.gates_module.GateCheck, "attach", after_attach)
     with pytest.raises(KeyboardInterrupt) as caught:
         wire.gated_turn(tmp_path, monkeypatch, "message-replacement", gate,
                         commands=[first, second], record=record, expect="^first$")
@@ -783,7 +791,7 @@ def test_failed_expect_gate_interrupt_keeps_confirmed_export(
             f"No result: {second}",
         ]
     else:
-        assert writes == [saved, saved]
+        assert writes == [saved] * (2 if boundary == "published" else 1)
         assert saved.count("## Wrapper gates (2/2 green, after 1 gate follow-up)") == 1
         assert "KeyboardInterrupt" not in saved
 

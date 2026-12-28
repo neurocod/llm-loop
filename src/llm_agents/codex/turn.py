@@ -314,8 +314,6 @@ class TurnRunner(MainAttempt):
         self._saved_answer: Optional[tuple] = None
         self.report = AttemptReport()
         self.follow_up_kind = ""
-        self.unfinished_gates = ""
-        self.gates_attached = False
         self._held_answer = None
         self._held_checkpoint: Optional[_HeldReport] = None
         # An earlier attempt has results the caller is owed, whatever becomes
@@ -938,27 +936,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 raise
             log_failure(error)
 
-    gate_runner = run_gate or gates_module.run_gate
-
-    def checked_gate(command: str, cwd: Path, timeout: float) -> gates_module.GateRun:
-        # Both gate passes start with a confirmed answer. An infrastructure
-        # exception has no GateRun to attach and must still reach the caller.
-        runner = attempts[-1]
-        try:
-            return gate_runner(command, cwd, timeout)
-        except (Exception, KeyboardInterrupt) as failure:
-            if not runner.export and not isinstance(failure, (OSError, KeyboardInterrupt)):
-                raise
-            reason = str(failure) or type(failure).__name__
-            runner.unfinished_gates = _gate_failure_note(
-                attempts, record.gates, reason=f"{command}: {reason}")
-            if isinstance(failure, KeyboardInterrupt) or runner.export:
-                raise  # The outer handler publishes after recovering the answer.
-            try:
-                _publish(attempts, record.name, store)
-            except OSError as error:
-                raise failure from error
-            raise
+    check = gates_module.GateCheck(record.gates, run_gate or gates_module.run_gate)
 
     # Reject an unknown report contract before opening the turn trace.
     path = sandbox.report_path(record)
@@ -1011,14 +989,31 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 record=record, attempts=attempts, expect=expect,
                 timeout=timeout, effort=effort, on_thread=on_thread, log=log,
                 report=report)
-            _check_gates(
-                record=record, attempts=attempts, timeout=timeout,
-                effort=effort, on_thread=on_thread, log=log, report=report,
-                run_gate=checked_gate)
+            try:
+                _check_gates(
+                    record=record, attempts=attempts, timeout=timeout,
+                    effort=effort, on_thread=on_thread, log=log, report=report,
+                    check=check)
+            except (Exception, KeyboardInterrupt) as failure:
+                # A legacy gate runner's OSError publishes here, so Ctrl+C
+                # during that write can still retry with the original note.
+                # Confirmed message exports publish in the outer handler.
+                legacy_error = (check.failed_command is not None and isinstance(failure, OSError)
+                                and not attempts[-1].export)
+                if legacy_error or attempts[-1].export or isinstance(failure, KeyboardInterrupt):
+                    check.failed(failure)
+                if legacy_error:
+                    try:
+                        _publish(attempts, record.name, store, check.failure_note)
+                    except OSError as error:
+                        raise failure from error
+                raise
         except KeyboardInterrupt as interrupt:
             runner = attempts[-1]
             outcome = runner.outcome
-            if not runner.gates_attached and runner._saved_answer is not None and not _completed(outcome):
+            if check.attached_text is not None:
+                outcome.text = check.attached_text
+            elif runner._saved_answer is not None and not _completed(outcome):
                 runner.restore_answer(runner._saved_answer)
             if _completed(outcome) and not runner.report.selection_complete and report is not None:
                 # Ctrl+C can split _keep_answer after text but before provenance.
@@ -1035,22 +1030,20 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                 if not _completed(outcome) or not outcome.text:
                     # Attachment already kept the base text and added the
                     # gate block. The failed writer can still own the file.
-                    if not runner.gates_attached:
+                    if check.attached_text is None:
                         # Even an empty selection has its own read diagnostic.
                         if not runner.report.selection_complete:
                             _keep_answer(base, runner)
                         if runner.follow_up_kind == FOLLOWUP_GATES:
-                            _attach_gates(outcome, base.outcome.gates, 0)
-                            outcome.gate_note = "gate follow-up interrupted"
-                            outcome.text += "\n" + outcome.gate_note + "\n"
-                            runner.unfinished_gates = ""
+                            _attach_gates(outcome, check, interrupted=True)
                     if not _completed(outcome):
                         base.report.restore()
                 elif runner.follow_up_kind == FOLLOWUP_EXPECT:
                     _join_expect(base, runner)
             if _completed(outcome) or runner.follow_up_kind or runner.confirmed:
                 try:
-                    outcome.sub_agents, outcome.text = _publish(attempts, record.name, store)
+                    outcome.sub_agents, outcome.text = _publish(
+                        attempts, record.name, store, check.failure_note)
                 except OSError as exc:
                     raise interrupt from exc
             raise
@@ -1060,7 +1053,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
             # that write fails too. Normal publication is outside this try.
             if attempts[-1].confirmed:
                 try:
-                    _publish(attempts, record.name, store)
+                    _publish(attempts, record.name, store, check.failure_note)
                 except Exception as exc:
                     raise failure from exc
             raise
@@ -1139,7 +1132,8 @@ def _unconfirmed_message(store: AgentStore) -> str:
         f"and {store.events_path} for raw events.")
 
 
-def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[SubAgentAccount, str]:
+def _publish(attempts: list[TurnRunner], name: str, store: AgentStore,
+             gate_note: str = "") -> tuple[SubAgentAccount, str]:
     # Ctrl+C can retry a gate error's write. Folding into the last attempt
     # here would count earlier children twice and append another block.
     account = SubAgentAccount.fold([runner.outcome.sub_agents for runner in attempts])
@@ -1151,7 +1145,7 @@ def _publish(attempts: list[TurnRunner], name: str, store: AgentStore) -> tuple[
     text = last.outcome.text
     # Interrupt recovery may have just restored a failed follow-up's base.
     if text:
-        text += last.unfinished_gates
+        text += gate_note
     text = account.under_answer(text, name)
     if text:
         # Only a turn that SAID something replaces the stored answer. Writing
@@ -1536,50 +1530,18 @@ def _completed(outcome: TurnOutcome) -> bool:
     return outcome.status == "completed" and not outcome.error
 
 
-def _gate_failure_note(attempts: list[TurnRunner], commands: list[str], *,
-                       between_passes: bool = False, reason: str = "KeyboardInterrupt") -> str:
-    current = [] if between_passes else attempts[-1].outcome.gates
-    earlier = attempts if between_passes else attempts[:-1]
-    previous = [gate for attempt in earlier for gate in attempt.outcome.gates]
-    remaining = [] if between_passes else commands[len(current):]
-    if between_passes:
-        headline = "Gates not rerun"
-    elif remaining:
-        headline = "Gates not finished"
-    else:
-        headline = "Gate results not attached"
-    lines = [f"{headline}: {reason}"]
-    for results, labels in (
-        (current, ("Passed this pass", "Failed this pass", "Skipped this pass")),
-        (previous, ("Previously passed", "Previously failed", "Previously skipped")),
-    ):
-        groups = (
-            [gate.command for gate in results if gate.passed],
-            [gate.command for gate in results if not gate.passed and not gate.skipped],
-            [gate.command for gate in results if gate.skipped],
-        )
-        for label, group in zip(labels, groups):
-            if group:
-                lines.append(f"{label}: " + ", ".join(group))
-    if remaining:
-        lines.append("No result: " + ", ".join(remaining))
-    return "\n\n" + "\n".join(lines) + "\n"
-
-
-def _attach_gates(outcome: TurnOutcome, results: list[gates_module.GateRun],
-                  follow_ups: int) -> None:
-    # If rendering fails, recovery still counts the first pass on its original attempt.
-    block = gates_module.render(results, follow_ups)
-    outcome.gates = results
-    outcome.gate_follow_ups = follow_ups
-    outcome.text = (outcome.text.rstrip() + "\n\n" if outcome.text else "") + block + "\n"
+def _attach_gates(outcome: TurnOutcome, check: gates_module.GateCheck, interrupted: bool = False) -> None:
+    outcome.text = check.attach(outcome.text, interrupted)
+    outcome.gates = check.results
+    outcome.gate_follow_ups = check.follow_ups
+    outcome.gate_note = check.gate_note
 
 
 def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
                  timeout: float, effort: str,
                  on_thread: Optional[Callable[[str], None]],
                  log: Callable[[dict], None], report: Optional[Path],
-                 run_gate: gates_module.GateRunner) -> None:
+                 check: gates_module.GateCheck) -> None:
     """Run the recorded gates outside the sandbox and put what they said
     under the answer; on a red one, send ONE follow-up on the same thread with
     the output tail, then run them all again (`gates` says why the wrapper,
@@ -1597,8 +1559,7 @@ def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
     passed run (`spawn --gates-from-prompt`): a `send` replaying recorded
     gates outside the sandbox is the wrapper's own decision, not the caller's.
     """
-    commands = record.gates
-    if not commands:
+    if not check.commands:
         return
     done = attempts[-1].outcome
     if host_policy.active() is host_policy.EMPTY and "gates" not in host_policy.explicit():
@@ -1610,47 +1571,23 @@ def _check_gates(*, record: AgentRecord, attempts: list[TurnRunner],
         return
     project = Path(record.cwd or host_root())
 
-    # Between passes the first results belong to the previous pass, even
-    # before the follow-up has installed its own runner. Keep that boundary
-    # around both follow-ups and all the logging they do.
-    between_passes = False
-    before_attach = None
-    try:
-        results = gates_module.run_gates(commands, project, timeout, run_gate, log,
-                                         results=done.gates)
-        follow_ups = 0
-        if done.thread_id and any(not result.passed for result in results):
-            between_passes = True
-            follow_ups = 1
-            ok = _send_follow_up(
-                record=record, attempts=attempts, done=done, kind=FOLLOWUP_GATES,
-                meta={"gates": [result.command for result in results if not result.passed]},
-                prompt=gates_module.follow_up_prompt(results, report),
-                what="gate follow-up", timeout=timeout, effort=effort,
-                on_thread=on_thread, log=log, report=report)
-            if ok:
-                # The replacement owes the same contract. An expect follow-up
-                # may edit the tree too, so rerun only after its last turn.
-                _follow_up_on_missing(
-                    record=record, attempts=attempts, expect=done.expect, timeout=timeout,
-                    effort=effort, on_thread=on_thread, log=log, report=report)
-                between_passes = False
-                results = gates_module.run_gates(commands, project, timeout, run_gate, log,
-                                                 results=attempts[-1].outcome.gates)
-        outcome = attempts[-1].outcome
-        before_attach = outcome.text
-        _attach_gates(outcome, results, follow_ups)
-    except (Exception, KeyboardInterrupt) as failure:
-        runner = attempts[-1]
-        if not runner.export and not isinstance(failure, KeyboardInterrupt):
-            raise
-        runner.gates_attached = before_attach is not None and runner.outcome.text != before_attach
-        if not runner.gates_attached and not runner.unfinished_gates:
-            reason = ("KeyboardInterrupt" if isinstance(failure, KeyboardInterrupt)
-                      else str(failure) or type(failure).__name__)
-            runner.unfinished_gates = _gate_failure_note(
-                attempts, commands, between_passes=between_passes, reason=reason)
-        raise
+    results = check.run_pass(project, timeout, log)
+    if done.thread_id and any(not result.passed for result in results):
+        check.begin_follow_up()
+        ok = _send_follow_up(
+            record=record, attempts=attempts, done=done, kind=FOLLOWUP_GATES,
+            meta={"gates": [result.command for result in results if not result.passed]},
+            prompt=gates_module.follow_up_prompt(results, report),
+            what="gate follow-up", timeout=timeout, effort=effort,
+            on_thread=on_thread, log=log, report=report)
+        if ok:
+            # The replacement owes the same contract. An expect follow-up
+            # may edit the tree too, so rerun only after its last turn.
+            _follow_up_on_missing(
+                record=record, attempts=attempts, expect=done.expect, timeout=timeout,
+                effort=effort, on_thread=on_thread, log=log, report=report)
+            check.run_pass(project, timeout, log)
+    _attach_gates(attempts[-1].outcome, check)
 
 
 def _note_retries_in_error(outcome: TurnOutcome, retries: int,
