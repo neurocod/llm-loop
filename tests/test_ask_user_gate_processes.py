@@ -243,12 +243,13 @@ def test_darwin_group_empty():
         try:
             if child.poll() is None:
                 child.kill()
-        except BaseException as error:
+        except Exception as error:
             print(f"Darwin test kill pid={child.pid}: {error}", file=sys.stderr)
-        try:
-            child.wait(timeout=SHORT_TIMEOUT)
-        except BaseException as error:
-            print(f"Darwin test reap pid={child.pid}: {error}", file=sys.stderr)
+        finally:
+            try:
+                child.wait(timeout=SHORT_TIMEOUT)
+            except Exception as error:
+                print(f"Darwin test reap pid={child.pid}: {error}", file=sys.stderr)
         raise
 
 
