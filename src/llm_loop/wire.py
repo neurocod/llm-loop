@@ -754,25 +754,45 @@ def codex_app_in_turn(message: dict, turn_id: str) -> bool:
     return bool(declared) and declared == turn_id
 
 
-def codex_app_total_counts(total: dict, prior: Optional[tuple]) -> Optional[tuple]:
-    """Fill omitted or invalid counters from this thread. A complete snapshot
-    replaces all three, including a reset to zero."""
+_CODEX_COUNTERS = {"inputTokens": INPUT_TOKENS, "cachedInputTokens": CACHED_INPUT_TOKENS,
+                   "outputTokens": OUTPUT_TOKENS}
+
+
+def codex_app_merge_usage(prior: dict, reading: dict, *, late: bool,
+                          floor: Optional[dict] = None) -> Optional[dict]:
+    """Reject the entire snapshot if any supplied counter regresses against
+    the binding floor or, for late updates, the most recent bill. Replace
+    the dictionary so saved bills stay fixed during replay."""
+    for key, value in reading.items():
+        if (floor and value < floor.get(key, 0)) or (late and value < prior.get(key, 0)):
+            return None
+    return {**prior, **reading}
+
+
+def codex_app_total_usage(params: dict, prior: Optional[dict], *, late: bool,
+                          sparse: bool = False) -> Optional[dict]:
+    """Return {} for no valid counters, None for a rejected snapshot.
+    Anonymous children must preserve omissions until their thread is known."""
+    total = (params.get("tokenUsage") or {}).get("total")
     if not isinstance(total, dict):
-        return None
-    counts = list(prior or (0, 0, 0))
-    measured = False
-    for index, field in enumerate(("inputTokens", "cachedInputTokens", "outputTokens")):
+        return {}
+    reading = {}
+    for field, key in _CODEX_COUNTERS.items():
         value = total.get(field)
         if type(value) is int and value >= 0:
-            counts[index] = value
-            measured = True
-    return tuple(counts) if measured else None
+            reading[key] = value
+    if not reading or (sparse and not prior):
+        return reading
+    base = prior or {}
+    if not sparse:
+        base = {key: base.get(key, 0) for key in _CODEX_COUNTERS.values()}
+    return codex_app_merge_usage(base, reading, late=late)
 
 
 def codex_app_token_usage(message: dict, prior: Optional[dict] = None, *,
-                          sparse: bool = False) -> Optional[dict]:
+                          sparse: bool = False, late: bool = False) -> Optional[dict]:
     """One thread's cumulative token counts so far (``tokenUsage.total``), in
-    the normalized loop event shape; None for another notification, {}
+    the normalized loop event shape; None for another notification or a stale snapshot, {}
     for one that carries no total.
 
     ``total`` and not ``last``: ``last`` is the latest REQUEST alone — what the
@@ -784,15 +804,7 @@ def codex_app_token_usage(message: dict, prior: Optional[dict] = None, *,
         return None
     if codex_app_params_error(message.get("params")):
         return {}
-    params = message.get("params") or {}
-    usage = (params.get("tokenUsage") or {}).get("total") or {}
-    fields = (INPUT_TOKENS, CACHED_INPUT_TOKENS, OUTPUT_TOKENS)
-    # Preserve absence until an anonymous child's thread is known.
-    base = tuple((prior or {}).get(key) for key in fields) if sparse else _codex_counts(prior)
-    counts = codex_app_total_counts(usage, base)
-    if counts is None:
-        return {}
-    return {key: value for key, value in zip(fields, counts) if value is not None}
+    return codex_app_total_usage(message.get("params") or {}, prior, late=late, sparse=sparse)
 
 
 def codex_app_usage_sum(readings) -> Optional[dict]:
@@ -815,7 +827,7 @@ def codex_app_usage_sum(readings) -> Optional[dict]:
     if not readings:
         return None
     return {key: sum(reading.get(key, 0) for reading in readings)
-            for key in (INPUT_TOKENS, CACHED_INPUT_TOKENS, OUTPUT_TOKENS)}
+            for key in _CODEX_COUNTERS.values()}
 
 
 def _codex_app_text(content: Any) -> str:

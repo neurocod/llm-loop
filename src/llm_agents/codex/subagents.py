@@ -14,7 +14,8 @@ from functools import cached_property
 from typing import Collection, Iterator, Optional, Union
 
 from llm_loop.wire import (
-    codex_app_event_thread, codex_app_token_usage, codex_app_turn_payload, codex_app_verdict,
+    codex_app_event_thread, codex_app_merge_usage, codex_app_token_usage,
+    codex_app_turn_payload, codex_app_verdict,
 )
 
 from .protocol import N_ERROR, N_ITEM_STARTED, N_TOKEN_USAGE, N_TURN_COMPLETED, N_TURN_STARTED
@@ -1107,21 +1108,18 @@ class SubAgentTracker:
             # replaces dictionaries, so live resets never move this floor.
             floor = self.usage.get(thread, {})
             for reading, late in self._pending_usage.pop(name, ()):
-                if not self._stale_usage(floor, reading):
-                    self._apply_usage(thread, reading, late=late)
+                self._apply_usage(thread, reading, late=late, floor=floor)
 
-    @staticmethod
-    def _stale_usage(prior: dict, reading: dict) -> bool:
-        return any(value < prior.get(field, 0) for field, value in reading.items())
-
-    def _apply_usage(self, key: ChildKey, reading: dict, *, late: bool) -> None:
+    def _apply_usage(self, key: ChildKey, reading: dict, *, late: bool,
+                     floor: Optional[dict] = None) -> None:
         prior = self.usage.get(key, {})
         if isinstance(key, tuple) and key[0] and key[0] not in self._child_work.threads:
             # The provisional total can hide a decrease in an earlier snapshot.
             # Keep sparse fields and delivery order until the address is known.
             self._pending_usage.setdefault(key[0], []).append((reading, late))
-        if not late or not self._stale_usage(prior, reading):
-            self.usage[key] = {**prior, **reading}
+        usage = codex_app_merge_usage(prior, reading, late=late, floor=floor)
+        if usage is not None:
+            self.usage[key] = usage
 
     def _bind_report_verdict(self, thread: str, name: str) -> None:
         # Usage can name a new turn before its anonymous start joins the

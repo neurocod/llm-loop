@@ -245,10 +245,8 @@ class _CodexEventStream:
             self._wait.subs.observe_usage(message, late=late)
             return None
         prior = self._usage_by_thread.get(thread)
-        usage = wire.codex_app_token_usage(message, prior)
+        usage = wire.codex_app_token_usage(message, prior, late=late)
         if usage is None:
-            return None
-        if late and usage and prior and any(usage[key] < prior[key] for key in prior):
             return None
         if usage:
             self._usage_by_thread[thread] = usage

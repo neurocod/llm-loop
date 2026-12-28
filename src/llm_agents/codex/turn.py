@@ -22,7 +22,9 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from llm_loop.wire import CACHED_INPUT_TOKENS, INPUT_TOKENS, OUTPUT_TOKENS
-from llm_loop.wire import codex_app_event_thread, codex_app_from_sub_agent, codex_app_total_counts
+from llm_loop.wire import (
+    codex_app_event_thread, codex_app_from_sub_agent, codex_app_total_usage, codex_app_usage_sum,
+)
 from .. import host_policy
 from ..git import live_workers
 from ..answer_contract import (
@@ -268,7 +270,7 @@ class _PendingUsage:
     """Until turn/start replies, both an early reset without a start
     and the verdict that closes billing are provisional."""
 
-    totals: dict[str, tuple[int, int, int]]
+    totals: dict[str, dict]
     readings: list[tuple[str, dict, str, bool]] = field(default_factory=list)
     billing_boundaries: dict[str, int] = field(default_factory=dict)
     context_boundary: int = 0
@@ -334,7 +336,7 @@ class TurnRunner(MainAttempt):
             earlier.turns if earlier else None,
             unattributed_error=lambda: self.event_log({"_meta": "unattributed_pre_reply_error"}))
         self._week_used = week_used or (earlier._week_used if earlier else None)
-        # Main-thread cumulative `tokenUsage.total` (in, cached, out).
+        # Main-thread cumulative `tokenUsage.total` by thread ID.
         # SubAgentTracker.usage holds the separate child readings
         # (measured on `.codex-agents/review-a`: the child's first reading
         # was 36k against the main thread's 115k), so the bill is their sum.
@@ -346,7 +348,7 @@ class TurnRunner(MainAttempt):
         # Carry both stores across attempts. A resumed main thread replaces
         # its entry, but a child may never report again (starting empty
         # dropped 433k from the follow-up of review-a).
-        self._totals: dict[str, tuple[int, int, int]] = (
+        self._totals: dict[str, dict] = (
             dict(earlier._totals) if earlier is not None else {})
         self._pending_usage: Optional[_PendingUsage] = None
         # Sub-agents of THIS attempt: its server's threads die with it. Only a
@@ -793,19 +795,12 @@ class TurnRunner(MainAttempt):
         During the interrupt drain, main usage updates only the bill (`occupancy=False`).
         Child readings go through SubAgentTracker and never set this window.
         """
-        usage = params.get("tokenUsage") or {}
-        total = usage.get("total") or {}
-        prior = self._totals.get(thread)
-        counts = codex_app_total_counts(total, prior)
-        # Match the provider drain: reject a stale snapshot as a whole.
-        # Live readings may explicitly reset individual counters to zero.
-        if late and prior and counts and any(new < old for new, old in zip(counts, prior)):
-            # A running sibling still owns context after the selected
-            # verdict closes billing to resets. An ended turn owns neither.
-            counts = None
-        if counts is not None:
+        counts = codex_app_total_usage(params, self._totals.get(thread), late=late)
+        if counts:
             self._totals[thread] = counts
             self._sum_totals()
+        # A running sibling still owns context after the selected
+        # verdict closes billing to resets. An ended turn owns neither.
         if occupancy and self._record_context(params, self.turns.context_turn):
             if self._pending_usage is not None:
                 self._pending_usage.context_boundary = len(self._pending_usage.readings)
@@ -819,12 +814,10 @@ class TurnRunner(MainAttempt):
         return True
 
     def _sum_totals(self) -> None:
-        readings = list(self._totals.values())
-        readings.extend((r.get(INPUT_TOKENS, 0), r.get(CACHED_INPUT_TOKENS, 0),
-                         r.get(OUTPUT_TOKENS, 0)) for r in self.subs.usage.values())
-        self.outcome.input_tokens = sum(r[0] for r in readings)
-        self.outcome.cached_input_tokens = sum(r[1] for r in readings)
-        self.outcome.output_tokens = sum(r[2] for r in readings)
+        total = codex_app_usage_sum([*self._totals.values(), *self.subs.usage.values()]) or {}
+        self.outcome.input_tokens = total.get(INPUT_TOKENS, 0)
+        self.outcome.cached_input_tokens = total.get(CACHED_INPUT_TOKENS, 0)
+        self.outcome.output_tokens = total.get(OUTPUT_TOKENS, 0)
 
 
 # How long the end of a turn waits for the job's processes to be gone after

@@ -1592,6 +1592,10 @@ def test_partial_totals_in_both_codex_readers():
     report("root", {"inputTokens": 25, "outputTokens": None}, (32, 9, 8), late=True)
     report("root", {"cachedInputTokens": 0}, (32, 0, 8))
     report("root", {"inputTokens": 0, "cachedInputTokens": 0, "outputTokens": 0}, (7, 0, 0))
+    report("root", {"cachedInputTokens": 4, "outputTokens": 3}, (7, 4, 3))
+    worker.on_event(turn("turn/completed", "root", "first", status="completed"))
+    report("root", {"inputTokens": 50, "cachedInputTokens": 0}, (7, 4, 3), late=True)
+    report("root", {"inputTokens": 50, "outputTokens": False}, (57, 4, 3), late=True)
 
 
 def test_stream_usage_survives_empty_updates_per_thread():
