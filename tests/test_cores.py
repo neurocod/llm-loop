@@ -158,6 +158,26 @@ def test_phase_legacy_and_inherited(wire, monkeypatch):
 
 
 @windows_only
+@pytest.mark.parametrize("mode", ["failed", "legacy", "inherited"])
+def test_phase_reuse_requires_lease_exit(wire, monkeypatch, mode):
+    phase = cores.PhaseGrant()
+    if mode == "inherited":
+        monkeypatch.setenv(cores.LEASE_ENV, "4")
+    counter = FakeCounter(_grant(4, shrink=True, grow=mode == "failed"), cores.Closed)
+    second = FakeCounter(_grant(3, shrink=True, grow=True))
+    with cores.lease(8, phase=phase, **wire["options"](counter)):
+        assert phase.resize(8) == 4 and not phase.available
+        with pytest.raises(ValueError, match="already in use"):
+            with cores.lease(8, phase=phase, **wire["options"](second)):
+                pytest.fail("reused an active phase")
+        assert phase.held == 4 and not second.sent
+    monkeypatch.delenv(cores.LEASE_ENV, raising=False)
+    with cores.lease(8, phase=phase, **wire["options"](second)):
+        assert phase.held == 3 and phase.available
+    assert phase.held is None and second.closed
+
+
+@windows_only
 def test_phase_retries_within_production_write_budget(monkeypatch, tmp_path):
     import _winapi
     import json

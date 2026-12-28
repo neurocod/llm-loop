@@ -677,7 +677,7 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     """
     label = (label or "lease")[:agent_counter.MAX_LABEL_CHARS]
     if phase is not None:
-        if phase.available:
+        if phase.held is not None:
             raise ValueError("phase control already in use")
         phase.held = None
         phase._supported = False
