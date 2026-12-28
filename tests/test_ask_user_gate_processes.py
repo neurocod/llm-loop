@@ -186,7 +186,7 @@ def test_abort_continues_after_a_denied_kill(monkeypatch, capsys):
     assert "already exiting" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("event", ["exit", "zombie", "lost"])
+@pytest.mark.parametrize("event", ["exit", "gone", "lost", "reaped"])
 def test_posix_group_signal_precedes_reap(monkeypatch, event):
     calls = []
     process = SimpleNamespace(pid=42, returncode=None)
@@ -201,8 +201,8 @@ def test_posix_group_signal_precedes_reap(monkeypatch, event):
     def killpg(pid, sig):
         assert process.returncode is None, "PID could have been reused"
         calls.append("group")
-        if event == "zombie":
-            raise PermissionError("Darwin zombie")
+        if event == "gone":
+            raise ProcessLookupError
 
     def reap(timeout=None):
         calls.append("reap")
@@ -215,12 +215,101 @@ def test_posix_group_signal_precedes_reap(monkeypatch, event):
     monkeypatch.setattr(processes, "signal", SimpleNamespace(
         SIGKILL=9, SIGCHLD=17, SIG_IGN=1, getsignal=lambda sig: 0))
     _use_popen(monkeypatch, lambda *args, **kwargs: process)
-    try:
+    with pytest.raises(ChildProcessError) if event == "lost" else contextlib.nullcontext():
         with processes._posix_child(["relay"]) as child:
             processes._wait(child)
-    except ChildProcessError:
-        assert event == "lost"
-    assert calls == (["observe", "reap"] if event == "lost" else ["observe", "group", "reap"])
+            if event == "reaped":
+                child.wait()
+    if event in ("lost", "reaped"):
+        assert calls == ["observe", "reap"]
+    else:
+        assert calls == ["observe", "group", "reap"]
+
+
+@pytest.mark.parametrize("case", [
+    "delayed", "descendant", "unavailable", "query_error", "pending", "timeout",
+    "wait_error", "reap_error", "other_os", "access", "interrupt",
+])
+def test_denied_group_signal(monkeypatch, capsys, case):
+    import ctypes
+
+    calls = []
+    denied = PermissionError(errno.EACCES if case == "access" else errno.EPERM, "denied")
+    primary = OSError(errno.ENOMEM, "wait failed")
+
+    class Child:
+        pid = 42
+        returncode = None
+        args = ["relay"]
+
+        def wait(self, timeout):
+            assert timeout == processes.REAP_TIMEOUT
+            calls.append("reap")
+            if case == "pending":
+                raise subprocess.TimeoutExpired(self.args, timeout)
+            if case == "reap_error":
+                raise OSError("reap failed")
+            self.returncode = 7
+            return 7
+
+    child = Child()
+
+    def observe(process):
+        calls.append("observe")
+        if case == "wait_error":
+            raise primary
+        if case == "timeout":
+            raise subprocess.TimeoutExpired(process.args, processes.LAUNCH_TIMEOUT)
+
+    def killpg(pid, sig):
+        assert (pid, sig, child.returncode) == (42, 9, None)
+        calls.append("group")
+        if case == "interrupt":
+            raise KeyboardInterrupt
+        raise denied
+
+    def listpids(kind, pgid, members, size):
+        assert (kind, pgid, child.returncode) == (2, 42, 7)
+        assert size == ctypes.sizeof(members) and ctypes.get_errno() == 0
+        calls.append("query")
+        if case == "query_error":
+            raise OSError("query failed")
+        if case == "unavailable":
+            ctypes.set_errno(errno.EPERM)
+        if case == "descendant":
+            members[0] = 43
+            return ctypes.sizeof(ctypes.c_int)
+        return 0
+
+    monkeypatch.setattr(ctypes, "CDLL",
+                        lambda path, use_errno: SimpleNamespace(proc_listpids=listpids))
+    monkeypatch.setattr(processes, "sys", SimpleNamespace(
+        platform="linux" if case == "other_os" else "darwin", stderr=sys.stderr))
+    monkeypatch.setattr(processes, "os", SimpleNamespace(name="posix", killpg=killpg))
+    monkeypatch.setattr(processes, "signal", SimpleNamespace(
+        SIGKILL=9, SIGCHLD=17, SIG_IGN=1, getsignal=lambda sig: 0))
+    monkeypatch.setattr(processes, "_wait_kqueue", observe)
+    _use_popen(monkeypatch, lambda *args, **kwargs: child)
+    if case == "delayed":
+        assert processes.launch(child.args).returncode == 7
+    elif case == "interrupt":
+        with pytest.raises(KeyboardInterrupt):
+            processes.launch(child.args)
+    else:
+        with pytest.raises(OSError) as caught:
+            processes.launch(child.args)
+        assert caught.value is (primary if case == "wait_error" else denied)
+    queried = case in ("delayed", "descendant", "unavailable", "query_error")
+    assert calls == ["observe", "group", "reap"] + (["query"] if queried else [])
+    diagnostic = capsys.readouterr().err
+    if case == "wait_error":
+        assert "denied" in diagnostic
+    if case == "timeout":
+        assert "parity timeout pid=42" in diagnostic
+    if case == "pending":
+        assert "still pending" in diagnostic
+    if case in ("reap_error", "query_error"):
+        assert case.split("_")[0] + " failed" in diagnostic
 
 
 @pytest.mark.parametrize(("outcome", "code"), [

@@ -89,42 +89,80 @@ def _reap(process):
                   f"{REAP_TIMEOUT}s argv={ascii(process.args)}", file=sys.stderr)
 
 
+def _darwin_group_empty(pgid):
+    # Read only. After reap the number may already designate another group,
+    # in which case we conservatively report the original denial.
+    import ctypes
+
+    listpids = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpids
+    listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    proc_pgrp_only = 2  # libproc.h, filter by process group
+    members = (ctypes.c_int * 16)()
+    # libproc returns bytes copied, or zero both on failure and for no matches.
+    saved = ctypes.set_errno(0)
+    try:
+        size = listpids(proc_pgrp_only, pgid, members, ctypes.sizeof(members))
+        return size == 0 and ctypes.get_errno() == 0
+    finally:
+        ctypes.set_errno(saved)
+
+
+def _end_posix_group(process):
+    if process.returncode is not None:
+        return
+    # Signal exactly once while the unreaped leader still reserves its PID.
+    # An early-exiting relay may have left writers in the group.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except BaseException as error:
+        try:
+            # Darwin can deny SIGKILL after NOTE_EXIT but before waitpid
+            # can collect the status. A single poll misses that interval.
+            _reap(process)
+            if (isinstance(error, PermissionError) and error.errno == errno.EPERM
+                    and sys.platform == "darwin"
+                    and getattr(process, "_parity_exited", False)
+                    and process.returncode is not None and _darwin_group_empty(process.pid)):
+                return
+        except Exception as secondary:
+            print(f"parity cleanup pid={process.pid}: {secondary}", file=sys.stderr)
+        raise
+    _reap(process)
+
+
 @contextlib.contextmanager
 def _posix_child(argv, **streams):
     if signal.getsignal(signal.SIGCHLD) == signal.SIG_IGN:
         raise RuntimeError("parity requires waitable children to reserve process group IDs")
     process = subprocess.Popen(argv, start_new_session=True, **streams)
-    owned = True
     try:
         yield process
-    except ChildProcessError:
-        # Another waiter already consumed this PID. Never signal its number.
-        owned = False
-        raise
-    finally:
-        # _wait never reaps, even on success. The leader still reserves its
-        # PID when an early-exiting relay has left writers in the group.
+    except BaseException as primary:
         try:
-            if owned and process.returncode is None:
-                os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            # Darwin can deny a signal to a zombie-only group.
-            if process.poll() is None:
-                raise
-        finally:
-            _reap(process)
+            if isinstance(primary, ChildProcessError):
+                # Another waiter consumed this PID. Never signal its number.
+                _reap(process)
+            else:
+                _end_posix_group(process)
+        except Exception as secondary:
+            print(f"parity cleanup pid={process.pid}: {secondary}", file=sys.stderr)
+        raise
+    else:
+        _end_posix_group(process)
 
 
 def _wait(process):
     if os.name == "nt":
         process.wait(timeout=LAUNCH_TIMEOUT)
-    elif hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
+        return
+    if hasattr(os, "waitid") and hasattr(os, "WNOWAIT"):
         _waitid(process)
     else:
         # Some macOS Python builds expose kqueue but not waitid.
         _wait_kqueue(process)
+    process._parity_exited = True
 
 
 def _wait_kqueue(process):
@@ -235,18 +273,20 @@ def launch(argv: "list[str]", payload: "bytes | None" = None
             stdin.seek(0)
         stdout = files.enter_context(tempfile.TemporaryFile())
         stderr = files.enter_context(tempfile.TemporaryFile())
-        with _LAUNCHES.start(argv, stdin=stdin, stdout=stdout, stderr=stderr) as process:
-            waiting = time.monotonic()
-            try:
-                _wait(process)
-            except subprocess.TimeoutExpired:
-                expired = time.monotonic()
-            else:
-                expired = None
+        expired = None
+        try:
+            with _LAUNCHES.start(argv, stdin=stdin, stdout=stdout, stderr=stderr) as process:
+                waiting = time.monotonic()
+                try:
+                    _wait(process)
+                except subprocess.TimeoutExpired:
+                    expired = time.monotonic()
+        finally:
+            if expired is not None:
+                print(f"parity timeout pid={process.pid} start={waiting-started:.3f}s "
+                      f"wait={expired-waiting:.3f}s cleanup={time.monotonic()-expired:.3f}s "
+                      f"exit={process.returncode} argv={ascii(argv)}", file=sys.stderr)
         if expired is not None:
-            print(f"parity timeout pid={process.pid} start={waiting-started:.3f}s "
-                  f"wait={expired-waiting:.3f}s cleanup={time.monotonic()-expired:.3f}s "
-                  f"exit={process.returncode} argv={ascii(argv)}", file=sys.stderr)
             return None
         if process.returncode is None:
             raise subprocess.TimeoutExpired(argv, REAP_TIMEOUT)
