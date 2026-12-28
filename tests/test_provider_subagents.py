@@ -6347,15 +6347,42 @@ def test_preview_reopened_before_answer(reader_name, late):
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
+@pytest.mark.parametrize("direct", [True, False])
+def test_request_event_filters_work_after_automatic_turn_ends(reader_name, direct):
+    from unittest.mock import patch
+
+    reader = _spawn_reader(reader_name)
+    reader.turns.asked(reader.subs)
+    for event in (turn("turn/started", "root", "auto"),
+                  turn("turn/completed", "root", "auto", status="completed")):
+        if direct:
+            params = event["params"]
+            params["turnId"] = params["turn"].pop("id")
+        reader.on_event(event)
+
+    def work(name):
+        return {"method": "item/completed", "params": {
+            "threadId": "root", "turn": {"id": name},
+            "item": {"type": "commandExecution", "command": "echo hello"}}}
+
+    # Repeated evidence is idempotent, so check delivery at the request boundary.
+    pending = reader.turns._pending
+    with patch.object(pending, "observe", wraps=pending.observe) as observed:
+        reader.on_event(work("auto"))
+        observed.assert_not_called()
+        reader.on_event(work("requested"))
+        observed.assert_called_once()
+
+
+@pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("first", ["start", "message", "reply", "spawn", "work", "tool",
                                    "tool_start", "error"])
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("before_reply", [True, False])
 def test_child_between_main_turns(reader_name, first, before_reply, direct, monkeypatch):
-    from unittest.mock import Mock, patch
+    from unittest.mock import Mock
 
     from llm_agents.codex import steer
-    from llm_agents.codex.main_turns import _PendingStart
 
     server = Server("completed")
     reader = _spawn_reader(reader_name, server)
@@ -6422,16 +6449,10 @@ def test_child_between_main_turns(reader_name, first, before_reply, direct, monk
     server.request = request
     transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
                  if reader_name == "worker" else reader)
-    # Repeated evidence is idempotent. Check that stale work is filtered
-    # before it reaches the request.
-    with patch.object(_PendingStart, "observe", autospec=True,
-                      side_effect=_PendingStart.observe) as evidence_seen:
-        transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
-                          on_event=reader.on_event)
+    transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
+                      on_event=reader.on_event)
     assert not reader.turns.awaiting_reply
     assert completions.call_count == 1 + int(before_reply)
-    assert not any(call.args[1:] == ("auto",) and not any(call.kwargs.values())
-                   for call in evidence_seen.call_args_list)
     if not before_reply:
         finish_inside(reader.on_event)
     assert completions.call_count == 2
