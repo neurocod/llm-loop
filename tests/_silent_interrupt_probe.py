@@ -116,10 +116,13 @@ time.sleep(30)
     try:
         with ctrlc.captured() as interrupt:
             code = streamrender.run_agent_streaming(['fake'], provider, raw=True, prompt='test')
-            assert code == ctrlc.EXIT_CODE
-            assert interrupt.presses == 1
+            if code != ctrlc.EXIT_CODE:
+                raise AssertionError(f'unexpected streaming return code: {code!r}')
+            if interrupt.presses != 1:
+                raise AssertionError(f'expected one interrupt, got {interrupt.presses}')
     except SystemExit as exc:
-        assert exc.code == ctrlc.EXIT_CODE
+        if exc.code != ctrlc.EXIT_CODE:
+            raise AssertionError(f'unexpected exit code: {exc.code!r}') from exc
     except providers.appserver.Closed:
         with spawn_lock:
             if not (stalled and stamps.get('rescued')):

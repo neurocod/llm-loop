@@ -45,7 +45,9 @@ if sys.argv[1] == 'codex':
     shim = cwd / 'codex.cmd'
     shim.write_text('@exit /b 0')
     os.environ.update(PATH=str(cwd), PATHEXT='.CMD')
-    assert pathlib.Path(protocol._server_argv()[0]).samefile(shim)
+    server = pathlib.Path(protocol._server_argv()[0])
+    if not server.samefile(shim):
+        raise AssertionError(f'expected {shim}, got {server}')
     sys.setprofile(before_resume)
     protocol.AppServer(cwd, job=WorkerJob.create())
     raise AssertionError('server returned before owner death')

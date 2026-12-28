@@ -11,6 +11,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from llm_loop import ctrlc
 
 
+def check_equal(actual, expected):
+    # This script runs outside pytest, possibly with PYTHONOPTIMIZE set.
+    if actual != expected:
+        raise AssertionError(f'expected {expected!r}, got {actual!r}')
+
+
 def main(case):
     before = signal.getsignal(signal.SIGINT)
     old_fd = signal.set_wakeup_fd(-1)
@@ -27,7 +33,7 @@ def main(case):
             with ctrlc.captured() as interrupt:
                 yield interrupt
         except SystemExit as exc:
-            assert exc.code == 130
+            check_equal(exc.code, 130)
 
     import contextlib
     capture = contextlib.contextmanager(capture)
@@ -41,8 +47,8 @@ def main(case):
                     return start(thread)
                 with patch.object(threading.Thread, 'start', injected_start):
                     with capture() as interrupt:
-                        assert interrupt.presses == 1, interrupt.presses
-                assert interrupt.presses == 1, interrupt.presses
+                        check_equal(interrupt.presses, 1)
+                check_equal(interrupt.presses, 1)
             elif case in ('shutdown_signals', 'interrupted_join'):
                 close = ctrlc._SignalWakeup.close
                 join = threading.Thread.join
@@ -67,9 +73,10 @@ def main(case):
                         with capture() as interrupt:
                             pass
                     except KeyboardInterrupt:
-                        assert case == 'interrupted_join'
+                        if case != 'interrupted_join':
+                            raise
                 if case == 'shutdown_signals':
-                    assert interrupt.presses == 2, interrupt.presses
+                    check_equal(interrupt.presses, 2)
             elif case in ('foreign_owner', 'replacement'):
                 reader, writer = pair()
                 reader.settimeout(1)  # A ready signal byte; no asynchronous wait.
@@ -84,10 +91,10 @@ def main(case):
                             previous_break = signal.signal(signal.SIGBREAK, lambda *_: None)
                             try:
                                 signal.raise_signal(signal.SIGBREAK)
-                                assert reader.recv(1) == bytes([signal.SIGBREAK])
+                                check_equal(reader.recv(1), bytes([signal.SIGBREAK]))
                             finally:
                                 signal.signal(signal.SIGBREAK, previous_break)
-                    assert signal.set_wakeup_fd(-1) == writer.fileno()
+                    check_equal(signal.set_wakeup_fd(-1), writer.fileno())
                 finally:
                     signal.set_wakeup_fd(-1)
                     reader.close()
@@ -99,15 +106,20 @@ def main(case):
                 with target, patch.object(logging.Logger, 'warning') as warning:
                     with capture() as interrupt:
                         signal.raise_signal(signal.SIGINT)
-                        assert interrupt.presses == 1
-                    assert warning.call_count == 1
+                        check_equal(interrupt.presses, 1)
+                    check_equal(warning.call_count, 1)
             else:
                 raise AssertionError(case)
-        assert ctrlc._active is None, 'capture leaked its active Interrupt'
-        assert signal.getsignal(signal.SIGINT) is before
-        assert signal.set_wakeup_fd(-1) == -1, 'capture leaked its wakeup fd'
-        assert all(sock.fileno() == -1 for sock in sockets), 'capture leaked sockets'
-        assert not any(thread.name == 'ctrlc-wakeup' for thread in threading.enumerate())
+        if ctrlc._active is not None:
+            raise AssertionError('capture leaked its active Interrupt')
+        if signal.getsignal(signal.SIGINT) is not before:
+            raise AssertionError('capture did not restore the SIGINT handler')
+        if signal.set_wakeup_fd(-1) != -1:
+            raise AssertionError('capture leaked its wakeup fd')
+        if any(sock.fileno() != -1 for sock in sockets):
+            raise AssertionError('capture leaked sockets')
+        if any(thread.name == 'ctrlc-wakeup' for thread in threading.enumerate()):
+            raise AssertionError('capture leaked its wakeup thread')
     finally:
         signal.signal(signal.SIGINT, before)
         signal.set_wakeup_fd(old_fd)
