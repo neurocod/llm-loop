@@ -232,6 +232,27 @@ class _Opening:
 
 
 @dataclass
+class _StartClock:
+    """The start's own timing while an earlier opening controls the visible child."""
+    late_since: Optional[int] = None
+    deadline: Optional[float] = None
+    cut_by: Optional[float] = None
+    cut_after: int = 0
+    expired: bool = False
+
+    @classmethod
+    def capture(cls, source: Optional[_Child]) -> _StartClock:
+        if source is None:
+            return cls()
+        return cls(source.late_since, source.deadline, source.cut_by, source.cut_after,
+                   expired=bool(source.last and source.last.written_off))
+
+    def mark_expired(self, now: float) -> None:
+        if self.cut_by is not None and now >= self.cut_by:
+            self.expired = True
+
+
+@dataclass
 class _SpawnDrain:
     opening: int
     cut_after: int
@@ -239,12 +260,8 @@ class _SpawnDrain:
     generation: int
     opened_in: Optional[tuple[int, int]]
     # The anonymous start may already have its own drain before the merge.
-    successor_cut_by: Optional[float] = None
-    successor_cut_after: int = 0
-    successor_late_since: Optional[int] = None
-    successor_deadline: Optional[float] = None
+    successor: _StartClock
     sent: bool = False
-    successor_expired: bool = False
 
     def apply_to(self, result: "_Result") -> None:
         result.late |= self.late
@@ -333,12 +350,14 @@ class _Child:
         self.cut_after = ends
         self.cut_candidates = frozenset(self.early) if not self.opened else frozenset()
 
-    def linked_clock(self) -> Optional[_LinkedStart]:
+    def linked_clock(self) -> Optional[_StartClock]:
         if self.running:
-            return self.linked_start
-        if self.observed and self.observed.written_off:
-            return self.observed.linked_start
-        return None
+            start = self.linked_start
+        elif self.observed and self.observed.written_off:
+            start = self.observed.linked_start
+        else:
+            return None
+        return start.own if start else None
 
     def reports(self) -> Iterator[_Report]:
         intervals = self.interval_messages()
@@ -467,20 +486,15 @@ class _LinkedStart:
     order: int
     at: int
     cut_after: Optional[int]
+    own: _StartClock
     borrowed_drain: bool = False
     opened_in: Optional[tuple[int, int]] = None
-    late_since: Optional[int] = None
-    deadline: Optional[float] = None
-    own_cut_by: Optional[float] = None
-    own_cut_after: int = 0
-    expired: bool = False
 
     @classmethod
     def capture(cls, source: _Child, cut_after: Optional[int]) -> _LinkedStart:
-        return cls(source.opened, source.opened_at, cut_after,
-                   cut_after is not None and source.cut_by is None,
-                   source.opened_in, source.late_since, source.deadline,
-                   source.cut_by, source.cut_after, bool(source.last and source.last.written_off))
+        return cls(source.opened, source.opened_at, cut_after, _StartClock.capture(source),
+                   borrowed_drain=cut_after is not None and source.cut_by is None,
+                   opened_in=source.opened_in)
 
 
 @dataclass(frozen=True)
@@ -916,15 +930,9 @@ class SubAgentTracker:
             if child.cut_by is not None:
                 # This start might identify the interrupted spawn itself. Only
                 # an earlier verdict proves the drain belonged to a predecessor.
-                drain = _SpawnDrain(opened, child.cut_after,
-                                    child.late_since is not None, self._main_turns, opened_in)
-                if source:
-                    drain.successor_cut_by = source.cut_by
-                    drain.successor_cut_after = source.cut_after
-                    drain.successor_late_since = source.late_since
-                    drain.successor_deadline = source.deadline
-                    drain.successor_expired = bool(source.last and source.last.written_off)
-                child.spawn_drain = drain
+                child.spawn_drain = _SpawnDrain(
+                    opened, child.cut_after, child.late_since is not None,
+                    self._main_turns, opened_in, _StartClock.capture(source))
         if not child.running:
             last = child.last
             if last is not None and last.written_off and not last.turn_id:
@@ -1269,11 +1277,12 @@ class SubAgentTracker:
             if not start or not later.opened < child.opened < start.order:
                 continue
             original = later.opened
+            own = start.own
             current = known.opened == later.opened
             if current:
                 known.opened, known.opened_at = start.order, start.at
                 known.opened_in = start.opened_in
-                known.late_since, known.deadline = start.late_since, start.deadline
+                known.late_since, known.deadline = own.late_since, own.deadline
             known.openings[start.order] = start.at
             if child.running and (child.cut_by is not None or start.cut_after is not None):
                 earlier = self._end(child)
@@ -1288,14 +1297,14 @@ class SubAgentTracker:
             later.opened = start.order
             later.linked_start = None
             if isinstance(later, _Result):
-                later.late = start.late_since is not None
+                later.late = own.late_since is not None
                 if later.written_off and (start.borrowed_drain or (
-                        current and start.own_cut_by is not None and not start.expired)):
+                        current and own.cut_by is not None and not own.expired)):
                     self._undo_timeout(known, later)
                 else:
                     self._restore_verdict(later)
-            if current and (start.borrowed_drain or start.own_cut_by is not None):
-                known.cut_by, known.cut_after = start.own_cut_by, start.own_cut_after
+            if current and (start.borrowed_drain or own.cut_by is not None):
+                known.cut_by, known.cut_after = own.cut_by, own.cut_after
             break
 
     def _undo_timeout(self, child: _Child, result: _Result) -> None:
@@ -1436,28 +1445,29 @@ class SubAgentTracker:
     def _reclaim_drain(self, known: _Child, result: _Result, drain: _SpawnDrain) -> None:
         known.spawn_drain = None
         drain.apply_to(result)
+        successor = drain.successor
         # A dispatched interrupt also belongs to the addressed turn.
-        if drain.sent and drain.successor_cut_by is None:
+        if drain.sent and successor.cut_by is None:
             return
         current = known.opened == drain.opening
         if current:
-            known.cut_by = drain.successor_cut_by
-            known.cut_after = drain.successor_cut_after
+            known.cut_by = successor.cut_by
+            known.cut_after = successor.cut_after
             known.cut_candidates = frozenset()
             inside = known.opened_in and self._main_turns == drain.generation and self.main_running
             known.late_since = None if inside else drain.generation
             known.deadline = None if inside else self.window
-            if drain.successor_late_since is not None:
-                known.late_since = drain.successor_late_since
-                known.deadline = drain.successor_deadline
+            if successor.late_since is not None:
+                known.late_since = successor.late_since
+                known.deadline = successor.deadline
         last = next((r for r in known.results if r.opened == drain.opening), None)
         if last:
             if last.written_off:
-                if not current or drain.successor_expired:
+                if not current or successor.expired:
                     return
                 self._undo_timeout(known, last)
-                known.cut_by = drain.successor_cut_by
-            elif drain.successor_cut_by is None:
+                known.cut_by = successor.cut_by
+            elif successor.cut_by is None:
                 last.cut = False
                 last.late = not (drain.opened_in and last.main_turn
                                  and last.main_turn[0] == drain.opened_in[0])
@@ -1840,13 +1850,14 @@ class SubAgentTracker:
                 # The earlier clock can expire after the addresses merged.
                 # Only a deadline already due on the second stream (or an
                 # actual dispatch) independently interrupts that turn.
-                if clock := child.linked_start:
-                    clock.cut_after = self._ends
-                    clock.borrowed_drain = clock.deadline is None or now < clock.deadline
-                    if not clock.borrowed_drain:
-                        clock.own_cut_by = self._drains.setdefault(
+                if start := child.linked_start:
+                    clock = start.own
+                    start.cut_after = self._ends
+                    start.borrowed_drain = clock.deadline is None or now < clock.deadline
+                    if not start.borrowed_drain:
+                        clock.cut_by = self._drains.setdefault(
                             (clock.deadline, clock.late_since), cut_by)
-                        clock.own_cut_after = self._ends
+                        clock.cut_after = self._ends
                 child.begin_drain(deadline, self._ends)
                 overdue[thread] = child.turn_id
         return overdue
@@ -1883,12 +1894,10 @@ class SubAgentTracker:
         """Cut the interrupted children whose time to answer has passed."""
         for child in self._children.values():
             # A provisional write-off can precede the successor's own deadline.
-            drain = child.spawn_drain
-            if drain and drain.successor_cut_by is not None and now >= drain.successor_cut_by:
-                drain.successor_expired = True
-            clock = child.linked_clock()
-            if clock and clock.own_cut_by is not None and now >= clock.own_cut_by:
-                clock.expired = True
+            if child.spawn_drain:
+                child.spawn_drain.successor.mark_expired(now)
+            if clock := child.linked_clock():
+                clock.mark_expired(now)
             if child.running and child.cut_by is not None and now >= child.cut_by:
                 self._end(child)
                 # A late verdict can replace the result or its end order.
