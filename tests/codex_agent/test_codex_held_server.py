@@ -9,7 +9,8 @@ from contextlib import contextmanager
 import pytest
 
 from llm_agents.codex import (
-    cli, events, paths, protocol, report_snapshots, service, steer, subagent_wait, subagents, turn,
+    cli, events, held_report, paths, protocol, report_snapshots, service, steer, subagent_wait,
+    subagents, turn,
 )
 from llm_agents.codex.store import AgentStore
 from llm_agents.codex.registry import Registry
@@ -1405,6 +1406,25 @@ def test_many_versions_before_reply(held_turn, worker_report, write_on_start, po
     outcome = held_turn("held-writers-" + "".join(sequence) + "p", arrives=KID_ENDED,
                         sandbox=record.sandbox, role=record.role)
     _check_report(outcome, report, b"confirmed" if position is not None else b"partial")
+
+
+def test_displaced_report_on_full_disk(held_turn, worker_report, write_on_start, monkeypatch):
+    record, report = worker_report
+
+    def full(**kwargs):
+        raise OSError("no space")
+
+    monkeypatch.setattr(held_report, "_PENDING_BYTES", 0)
+    monkeypatch.setattr(held_report, "TemporaryFile", full)
+    write_on_start("t-main1", b"partial")
+    write_on_start("t-main2", b"selected")
+    write_on_start("t-a", b"later draft")
+    outcome = held_turn("held-writers-rRaAp", arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    assert outcome.report_read_error == "OSError"
+    assert outcome.report_source == "message"
+    assert report.read_bytes() == b"later draft"
+    assert "later draft" not in AgentStore("w").read_answer()
 
 
 @pytest.mark.parametrize("reply", ["before", "after"])

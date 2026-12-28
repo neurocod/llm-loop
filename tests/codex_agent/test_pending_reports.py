@@ -1,5 +1,9 @@
 """Synthetic main-thread notifications during a held worker resend."""
 
+import tempfile
+from pathlib import Path
+from unittest.mock import Mock
+
 import pytest
 
 from llm_agents.codex import held_report, protocol
@@ -8,7 +12,36 @@ from llm_agents.codex.turn import TurnRunner
 
 
 @pytest.fixture
+def spill(tmp_path, monkeypatch):
+    directory = tmp_path / "spill"
+    directory.mkdir()
+    files = []
+    create = tempfile.TemporaryFile
+
+    def opened(**kwargs):
+        stream = create(dir=directory, **kwargs)
+        files.append(Mock(wraps=stream))
+        return files[-1]
+
+    monkeypatch.setattr(held_report, "_PENDING_BYTES", 0)
+    monkeypatch.setattr(held_report, "TemporaryFile", opened)
+    yield files
+    assert files and all(file._mock_wraps.closed for file in files)
+    assert not list(directory.iterdir())
+
+
+@pytest.fixture(params=["memory", "disk"])
+def storage(request):
+    if request.param == "disk":
+        request.getfixturevalue("spill")
+
+
+@pytest.fixture
 def resend(tmp_path):
+    return make_resend(tmp_path)
+
+
+def make_resend(tmp_path):
     path = tmp_path / "report"
     path.write_bytes(b"checkpoint")
     reports = ReportSnapshots(report_restore=(path, path.read_bytes()))
@@ -30,7 +63,7 @@ def resend(tmp_path):
 
 
 @pytest.mark.parametrize("position", [0, 149, 299])
-def test_delayed_reply_selects_exact_bytes(resend, position):
+def test_delayed_reply_selects_exact_bytes(storage, resend, position):
     runner, held, verdict = resend
     for index in range(300):
         verdict(index, bytes(256) + str(index).encode())
@@ -41,7 +74,7 @@ def test_delayed_reply_selects_exact_bytes(resend, position):
 
 
 @pytest.mark.parametrize("replacement", [None, b"unfinished"])
-def test_close_without_reply_recognizes_failed_draft(replacement, resend):
+def test_close_without_reply_recognizes_failed_draft(replacement, storage, resend):
     _, held, verdict = resend
     verdict(0, b"automatic")
     verdict(1, b"draft", "failed")
@@ -57,3 +90,126 @@ def test_close_without_reply_recognizes_failed_draft(replacement, resend):
         assert held.reports.snapshot_error == "AmbiguousReportWriter"
         assert held.reports.preserve_file
     assert held.report.read_bytes() == (replacement or b"draft")
+
+
+@pytest.fixture
+def small_budget(spill, monkeypatch):
+    monkeypatch.setattr(held_report, "_PENDING_BYTES", 9)
+    return spill
+
+
+def test_budget_counts_shared_boundaries_once(small_budget, resend):
+    runner, held, verdict = resend
+    verdict(0, b"large")
+    verdict(1, b"tiny")
+    assert not small_budget
+    verdict(2, b"new bytes")
+    verdict(3, b"new bytes")
+    assert len(small_budget) == 1
+    small_budget[0].write.assert_called_once_with(b"new bytes")
+    runner.turn_start_answered("2")
+    assert held.reports.selected_report() == (held.report, b"new bytes")
+
+
+@pytest.mark.parametrize("position", [0, 1])
+def test_disk_refusal_after_checkpoint(monkeypatch, caplog, position, tmp_path):
+    monkeypatch.setattr(held_report, "_PENDING_BYTES", 5)
+    monkeypatch.setattr(held_report, "TemporaryFile", Mock(side_effect=PermissionError("denied")))
+    runner, held, verdict = make_resend(tmp_path)
+    verdict(0, b"first")
+    verdict(1, b"middle")
+    verdict(2, b"last")
+    runner.turn_start_answered(str(position))
+    assert "Cannot store pending report: denied" in caplog.text
+    if position == 0:
+        assert held.reports.selected_report() == (held.report, b"first")
+    else:
+        assert held.reports.report_error
+        assert held.reports.selected_report() is None
+        assert held.reports.preserve_file
+    assert held.report.read_bytes() == b"last"
+
+
+@pytest.mark.parametrize("fault", ["short", "corrupt", "write", "read"])
+@pytest.mark.parametrize("persistent", [False, True])
+def test_storage_failure(spill, resend, fault, persistent, caplog):
+    runner, held, verdict = resend
+    verdict(0, b"first")
+    stream = spill[0]
+    operation = stream.write if fault in ("short", "write") else stream.read
+    original = operation._mock_wraps
+    failures = []
+
+    def fail(size_or_data):
+        if failures and not persistent:
+            return original(size_or_data)
+        failures.append(True)
+        if fault == "short":
+            return original(size_or_data[:1])
+        if fault == "corrupt":
+            return bytes(size_or_data)
+        raise OSError("disk unavailable")
+
+    operation.side_effect = fail
+    verdict(1, b"selected")
+    verdict(2, b"last draft", "failed")
+    runner.turn_start_answered("1")
+    assert held.report.read_bytes() == b"last draft"
+    assert failures
+    if persistent:
+        assert "Cannot replay pending report" in caplog.text
+        assert held.reports.selected_report() is None
+        assert held.reports.report_error == "OSError"
+        assert held.reports.preserve_file
+    else:
+        assert held.reports.selected_report() == (held.report, b"selected")
+
+
+@pytest.mark.parametrize("stage", ["read", "write", "close"])
+def test_interrupt_cleans_up(spill, resend, stage):
+    runner, held, verdict = resend
+    verdict(0, b"first")
+    operation = getattr(spill[0], stage)
+
+    def interrupt(*args):
+        operation.side_effect = None
+        raise KeyboardInterrupt
+
+    operation.side_effect = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        try:
+            verdict(1, b"later")
+            runner.turn_start_answered("0")
+        finally:
+            held.finish_resend(held.reports, held, awaiting_reply=runner._pending_usage is not None)
+            held.reports.restore_report(stopped=True)
+    assert held.report.read_bytes() == b"later"
+
+
+def test_child_only_close(spill, resend):
+    runner, held, _ = resend
+    held.report.write_bytes(b"child")
+    runner.subs.last_child_verdict = ("kid", True, frozenset())
+    held.child_completed(runner.subs, runner.turns, paused=False, awaiting_reply=True)
+    held.finish_resend(held.reports, held, awaiting_reply=True)
+    assert held.report.read_bytes() == b"child"
+
+
+def test_unreadable_boundary_survives_spill(spill, monkeypatch, resend):
+    runner, held, verdict = resend
+    verdict(0, b"first")
+    read = Path.read_bytes
+
+    def locked(path):
+        if path == held.report and read(path) == b"locked":
+            raise PermissionError
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", locked)
+    verdict(1, b"locked")
+    verdict(2, b"baseline")
+    verdict(3, b"later")
+    runner.turn_start_answered("2")
+    assert held.reports.snapshot_error == "PermissionError"
+    assert held.reports.preserve_file
+    assert held.report.read_bytes() == b"later"

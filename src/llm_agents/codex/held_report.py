@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Optional, Union
+from tempfile import TemporaryFile
+from typing import BinaryIO, Callable, Optional, Union
 
 from .main_turns import MainTurn, MainTurns
 from .report_snapshots import (
@@ -83,11 +86,104 @@ class MessageReport:
         return self.error or ("AmbiguousReportWriter" if self.disputed else "")
 
 
+# Keep ordinary reports in memory. 300 distinct 2 MiB verdicts before
+# turn/start replied peaked at 602 MiB in a synthetic TurnRunner replay.
+_PENDING_BYTES = 8 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _Spilled:
+    offset: Optional[int]
+    size: int
+    digest: bytes
+    error: str
+    write_error: str = ""
+
+
+_Observation = Union[_HeldBytes, _Spilled]
+
+
+class _PendingSnapshots:
+    """One private append-only file per pending reply. The current boundary
+    stays live for writer attribution, independently of the history budget."""
+
+    def __init__(self) -> None:
+        self.remaining = _PENDING_BYTES
+        self.file: Optional[BinaryIO] = None
+        self.last: Optional[_HeldBytes] = None
+        self.saved: Optional[_Observation] = None
+
+    def keep(self, observed: _HeldBytes) -> _Observation:
+        if observed is self.last:
+            assert self.saved is not None
+            return self.saved
+        saved: _Observation = observed
+        if observed.snapshot and observed.snapshot[1]:
+            data = observed.snapshot[1]
+            if len(data) <= self.remaining:
+                self.remaining -= len(data)
+            else:
+                saved = self._write(data, observed.error)
+        self.last, self.saved = observed, saved
+        return saved
+
+    def _write(self, data: bytes, error: str) -> _Spilled:
+        for retry in (False, True):
+            try:
+                if self.file is None:
+                    self.file = TemporaryFile(buffering=0)
+                offset = self.file.seek(0, 2)
+                if self.file.write(data) != len(data):
+                    raise OSError("Short pending report write")
+                return _Spilled(offset, len(data), hashlib.sha256(data).digest(), error)
+            except OSError as exc:
+                if retry:
+                    # The latest boundary remains available even on a
+                    # full disk. Keep a gap in order if it is displaced.
+                    logging.getLogger(__name__).warning("Cannot store pending report: %s", exc)
+                    return _Spilled(None, len(data), b"", error, type(exc).__name__)
+        raise AssertionError("unreachable")
+
+    def load(self, saved: _Observation, report: Path) -> _HeldBytes:
+        if isinstance(saved, _HeldBytes):
+            return saved
+        if saved is self.saved:
+            assert self.last is not None
+            return self.last
+        if saved.offset is None:
+            raise OSError(saved.write_error)
+        assert self.file is not None
+        for retry in (False, True):
+            try:
+                self.file.seek(saved.offset)
+                data = self.file.read(saved.size)
+                if len(data) != saved.size or hashlib.sha256(data).digest() != saved.digest:
+                    raise OSError("Damaged pending report snapshot")
+                return _HeldBytes((report, data), saved.error)
+            except OSError:
+                if retry:
+                    raise
+        raise AssertionError("unreachable")
+
+    def close(self) -> None:
+        if self.file is None:
+            return
+        try:
+            self.file.close()
+        except (KeyboardInterrupt, OSError) as exc:
+            try:
+                self.file.close()
+            except OSError as cleanup:
+                logging.getLogger(__name__).warning("Cannot close pending reports: %s", cleanup)
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+
+
 @dataclass(frozen=True)
 class _PendingVerdict:
     turn: Optional[MainTurn]
     name: str
-    observed: _HeldBytes
+    observed: _Observation
     owners: frozenset[str]
     child_finished: bool
     success: bool
@@ -119,7 +215,8 @@ class _HeldReport:
     write_off_at_read: int = 0
     child_at_change: bool = False
     child_finished: bool = False
-    pending: list[Union[_HeldBytes, _PendingVerdict]] = field(default_factory=list)
+    pending: list[Union[_Observation, _PendingVerdict]] = field(default_factory=list)
+    history: _PendingSnapshots = field(default_factory=_PendingSnapshots)
     selected: bool = False
 
     @classmethod
@@ -213,7 +310,8 @@ class _HeldReport:
                 and not current.error):
             self.boundary = current = _HeldBytes(current.snapshot, "AmbiguousReportWriter")
         self.pending.append(_PendingVerdict(
-            None, "", current, self.owners, child_finished=False, success=success))
+            None, "", self.history.keep(current) if awaiting_reply else current,
+            self.owners, child_finished=False, success=success))
         if not awaiting_reply:
             self.settled(None)
 
@@ -233,7 +331,7 @@ class _HeldReport:
             # A pending verdict can establish a draft before this start.
             # Compare its bytes in event order even if the RPC replies late.
             if self.pending:
-                self.pending.append(observed)
+                self.pending.append(self.history.keep(observed))
             else:
                 self.matches_draft(observed.snapshot)
         self.active.add(name)
@@ -286,7 +384,8 @@ class _HeldReport:
         current = self.observe(subs)
         self.active.remove(name)
         self.pending.append(_PendingVerdict(
-            turn, name, current, self.owners, self.child_finished, success,
+            turn, name, self.history.keep(current) if awaiting_reply else current,
+            self.owners, self.child_finished, success,
             child_open=bool(self.possible_children) or self.child_at_change))
         if not self.active:
             self.child_finished = False
@@ -294,17 +393,32 @@ class _HeldReport:
             self.settled(requested)
 
     def settled(self, requested: Optional[MainTurn]) -> None:
-        for event in self.pending:
-            if self.selected:
-                break
-            if isinstance(event, _HeldBytes):
-                self.matches_draft(event.snapshot)
-            else:
-                self._apply_verdict(event, requested)
+        try:
+            for event in self.pending:
+                if self.selected:
+                    break
+                if isinstance(event, _PendingVerdict):
+                    self._apply_verdict(event, requested)
+                else:
+                    self.matches_draft(self.history.load(event, self.report).snapshot)
+        except OSError as exc:
+            # A gap can hide a draft transition. Never substitute the live
+            # path or publish the last checkpoint as the requested answer.
+            self.reports.uncertain(type(exc).__name__)
+            logging.getLogger(__name__).warning("Cannot replay pending report: %s", exc)
+        except KeyboardInterrupt:
+            self.reports.uncertain("KeyboardInterrupt")
+            raise
+        finally:
+            self.clear_pending()
+
+    def clear_pending(self) -> None:
         self.pending.clear()
+        history, self.history = self.history, _PendingSnapshots()
+        history.close()
 
     def _apply_verdict(self, event: _PendingVerdict, requested: Optional[MainTurn]) -> None:
-        observed, owners = event.observed, event.owners
+        observed, owners = self.history.load(event.observed, self.report), event.owners
         idle_child = event.turn is None
         ours = not idle_child and event.turn is requested
         self.selected = ours and event.success
@@ -380,8 +494,11 @@ class _HeldReport:
     @staticmethod
     def finish_resend(reports: ReportSnapshots, held: Optional[_HeldReport], *,
                       awaiting_reply: bool) -> None:
-        if held is not None and awaiting_reply and held.first is not None:
-            held.unanswered()
+        if held is not None and awaiting_reply:
+            if held.first is not None:
+                held.unanswered()
+            else:
+                held.clear_pending()
         reports.finish_resend()
 
     def unanswered(self) -> None:
