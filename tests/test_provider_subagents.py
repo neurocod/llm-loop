@@ -6346,32 +6346,58 @@ def test_preview_reopened_before_answer(reader_name, late):
     assert reader.subs.turn_prompt("", "w").kind == subagents.DONE_TURN
 
 
+def _request_transport(reader_name, server, reader):
+    from llm_agents.codex import steer
+
+    if reader_name == "worker":
+        return steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
+    return reader
+
+
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
 @pytest.mark.parametrize("direct", [True, False])
 def test_request_event_filters_work_after_automatic_turn_ends(reader_name, direct):
     from unittest.mock import patch
 
-    reader = _spawn_reader(reader_name)
-    reader.turns.asked(reader.subs)
-    for event in (turn("turn/started", "root", "auto"),
-                  turn("turn/completed", "root", "auto", status="completed")):
-        if direct:
-            params = event["params"]
-            params["turnId"] = params["turn"].pop("id")
-        reader.on_event(event)
+    server = Server("completed")
+    reader = _spawn_reader(reader_name, server)
+    deliveries = []
 
     def work(name):
         return {"method": "item/completed", "params": {
             "threadId": "root", "turn": {"id": name},
             "item": {"type": "commandExecution", "command": "echo hello"}}}
 
-    # Repeated evidence is idempotent, so check delivery at the request boundary.
-    pending = reader.turns._pending
-    with patch.object(pending, "observe", wraps=pending.observe) as observed:
-        reader.on_event(work("auto"))
-        observed.assert_not_called()
-        reader.on_event(work("requested"))
-        observed.assert_called_once()
+    def request(*args, on_other=None, on_event=None, **kwargs):
+        receive = on_event or on_other
+        for event in (turn("turn/started", "root", "auto"),
+                      turn("turn/completed", "root", "auto", status="completed")):
+            if direct:
+                params = event["params"]
+                params["turnId"] = params["turn"].pop("id")
+            receive(event)
+        receive(work("auto"))
+        receive(work("requested"))
+        assert len(deliveries) == (2 if reader_name == "worker" else 0)
+        return {"turn": {"id": "requested"}}
+
+    def on_event(event):
+        if event["method"] != "item/completed":
+            reader.on_event(event)
+            return
+        # Replay already has an output filter, but both requests are still pending.
+        assert reader.turns.awaiting_reply
+        assert reader.turns.reported_id == ("requested" if reader_name == "loop" else None)
+        pending = reader.turns._pending
+        with patch.object(pending, "observe", wraps=pending.observe) as observed:
+            reader.on_event(event)
+            deliveries.append((event["params"]["turn"]["id"], observed.call_count))
+
+    server.request = request
+    transport = _request_transport(reader_name, server, reader)
+    transport.request("turn/start", {"threadId": "root"}, on_event=on_event)
+    assert deliveries == [("auto", 0), ("requested", 1)]
+    assert not reader.turns.awaiting_reply
 
 
 @pytest.mark.parametrize("reader_name", ["worker", "loop"])
@@ -6381,8 +6407,6 @@ def test_request_event_filters_work_after_automatic_turn_ends(reader_name, direc
 @pytest.mark.parametrize("before_reply", [True, False])
 def test_child_between_main_turns(reader_name, first, before_reply, direct, monkeypatch):
     from unittest.mock import Mock
-
-    from llm_agents.codex import steer
 
     server = Server("completed")
     reader = _spawn_reader(reader_name, server)
@@ -6447,8 +6471,7 @@ def test_child_between_main_turns(reader_name, first, before_reply, direct, monk
         return {"turn": {"id": "requested"}}
 
     server.request = request
-    transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
-                 if reader_name == "worker" else reader)
+    transport = _request_transport(reader_name, server, reader)
     transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
                       on_event=reader.on_event)
     assert not reader.turns.awaiting_reply
