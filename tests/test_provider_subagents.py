@@ -661,6 +661,30 @@ def test_network_recovered_transport_across_held_resend(clock):
     assert first.network.observe(network_retry("X", "A"), clock.now, "")
 
 
+@pytest.mark.parametrize("child_first", [True, False])
+def test_network_handoff_across_held_resend(child_first):
+    from llm_agents.codex import turn as worker
+
+    first = _held_worker(started=False)
+    assert first.network.observe(network_retry("T", "A"), 0, "", "root")
+    attempts = [first]
+    worker._next_attempt(attempts, "continue")
+    resumed = attempts[-1].network
+    assert not resumed.pending
+    assert resumed.observe(network_retry("T", "A"), 10, "", "root")
+
+    # Only the previous attempt learns a conflicting binding for T.
+    assert first.network.observe(network_retry("T", "B"), 15, "")
+    recovery = turn("turn/completed", "", "T", rootTurnId="first")
+    handoff = [recovery, network_retry("main")]
+    for event in handoff if child_first else reversed(handoff):
+        assert resumed.observe(event, 20, "")
+    assert resumed.pending == {"root": 20}
+    assert resumed.observe(turn("turn/completed", "root", "main"), 35, "")
+    assert resumed.total_s == 25 and resumed.child_s == 10
+    assert first.network.observe(turn("turn/completed", "A", "T"), 35, "")
+
+
 def test_network_child_identity_survives_held_resend():
     from llm_agents.codex import turn as worker
 

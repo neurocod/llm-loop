@@ -19,8 +19,9 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict
+from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Mapping, NamedTuple, Optional
 
 from llm_loop.wire import codex_app_event_thread, codex_app_event_turn, codex_app_from_sub_agent
 
@@ -261,6 +262,60 @@ class _ChildTurnHistory:
         return True
 
 
+class _NetworkEvent(NamedTuple):
+    thread: str
+    turn: str
+    progress: bool
+    retry: bool
+
+
+@dataclass
+class _ChildNetworkHistory:
+    """Child identities and replay evidence that survive a resend."""
+
+    # A replay can outlive the wait. An empty binding means that multiple
+    # children used this turn ID, even if only one is still reconnecting.
+    child_threads: dict[str, str] = field(default_factory=dict)
+    current_child_turns: dict[str, _ChildTurnHistory] = field(default_factory=dict)
+
+    def snapshot(self) -> _ChildNetworkHistory:
+        return deepcopy(self)
+
+    def route(self, message: dict, *, main_thread: str, owner: Optional[str],
+              pending: Mapping[str, float],
+              pending_turns: Mapping[str, str]) -> Optional[_NetworkEvent]:
+        """Resolve the event against current waits, rejecting ambiguous or stale progress."""
+        thread = codex_app_event_thread(message)
+        turn = codex_app_event_turn(message.get("params")) or ""
+        child = codex_app_from_sub_agent(message, main_thread)
+        if child:
+            if not thread:
+                thread = self.child_threads.get(turn, "")
+                if not thread or thread == main_thread or thread not in pending:
+                    return None
+                history = self.current_child_turns.get(thread)
+                if turn != pending_turns.get(thread) and (not history or turn != history.announced):
+                    return None
+            elif turn and self.child_threads.setdefault(turn, thread) != thread:
+                self.child_threads[turn] = ""
+        elif not thread and turn:
+            # A bare ID cannot prove child origin, even if a child used it.
+            # A continuation can take ownership on this very notification.
+            if turn in self.child_threads or (
+                    len(pending) > 1 and main_thread in pending
+                    and turn not in (owner, pending_turns.get(main_thread))):
+                return None
+        thread = thread or main_thread
+        method = str(message.get("method") or "")
+        progress = method == "error" or method.startswith(("item/", "turn/"))
+        retry = method == "error" and is_network_wait(message.get("params") or {})
+        if child and turn and progress:
+            history = self.current_child_turns.setdefault(thread, _ChildTurnHistory())
+            if not history._child_progress(turn, method, retry):
+                return None
+        return _NetworkEvent(thread, turn, progress, retry)
+
+
 @dataclass
 class NetworkWait:
     """One monotonic wait account shared by all threads of this run.
@@ -280,10 +335,7 @@ class NetworkWait:
     since: str = ""
     pending: dict[str, float] = field(default_factory=dict)
     pending_turns: dict[str, str] = field(default_factory=dict)
-    # A replay can outlive the wait. An empty binding means that multiple
-    # children used this turn ID, even if only one is still reconnecting.
-    child_threads: dict[str, str] = field(default_factory=dict)
-    current_child_turns: dict[str, _ChildTurnHistory] = field(default_factory=dict)
+    child_history: _ChildNetworkHistory = field(default_factory=_ChildNetworkHistory)
     main_thread: str = ""
     child_s: float = 0.0
     credited_at: Optional[float] = None
@@ -357,34 +409,12 @@ class NetworkWait:
                 main_thread: str = "", owner: Optional[str] = None) -> bool:
         """Fold a run's event; return whether the visible state changed."""
         self.main_thread = main_thread or self.main_thread
-        thread = codex_app_event_thread(message)
-        turn = codex_app_event_turn(message.get("params")) or ""
-        child = codex_app_from_sub_agent(message, self.main_thread)
-        if child:
-            if not thread:
-                thread = self.child_threads.get(turn, "")
-                if not thread or thread == self.main_thread or thread not in self.pending:
-                    return False
-                history = self.current_child_turns.get(thread)
-                if turn != self.pending_turns.get(thread) and (not history or turn != history.announced):
-                    return False
-            elif turn and self.child_threads.setdefault(turn, thread) != thread:
-                self.child_threads[turn] = ""
-        elif not thread and turn:
-            # A bare ID cannot prove child origin, even if a child used it.
-            # A continuation can take ownership on this very notification.
-            if turn in self.child_threads or (
-                    len(self.pending) > 1 and self.main_thread in self.pending
-                    and turn not in (owner, self.pending_turns.get(self.main_thread))):
-                return False
-        thread = thread or self.main_thread
-        method = str(message.get("method") or "")
-        progress = method == "error" or method.startswith(("item/", "turn/"))
-        retry = method == "error" and is_network_wait(message.get("params") or {})
-        if child and turn and progress:
-            history = self.current_child_turns.setdefault(thread, _ChildTurnHistory())
-            if not history._child_progress(turn, method, retry):
-                return False
+        event = self.child_history.route(
+            message, main_thread=self.main_thread, owner=owner,
+            pending=self.pending, pending_turns=self.pending_turns)
+        if event is None:
+            return False
+        thread, turn, progress, retry = event
         # Settle the previous interval before an event changes which threads
         # are waiting, so recovering the main thread cannot retract its credit.
         self._accrue(now)

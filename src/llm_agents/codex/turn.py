@@ -16,7 +16,6 @@ import logging
 import sys
 import time
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -1365,8 +1364,7 @@ def _next_attempt(attempts: list[TurnRunner], prompt: str) -> str:
         report=sandbox.report_input(ended.servers.record) if error else None)
     # Replays can cross the resend boundary with the children. Keep their
     # turn bindings (including conflicts), but start with no pending waits.
-    runner.network.child_threads = dict(ended.network.child_threads)
-    runner.network.current_child_turns = deepcopy(ended.network.current_child_turns)
+    runner.network.child_history = ended.network.child_history.snapshot()
     runner.report.original = ended.report.original
     runner.subs.begin_resend(held=ended.servers.session is not None)
     attempts.append(runner)
