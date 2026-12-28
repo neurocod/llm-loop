@@ -13,12 +13,14 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Callable, Iterator, Optional
 
-from .events import MainTurnActivity, MainTurnErrors
-from .subagents import SubAgentTracker, select_answer
+from .events import MainTurnActivity, MainTurnErrors, select_answer
 from .protocol import N_ERROR, N_ITEM_STARTED, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
+
+if TYPE_CHECKING:
+    from .subagents import SubAgentTracker
 
 
 def identifies_turn(params: dict, thread: str, name: str) -> bool:

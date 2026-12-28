@@ -168,6 +168,22 @@ def text_of(item: dict) -> str:
     return message if isinstance(message, str) else ""
 
 
+def select_answer(item: dict, previous: str, finals: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """Prefer distinct finals from this turn, falling back to its last
+    unphased answer. Ignore outer whitespace for comparison only, keeping
+    the first spelling of each final. Blank messages never replace an answer."""
+    phase = item.get("phase")
+    text = text_of(item)
+    key = text.strip()
+    if key:
+        if phase == "final_answer" and all(part.strip() != key for part in finals):
+            finals += (text,)
+            return "\n\n".join(finals), finals
+        if not phase and not finals:
+            return text, finals
+    return previous, finals
+
+
 def activity_turn(item: dict) -> str:
     """The child's turn, distinct from the parent turn carrying this item."""
     if item.get("type") == "subAgentActivity" and item.get("kind") == "completed":

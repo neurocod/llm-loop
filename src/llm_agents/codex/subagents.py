@@ -20,7 +20,9 @@ from llm_loop.wire import (
 
 from .protocol import N_ERROR, N_ITEM_STARTED, N_TOKEN_USAGE, N_TURN_COMPLETED, N_TURN_STARTED
 from .service import error_kind
-from .events import CompletedWork, activity_turn, text_of, changed_paths, completed_item, event_turn_id
+from .events import (
+    CompletedWork, activity_turn, changed_paths, completed_item, event_turn_id, select_answer, text_of,
+)
 from .subagent_report import (
     ANSWER_CHARS, PROMPT_CHARS, SubAgentFate, _capped, _verdict, full_text_hint,
 )
@@ -111,22 +113,6 @@ RETRY_OPEN_PROMPT = (
     "them again; wait for them with `wait_agent` before answering. The wrapper "
     "interrupts each one when its time is up.\n"
 )
-
-
-def select_answer(item: dict, previous: str, finals: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
-    """Prefer distinct finals from this turn, falling back to its last
-    unphased answer. Ignore outer whitespace for comparison only, keeping
-    the first spelling of each final. Blank messages never replace an answer."""
-    phase = item.get("phase")
-    text = text_of(item)
-    key = text.strip()
-    if key:
-        if phase == "final_answer" and all(part.strip() != key for part in finals):
-            finals += (text,)
-            return "\n\n".join(finals), finals
-        if not phase and not finals:
-            return text, finals
-    return previous, finals
 
 
 @dataclass
