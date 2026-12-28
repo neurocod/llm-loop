@@ -731,6 +731,63 @@ def test_gate_exception_after_confirmation(tmp_path, monkeypatch, worker_report,
         assert f"No result: {second}, {third}\n" in saved
 
 
+@pytest.mark.parametrize("boundary", ["rerun", "published"])
+def test_failed_expect_gate_interrupt_keeps_confirmed_export(
+        tmp_path, monkeypatch, worker_report, boundary):
+    record, path = worker_report
+    record.report_contract = MESSAGE_REPORT
+    first, second = wire.GATES[:2]
+    run = wire.GateRunner({first: [1, 0], second: [0]})
+    stop = KeyboardInterrupt()
+    deliver = turn.TurnRunner.on_event
+    write = AgentStore.write_answer
+    writes = []
+
+    def fail_expect(runner, message):
+        if (runner.follow_up_kind == events.FOLLOWUP_EXPECT
+                and message.get("method") == protocol.N_TURN_COMPLETED):
+            message["params"]["turn"]["status"] = "failed"
+        deliver(runner, message)
+
+    def gate(command, cwd, timeout):
+        if boundary == "rerun" and len(run.calls) == 3:
+            raise stop
+        return run(command, cwd, timeout)
+
+    def publish(store, text):
+        write(store, text)
+        writes.append(store.read_answer())
+        if boundary == "published" and len(writes) == 1:
+            raise stop
+
+    monkeypatch.setattr(turn.TurnRunner, "on_event", fail_expect)
+    monkeypatch.setattr(AgentStore, "write_answer", publish)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        wire.gated_turn(tmp_path, monkeypatch, "message-replacement", gate,
+                        commands=[first, second], record=record, expect="^first$")
+    assert caught.value is stop
+    store = AgentStore("w")
+    saved = store.read_answer()
+    assert saved.startswith("complete café\n\n")
+    assert path.read_bytes() == "complete café".encode()
+    report, end = list(store.events())[-2:]
+    assert end["_meta"] == events.END_META and report["turnId"] == "t2"
+    assert any(e.get("kind") == events.FOLLOWUP_EXPECT for e in store.events())
+    if boundary == "rerun":
+        assert writes == [saved]
+        assert saved.splitlines()[2:] == [
+            f"Gates not finished: {second}: KeyboardInterrupt",
+            f"Passed this pass: {first}",
+            f"Previously passed: {second}",
+            f"Previously failed: {first}",
+            f"No result: {second}",
+        ]
+    else:
+        assert writes == [saved, saved]
+        assert saved.count("## Wrapper gates (2/2 green, after 1 gate follow-up)") == 1
+        assert "KeyboardInterrupt" not in saved
+
+
 @pytest.mark.parametrize("kind,error", [
     ("expect", KeyboardInterrupt), ("gates", RuntimeError), ("gates", KeyboardInterrupt),
 ])
