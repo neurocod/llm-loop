@@ -81,9 +81,11 @@ def test_bound_pool_git_ignores_system_settings(repos, tmp_path):
     env = worktree.Pinned.environment()
     env["GIT_CONFIG_SYSTEM"] = str(system)
     assert run(main, "config", "--default", "none", "filter.fixture.clean", env=env) == "none"
-    # Git reports the path without reading the attributes file.
-    assert "GIT_ATTR_SYSTEM=" not in run(main, "var", "-l", env=env)
-    assert "GIT_ATTR_SYSTEM=" in run(main, "var", "-l", env=dict(env, GIT_ATTR_NOSYSTEM="0"))
+    assert env.get("GIT_ATTR_NOSYSTEM") == "1"
+    # Older Git does not report this path even when system attributes are enabled.
+    enabled = run(main, "var", "-l", env=dict(env, GIT_ATTR_NOSYSTEM="0"))
+    if "GIT_ATTR_SYSTEM=" in enabled:
+        assert "GIT_ATTR_SYSTEM=" not in run(main, "var", "-l", env=env)
     env["GIT_CONFIG_NOSYSTEM"] = "0"
     assert run(main, "config", "filter.fixture.clean", env=env) == "cat"
 

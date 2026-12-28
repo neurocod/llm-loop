@@ -465,6 +465,9 @@ from pool_support import _ENVIRONMENT
 isolate_pinned_git(MonkeyPatch(), **_ENVIRONMENT)
 
 from llm_agents.git import live_workers, worktree
+env = worktree.Pinned.environment()
+for key, expected in dict(_ENVIRONMENT, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1").items():
+    assert env.get(key) == expected, f"contender lost {key}"
 barrier, pause, argv = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
 
 def wait_for(name):
