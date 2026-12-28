@@ -747,7 +747,6 @@ def end_needs_human(boundary, driver,
 def end_run(ctx: RunContext, result: RunResult, *,
             usages: Iterable[Optional[RunUsage]],
             budget: Optional[StopBudget] = None,
-            heard: Optional[int] = None,
             local_counts: Optional[Tuple[int, int]] = None,
             mailbox=None,
             pusher: Optional[OwnerThread] = None,
@@ -779,10 +778,11 @@ def end_run(ctx: RunContext, result: RunResult, *,
     iterations, completed = (local_counts if local_counts is not None else
                              (result.attempted, result.completed))
     counts = ctx.progress.record_counts(iterations, completed)
-    # The sequential attempt report spends the budget but keeps the chosen
-    # result. Only a new press from the reason write onward cancels a return.
+    # Sample after the ending callbacks (sequential attempt report or fleet
+    # stop) and counts. A press there leaves this push and return intact.
+    # The outer ctrlc.captured still exits 130 when the runner returns.
     interrupt = ctrlc.current()
-    mark = interrupt.presses if heard is None else heard
+    mark = interrupt.presses
     exitlog.set_reason(stopchannel.STOP_REASON_TEXT.get(reason, reason.value),
                        **counts)
     close_run(ctx, usages=usages, mailbox=mailbox, pusher=pusher,

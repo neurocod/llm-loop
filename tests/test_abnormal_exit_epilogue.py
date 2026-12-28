@@ -653,10 +653,12 @@ class _CountingProgress:
         return dict(iterations=iterations, completed=completed)
 
 
-@pytest.mark.parametrize("press_at", ["never", "release", "reason"])
+@pytest.mark.parametrize("press_at", [
+    (), ("release",), ("counts",), ("reason",), ("release", "reason"),
+], ids=["never", "release", "counts", "reason", "release-and-reason"])
 def test_normal_end_shares_one_budget_through_teardown(
         monkeypatch, capsys, press_at):
-    interrupt = press_at == "reason"
+    interrupt = "reason" in press_at
     now = 100.0
     monkeypatch.setattr(time, "monotonic", lambda: now)
     monkeypatch.setattr(runlifecycle, "UNWIND_PUSH_DEADLINE_S", 1.0)
@@ -688,13 +690,19 @@ def test_normal_end_shares_one_budget_through_teardown(
         nonlocal now
         snapshots.append(stopclock.left())
         now += 0.875
-        if press_at == "release":
+        if "release" in press_at:
             signal.press()
+
+    class Progress(_CountingProgress):
+        def record_counts(self, iterations, completed):
+            if "counts" in press_at:
+                signal.press()
+            return super().record_counts(iterations, completed)
 
     monkeypatch.setattr(operator, "report_undelivered_notes",
                         lambda mailbox: snapshots.append(stopclock.left()))
     ctx = runlifecycle.RunContext(
-        provider="claude", spec=None, dry_run=False, progress=_CountingProgress(),
+        provider="claude", spec=None, dry_run=False, progress=Progress(),
         settings=runlifecycle.RunSettings(), registry=None, status_enabled=False)
     boundary = runlifecycle.RunBoundary(ctx, counts=lambda: (0, 0),
                                         pusher=Pusher(), push_abort=abort)
@@ -704,6 +712,7 @@ def test_normal_end_shares_one_budget_through_teardown(
             boundary.on_ending(release)
             assert boundary.end(result) is result
     assert snapshots == [1.0, 0.0]
+    assert signal.presses == len(press_at)
     assert abort.is_set()
     assert stopclock.left() is None
     out, err = capsys.readouterr()
@@ -719,6 +728,32 @@ def test_normal_end_shares_one_budget_through_teardown(
         assert "what is still local stays local" in err
         assert runlifecycle.ABANDONED_PUSH not in out
         assert closes == [(0, True, 0.125), (0.125, False, 0.125), (0, False, 0)]
+
+
+def test_ctrl_c_in_normal_fleet_stop_reaches_outer_capture(
+        tmp_path, monkeypatch, exit_pushes):
+    """After the fleet report, stop_workers still closes the drained pool.
+    A press there precedes end_run's mark. The push runs before captured exits.
+    """
+    close = parallel.WorkerPool.close
+    reasons = []
+
+    def press_during_close(pool):
+        press_ctrl_c()
+        close(pool)
+
+    monkeypatch.setattr(parallel.WorkerPool, "close", press_during_close)
+    monkeypatch.setattr(parallel, "run_job", lambda *a, **kw: (0, None, None))
+    monkeypatch.setattr(exitlog, "set_reason",
+                        lambda reason, **counts: reasons.append(reason))
+    with pytest.raises(SystemExit) as stopped:
+        parallel.run_parallel(MemListDriver(["products/only.md"]),
+                              par_args(str(tmp_path), jobs=1, no_statusline=True),
+                              app_name="pytest-abnormal", wait_on_start=False)
+    assert stopped.value.code == ctrlc.EXIT_CODE
+    assert len(exit_pushes) == 1
+    assert reasons == [stopchannel.STOP_REASON_TEXT[stopchannel.RunStopReason.NO_WORK],
+                       ctrlc.INTERRUPTED_REASON]
 
 
 class _ClosingPusher:
