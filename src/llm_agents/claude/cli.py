@@ -9,6 +9,7 @@ from pathlib import Path
 import sqlite3
 import sys
 import time
+from ..status import STATUS_IDLE_LIMIT, STATUS_RECENT_DAYS, status_window
 
 from .. import host_policy
 from ..answer_contract import (
@@ -22,9 +23,6 @@ from .worker import entered, entry_point, launch, work
 
 # The model a spawned Claude runs on when `--model` names none (see the flag).
 DEFAULT_MODEL = "opus"
-
-STATUS_RECENT_DAYS = 3
-STATUS_IDLE_LIMIT = 10
 
 # User-requested progress reminder, not a task deadline: long read-only reviews
 # may leave the working tree unchanged. The waiter and worker keep running.
@@ -170,10 +168,11 @@ def brief(agent: dict, store: Store) -> dict:
 
 
 def show_status(store: Store, args) -> None:
-    days = args.days if args.days is not None else (0 if args.json else STATUS_RECENT_DAYS)
-    cutoff = None if args.name or args.all or days <= 0 else time.time() - days * 86400
+    # JSON defaults to full history, including idle agents.
+    days, cutoff, sample = status_window(
+        now=time.time(), days=0 if args.json and args.days is None else args.days,
+        named=bool(args.name), all_history=args.all, running=args.running)
     hidden = idle = 0
-    sample = not (args.name or args.all or args.running or args.json or args.days is not None)
     recent = 0
 
     def active(row):

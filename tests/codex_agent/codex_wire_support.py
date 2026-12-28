@@ -143,7 +143,8 @@ def network_clock(monkeypatch, network_clock_base):
         original(runner, message)
         if runner.network.started is not None:
             store = AgentStore("w")
-            progress.append(cli._turn_in_progress(store, store.last_turn()))
+            trace = store.last_turn()
+            progress.append(cli._progress_suffix(cli._turn_in_progress(store, trace), trace))
 
     monkeypatch.setattr(TurnRunner, "on_event", timed_event)
     return progress

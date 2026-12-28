@@ -22,6 +22,7 @@ from llm_loop.wire import (
 )
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
+from ..status import STATUS_IDLE_LIMIT, STATUS_RECENT_DAYS, status_window
 
 from .command_shell import powershell_command_for_log
 from .events import (
@@ -73,11 +74,6 @@ def _thousands(value: int) -> str:
 # costs less than a `send`, and the run says so rather than leaving the caller
 # to discover it as a truncated thread.
 CONTEXT_PRESSURE_SHARE = 0.6
-
-# Days of recent activity shown alongside live turns by default:
-# a review thread older than this is one nobody resumes (see `cmd_status`).
-STATUS_RECENT_DAYS = 3
-STATUS_IDLE_LIMIT = 10
 
 
 def _context_share(outcome: ContextUsage) -> str:
@@ -790,7 +786,7 @@ def _touched_at(record: AgentRecord) -> Optional[float]:
 
 def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace], *,
                       include_killed: bool = True) -> str:
-    """The `status` suffix for an agent whose last turn has not ended.
+    """The turn state to show in status, before adding display annotations.
 
     Running or killed is `_turn_liveness`'s verdict — the turn lock's, for a
     turn that ran under it; what follows is the rule for a log without it.
@@ -811,7 +807,11 @@ def _turn_in_progress(store: AgentStore, trace: Optional[TurnTrace], *,
     announced network wait (`service.NETWORK_WAIT_GAP_S`).
     """
     state = _turn_liveness(store, trace, held=store.turn_running(strict=True))
-    if not state or (state == TURN_KILLED and not include_killed):
+    return "" if state == TURN_KILLED and not include_killed else state
+
+
+def _progress_suffix(state: str, trace: Optional[TurnTrace]) -> str:
+    if not state:
         return ""
     if trace is None or trace.ended:
         # The lock is held while the log shows no open turn: the wrapper is
@@ -894,15 +894,43 @@ def _touch(registry: Registry, record: AgentRecord) -> None:
 
 def _may_still_run(store: AgentStore) -> bool:
     """A released lock file can predate a legacy turn on the same agent.
-    With no holder, inspect only logs updated in
-    the default window, even if --days is shorter than a turn timeout.
+    With no holder, inspect three days of legacy logs independently
+    of the display window, which can be shorter than a turn timeout.
     An unusually long silent legacy turn needs --all or a named lookup."""
     if store.turn_running(strict=True):
         return True
     try:
-        return store.events_silent_s() <= STATUS_RECENT_DAYS * 86400
+        return store.events_silent_s() <= 3 * 86400
     except FileNotFoundError:
         return False
+
+
+def _status_line(name: str, record: AgentRecord, trace: Optional[TurnTrace], state: str) -> str:
+    progress = _progress_suffix(state, trace)
+    # The sandbox shown is the one the agent will actually get, from the
+    # record itself rather than from the request the turn builds: reading it
+    # back out of `thread_params(record)["sandbox"]` was right but made a
+    # protocol key rename break the status line.
+    widened = (f" +{len(record.writable)} writable" if record.writable
+               else "")
+    role = f" · role {record.role}" if record.role else ""
+    if record.gates:
+        role += f" · {len(record.gates)} gates"
+    if record.allow_online_probes:
+        role += " · " + host_policy.active().commands.reserved.online_label
+    # A held lock with an already closed trace can be the next send
+    # opening. Do not attribute the previous reading to it.
+    if trace and trace.context_tokens and not (trace.wrapper_closed and state):
+        progress += f" · ctx {_context_share(trace)}"
+    if trace is not None and trace.cut_sub_agents:
+        progress += (f" · last turn cut {len(trace.cut_sub_agents)} "
+                     f"sub-agent(s): {', '.join(trace.cut_sub_agents)}")
+    report = report_path(record)
+    report_token = f" · report={report}" if report is not None else ""
+    return (
+        f"{name}: thread {record.thread_id or '?'} · {record.turns} turns · "
+        f"{record.effective_sandbox}{widened}{role} · last {record.last_turn or '-'}"
+        f"{progress}{report_token}\n")
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -912,17 +940,15 @@ def cmd_status(args: argparse.Namespace) -> int:
         sys.stdout.write("no codex agents\n")
         return 0
     names: Iterable[str] = [args.name] if args.name else sorted(agents)
-    sample = not (args.name or args.all or args.running or args.days is not None)
-    days = STATUS_RECENT_DAYS if args.days is None else args.days
+    days, cutoff, sample = status_window(
+        now=time.time(), days=args.days, named=bool(args.name),
+        all_history=args.all, running=args.running)
     stamps = {name: _touched_at(agents[name]) for name in names if name in agents}
     if sample:
         # Preserve name order for ties and put undated records last.
         names = sorted(names, key=lambda name: (stamps[name] is None, -(stamps[name] or 0)))
     recent_lines = []
-    # `--days 0` would hide every dated agent (nothing is newer than now), so
-    # zero means "no window" — the same as `--all`.
-    cutoff = (None if args.name or args.all or days <= 0
-              else time.time() - days * 86400)
+    selected_idle = 0
     hidden = 0
     idle = 0
     for name in names:
@@ -932,7 +958,7 @@ def cmd_status(args: argparse.Namespace) -> int:
             continue
         store = AgentStore(name)
         touched = stamps[name]
-        check_only = args.running or (sample and len(recent_lines) >= STATUS_IDLE_LIMIT)
+        check_only = args.running or (sample and selected_idle >= STATUS_IDLE_LIMIT)
         old = cutoff is not None and touched is not None and touched < cutoff
         try:
             if old and not _may_still_run(store):
@@ -942,49 +968,22 @@ def cmd_status(args: argparse.Namespace) -> int:
             # full trace then, including any cut children shown by status.
             if (check_only and ends_with_turn_close(store.events_path)
                     and not store.turn_running(strict=True)):
-                trace, progress = None, ""
+                trace, state = None, ""
             else:
                 trace = store.last_turn()
-                progress = _turn_in_progress(store, trace, include_killed=not old)
+                state = _turn_in_progress(store, trace, include_killed=not old)
         except OSError as exc:
             sys.stdout.write(f"{name}: turn status unknown ({exc})\n")
             continue
-        if old and not progress:
+        if old and not state:
             hidden += 1
             continue
-        if check_only and not progress:
+        if check_only and not state:
             idle += 1
             continue
-        # Context and cut-child annotations below do not make a turn live.
-        defer_idle = sample and not progress
-        # The sandbox shown is the one the agent will actually get, from the
-        # record itself rather than from the request the turn builds: reading it
-        # back out of `thread_params(record)["sandbox"]` was right but made a
-        # protocol key rename break the status line.
-        widened = (f" +{len(record.writable)} writable" if record.writable
-                   else "")
-        role = f" · role {record.role}" if record.role else ""
-        if record.gates:
-            role += f" · {len(record.gates)} gates"
-        if record.allow_online_probes:
-            role += " · " + host_policy.active().commands.reserved.online_label
-        # A held lock with an already closed trace can be the next send
-        # opening. Do not attribute the previous reading to it.
-        if trace and trace.context_tokens and not (trace.wrapper_closed and progress):
-            progress += f" · ctx {_context_share(trace)}"
-        if trace is not None and trace.cut_sub_agents:
-            # Kept apart from `progress`, which `--running` filters on: an
-            # ended turn is not running — but it is named on every line until
-            # the next turn, since the tree may hold the cut children's edits.
-            progress += (f" · last turn cut {len(trace.cut_sub_agents)} "
-                         f"sub-agent(s): {', '.join(trace.cut_sub_agents)}")
-        report = report_path(record)
-        report_token = f" · report={report}" if report is not None else ""
-        line = (
-            f"{name}: thread {record.thread_id or '?'} · {record.turns} turns · "
-            f"{record.effective_sandbox}{widened}{role} · last {record.last_turn or '-'}"
-            f"{progress}{report_token}\n")
-        if defer_idle:
+        line = _status_line(name, record, trace, state)
+        if sample and not state:
+            selected_idle += 1
             recent_lines.append(line)
         else:
             sys.stdout.write(line)

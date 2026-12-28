@@ -161,7 +161,11 @@ class Store:
             return self._get(db, name)
 
     def list(self, *, include=None, order_key=None) -> list[dict]:
-        """Filter on registry metadata before loading answers and context."""
+        """Both callbacks receive rows with name, status, owner and updated.
+        Call include once per row in name order or stable order_key order
+        (name breaks ties), so it can count accepted slots before loading
+        answers and context.
+        """
         with self._transaction(write=False) as db:
             rows = db.execute("SELECT name, status, owner, updated FROM agents ORDER BY name")
             if order_key is not None:

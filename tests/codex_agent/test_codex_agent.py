@@ -3442,6 +3442,9 @@ def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
         assert _cli(capsys, "status", "--all").count(": thread ") == 8
         assert _cli(capsys, "status", "--running").count(": thread ") == 3
         assert "/root/alpha/child" in _cli(capsys, "status", "alpha")
+        # Even a display suffix on every idle row must not change selection.
+        monkeypatch.setattr(cli, "_progress_suffix", lambda state, trace: " · note")
+        assert _cli(capsys, "status", "--running").count(": thread ") == 3
 
 
 @pytest.mark.parametrize("age, window", [(30, []), (1, ["--days", "0.5"])])
@@ -3525,6 +3528,8 @@ def test_status_reports_lock_probe_io_error(tmp_path, monkeypatch, capsys):
 def test_status_checks_only_fresh_legacy_logs_past_window(
         tmp_path, monkeypatch, capsys, released_lock):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(cli, "STATUS_RECENT_DAYS", 1)
+    monkeypatch.setattr("llm_agents.status.STATUS_RECENT_DAYS", 1)
     old = "2000-01-01 00:00:00"
     for name in ("busy", "done", "silent", "stale"):
         Registry().put(AgentRecord(name=name, touched=old))
@@ -3537,17 +3542,22 @@ def test_status_checks_only_fresh_legacy_logs_past_window(
             store.append_events([{"_meta": events.END_META, "name": name,
                                   "status": "completed", "at": old}])
         if name in ("silent", "stale"):
-            stamp = time.time() - (1 if name == "silent" else 30) * 86400
+            stamp = time.time() - (2 if name == "silent" else 4) * 86400
             os.utime(store.events_path, (stamp, stamp))
     last_turn = AgentStore.last_turn
 
+    parsed = []
+
     def read_recent(store):
+        parsed.append(store.name)
         assert store.name != "stale"
         return last_turn(store)
 
     monkeypatch.setattr(AgentStore, "last_turn", read_recent)
     for flags in ([], ["--running"]):
+        parsed.clear()
         output = _cli(capsys, "status", *flags)
+        assert "silent" in parsed
         assert "busy: thread" in output and "RUNNING since" in output
         assert "3 agent(s) idle for over" in output
 
