@@ -532,10 +532,16 @@ class _HeldReport:
     def _check_live_report(self, checkpoint: Optional[Snapshot]) -> None:
         try:
             current = self.reports.read(self.report)
-            if (current and not self.recover_draft(current)
-                    and current != checkpoint and current != self.reports.failed_draft):
+            if not current or self.recover_draft(current) or current == self.reports.failed_draft:
+                return
+            if current != checkpoint:
                 # Carry the dispute into a silent retry on a fresh server.
                 self.reports.uncertain("AmbiguousReportWriter", current)
+            elif (self.reports.snapshot_error == "AmbiguousReportWriter"
+                  and not self.reports.report_error and not self.reports.draft_error):
+                # Only the displaced bytes were disputed. Reuse this read
+                # so a subsequent write cannot become the checkpoint.
+                self.confirm_bytes(current)
         except KeyboardInterrupt:
             self.reports.uncertain("KeyboardInterrupt")
             raise

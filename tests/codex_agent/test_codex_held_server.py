@@ -1597,6 +1597,27 @@ def test_refused_without_automatic_turn(held_turn, worker_report, write_on_start
     assert outcome.report_read_error == ("" if expected else "FileNotFoundError")
 
 
+def test_refused_restored_checkpoint(held_turn, worker_report, write_on_start, monkeypatch):
+    record, report = worker_report
+    write_on_start("t-main1", b"checkpoint")
+    write_on_start("t-self", b"disputed")
+    on_event = TurnRunner.on_event
+
+    def start_child(runner, message):
+        on_event(runner, message)
+        if _turn_event(protocol.N_TURN_STARTED, "t-self")(message):
+            runner.on_sub_agent_event(_event(protocol.N_TURN_STARTED, {
+                "threadId": "th-late", "turn": {"id": "t-late", "status": "inProgress"}}))
+
+    monkeypatch.setattr(TurnRunner, "on_event", start_child)
+    held_turn.when(_turn_event(protocol.N_TURN_COMPLETED, "t-self"),
+                   lambda: report.write_bytes(b"checkpoint"))
+    outcome = held_turn("held-self-failed-refused", arrives=KID_ENDED,
+                        sandbox=record.sandbox, role=record.role)
+    _check_report(outcome, report, b"checkpoint")
+    assert not outcome.report_read_error
+
+
 @pytest.mark.parametrize("child_only", [False, True])
 def test_refused_write_between_reads(held_turn, worker_report, write_on_start, monkeypatch, child_only):
     record, report = worker_report
