@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from llm_agents.git import worktree
-from kit_support import isolate_git_home
+from kit_support import GIT_NOSYSTEM, isolate_git_home, isolate_pinned_git
 
 # What `copy_pool` and the tests take for granted about git, and what a user's
 # own settings or a later git's defaults may have otherwise.
@@ -64,6 +64,15 @@ def set_git_config(monkeypatch, root):
     isolate_git_home(root, monkeypatch, **_ENVIRONMENT)
     for name, value in _ENVIRONMENT.items():
         monkeypatch.setenv(name, value)
+
+
+def configure_child_git(monkeypatch):
+    """A child inherits the pool's HOME but needs its own pinned Git patch."""
+    isolate_pinned_git(monkeypatch, **_ENVIRONMENT)
+    env = worktree.Pinned.environment()
+    for key, expected in {**GIT_NOSYSTEM, **_ENVIRONMENT}.items():
+        if env.get(key) != expected:
+            raise AssertionError(f"contender lost {key}")
 
 
 def build_pool(root):

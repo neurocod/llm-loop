@@ -437,66 +437,6 @@ def test_the_create_hook_takes_the_next_slot_while_another_command_holds_one(rep
     assert locks == {"wt2": False, "wt3": True}
 
 
-# A pool command run as its own process, with two barriers in `barrier` (its
-# own folder): `waiting` is touched right before it asks for the slot's
-# operation lock -- after it has resolved the slot -- and, if `pause` names a
-# `worktree` function, the command stops on entering it (`<pause>-reached`)
-# until `<pause>-go` appears. Its wait for the lock is long (120 s): only a
-# lock never let go may turn into a red.
-CONTENDER = """
-import os, sys, threading, time
-from pathlib import Path
-
-owner = int(sys.argv.pop(1))
-if os.name == "posix":
-    # stdin carries hook data. Exit ourselves if pytest dies while we
-    # wait at a barrier or inside the operation lock.
-    def watch_owner():
-        while os.getppid() == owner:
-            time.sleep(.1)
-        os._exit(1)
-    threading.Thread(target=watch_owner, daemon=True).start()
-
-# The child inherits the pool's HOME but not its Python patch.
-sys.path.insert(0, sys.argv.pop(1))
-from pytest import MonkeyPatch
-from kit_support import isolate_pinned_git
-from pool_support import _ENVIRONMENT
-isolate_pinned_git(MonkeyPatch(), **_ENVIRONMENT)
-
-from llm_agents.git import live_workers, worktree
-env = worktree.Pinned.environment()
-for key, expected in dict(_ENVIRONMENT, GIT_CONFIG_NOSYSTEM="1", GIT_ATTR_NOSYSTEM="1").items():
-    if env.get(key) != expected:
-        raise AssertionError(f"contender lost {key}")
-barrier, pause, argv = Path(sys.argv[1]), sys.argv[2], sys.argv[3:]
-
-def wait_for(name):
-    deadline = time.monotonic() + 120
-    while not (barrier / name).exists():
-        if time.monotonic() > deadline:
-            sys.exit(f"contender: barrier {name} never came")
-        time.sleep(0.02)
-
-if pause:
-    real_pause = getattr(worktree, pause)
-    def paused(*args, **kwargs):
-        (barrier / f"{pause}-reached").touch()
-        wait_for(f"{pause}-go")
-        return real_pause(*args, **kwargs)
-    setattr(worktree, pause, paused)
-
-real_operation = live_workers.slot_operation
-def announced(*args, **kwargs):
-    (barrier / "waiting").touch()
-    return real_operation(*args, **kwargs)
-live_workers.slot_operation = announced
-live_workers.OPERATION_WAIT_S = 120
-sys.argv = ["worktree.py", *argv]
-sys.exit(worktree.main())
-"""
-
-
 class Contender:
     def __init__(self, main, tmp_path, name, pause, *argv, stdin=""):
         self.barrier = tmp_path / f"barrier-{name}"
@@ -506,12 +446,15 @@ class Contender:
         # ValueError (Windows never flushes it, so it only shows off Windows).
         stdin_file = tmp_path / f"stdin-{name}"
         stdin_file.write_text(stdin, encoding="utf-8")
+        env = kit_env()
+        # The script imports pool_support from its own directory.
+        env.pop("PYTHONSAFEPATH", None)
         with stdin_file.open("rb") as feed:
             self.proc = subprocess.Popen(
-                [sys.executable, "-c", CONTENDER, str(os.getpid()), str(Path(__file__).parent),
+                [sys.executable, Path(__file__).with_name("contender.py"), str(os.getpid()),
                  str(self.barrier), pause, *argv], cwd=main,
                 stdin=feed, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                encoding="utf-8", env=kit_env())
+                encoding="utf-8", env=env)
 
     def reached(self, name):
         # 120 s: a contender starts a Python and a few gits before it gets
