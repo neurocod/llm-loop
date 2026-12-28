@@ -2663,27 +2663,63 @@ def test_worker_pre_reply_error_diagnostic():
     assert worker.outcome.status == "completed"
 
 
-@pytest.mark.parametrize("cancel", [True, False])
-def test_follow_up_request_propagates_failure(cancel):
+@pytest.mark.parametrize("failure", ["cancel", "invalid", "rpc", "interrupt"])
+def test_follow_up_request_propagates_failure(failure):
     from llm_agents.codex.loop_wait import WaitStopped
 
     server = Server("completed")
     wait = _spawn_reader("loop", server)
-    stopped = WaitStopped("cancelled")
+    error = {"cancel": WaitStopped("cancelled"),
+             "rpc": appserver.RpcError("turn/start", "rejected"),
+             "interrupt": KeyboardInterrupt()}.get(failure)
+    before = wait.subs.last_child_completion
 
-    def request(*args, **kwargs):
-        if cancel:
-            raise stopped
+    def request(*args, on_other, **kwargs):
+        on_other(turn("turn/started", "kid", "k"))
+        on_other(turn("turn/completed", "kid", "k", status="completed"))
+        assert wait.subs.last_child_completion == before
+        if error:
+            raise error
         return {"turn": {}}
 
     server.request = request
-    with pytest.raises(WaitStopped if cancel else RuntimeError) as caught:
+    with pytest.raises(type(error) if error else RuntimeError) as caught:
         wait.request("turn/start", {"threadId": "root"}, on_event=wait.on_event)
-    if cancel:
-        assert caught.value is stopped
+    assert wait.subs.last_child_completion > before
+    assert not wait.turns.awaiting_reply
+    assert wait.turns.reported_id is None
+    if error:
+        assert caught.value is error
     else:
         assert type(caught.value) is RuntimeError
         assert "did not identify a new turn" in str(caught.value)
+
+
+def test_interrupt_during_follow_up_replay_finishes_reply():
+    from unittest.mock import patch
+
+    server = Server("completed")
+    wait = _spawn_reader("loop", server)
+
+    def request(*args, on_other, **kwargs):
+        on_other(message("root", "requested", "combined"))
+        return {"turn": {"id": "requested"}}
+
+    def interrupt(event):
+        assert wait.turns.awaiting_reply and wait.turns.reported_id == "requested"
+        applied.assert_not_called()
+        wait.on_event(event)
+        raise KeyboardInterrupt
+
+    server.request = request
+    with patch.object(wait.subs, "answer_from", wraps=wait.subs.answer_from) as applied:
+        with pytest.raises(KeyboardInterrupt):
+            wait.request("turn/start", {"threadId": "root"}, on_event=interrupt)
+        applied.assert_called_once_with(0)
+    assert not wait.turns.awaiting_reply
+    assert wait.turns.active == "requested"
+    wait.on_event(turn("turn/completed", "root", "requested", status="completed"))
+    assert wait.done and wait.message() == "combined"
 
 
 @pytest.mark.parametrize("stage", ["cancel_before_start", "cancel_after_start", "rejected"])
@@ -6315,10 +6351,11 @@ def test_preview_reopened_before_answer(reader_name, late):
                                    "tool_start", "error"])
 @pytest.mark.parametrize("direct", [True, False])
 @pytest.mark.parametrize("before_reply", [True, False])
-def test_child_between_main_turns(reader_name, first, before_reply, direct):
-    from unittest.mock import patch
+def test_child_between_main_turns(reader_name, first, before_reply, direct, monkeypatch):
+    from unittest.mock import Mock, patch
 
     from llm_agents.codex import steer
+    from llm_agents.codex.main_turns import _PendingStart
 
     server = Server("completed")
     reader = _spawn_reader(reader_name, server)
@@ -6357,6 +6394,9 @@ def test_child_between_main_turns(reader_name, first, before_reply, direct):
             receive(turn("turn/started", "inside", "i"))
         receive(turn("turn/completed", "inside", "i", status="completed"))
 
+    completions = Mock(wraps=subs.on_turn_completed)
+    monkeypatch.setattr(subs, "on_turn_completed", completions)
+
     def request(*args, on_other=None, on_event=None, **kwargs):
         receive = on_event or on_other
         receive(lifecycle("turn/started", "auto"))
@@ -6374,20 +6414,27 @@ def test_child_between_main_turns(reader_name, first, before_reply, direct):
             receive(evidence[first])
         if before_reply:
             finish_inside(receive)
+        assert reader.turns.awaiting_reply
+        delivered = 1 + int(before_reply) if reader_name == "worker" else 0
+        assert completions.call_count == delivered
         return {"turn": {"id": "requested"}}
 
     server.request = request
     transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
                  if reader_name == "worker" else reader)
-    # Repeated evidence is idempotent in the tracker. Check the adapter
-    # also filters stale work before it reaches the tracker.
-    with patch.object(subs, "_request_event", wraps=subs._request_event) as evidence_seen:
+    # Repeated evidence is idempotent. Check that stale work is filtered
+    # before it reaches the request.
+    with patch.object(_PendingStart, "observe", autospec=True,
+                      side_effect=_PendingStart.observe) as evidence_seen:
         transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
                           on_event=reader.on_event)
-    assert not any(call.args == ("auto",) and not any(call.kwargs.values())
+    assert not reader.turns.awaiting_reply
+    assert completions.call_count == 1 + int(before_reply)
+    assert not any(call.args[1:] == ("auto",) and not any(call.kwargs.values())
                    for call in evidence_seen.call_args_list)
     if not before_reply:
         finish_inside(reader.on_event)
+    assert completions.call_count == 2
     reader.on_event(lifecycle("turn/completed", "requested", status="completed"))
     assert reader.done
     if reader_name == "loop":

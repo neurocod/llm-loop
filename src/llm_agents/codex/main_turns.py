@@ -11,8 +11,9 @@ has ended, the one the main thread goes on with.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from .events import MainTurnActivity, MainTurnErrors
 from .subagents import SubAgentTracker, select_answer
@@ -71,6 +72,31 @@ class MainTurn(MainTurnErrors):
         self.text, self._finals = select_answer(item, self.text, self._finals)
 
 
+class _PendingStart:
+    """Child result boundaries for one turn/start, in notification order."""
+
+    def __init__(self, subs: SubAgentTracker) -> None:
+        self.subs = subs
+        self.first: dict[str, int] = {}
+        self.starts: set[str] = set()
+        self.completed = False
+
+    def observe(self, turn_id: str, *, started: bool = False, ended: bool = False) -> None:
+        # After an announced automatic turn ends, only positive evidence
+        # of our turn puts children inside it. A replayed verdict alone
+        # establishes no gap.
+        if turn_id and turn_id not in self.first:
+            self.first[turn_id] = self.subs.split_answer() if self.completed else 0
+        if started:
+            self.starts.add(turn_id)
+        if ended and turn_id in self.starts:
+            self.completed = True
+
+    def finish(self, turn_id: str) -> None:
+        self.observe(turn_id)
+        self.subs.answer_from(self.first.get(turn_id, 0))
+
+
 class MainTurns:
     """The main thread's turns as one attempt sees them.
 
@@ -84,7 +110,7 @@ class MainTurns:
         # sent into.
         self._activity = MainTurnActivity(earlier._activity if earlier else None)
         self._turns: dict[str, MainTurn] = {}
-        self._pending: Optional[SubAgentTracker] = None
+        self._pending: Optional[_PendingStart] = None
 
     @property
     def active(self) -> str:
@@ -128,9 +154,8 @@ class MainTurns:
 
     def asked(self, subs: SubAgentTracker) -> None:
         """A `turn/start` is on its way."""
-        self._pending = subs
+        self._pending = _PendingStart(subs)
         self._activity.asked()
-        subs._request_sent()
         self._turns = {turn_id: turn for turn_id, turn in self._turns.items()
                        if turn_id and not turn.ended}
 
@@ -147,7 +172,26 @@ class MainTurns:
         if method == N_ITEM_STARTED:
             item = params.get("item")
         if started or ended or error or (isinstance(item, dict) and item.get("type")):
-            self._pending._request_event(turn_id, started=started, ended=ended)
+            self._pending.observe(turn_id, started=started, ended=ended)
+
+    @contextmanager
+    def buffered_start(self, subs: SubAgentTracker, on_event: Callable[[dict], None]
+                       ) -> Iterator[Callable[[dict], None]]:
+        """Select output before replay, then apply the reply after replay.
+
+        Even a cancelled or rejected RPC can have delivered work and children.
+        """
+        messages: list[dict] = []
+        self.asked(subs)
+        try:
+            yield messages.append
+        finally:
+            selected = self.reported_id or ""
+            try:
+                for message in messages:
+                    on_event(message)
+            finally:
+                self.finish_request(selected)
 
     def finish_request(self, turn_id: str) -> None:
         """Apply the reply only after the last pre-reply event. A buffered
@@ -157,7 +201,7 @@ class MainTurns:
 
     def _finish_tracking(self, turn_id: str) -> None:
         if self._pending is not None:
-            self._pending._request_answered(turn_id)
+            self._pending.finish(turn_id)
             self._pending = None
 
     def answered(self, turn_id: str, *, buffered: bool = False) -> MainTurn:

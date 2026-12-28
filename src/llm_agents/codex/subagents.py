@@ -831,9 +831,6 @@ class SubAgentTracker:
         self.last_child_verdict = (0, False, frozenset())
         self._answered: dict[int, int] = {}
         self._answer_from: dict[int, int] = {}
-        self._request_starts: set[str] = set()
-        self._request_first: Optional[dict[str, int]] = None
-        self._request_completed = False
         # When the window of the attempt in progress ends, None until a main
         # turn of it ends with children running (`open_window`).
         self.window: Optional[float] = None
@@ -1052,32 +1049,13 @@ class SubAgentTracker:
         return (stamp is not None and self._answer_from.get(stamp[0], 0)
                 <= stamp[1] <= self._answered.get(stamp[0], -1))
 
-    def _request_sent(self) -> None:
-        self._request_first = {}
-        self._request_starts.clear()
-        self._request_completed = False
+    def split_answer(self) -> int:
+        """Return the first child result interval after a possible gap."""
+        self.verdict_boundary()
+        return self._verdicts
 
-    def _request_event(self, turn_id: str, *, started: bool = False, ended: bool = False) -> None:
-        """An announced automatic turn can finish while turn/start is pending.
-        After that, only positive evidence of the requested turn can put
-        children inside it. A replayed verdict alone establishes no gap."""
-        first = self._request_first
-        if first is None or not turn_id:
-            return
-        if turn_id not in first:
-            if self._request_completed:
-                self.verdict_boundary()
-            first[turn_id] = self._verdicts if self._request_completed else 0
-        if started:
-            self._request_starts.add(turn_id)
-        if ended and turn_id in self._request_starts:
-            self._request_completed = True
-
-    def _request_answered(self, turn_id: str) -> None:
-        self._request_event(turn_id)
-        if self._request_first is not None:
-            self._answer_from[self._main_turns] = self._request_first.get(turn_id, 0)
-            self._request_first = None
+    def answer_from(self, boundary: int) -> None:
+        self._answer_from[self._main_turns] = boundary
 
     def _written_off(self, child: _Child, turn_id: str) -> Optional[_Result]:
         """The cut without a verdict that an event of turn `turn_id` is about;

@@ -90,7 +90,6 @@ class LoopWait(MainAttempt):
         self.settling = False
         self.stopped = False
         self.stop_deadline = None
-        self.replaying = False
         self.extra_dispatched = False
         self.extra_turn_id = ""
         self.extra_done = False
@@ -167,10 +166,6 @@ class LoopWait(MainAttempt):
         self.extra_turn_id = ""
         self.extra_done = False
         self.early_messages.clear()
-        self.turns.asked(self.subs)
-        # Resolve identity before folding the interleaved notifications.
-        # Even the verdict may precede both the reply and turn/started.
-        pending = []
 
         def poll():
             # Keep the transport's pending request registered while discovering
@@ -181,24 +176,15 @@ class LoopWait(MainAttempt):
             if self.stopped and time.monotonic() >= self.stop_deadline:
                 raise WaitStopped("stop requested during follow-up start")
 
-        try:
+        with self.turns.buffered_start(self.subs, on_event) as buffer_event:
             result = self.stream.request(
-                method, params, on_event=pending.append, on_poll=poll)
+                method, params, on_event=buffer_event, on_poll=poll)
             turn_id = start_reply_id(result, self.stream.thread_id)
             if not turn_id or self.turns.ended(turn_id):
                 raise RuntimeError("follow-up reply did not identify a new turn")
             self._follow_request(turn_id)
             if self.stopped:
                 raise WaitStopped("stop requested during follow-up start")
-        finally:
-            # On cancellation or RPC error still count work and children.
-            self.replaying = True
-            try:
-                for message in pending:
-                    on_event(message)
-            finally:
-                self.replaying = False
-                self.turns.finish_request(self.extra_turn_id)
         return result
 
     def _follow_request(self, turn_id):
@@ -259,7 +245,7 @@ class LoopWait(MainAttempt):
             if not announced:
                 self.early_messages.setdefault(name, []).append(message)
             return None
-        pinned = self.extra_turn_id and (self.replaying or not self.extra_done)
+        pinned = self.extra_turn_id and not self.extra_done
         # A tool may first identify its turn during the drain. Admit its
         # deliveries without making it a steer target or extending the wait.
         if continuing and name and method == wire.APP_ITEM_STARTED:
