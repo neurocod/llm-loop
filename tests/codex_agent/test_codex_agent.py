@@ -3407,9 +3407,24 @@ def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
              "cut": [{"path": f"/root/{name}/child"}]},
             {"_meta": events.END_META, "status": "failed"}])
     AgentStore("killed").append_events([{"_meta": events.TURN_META, "owned": True, "at": "today"}])
+    for name in ("alpha", "killed"):
+        with AgentStore(name).turn_lock() as acquired:
+            assert acquired
+
+    parsed = []
+    original = AgentStore.last_turn
+
+    def track(store):
+        parsed.append(store.name)
+        return original(store)
+
     with AgentStore("live").turn_lock() as live, AgentStore("busy").turn_lock() as busy:
         assert live and busy
-        output = _cli(capsys, "status")
+        with monkeypatch.context() as patch:
+            patch.setattr(AgentStore, "last_turn", track)
+            output = _cli(capsys, "status")
+        assert "alpha" not in parsed
+        assert "busy" in parsed and "killed" in parsed
         assert output.count("RUNNING") == 2
         assert "turn started today never ended" in output
         assert "/root/busy/child" in output and "/root/alpha/child" not in output
