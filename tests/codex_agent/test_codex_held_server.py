@@ -2703,7 +2703,8 @@ def test_gate_log_failure(tmp_path, monkeypatch, worker_report, mode, capsys):
 
 @pytest.mark.parametrize("rerun", [False, True])
 @pytest.mark.parametrize("failure", [PermissionError, KeyboardInterrupt])
-def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failure):
+@pytest.mark.parametrize("interrupt_note", [False, True])
+def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failure, interrupt_note):
     record, report = worker_report
     first, second = wire.GATES[:2]
     runner = wire.GateRunner({first: [0, 1] if rerun else [1], second: [1]})
@@ -2714,18 +2715,32 @@ def test_incomplete_gate_pass(tmp_path, monkeypatch, worker_report, rerun, failu
             raise error
         return runner(command, cwd, timeout)
 
-    with pytest.raises(failure) as caught:
+    expected = error
+    if interrupt_note:
+        expected = KeyboardInterrupt()
+        render = turn.gates_module._render_failure
+
+        def stop_once(*args):
+            monkeypatch.setattr(turn.gates_module, "_render_failure", render)
+            raise expected
+
+        monkeypatch.setattr(turn.gates_module, "_render_failure", stop_once)
+
+    with pytest.raises(type(expected)) as caught:
         wire.gated_turn(tmp_path, monkeypatch, "report-partial", gate,
                         commands=[first, second], record=record)
-    assert caught.value is error
+    assert caught.value is expected
     saved = AgentStore("w").read_answer()
     original = report.read_text(encoding="utf-8")
     assert original.startswith("## Report\n### Done\nEdited café.")
     assert ("### Not done" in original) == rerun
     assert saved.startswith(original)
-    assert f"Gates not finished: {second}" in saved
-    assert f"Failed this pass: {first}" in saved
-    assert (f"Previously failed: {second}" in saved) == rerun
+    reason = "KeyboardInterrupt" if interrupt_note else f"{second}: runner stopped"
+    assert saved.count(f"Gates not finished: {reason}\n") == 1
+    assert saved.count(f"Failed this pass: {first}\n") == 1
+    assert saved.count(f"Previously passed: {first}\n") == int(rerun)
+    assert saved.count(f"Previously failed: {second}\n") == int(rerun)
+    assert saved.count(f"No result: {second}\n") == 1
 
 
 @pytest.mark.parametrize("boundary", [
@@ -4669,9 +4684,11 @@ def test_interrupt_follow_up_keeps_base(tmp_path, monkeypatch, worker_report, ki
         kept = answer
         if kind == "joined":
             kept += "\n\n## Report\n### Not done / open questions\nnone"
-        assert store.read_answer().startswith(kept + "\n\n## Wrapper gates (0/1 green)")
-        assert "gate follow-up interrupted" in store.read_answer()
-        assert "- FAIL" in store.read_answer() and wire.GATES[0] in store.read_answer()
+        saved = store.read_answer()
+        assert saved.startswith(kept + "\n\n## Wrapper gates (0/1 green)")
+        assert saved.count("gate follow-up interrupted") == 1
+        assert saved.count(f"- FAIL `{wire.GATES[0]}`") == 1
+        assert "Previously failed:" not in saved
     else:
         assert store.read_answer() == answer
     assert [m["source"] for m in store.events() if m.get("_meta") == events.REPORT_META] == ["file"]

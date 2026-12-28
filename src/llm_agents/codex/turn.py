@@ -1009,6 +1009,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                         raise failure from error
                 raise
         except KeyboardInterrupt as interrupt:
+            check.failed(interrupt, recovering=True)
             runner = attempts[-1]
             outcome = runner.outcome
             if check.attached_text is not None:

@@ -148,6 +148,24 @@ def test_gates_share_one_budget(tmp_path):
     assert logged[-1]["skipped"] is True
 
 
+def test_interrupted_follow_up_render_counts_only_the_previous_pass(tmp_path, monkeypatch):
+    command = GATES[0]
+    check = gates.GateCheck([command], wire.GateRunner({command: [1]}))
+    check.run_pass(tmp_path, turn.DEFAULT_TURN_TIMEOUT_S, lambda _: None)
+    check.begin_follow_up()
+
+    def stop(results, follow_ups):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(gates, "render", stop)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        check.attach("answer", interrupted=True)
+    check.failed(caught.value, recovering=True)
+    assert check.failure_note.strip().splitlines() == [
+        "Gates not rerun: KeyboardInterrupt", f"Previously failed: {command}",
+    ]
+
+
 def test_a_red_gate_is_followed_up_once_with_its_tail_and_rerun(
         tmp_path, monkeypatch, capsys):
     runner = wire.GateRunner({GATES[0]: [1, 0], GATES[1]: [0], GATES[2]: [0]})

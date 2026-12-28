@@ -310,21 +310,25 @@ class GateCheck:
             self.failed_command = command
             raise
 
-    def failed(self, failure: BaseException) -> None:
-        if self._phase is _Phase.IDLE or self.attached_text is not None:
+    def failed(self, failure: BaseException, *, recovering: bool = False) -> None:
+        # Ctrl+C can interrupt the formatter itself or a later write. Keep
+        # a completed note. A second interrupt belongs to the wrapper, so
+        # do not attribute it to the command that raised the first error.
+        if self._phase is _Phase.IDLE or self.attached_text is not None or self.failure_note:
             return
-        if self.failed_command is None and isinstance(failure, KeyboardInterrupt):
+        if isinstance(failure, KeyboardInterrupt) and (recovering or self.failed_command is None):
             reason = "KeyboardInterrupt"
         else:
             reason = str(failure) or type(failure).__name__
             if self.failed_command is not None:
                 reason = f"{self.failed_command}: {reason}"
-        current = [] if self._phase is _Phase.FOLLOW_UP else self.results
         previous = [] if self._phase is _Phase.FIRST else self._first
-        if self._phase is _Phase.FOLLOW_UP:
+        if self._phase in (_Phase.FOLLOW_UP, _Phase.INTERRUPTED_FOLLOW_UP):
+            current = []
             remaining = []
             headline = "Gates not rerun"
         else:
+            current = self.results
             remaining = self.commands[len(current):]
             headline = "Gates not finished" if remaining else "Gate results not attached"
         self.failure_note = _render_failure(headline, reason, current, previous, remaining)
