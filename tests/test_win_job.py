@@ -136,10 +136,16 @@ def test_observation_close_leaves_worker_running():
         assert job.empty()
         with job.start([sys.executable, "-c", "print(input())"], stdin=subprocess.PIPE,
                        stdout=subprocess.PIPE, text=True) as child:
-            assert not job.empty()
-            job.close()
-            output, _ = child.communicate("still here\n", timeout=_START_TIMEOUT_S)
-            assert child.returncode == 0 and output == "still here\n"
+            try:
+                assert not job.empty()
+                job.close()
+                output, _ = child.communicate("still here\n", timeout=_START_TIMEOUT_S)
+                assert child.returncode == 0 and output == "still here\n"
+            except BaseException:
+                # Popen.__exit__ can block forever if the child never resumed.
+                child.kill()
+                child.wait(timeout=_EXIT_TIMEOUT_MS / 1000)
+                raise
     finally:
         job.close()
 
