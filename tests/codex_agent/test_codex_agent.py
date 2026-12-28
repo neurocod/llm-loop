@@ -3445,10 +3445,15 @@ def test_status_samples_only_idle_agents(tmp_path, monkeypatch, capsys):
         # Even a display suffix on every idle row must not change selection.
         monkeypatch.setattr(cli, "_progress_suffix", lambda state, trace: " · note")
         annotated = _cli(capsys, "status")
-        names = [line.partition(":")[0] for line in annotated.splitlines() if ": thread " in line]
+        rows = [line for line in annotated.splitlines() if ": thread " in line]
+        names = [line.partition(":")[0] for line in rows]
         assert names == ["live", "busy", "killed", "zulu", "middle"]
+        assert all("· note" in line for line in rows[-2:])
         assert "(2 idle agent(s) not listed" in annotated
-        assert _cli(capsys, "status", "--running").count(": thread ") == 3
+        running = _cli(capsys, "status", "--running")
+        running_rows = [line for line in running.splitlines() if ": thread " in line]
+        assert len(running_rows) == 3
+        assert all("· note" in line for line in running_rows)
 
 
 @pytest.mark.parametrize("age, window", [(30, []), (1, ["--days", "0.5"])])
