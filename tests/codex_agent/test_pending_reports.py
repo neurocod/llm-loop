@@ -1,6 +1,8 @@
 """Synthetic main-thread notifications during a held worker resend."""
 
+import gc
 import tempfile
+import weakref
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -109,6 +111,41 @@ def test_budget_counts_shared_boundaries_once(small_budget, resend):
     small_budget[0].write.assert_called_once_with(b"new bytes")
     runner.turn_start_answered("2")
     assert held.reports.selected_report() == (held.report, b"new bytes")
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_release_deferred_reports(small_budget, resend, monkeypatch, answered):
+    runner, held, verdict = resend
+    read = Path.read_bytes
+    discarded = []
+
+    class Payload(bytearray):
+        """Track the lifetime of the actual read buffer without owning it."""
+
+    def observe(path):
+        data = read(path)
+        if path == held.report and data == b"discard":
+            data = Payload(data)
+            discarded.append(weakref.ref(data))
+        return data
+
+    monkeypatch.setattr(Path, "read_bytes", observe)
+    verdict(0, b"discard")
+    verdict(1, b"spilled report")
+    verdict(2, b"latest report")
+    assert discarded and any(ref() is not None for ref in discarded)
+    if answered:
+        runner.turn_start_answered("1")
+    else:
+        held.finish_resend(held.reports, held, awaiting_reply=True)
+
+    # Keep the runner and its selected checkpoint live throughout cleanup.
+    gc.collect()
+    assert not held.pending
+    assert all(ref() is None for ref in discarded)
+    assert small_budget and all(file._mock_wraps.closed for file in small_budget)
+    expected = b"spilled report" if answered else b"latest report"
+    assert held.reports.selected_report() == (held.report, expected)
 
 
 @pytest.mark.parametrize("position", [0, 1])
