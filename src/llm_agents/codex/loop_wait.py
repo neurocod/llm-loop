@@ -160,6 +160,7 @@ class LoopWait(MainAttempt):
             self.events.append(message)
 
     def request(self, method, params, *, on_event=None):
+        self.main_started()
         self.check_stop()
         self.extra_dispatched = True
         # An automatic continuation may have completed before this request.

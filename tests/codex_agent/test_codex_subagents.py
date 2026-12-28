@@ -3,11 +3,12 @@
 import os
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
 from llm_agents.codex import (
-    cli, events, gates as gates_module, paths, protocol, subagent_report,
+    cli, events, gates as gates_module, paths, protocol, steer, subagent_report,
     subagent_wait, subagents, turn,
 )
 from llm_agents.codex.registry import AgentRecord, Registry
@@ -108,6 +109,29 @@ def test_a_resend_that_delivers_a_result_corrects_the_line_that_called_it_unread
             if line.startswith("--- sub-agent /root/client_review ended")]
     assert len(said) == 2 and "UNREAD" in said[0]
     assert said[1].endswith("ended inside an earlier main turn; result passed to the main thread")
+
+
+def test_wrapper_starts_once_before_rpc():
+    runner = TurnRunner()
+    runner.main_completed()
+
+    class Server:
+        def request(self, method, params, *, on_event, on_poll):
+            started.assert_called_once_with()
+            assert runner.subs.main_running and not runner.done
+            on_event(_event("item/completed", {
+                "turnId": "wrap", "item": {"type": "agentMessage", "text": "combined"}}))
+            on_event(_event("turn/completed", {"turn": {"id": "wrap", "status": "completed"}}))
+            return {"turn": {"id": "wrap"}}
+
+    server = steer.SteeringServer(Server(), None, runner, lambda _: None)
+    wait = subagent_wait.SubAgentWait(lambda _: None, "w")
+    with patch.object(runner, "main_started", wraps=runner.main_started) as started:
+        assert subagent_wait._sub_agent_turn(
+            server, runner, {}, "summarize", subagents.DONE_TURN, 0, None, wait)
+        started.assert_called_once_with()
+    assert runner.done and not runner.subs.main_running
+    assert runner.message() == "combined"
 
 
 def test_a_child_outliving_the_main_answer_is_waited_for_and_its_result_sent(

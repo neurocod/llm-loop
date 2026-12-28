@@ -170,7 +170,6 @@ def test_direct_verdict(reader_name, early, fields, loose, expected, tmp_path):
     server.request = request
     transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
                  if reader_name == "worker" else reader)
-    reader.main_started()
     transport.request("turn/start", {"threadId": "root", "input": []}, on_event=reader.on_event)
     if not early:
         for event in notifications:
@@ -2753,7 +2752,6 @@ def test_retired_start_during_next_request(tmp_path):
     server.request = request
     transport = steer.SteeringServer(server, None, worker, records.append, fresh=False)
     for client, reader in ((transport, worker), (follow, follow)):
-        reader.main_started()
         client.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
     for event in (turn("turn/started", "root", "next"), old,
                   turn("turn/completed", "root", "next")):
@@ -2796,7 +2794,6 @@ def test_selected_continuation(tmp_path, old_before, replay):
         return codex_events.last_turn_trace(log)
 
     for client, reader in ((transport, worker), (follow, follow)):
-        reader.main_started()
         client.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
     if old_before:
         notify(old)
@@ -2868,7 +2865,6 @@ def test_reply_boundary(tmp_path, order):
 
         server.request = request
         transport = steer.SteeringServer(server, None, worker, records.append, fresh=False)
-        follow.main_started()
         for client, reader in ((transport, worker), (follow, follow)):
             client.request("turn/start", {"threadId": "root"}, on_event=reader.on_event)
             for event in notifications[cut:]:
@@ -6383,7 +6379,6 @@ def test_child_between_main_turns(reader_name, first, before_reply, direct):
     server.request = request
     transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
                  if reader_name == "worker" else reader)
-    reader.main_started()
     # Repeated evidence is idempotent in the tracker. Check the adapter
     # also filters stale work before it reaches the tracker.
     with patch.object(subs, "_request_event", wraps=subs._request_event) as evidence_seen:
@@ -6457,7 +6452,6 @@ def test_carried_request_after_auto(reader_name, order, scenario):
     server.request = request
     transport = (steer.SteeringServer(server, None, reader, lambda _: None, fresh=False)
                  if reader_name == "worker" else reader)
-    reader.main_started()
     transport.request("turn/start", {"threadId": "root", "input": [{"text": prompt.text}]},
                       on_event=reader.on_event)
     for event in sequence[split + 1:]:
@@ -7475,6 +7469,27 @@ class Server:
     def wait(self, timeout=None):
         assert self.input_closed
         return 0
+
+
+def test_wrapper_starts_once_before_rpc():
+    from unittest.mock import patch
+
+    class EarlyReply(Server):
+        def request(self, body, on_other=None, on_poll=None):
+            started.assert_called_once_with()
+            assert wait.subs.main_running and not wait.done
+            on_other(message("root", "follow-up", "combined"))
+            on_other(turn("turn/completed", "root", "follow-up", status="completed"))
+            return {"turn": {"id": "follow-up"}}
+
+    proc = providers._CodexAppProcess(EarlyReply("completed"), [], "root", "first")
+    wait = proc.stdout._wait
+    with patch.object(wait, "main_started", wraps=wait.main_started) as started:
+        events = list(proc.stdout)
+        started.assert_called_once_with()
+    assert wait.done and not wait.subs.main_running
+    assert wait.message() == "combined"
+    assert events[-1]["type"] == "turn.completed"
 
 
 @pytest.mark.parametrize("runner", ["sequential", "raw", "parallel"])

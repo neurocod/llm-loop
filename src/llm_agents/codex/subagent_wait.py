@@ -57,6 +57,7 @@ class Server(Protocol):
 
     def request(self, method: str, params: dict, *,
                 on_event: Optional[Callable[[dict], None]] = None) -> dict:
+        """For turn/start, mark the attempt running before the RPC can deliver turn/completed."""
         ...
 
     def send_request(self, method: str, params: Optional[dict] = None) -> int:
@@ -100,8 +101,6 @@ class Attempt(Protocol):
     @property
     def sub_agents(self) -> SubAgentAccount:
         ...
-
-    def main_started(self) -> None: ...
 
     def on_event(self, message: dict) -> None:
         ...
@@ -639,9 +638,6 @@ def _sub_agent_turn(server: Server, attempt: Attempt, turn_params: dict,
     message_before = attempt.message()
     saved = wait.prepare_wrapper(attempt.subs, kind, report)
     boundary = attempt.subs.writer_boundary()
-    # Before the request: its `turn/completed` may arrive while `request` is
-    # still waiting for the reply.
-    attempt.main_started()
     reason = _extra_main_turn(server, attempt, timeout, wait, {
         **turn_params, "input": [{"type": "text", "text": text}]})
     if reason:
