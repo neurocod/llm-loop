@@ -571,23 +571,43 @@ class CliWorkerTests(unittest.TestCase):
     def test_wait_launch_error_without_owner_does_not_hang(self):
         self.launch.side_effect = OSError("cannot start")
         self.assertEqual(self.spawn()[0], 1)
-        for status in ("queued", "running"):
-            if status == "running":
-                self.store.claim("review", "dead")
-                self.store.next_turn("review", "dead")
-            with patch.object(cli.time, "sleep", side_effect=AssertionError("no worker")):
-                code, out, err = self.invoke("wait_agent", "review", "--turn", "1",
-                                             "--until-done", "--json")
-            self.assertEqual((code, err), (1, ""))
-            data = json.loads(out)
-            self.assertEqual(data["status"], "error")
-            self.assertIn("review turn 1", data["error"])
-            self.assertIn("cannot start", data["error"])
-            self.assertEqual(self.store.result("review", 1)["status"], status)
+        with patch.object(cli.time, "sleep", side_effect=AssertionError("no worker")):
+            code, out, err = self.invoke("wait_agent", "review", "--turn", "1",
+                                         "--until-done", "--json")
+        self.assertEqual((code, err), (1, ""))
+        data = json.loads(out)
+        self.assertEqual(data["status"], "error")
+        self.assertIn("review turn 1", data["error"])
+        self.assertIn("cannot start", data["error"])
+        self.assertIn("Do not resubmit", data["error"])
+        self.assertIn("wait_agent --turn 1 --until-done -- review", data["error"])
+        self.assertEqual(self.store.result("review", 1)["status"], "queued")
+
+    def test_wait_launch_error_busy_recheck_keeps_diagnostics(self):
+        self.spawn()
+        with closing(sqlite3.connect(self.store.path)) as writer:
+            def fail(*args, **kwargs):
+                writer.execute("BEGIN EXCLUSIVE")
+                raise OSError("cannot start")
+
+            self.launch.side_effect = fail
+            code, out, err = self.invoke("wait", "review", "--timeout", "0", "--json")
+        self.assertEqual((code, err), (1, ""))
+        message = json.loads(out)["error"]
+        self.assertIn("review turn 1 accepted", message)
+        self.assertIn("cannot start", message)
+        self.assertIn("Do not resubmit", message)
 
     def test_wait_launch_error_after_owner_dies(self):
         self.spawn()
-        self.launch.side_effect = OSError("cannot start")
+        self.launch.reset_mock()
+
+        def recover(store, name, **kwargs):
+            if self.launch.call_count <= 2:
+                raise OSError("cannot start")
+            worker.work(store, name)
+
+        self.launch.side_effect = recover
         with ExitStack() as locks:
             self.assertTrue(locks.enter_context(ownership_lock.owned(
                 worker.worker_lock_path(self.store, "review"))))
@@ -598,14 +618,18 @@ class CliWorkerTests(unittest.TestCase):
             def advance(delay):
                 locks.close()
                 clock[0] += delay
-                self.assertLessEqual(clock[0], cli.WAIT_RECOVERY_SECONDS)
+                self.assertLessEqual(clock[0], 2 * cli.WAIT_RECOVERY_SECONDS + 1)
 
             with patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]), \
                     patch.object(cli.time, "sleep", side_effect=advance):
                 code, out, err = self.invoke("wait", "review", "--until-done", "--json")
         self.assertEqual(code, 1)
+        self.assertEqual(self.launch.call_count, 3)
+        self.assertEqual(err.count("cannot start"), 2)
         self.assertIn("waiting continues", err)
-        self.assertIn("cannot start", json.loads(out)["error"])
+        self.assertIn("recorded worker may have exited", err)
+        self.assertIn(f"Retrying in {cli.WAIT_RECOVERY_SECONDS}s", err)
+        self.assertIn("Worker exited", json.loads(out)["error"])
 
     def test_send_busy_refresh_preserves_accepted_turn(self):
         self.spawn()
@@ -631,6 +655,36 @@ class CliWorkerTests(unittest.TestCase):
         code, out, _ = self.invoke("wait", "review", "--until-done", "--json")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["answer"], self.answer(1))
+
+    def test_wait_launch_error_does_not_block_starting_worker(self):
+        self.spawn()
+        self.run_turn.side_effect = self.successful
+        snapshot = cli.turn_result
+        starting = []
+
+        def fail(*args, **kwargs):
+            starting.append(lambda: worker.work(self.store, "review"))
+            raise OSError("cannot start")
+
+        def probe(path, **kwargs):
+            # A worker arriving while the probe holds the lock exits immediately.
+            with ownership_lock.owned(path):
+                starting.pop()()
+            return False
+
+        def read(*args):
+            if starting:
+                starting.pop()()
+            return snapshot(*args)
+
+        self.launch.side_effect = fail
+        with patch.object(ownership_lock, "is_held", side_effect=probe) as check, \
+                patch.object(cli, "turn_result", side_effect=read):
+            code, out, _ = self.invoke("wait", "review", "--timeout", "0", "--json")
+        check.assert_not_called()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["answer"], self.answer(1))
+        self.run_turn.assert_called_once()
 
     def test_status_recovers_despite_missing_activity_log(self):
         self.spawn("first")
@@ -856,6 +910,7 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_optional_recovery_failure_preserves_wait_and_retries(self):
         self.spawn()
+        probe = self.enter(patch.object(ownership_lock, "is_held", side_effect=PermissionError("denied")))
         self.assertTrue(self.enter(ownership_lock.owned(worker.worker_lock_path(self.store, "review"))))
         self.store.claim("review", "live-owner")
         self.store.next_turn("review", "live-owner")
@@ -877,6 +932,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(json.loads(output)["answer"], "Original provider finished")
         self.assertEqual(self.launch.call_count, 3)
         self.assertIn("temporary launch failure; waiting continues", stderr)
+        probe.assert_not_called()
 
     def test_resume_uses_same_session_and_retrieves_earlier_turn(self):
         self.spawn()

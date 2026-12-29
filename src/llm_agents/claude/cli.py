@@ -11,7 +11,7 @@ import sys
 import time
 from ..status import STATUS_IDLE_LIMIT, STATUS_RECENT_DAYS, status_window
 
-from .. import host_policy, ownership_lock
+from .. import host_policy
 from ..answer_contract import (
     LIMIT_ADVICE, checked_expect, coverage_expect, followed_up_note,
     incomplete_note, reports_usage_limit)
@@ -19,7 +19,7 @@ from ..answer_contract import (
 from . import activity, denials, protocol
 from .protocol import invocation_root
 from .state import Store, UnknownAgent, WorkerTarget, is_busy, registry_deadline
-from .worker import entered, entry_point, launch, work, worker_lock_path
+from .worker import entered, entry_point, launch, work
 
 # The model a spawned Claude runs on when `--model` names none (see the flag).
 DEFAULT_MODEL = "opus"
@@ -264,21 +264,31 @@ def _wait_and_emit(store, agent, turn, args):
                        profile=agent["options"].get("profile", "configured"))
 
 
-def _recover_wait(store, result, *, cwd=None):
+def _recover_wait(store, result, *, cwd):
     name, turn = result["name"], result["turn"]
     try:
         launch(store, name, cwd=cwd)
     except OSError as exc:
-        # SQLite ownership survives a crash. Only a live lock holder can
-        # drain this queue while process creation keeps failing.
-        if not ownership_lock.is_held(worker_lock_path(store, name), strict=True):
-            # The worker may have finished and unlocked during launch.
-            latest, _ = turn_result(store, name, turn)
-            if latest["status"] not in {"queued", "running"}:
-                return latest
+        # Probing the worker lock can turn away a starting worker. A recorded
+        # owner may be stale, but can also be draining an earlier turn.
+        owner = None
+        try:
+            if result["status"] == "queued":
+                owner = store.get(name)["owner"]
+            # Read this exact turn last in case the worker finished and left.
+            result, _ = turn_result(store, name, turn)
+        except sqlite3.OperationalError as busy:
+            if not is_busy(busy):
+                raise
+        if result["status"] not in {"queued", "running"}:
+            return result
+        if result["status"] == "queued" and not owner:
             raise RuntimeError(f"{name} turn {turn} accepted. Worker launch failed: {exc}. "
-                               "Do not resubmit. Retry wait after fixing the launch error.") from exc
-        print(f"[claude:{name}] Recovery check failed: {exc}; waiting continues.",
+                               "Do not resubmit. After fixing the launch error, retry: "
+                               f"{_wait_command(store.root, name, turn)}") from exc
+        print(f"[claude:{name}] Turn {turn} accepted. Worker launch failed: {exc}; "
+              "waiting continues. The recorded worker may have exited. Fix persistent launch errors. "
+              "Do not resubmit.",
               file=sys.stderr, flush=True)
     return result
 
@@ -309,15 +319,15 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
             now = time.monotonic()
             if now >= next_recovery:
                 try:
-                    result = _recover_wait(store, result)
-                    if result["status"] not in {"queued", "running"}:
-                        return result
-                except sqlite3.OperationalError as exc:
-                    if not is_busy(exc):
+                    launch(store, name)
+                except (OSError, sqlite3.OperationalError) as exc:
+                    if isinstance(exc, sqlite3.OperationalError) and not is_busy(exc):
                         raise
                     # Recovery is optional while the original worker may
                     # still be alive. A launch failure must not discard its result.
-                    print(f"[claude:{name}] Recovery check failed: {exc}; waiting continues.",
+                    print(f"[claude:{name}] Recovery check failed for turn {result['turn']}: "
+                          f"{exc}; waiting continues. Retrying in {WAIT_RECOVERY_SECONDS}s. "
+                          "Fix persistent launch errors. Do not resubmit.",
                           file=sys.stderr, flush=True)
                 next_recovery = now + WAIT_RECOVERY_SECONDS
             if now >= next_reminder:
