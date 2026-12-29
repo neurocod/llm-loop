@@ -167,7 +167,7 @@ def brief(agent: dict, store: Store) -> dict:
     return result
 
 
-def show_status(store: Store, args) -> None:
+def show_status(store: Store, args) -> int:
     # JSON defaults to full history, including idle agents.
     days, cutoff, sample = status_window(
         now=time.time(), days=0 if args.json and args.days is None else args.days,
@@ -209,10 +209,18 @@ def show_status(store: Store, args) -> None:
         agents = [agent] if include(agent) else []
     else:
         agents = store.list(include=include, order_key=order_key if sample else None)
+    rows = []
+    failed = False
     for agent in agents:
+        row = brief(agent, store)
         if active(agent):
-            launch(store, agent["name"])
-    emit([brief(agent, store) for agent in agents], args.json)
+            try:
+                launch(store, agent["name"])
+            except OSError as exc:
+                row["recovery_error"] = str(exc)
+                failed = True
+        rows.append(row)
+    emit(rows, args.json)
     if not args.json:
         if idle:
             print(f"({idle} idle agent(s) not listed)")
@@ -222,6 +230,7 @@ def show_status(store: Store, args) -> None:
         if hidden:
             print(f"({hidden} agent(s) idle for over {days:g} day(s) not listed. "
                   "Use status --all to see them.)")
+    return 1 if failed else 0
 
 
 def turn_result(store: Store, name: str, turn: int | None = None) -> tuple[dict, WorkerTarget]:
@@ -319,6 +328,15 @@ def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool, 
     return result_code(result, waiting=waiting)
 
 
+def _wait_command(root: Path, name: str, turn: int) -> str:
+    # PowerShell needs a call operator before a quoted executable.
+    quote = protocol.shell_quote
+    launcher = ("& " if os.name == "nt" else "") + quote(sys.executable)
+    script = quote(str(entry_point()))
+    return (f"{launcher} {script} --state-dir {quote(str(root))} wait_agent "
+            f"--turn {turn} --until-done -- {name}")
+
+
 def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "configured") -> None:
     if structured:
         print(json.dumps(value, ensure_ascii=False))
@@ -336,6 +354,8 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
         if context.get("used_percent") is not None:
             suffix += f" ({context['used_percent']:.1f}%)"
     print(f"[claude:{value['name']}] {value['status']} · turn {value['turn']}{suffix}")
+    if "recovery_error" in value:
+        print(f"[claude:{value['name']}] Worker recovery failed: {value['recovery_error']}")
     if context.get("warning"):
         print("Warning: context is at least 45% full. Give new large tasks to a "
               "fresh spawn_agent; keep send_message for this task's followups.")
@@ -356,13 +376,7 @@ def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str
     for summary in value.get("activity", []):
         print(summary)
     if wait_hint is not None and value["status"] in {"queued", "running"}:
-        # PowerShell needs a call operator before a quoted executable.
-        quote = protocol.shell_quote
-        launcher = ("& " if os.name == "nt" else "") + quote(sys.executable)
-        script = quote(str(entry_point()))
-        registry = quote(str(wait_hint.resolve()))
-        print(f"Wait once: {launcher} {script} --state-dir {registry} wait_agent "
-              f"--turn {value['turn']} --until-done -- {value['name']}")
+        print(f"Wait once: {_wait_command(wait_hint.resolve(), value['name'], value['turn'])}")
         print("Run this in one background command/session. "
               "If the runner returns a session ID, resume that session instead of starting another wait. "
               "Chat completion notifications depend on the runner, not this CLI.")
@@ -440,11 +454,7 @@ def _run(args, review_hint=None) -> int:
             expected = expected_answer(args.profile, args.expect, message)
             _check_profile(args.profile, state, cwd, review_hint)
             agent = store.create(args.name, str(cwd), options, message, expected)
-            # Launch even when --wait 0 leaves no budget for another registry read.
-            launch(store, agent["name"], cwd=agent["cwd"])
-            if args.wait is not None:
-                return _wait_and_emit(store, agent, agent["turn"], args)
-            emit(brief(agent, store), args.json, wait_hint=store.root)
+            turn = agent["turn"]
         elif args.action == "send":
             agent = store.get(args.name)
             profile = agent["options"].get("profile", "review")
@@ -453,14 +463,30 @@ def _run(args, review_hint=None) -> int:
             expected = expected_answer(profile, args.expect, message)
             _check_profile(profile, store.root, None, review_hint)
             turn = store.enqueue(args.name, message, expected)
-            launch(store, agent["name"], cwd=agent["cwd"])
+        if args.action in {"spawn", "send"}:
+            # Both writes have committed. An existing worker may already own
+            # this turn, and --wait 0 leaves no budget for a registry read.
+            name = agent["name"]
+            try:
+                launch(store, name, cwd=agent["cwd"])
+            except OSError as exc:
+                message = (f"{name} turn {turn} accepted. Worker launch failed: {exc}\n"
+                           f"Do not resubmit. Wait once: {_wait_command(store.root, name, turn)}")
+                if args.json:
+                    emit({"status": "error", "error": message, "accepted": True,
+                          "name": name, "turn": turn}, True)
+                else:
+                    print(f"claude_agent: {message}", file=sys.stderr)
+                return 1
             if args.wait is not None:
                 return _wait_and_emit(store, agent, turn, args)
-            value = brief(store.get(args.name), store)
-            value.update(turn=turn, status="queued")
+            if args.action == "send":
+                agent = store.get(name)
+                agent.update(turn=turn, status="queued")
+            value = brief(agent, store)
             emit(value, args.json, wait_hint=store.root)
         elif args.action == "status":
-            show_status(store, args)
+            return show_status(store, args)
         elif args.action == "interrupt":
             store.interrupt(args.name)
             # Recover a crashed owner too; active owners observe the flag.

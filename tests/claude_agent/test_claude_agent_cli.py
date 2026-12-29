@@ -473,6 +473,93 @@ class CliWorkerTests(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("disk I/O error", stderr)
 
+    def test_launch_error_reports_accepted_turn_and_wait_recovers_once(self):
+        self.root = self.cwd / "agent's state"
+        self.store = Store(self.root)
+        self.run_turn.side_effect = self.successful
+        for name, flags in (("Text", ()), ("Json", ("--json",))):
+            for turn, command in ((1, ("spawn", name, "--cwd", str(self.cwd))),
+                                  (2, ("send", name.lower(), "--wait", "0"))):
+                with self.subTest(name=name, turn=turn), patch.object(
+                        worker, "subprocess", wraps=worker.subprocess) as processes:
+                    self.launch.side_effect = launch_worker
+                    processes.Popen.side_effect = OSError("cannot start")
+                    code, out, err = self.invoke(*command, "--message", "private prompt", *flags)
+                    self.assertEqual(code, 1)
+                    processes.Popen.assert_called_once()
+                    self.assertEqual(Store(self.root).result(name, turn)["status"], "queued")
+                    if flags:
+                        self.assertEqual(err, "")
+                        data = json.loads(out)
+                        self.assertEqual(data["status"], "error")
+                        self.assertIs(data["accepted"], True)
+                        self.assertEqual((data["name"], data["turn"]), (name, turn))
+                        message = data["error"]
+                    else:
+                        self.assertEqual(out, "")
+                        message = err
+                    self.assertIn(f"{name} turn {turn} accepted", message)
+                    self.assertIn("cannot start", message)
+                    self.assertIn("Do not resubmit", message)
+                    self.assertNotIn("private prompt", message)
+                    self.assertIn(f"--state-dir {protocol.shell_quote(str(self.root))} "
+                                  f"wait_agent --turn {turn} --until-done -- {name}", message)
+                    self.launch.side_effect = lambda store, name, **kw: worker.work(store, name)
+                    # The fake worker finishes synchronously before the first poll.
+                    with patch.object(cli.time, "sleep", side_effect=[None]):
+                        code, out, _ = self.invoke("wait_agent", "--turn", str(turn),
+                                                   "--until-done", "--json", "--", name)
+                        self.assertEqual(code, 0)
+                        self.assertEqual(json.loads(out)["answer"], self.answer(turn))
+                    worker.work(self.store, name)
+                    self.assertEqual(self.store.get(name)["turn"], turn)
+        self.assertEqual([call.args[1]["turn"] for call in self.run_turn.call_args_list],
+                         [1, 2, 1, 2])
+
+    def test_send_launch_error_while_worker_drains_queue(self):
+        self.spawn()
+        self.launch.side_effect = OSError("cannot start")
+        replies = []
+
+        def answer(agent, turn, *args, **kwargs):
+            if turn["turn"] == 1:
+                replies.append(self.invoke("send", "review", "--message", "again"))
+            return self.successful(agent, turn, *args, **kwargs)
+
+        self.run_turn.side_effect = answer
+        worker.work(self.store, "review")
+        (code, _, err), = replies
+        self.assertEqual(code, 1)
+        self.assertIn("review turn 2 accepted", err)
+        self.assertNotIn("queued", err.partition("Wait once:")[0].lower())
+        self.assertEqual(self.store.result("review", 2)["answer"], self.answer(2))
+        self.assertEqual(self.run_turn.call_count, 2)
+
+    def test_status_launch_error_keeps_listing_and_recovers_other_workers(self):
+        self.spawn("bad")
+        self.spawn("good")
+        self.run_turn.side_effect = self.successful
+
+        def recover(store, name):
+            if name == "bad":
+                raise OSError("cannot start")
+            worker.work(store, name)
+
+        self.launch.side_effect = recover
+        code, out, err = self.invoke("status", "--json")
+        self.assertEqual((code, err), (1, ""))
+        bad, good = json.loads(out)
+        self.assertEqual((bad["name"], bad["status"]), ("bad", "queued"))
+        self.assertIn("cannot start", bad["recovery_error"])
+        self.assertFalse(bad["error"])
+        self.assertEqual(good["name"], "good")
+        self.assertNotIn("recovery_error", good)
+        self.assertEqual(self.store.result("good")["status"], "completed")
+        code, out, _ = self.invoke("status")
+        self.assertEqual(code, 1)
+        self.assertIn("[claude:bad] Worker recovery failed: cannot start", out)
+        self.assertIn("[claude:good] completed", out)
+
     def test_zero_wait_keeps_only_a_known_turn_under_exclusive_lock(self):
         self.launch.side_effect = launch_worker
         self.run_turn.side_effect = self.successful
