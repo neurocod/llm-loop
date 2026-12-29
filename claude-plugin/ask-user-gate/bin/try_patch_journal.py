@@ -308,7 +308,7 @@ class RunJournal:
         self.entries[folder] = entry
         return entry
 
-    def finish(self, remove: bool) -> None:
+    def finish(self, remove: bool, *, manual: bool = False) -> None:
         """Release every entry; `remove` when the tree is known good.
 
         Known good -- restored, or left mutated because --keep asked for it --
@@ -317,6 +317,16 @@ class RunJournal:
         "recover" the very mutation --keep was asked to keep.
         """
         for entry in self.entries.values():
+            if manual:
+                # A failed apply rollback may have seen a replacement holding
+                # exactly the mutation. Bytes alone cannot authorize recovery.
+                for item in entry.state["files"]:
+                    item["manual"] = True
+                try:
+                    self._append(entry)
+                except JournalError as exc:
+                    print(f"try_patch: {exc}; cannot persist manual recovery requirement",
+                          file=sys.stderr)
             if remove:
                 try:
                     _append_state(entry.handle, _settled(entry.state), entry.path)
@@ -458,6 +468,9 @@ def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
     if current == original:
         return  # restored after all, or killed before the mutation landed
     finding.pending.append(victim)
+    if item.get("manual"):
+        finding.unresolved.append((victim, "failed rollback requires manual recovery"))
+        return
     if current != mutated:
         finding.unresolved.append((
             victim, "holds neither its original nor the mutation -- edited "

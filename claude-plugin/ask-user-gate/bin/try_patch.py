@@ -244,8 +244,9 @@ class Touched:
     display: Path   # the path as the caller spelled it, for messages
     original: str
     expected: str
-    identity: "os.stat_result | None" = None
+    identity: os.stat_result
     diagnostics: list[str] = field(default_factory=list)
+    truncate_attempted: bool = False
     write_started: bool = False
     write_complete: bool = False
 
@@ -273,6 +274,9 @@ def _same_target(plan: Touched, key: Path) -> bool:
 
 
 def _write_payload(plan: Touched, stream) -> None:
+    stream.seek(0)
+    plan.truncate_attempted = True
+    stream.truncate()
     plan.write_started = True
     data = plan.expected.encode("utf-8")
     if stream.write(data) != len(data):
@@ -282,28 +286,26 @@ def _write_payload(plan: Touched, stream) -> None:
 
 
 def _write_mutation(plan: Touched, key: Path) -> None:
-    try:
-        with plan.display.open("wb") as stream:
-            _write_payload(plan, stream)
-    except OSError as cause:
-        exc = EditError(f"cannot write {plan.display}: {cause}")
-        if plan.write_started or plan.identity is None or cause.errno != errno.EINVAL:
-            raise exc from cause
-        # A Windows EINVAL has been transient. Never reopen with truncation
-        # for the retry: check and write through the very same handle.
+    failure = None
+    for attempt in range(2):
         try:
-            if not _same_target(plan, key):
-                raise exc from cause
+            if attempt and not _same_target(plan, key):
+                raise EditError(f"{failure}; cannot confirm original file identity")
             with plan.display.open("r+b") as stream:
                 if (not os.path.samestat(plan.identity, os.fstat(stream.fileno()))
+                        or plan.display.resolve(strict=True) != key
                         or stream.read() != plan.original.encode("utf-8")):
-                    raise exc from cause
-                print(f"try_patch: {exc}; retrying once", file=sys.stderr)
-                stream.seek(0)
-                stream.truncate()
+                    raise EditError(f"cannot write {plan.display}: target changed before write")
+                if attempt:
+                    print(f"try_patch: {failure}; retrying once", file=sys.stderr)
                 _write_payload(plan, stream)
-        except OSError as retry_error:
-            raise EditError(f"{exc}; retry check or write failed: {retry_error}") from retry_error
+            return
+        except OSError as cause:
+            if attempt:
+                raise EditError(f"{failure}; retry check or write failed: {cause}") from cause
+            failure = f"cannot write {plan.display}: {cause}"
+            if plan.truncate_attempted or cause.errno != errno.EINVAL or not WINDOWS:
+                raise EditError(failure) from cause
 
 
 def main() -> int:
@@ -480,7 +482,12 @@ def main() -> int:
             key = path.resolve()
             plan = plans.get(key)
             if plan is None:
-                identity = _retry_identity(path)
+                try:
+                    identity = path.stat()
+                except OSError as exc:
+                    raise EditError(f"cannot read {path}: {exc}") from exc
+                if not identity.st_ino or not stat.S_ISREG(identity.st_mode):
+                    raise EditError(f"cannot verify regular file identity for {path}")
                 original, _ = read_text(path)
                 plan = plans[key] = Touched(path, original, original, identity)
             # `before` already carries any earlier edit of the same file, which
@@ -532,12 +539,13 @@ def main() -> int:
     except (EditError, JournalError) as exc:
         print(f"try_patch: {exc}", file=sys.stderr)
         restored = restore(touched, applying=True)
-        journal.finish(remove=restored)
+        journal.finish(remove=restored, manual=not restored)
         return 2 if restored else 3
     except BaseException:
         # Ctrl-C between two files would otherwise leave the earlier ones
         # mutated: the `finally` below only covers the command.
-        journal.finish(remove=restore(touched, applying=True))
+        restored = restore(touched, applying=True)
+        journal.finish(remove=restored, manual=not restored)
         raise
 
     try:
@@ -796,7 +804,7 @@ def resolve_program(name: str) -> str:
 def _rollback_apply(entry: Touched, key: Path) -> bool:
     """Return whether we wrote the original. Leave ambiguous bytes for recovery."""
     path = entry.display
-    if entry.identity is not None and not _same_target(entry, key):
+    if path.resolve(strict=True) != key or not os.path.samestat(entry.identity, path.stat()):
         raise EditError("cannot confirm original file identity")
     original = entry.original.encode("utf-8")
     current = path.read_bytes()
@@ -806,11 +814,11 @@ def _rollback_apply(entry: Touched, key: Path) -> bool:
     # Only a write that actually began and failed can explain a truncated
     # prefix (including an empty file or half a UTF-8 character).
     partial = not entry.write_complete and expected.startswith(current)
-    if not entry.write_started or (current != expected and not partial):
+    empty_after_truncate = entry.truncate_attempted and not current
+    if not empty_after_truncate and (not entry.write_started or (current != expected and not partial)):
         raise EditError("unexpected contents during apply; left untouched, journal retained")
     with path.open("r+b") as stream:
-        if (entry.identity is not None
-                and not os.path.samestat(entry.identity, os.fstat(stream.fileno()))):
+        if not os.path.samestat(entry.identity, os.fstat(stream.fileno())):
             raise EditError("file replaced during rollback")
         if stream.read() != current:
             raise EditError("contents changed during rollback")
@@ -1460,7 +1468,8 @@ def _case_mutation_write_failures(work: Path) -> None:
     prefix = mutated[:3]  # Stops inside the second replacement.
     foreign = b"independent edit\r\n"
     real_open = Path.open
-    for fault in ("transient", "persistent", "partial", "unreadable", "other_errno",
+    for fault in ("initial_interrupt", "retry_interrupt", "initial_race", "initial_edit",
+                  "transient", "persistent", "partial", "unreadable", "other_errno",
                   "posix", "replaced", "open_race", "command", "concurrent",
                   "preopen_prefix", "earlier", "later", "rollback_race"):
         folder = work / fault
@@ -1475,8 +1484,17 @@ def _case_mutation_write_failures(work: Path) -> None:
         commands = []
 
         def inject(path, mode="r", *args, **kwargs):
-            if path == victim and mode == "wb" and not attempts:
+            if path == victim and mode == "r+b" and not attempts:
                 attempts.append("initial")
+                if fault == "initial_edit":
+                    victim.write_bytes(foreign)
+                    return real_open(path, mode, *args, **kwargs)
+                if fault == "initial_race":
+                    victim.rename(folder / "previous")
+                    victim.write_bytes(original)
+                    return real_open(path, mode, *args, **kwargs)
+                if fault == "initial_interrupt":
+                    return interrupt_after_truncate(real_open(path, mode, *args, **kwargs))
                 if fault == "partial":
                     stream = real_open(path, mode, *args, **kwargs)
                     write = stream.write
@@ -1502,11 +1520,14 @@ def _case_mutation_write_failures(work: Path) -> None:
             if path == victim and mode == "r+b" and fault == "unreadable":
                 raise OSError(errno.EACCES, "cannot verify bytes")
             if mode == "r+b" and ((path == victim and fault == "open_race")
-                                  or (path == first and fault == "rollback_race")):
+                                  or (path == first and attempts and fault == "rollback_race")):
                 path.rename(folder / "displaced")
                 path.write_bytes((folder / "displaced").read_bytes())
             stream = real_open(path, mode, *args, **kwargs)
             if path == victim and mode == "r+b":
+                if fault == "retry_interrupt" and "retry" not in attempts:
+                    attempts.append("retry")
+                    return interrupt_after_truncate(stream)
                 write = stream.write
 
                 def retry(data):
@@ -1518,6 +1539,16 @@ def _case_mutation_write_failures(work: Path) -> None:
                     return write(data)
 
                 stream.write = retry
+            return stream
+
+        def interrupt_after_truncate(stream):
+            truncate = stream.truncate
+
+            def interrupt():
+                truncate()
+                raise KeyboardInterrupt
+
+            stream.truncate = interrupt
             return stream
 
         def run(*args, **kwargs):
@@ -1533,21 +1564,28 @@ def _case_mutation_write_failures(work: Path) -> None:
         with patch.dict(os.environ, _selftest_env(), clear=True), patch.object(sys, "argv", argv), \
                 patch.dict(globals(), WINDOWS=fault != "posix"), patch.object(Path, "open", inject), \
                 patch.object(subprocess, "call", run), redirect_stdout(out), redirect_stderr(err):
-            status = main()
+            try:
+                status = main()
+            except KeyboardInterrupt:
+                status = "interrupted"
         log = out.getvalue()
         errors = err.getvalue()
         shown = f"{fault}: exit {status}\n{log}{errors}"
         success = fault in ("transient", "command")
-        retained = stacked or fault in ("replaced", "open_race", "concurrent", "preopen_prefix")
-        _expect(status == {"transient": 0, "command": 127}.get(fault, 3 if retained else 2), shown)
+        interrupted = fault in ("initial_interrupt", "retry_interrupt")
+        retained = stacked or fault in ("replaced", "open_race", "concurrent", "preopen_prefix",
+                                       "initial_edit", "initial_race")
+        expected_status = {"transient": 0, "command": 127}.get(fault, 3 if retained else 2)
+        _expect(status == ("interrupted" if interrupted else expected_status), shown)
         _expect(commands == ([mutated] if success else []), shown)
         _expect(log.count("occurrence(s) mutated") == (2 if success else int(stacked)), shown)
         _expect(("1: -" in log) == (success or stacked), shown)
-        _expect("cannot write" in errors and "changed by the command" not in errors, shown)
-        retried = success or fault == "persistent"
+        _expect((interrupted or "cannot write" in errors) and "changed by the command" not in errors, shown)
+        retried = success or fault in ("persistent", "retry_interrupt")
         _expect(errors.count("retrying once") == int(retried), shown)
         _expect(attempts == (["initial", "retry"] if retried else ["initial"]), shown)
-        wanted = {"concurrent": foreign, "later": foreign, "preopen_prefix": prefix}
+        wanted = {"concurrent": foreign, "later": foreign, "preopen_prefix": prefix,
+                  "initial_edit": foreign}
         _expect(victim.read_bytes() == wanted.get(fault, original), shown)
         prior = {"earlier": b"x", "rollback_race": b"x two\r\n"}
         _expect(first.read_bytes() == prior.get(fault, original), shown)
@@ -1557,6 +1595,13 @@ def _case_mutation_write_failures(work: Path) -> None:
             _expect(len(journals) == 1, shown)
             state = try_patch_journal._last_state(journals[0].read_bytes())
             _expect(state and len(state["files"]) == 1 + int(stacked), shown)
+            if fault == "rollback_race":
+                for args in (("--file", "first.txt", "--old", "two", "--new", "z", *CMD_OK),
+                             ("--recover",)):
+                    result = _run(folder, *args)
+                    _expect(result.returncode == 4 and journals[0].exists(),
+                            f"{fault} {args}: {result.stderr}")
+                    _expect_bytes(first, prior[fault], result)
         else:
             _expect_no_journal(folder)
 
