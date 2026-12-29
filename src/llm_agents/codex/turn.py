@@ -825,17 +825,16 @@ JOB_END_WAIT_S = 10.0
 
 
 def worker_roots(record: AgentRecord) -> list[Path]:
-    """Every directory the worker starts in or may write, once: its cwd, the
-    sandbox's writable roots (workspace, scratch, `--writable`) and its temp
-    folder (`sandbox.sandbox_temp_dirs`, the one the policy grants and the
-    app-server's TEMP names). The guard, the record
-    and the overlap check all take this set, so none can miss a root another
-    one counts."""
+    """Guard the project, explicit roots, sandbox grants and managed scratch.
+
+    The guard, the record and the overlap check all take this set, so none
+    can miss a root another one counts.
+    """
     roots = [Path(record.cwd or host_root()), *map(Path, record.writable),
              *sandbox.writable_roots(record), *sandbox.sandbox_temp_dirs(record)]
     # Full-access workers also archive scratch and export reports there,
     # even though they have no sandbox grants or temp overrides.
-    scratch = sandbox.scratch_root(record)
+    scratch = sandbox.managed_scratch(record)
     if scratch is not None:
         roots.append(scratch)
     return list(dict.fromkeys(roots))

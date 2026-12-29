@@ -4616,7 +4616,7 @@ def test_two_scratch_archives_in_one_second_do_not_fail(tmp_path, monkeypatch):
         for run in ("first", "second"):
             workspace.mkdir(parents=True, exist_ok=True)
             (workspace / "left.txt").write_text(run, encoding="utf-8")
-            cli._archive_scratch("rev")
+            cli._archive_scratch(workspace)
         archived = sorted(path for path in workspace.parent.iterdir()
                           if path.name.startswith(f"{workspace.name}."))
         assert sorted((p / "left.txt").read_text(encoding="utf-8")

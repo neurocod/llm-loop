@@ -36,15 +36,14 @@ from .events import (
 )
 from .gates import GatesError, required_gates, summary as gate_summary
 from .protocol import APPROVAL_META, N_TURN_COMPLETED, check_server_available
-from .paths import agent_name, entered, invocation_root, scratch_dir, state_dir
+from .paths import agent_name, entered, invocation_root, state_dir
 from .registry import AgentRecord, MESSAGE_REPORT, Registry, RegistryError
 from . import steer
 from .store import AgentStore, free_archive_stamp
 from .roles import ROLES, expected_answer
 from .sandbox import (
     SANDBOX_MODES, SCRATCH_WRITE, check_online_probes, check_role_sandbox,
-    check_writable_roots, scratch_root,
-    report_path, workspace_of,
+    check_writable_roots, managed_scratch, report_path,
 )
 from .service import (
     NETWORK_WAIT_GAP_S, network_wait_note, reconnecting_note, retried_note,
@@ -220,8 +219,8 @@ def _read_prompt(args: argparse.Namespace) -> str:
     return prompt
 
 
-def _archive_scratch(name: str) -> None:
-    """Move a `scratch-write` agent's previous workspace aside, keeping it.
+def _archive_scratch(workspace: Path) -> None:
+    """Move the previous agent's scratch directory aside, keeping it.
 
     A fresh agent must start in an EMPTY workspace: the name is reusable by
     design, so without this a new `rev` opens in the last `rev`'s working
@@ -234,7 +233,6 @@ def _archive_scratch(name: str) -> None:
     Only `spawn` calls it — a `send` continues the same agent, and clearing its
     workspace mid-task would delete work it is about to use.
     """
-    workspace = scratch_dir(name)
     if not workspace.exists() or not any(workspace.iterdir()):
         return
     def target(stamp: str) -> Path:
@@ -316,11 +314,10 @@ def _claim_spawn(args: argparse.Namespace, registry: Registry, record: AgentReco
     """Reserve and archive only once the pool guard covers the whole turn."""
     # The guard covers the resolved target. Archiving a link would move
     # the link itself and recreate scratch outside that guard.
-    if record.sandbox == SCRATCH_WRITE or scratch_root(record) is not None:
-        scratch = scratch_dir(record.name)
-        if is_link(scratch):
-            raise SystemExit(f"refusing linked scratch directory {scratch} "
-                             "(symlink or junction)")
+    scratch = managed_scratch(record)
+    if scratch is not None and is_link(scratch):
+        raise SystemExit(f"refusing linked scratch directory {scratch} "
+                         "(symlink or junction)")
     check_server_available()
     # Claim the name BEFORE the turn, and store the thread id as soon as the
     # server hands it over: both windows used to stay open for the whole turn,
@@ -336,24 +333,15 @@ def _claim_spawn(args: argparse.Namespace, registry: Registry, record: AgentReco
         sys.stdout.write(
             f"[codex:{args.name}] replaced thread {displaced} "
             f"(still listed by `codex agents`)\n")
-    if record.sandbox == SCRATCH_WRITE:
-        _archive_scratch(args.name)
+    if scratch is not None:
+        _archive_scratch(scratch)
         if not args.quiet:
-            # Said once, because anything this agent leaves on disk lands there
-            # and nowhere else — and unlike the log, that path is not in the
-            # summary.
-            sys.stdout.write(f"[codex:{args.name}] scratch workspace "
-                             f"{workspace_of(record)}\n")
-    elif scratch_root(record) is not None:
-        # The same directory as a SECOND root beside the project
-        # (`sandbox.scratch_root`); archived on a reused name for the same reason
-        # a scratch workspace is — the previous agent's baselines are not this
-        # one's, and it would read them as its own.
-        _archive_scratch(args.name)
-        if not args.quiet:
-            sys.stdout.write(f"[codex:{args.name}] scratch directory "
-                             f"{scratch_root(record)} (writable, outside the "
-                             f"project; the tree is the other root)\n")
+            if record.effective_sandbox == SCRATCH_WRITE:
+                sys.stdout.write(f"[codex:{args.name}] scratch workspace {scratch}\n")
+            else:
+                sys.stdout.write(f"[codex:{args.name}] scratch directory "
+                                 f"{scratch} (writable, outside the "
+                                 f"project; the tree is the other root)\n")
     if record.writable and not args.quiet:
         sys.stdout.write(f"[codex:{args.name}] also writable: "
                          f"{', '.join(record.writable)}\n")

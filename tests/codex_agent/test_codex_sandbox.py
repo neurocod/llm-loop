@@ -38,6 +38,53 @@ def test_unattended_threads_never_wait_for_an_approver(tmp_path):
     assert sandbox.thread_params(AgentRecord(name="a"))["sandbox"] == "read-only"
 
 
+@pytest.mark.parametrize("mode, role, owns", [
+    ("read-only", "", False),
+    ("read-only", "reviewer", False),
+    ("scratch-write", "", True),
+    ("scratch-write", "reviewer", True),
+    ("workspace-write", "", True),
+    ("workspace-write", "reviewer", True),
+    ("workspace-write", "worker", True),
+    ("danger-full-access", "", False),
+    ("danger-full-access", "reviewer", False),
+    ("danger-full-access", "worker", True),
+])
+def test_scratch_ownership(tmp_path, monkeypatch, mode, role, owns):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    monkeypatch.setattr(paths.tempfile, "tempdir", str(tmp_path / "temp"))
+    project = tmp_path / "project"
+    project.mkdir()
+    record = AgentRecord(name="a", cwd=str(project), sandbox=mode, role=role)
+    scratch = paths.scratch_dir(record.name)
+    expected = scratch if owns else None
+    assert sandbox.managed_scratch(record) == expected
+    assert sandbox.scratch_root(record) == (None if mode == "scratch-write" else expected)
+
+    guarded = turn.worker_roots(record)
+    archived = []
+    monkeypatch.setattr(cli, "check_server_available", lambda: None)
+    monkeypatch.setattr(cli, "_archive_scratch", archived.append)
+    args = cli.build_parser().parse_args(["spawn", "a", "--quiet", "task"])
+    cli._claim_spawn(args, Registry(), record)
+    assert archived == ([scratch] if owns else [])
+    assert set(archived) <= set(guarded)
+    assert (scratch in guarded) == owns
+
+    assert not scratch.exists()
+    workspace, policy = sandbox.prepare_workspace(record)
+    assert workspace == (scratch if mode == "scratch-write" else project)
+    assert scratch.is_dir() == owns
+    assert sandbox.report_path(record) == (scratch / "report.md" if role == "worker" else None)
+    if mode in ("read-only", "danger-full-access"):
+        assert policy is None
+        assert sandbox.writable_roots(record) == []
+        assert sandbox.temp_environment(record) == {}
+    else:
+        assert policy["writableRoots"] == ([] if mode == "scratch-write" else [str(scratch)])
+        assert sandbox.temp_root(record) == scratch
+
+
 def test_scratch_write_is_workspace_write_rooted_outside_the_project(tmp_path):
     """The whole mode is that one substitution: the protocol has no read-only
     sandbox WITH a writable root (`SandboxPolicy.readOnly` carries only

@@ -117,6 +117,17 @@ def scratch_root(record: AgentRecord, *, registry_root: Optional[Path] = None) -
     return None
 
 
+def managed_scratch(record: AgentRecord) -> Optional[Path]:
+    """Directory the bridge guards, archives at spawn and creates on each turn.
+
+    This includes the whole scratch workspace and the report directory of a
+    full-access worker, even though neither is an extra sandbox grant.
+    """
+    if record.effective_sandbox == SCRATCH_WRITE:
+        return workspace_of(record)
+    return scratch_root(record)
+
+
 def report_path(record: AgentRecord, *, registry_root: Optional[Path] = None) -> Optional[Path]:
     """Public worker export, also the input for legacy threads (report_input)."""
     if record.role != "worker":
@@ -1221,20 +1232,14 @@ def prepare_workspace(record: AgentRecord) -> tuple[Path, Optional[dict]]:
     # directory into the project on a mistyped `--cwd`, under `read-only` of
     # all modes, before a sandbox that forbids exactly that had even started.
     workspace = workspace_of(record)
-    if record.effective_sandbox == SCRATCH_WRITE:
-        workspace.mkdir(parents=True, exist_ok=True)
-    elif not workspace.is_dir():
+    if record.effective_sandbox != SCRATCH_WRITE and not workspace.is_dir():
         # SystemExit, like the sandbox check above: this is the operator's
         # typo, and it deserves the message rather than a traceback out of
         # Popen or a "failed turn" line that blames the model.
         raise SystemExit(
             f"agent {record.name!r} works in {workspace}, which does not "
             f"exist (nothing was created there — check --cwd)")
-    # The second root is OURS, like a scratch workspace, and is created here
-    # for the same reason: a root that does not exist is one the agent cannot
-    # write to, and the briefing has just told it to. The operator's roots
-    # are NOT ours to create — `check_writable_roots` says why.
-    scratch = scratch_root(record)
+    scratch = managed_scratch(record)
     if scratch is not None:
         scratch.mkdir(parents=True, exist_ok=True)
     # Both checks run on EVERY turn, not only at `spawn`: a record persisted
