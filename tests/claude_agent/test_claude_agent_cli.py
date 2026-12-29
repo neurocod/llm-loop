@@ -372,6 +372,16 @@ class CliWorkerTests(unittest.TestCase):
             self.assertEqual(self.store.get("review")["updated"], 123)
             self.assertEqual(self.store.result("review", expected_turn)["prompt"], "followup")
 
+    def test_send_receipt_queued_while_previous_turn_runs(self):
+        self.spawn()
+        self.store.claim("review", "live")
+        self.store.next_turn("review", "live")
+        code, out, _ = self.invoke("send", "review", "--message", "next", "--json")
+        self.assertEqual(code, 0)
+        receipt = json.loads(out)
+        self.assertEqual((receipt["turn"], receipt["status"]), (2, "queued"))
+        self.assertEqual(self.store.get("review")["status"], "running")
+
     def test_send_receipt_precedes_immediate_completion(self):
         self.spawn()
         self.run_turn.side_effect = self.successful
@@ -709,7 +719,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertNotIn("recovery_error", json.loads(out))
 
     def test_wait_launch_error_live_progress_survives_repeated_failures(self):
-        for name in ("transition", "stream", "followup", "behind", "append", "small"):
+        for name in ("transition", "stream", "followup", "behind", "append", "small", "older"):
             self.launch.side_effect = None
             self.spawn(name)
             self.store.claim(name, "live")
@@ -717,12 +727,12 @@ class CliWorkerTests(unittest.TestCase):
                 self.store.next_turn(name, "live")
             if name == "behind":
                 self.store.enqueue(name, "second")
-            log = self.root / name / ("turn-0001-follow-up-1" if name in {"followup", "small"}
+            log = self.root / name / ("turn-0001-follow-up-1" if name in {"followup", "small", "older"}
                                       else "turn-0001") / "events.jsonl"
             log.parent.mkdir(parents=True)
             log.touch()
             before = log.stat().st_mtime_ns
-            if name == "small":
+            if name in {"small", "older"}:
                 primary = self.root / name / "turn-0001" / "events.jsonl"
                 primary.parent.mkdir()
                 primary.write_bytes(b"{}\n" * 10)
@@ -1210,7 +1220,9 @@ class CliWorkerTests(unittest.TestCase):
 
         def interrupted(agent, turn, directory, cancelled, **kwargs):
             self.assertFalse(cancelled())
-            self.assertEqual(self.invoke("interrupt_agent", "review")[0], 0)
+            code, out, _ = self.invoke("interrupt_agent", "review", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["status"], "interrupt_requested")
             self.assertTrue(cancelled())
             self.invoke("followup_task", "review", "--message", "after interruption")
             outcome = self.successful(agent, turn, directory, cancelled)
@@ -1779,6 +1791,16 @@ class CliWorkerTests(unittest.TestCase):
         self.assertIs(data["interrupt_recorded"], False)
         self.assertIn("No queued or running turns", data["error"])
         self.assertEqual(self.store.get("review")["status"], "completed")
+
+    def test_interrupt_completed_turn_before_owner_release(self):
+        self.spawn()
+        self.store.claim("review", "live")
+        self.store.next_turn("review", "live")
+        self.store.finish("review", "live", 1, {"answer": "done"})
+        code, out, _ = self.invoke("interrupt", "review", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["status"], "completed")
+        self.assertEqual(self.store.get("review")["owner"], "live")
 
     def test_interrupt_idle_completed_agent_preserves_status(self):
         self.spawn()
