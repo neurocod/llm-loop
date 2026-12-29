@@ -459,6 +459,8 @@ void selfTestLeases(const QString& base) {
 	answer = readLine(first.get(), firstLines, "partial growth is answered");
 	check(answer.value(QStringLiteral("added")).toInt(-1) == 2 && registry.cores().leased == 8,
 	      "partial growth acknowledges only the available increment");
+	check(use.settledS >= 1.0 && qAbs(registry.m_departedSeconds - 6.0 * use.settledS) < 1e-6,
+	      "partial growth charges the elapsed interval at the previous six-core ceiling");
 	say(first.get(), R"({"op":"shrink","cores":6})");
 	check(waitFor([&] { return registry.cores().leased == 6; }), "the owner returns the increment");
 
