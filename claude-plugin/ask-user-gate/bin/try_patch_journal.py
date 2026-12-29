@@ -186,7 +186,17 @@ def _append_state(handle, state: dict, path: Path) -> None:
     data = memoryview(json.dumps(state, ensure_ascii=False).encode("utf-8") + b"\n")
     try:
         # The lock seek left the position far past EOF: seek back to the end.
-        handle.seek(0, os.SEEK_END)
+        end = handle.seek(0, os.SEEK_END)
+        if end:
+            handle.seek(end - 1)
+            if handle.read(1) != b"\n":
+                # Never complete a torn JSON line, even if it happens to parse.
+                handle.seek(0)
+                handle.truncate(handle.read().rfind(b"\n") + 1)
+                handle.seek(0, os.SEEK_END)
+        else:
+            # Reserve JSON whitespace for a live guard when the disk fills.
+            data = memoryview(b" " + data.tobytes())
         while data:
             written = handle.write(data)
             if not written:
@@ -211,7 +221,7 @@ def _settled(state: dict, pending=()) -> dict:
 def _guard_batch(handle, state: dict, path: Path) -> None:
     # If settlement is interrupted, a later scan cannot tell a restored
     # sibling edited back to the mutation from an outstanding mutation.
-    if len(state["files"]) > 1:
+    if any(not item.get("manual") for item in state["files"]):
         guarded = [{**item, "manual": True} for item in state["files"]]
         _append_state(handle, {**state, "files": guarded}, path)
 
@@ -219,8 +229,10 @@ def _guard_batch(handle, state: dict, path: Path) -> None:
 class RunJournal:
     """This run's entries: one per working tree its files belong to.
 
-    An entry is JSON Lines, append-only, every line the WHOLE state, and the
-    last complete line is the truth. Appending is what makes a death at any
+    Each complete JSON line supersedes the previous state. A leading tab
+    instead of the reserved space permanently disables automatic replay
+    for this entry if a live guard could not be appended.
+    Appending is what makes a death at any
     moment safe: a torn line leaves the previous state standing, and each state
     is written before the mutation it describes. A rewrite in place had an
     instant -- between truncate and write -- when the entry said nothing while a
@@ -280,9 +292,26 @@ class RunJournal:
         item.pop("manual", None)
         self._append(entry)
 
-    def guard_restore(self) -> None:
+    def guard_restore(self) -> set[Path]:
+        blocked = set()
         for entry in self.entries.values():
-            _guard_batch(entry.handle, entry.state, entry.path)
+            try:
+                _guard_batch(entry.handle, entry.state, entry.path)
+            except JournalError as exc:
+                print(f"try_patch: {exc}; disabling automatic recovery for {entry.path}",
+                      file=sys.stderr)
+                # Use an already allocated byte. Even an old open handle
+                # surviving unlink must not replay a successful live rollback.
+                try:
+                    entry.handle.seek(0)
+                    if entry.handle.write(b"\t") != 1:
+                        raise OSError("short guard write")
+                    os.fsync(entry.handle.fileno())
+                except OSError as failure:
+                    print(f"try_patch: RESTORE FAILED: cannot guard {entry.path}: {failure}",
+                          file=sys.stderr)
+                    blocked.update(Path(item["path"]) for item in entry.state["files"])
+        return blocked
 
     def _append(self, entry: _OpenEntry) -> None:
         _append_state(entry.handle, entry.state, entry.path)
@@ -412,20 +441,22 @@ def scan_journal(folder: Path, recover: bool,
             elif state is None:
                 remove = recover and _older_than(path, UNREADABLE_GRACE_S)
             else:
-                try:
-                    if recover:
+                guarded = False
+
+                def guard():
+                    nonlocal guarded
+                    if not guarded:
                         _guard_batch(handle, state, path)
-                    for item in state["files"]:
-                        _settle_file(item, finding, recover)
-                    if recover and state["files"] and (len(state["files"]) > 1 or not finding.pending):
+                        guarded = True
+
+                for item in state["files"]:
+                    _settle_file(item, finding, guard if recover else None)
+                remove = recover and not finding.pending
+                if recover and (guarded or len(finding.pending) < len(state["files"])):
+                    try:
                         _append_state(handle, _settled(state, finding.pending), path)
-                    remove = recover and not finding.pending
-                except JournalError as exc:
-                    for item in state["files"]:
-                        victim = Path(item["path"])
-                        if victim not in finding.pending:
-                            finding.pending.append(victim)
-                        finding.unresolved.append((victim, str(exc)))
+                    except JournalError as exc:
+                        print(f"try_patch: cannot settle {path}: {exc}", file=sys.stderr)
             if not finding.live:
                 _unlock(handle)
         if remove:
@@ -456,6 +487,9 @@ def _last_state(blob: bytes) -> "dict | None":
             if all(isinstance(p, str) for p in state["targets"]) and all(
                     isinstance(i[k], str) for i in state["files"]
                     for k in ("path", "original", "mutated")):
+                if blob.startswith(b"\t"):
+                    for item in state["files"]:
+                        item["manual"] = True
                 return state
         except (UnicodeDecodeError, ValueError, KeyError, TypeError):
             continue  # a torn last line: the one before it stands
@@ -469,7 +503,7 @@ def _older_than(path: Path, seconds: float) -> bool:
         return False
 
 
-def restore_verified(victim: Path, identity, expected: bytes, original: bytes) -> None:
+def restore_verified(victim: Path, identity, expected: bytes, original: bytes, guard=None) -> None:
     """Check and restore through one handle, then verify the named file."""
     with victim.open("r+b") as stream:
         info = os.fstat(stream.fileno())
@@ -477,6 +511,11 @@ def restore_verified(victim: Path, identity, expected: bytes, original: bytes) -
             raise OSError("cannot confirm original file identity")
         if stream.read() != expected:
             raise OSError("contents changed during restore")
+        if guard is not None:
+            guard()
+            stream.seek(0)
+            if not os.path.samestat(info, victim.stat()) or stream.read() != expected:
+                raise OSError("target changed during journal guard")
         stream.seek(0)
         if stream.write(original) != len(original):
             raise OSError("short restore write")
@@ -486,8 +525,8 @@ def restore_verified(victim: Path, identity, expected: bytes, original: bytes) -
         raise OSError("restored file did not verify")
 
 
-def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
-    """Judge one file of a dead run; with `recover`, put it back if that is safe."""
+def _settle_file(item: dict, finding: Finding, guard) -> None:
+    """Inspect only when guard is absent. Otherwise guard before restoring."""
     victim = Path(item["path"])
     original = item["original"].encode("utf-8")
     mutated = item["mutated"].encode("utf-8")
@@ -506,11 +545,11 @@ def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
     if current != mutated:
         finding.unresolved.append((victim, "holds neither its original nor the mutation"))
         return
-    if not recover:
+    if guard is None:
         return
     try:
-        restore_verified(victim, item.get("identity"), mutated, original)
-    except OSError as exc:
+        restore_verified(victim, item.get("identity"), mutated, original, guard)
+    except (OSError, JournalError) as exc:
         finding.unresolved.append((victim, f"cannot write it ({exc})"))
         return
     finding.pending.remove(victim)

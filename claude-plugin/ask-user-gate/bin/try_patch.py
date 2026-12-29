@@ -836,14 +836,10 @@ def restore(touched: "dict[Path, Touched]", journal: RunJournal, *, applying: bo
     itself -- a formatter, a codegen step, a test that rewrites a snapshot. The
     restore below discards that work as requested and names the change.
     """
-    try:
-        journal.guard_restore()
-    except JournalError as exc:
-        print(f"try_patch: RESTORE FAILED: {exc}", file=sys.stderr)
-        journal.finish(remove=False)
-        return False
-    pending = set()
+    pending = journal.guard_restore()
     for key, entry in touched.items():
+        if key in pending:
+            continue
         path = entry.display
         try:
             if applying:
@@ -1652,6 +1648,7 @@ def _exercise_write_faults(work: Path, faults, *, retained: bool = False) -> Non
 
 def _case_partial_settlement(work: Path) -> None:
     """Only outstanding writes survive each pass, even with identical later edits."""
+    work = work.resolve()
     import io
     from contextlib import redirect_stderr, redirect_stdout
     from unittest.mock import patch
@@ -1718,6 +1715,9 @@ def _case_interrupted_settlement(work: Path) -> None:
                   "--old", "guardB = true;", "--new", "guardB = false;", after_files=2)
     mutated = victim.read_bytes()
     other.write_bytes(b"independent")
+    journal, = (work / JOURNAL_DIR_NAME).glob("*.jsonl")
+    with journal.open("ab") as stream:
+        stream.write(b'{"files":[')
     append = try_patch_journal._append_state
 
     def fail_after_restore(handle, state, path):
@@ -1733,6 +1733,93 @@ def _case_interrupted_settlement(work: Path) -> None:
     _expect(result.returncode == 4, result.stderr)
     _expect_bytes(victim, mutated, result)
     _expect_bytes(other, b"independent", result)
+
+
+def _case_last_sibling_guard(work: Path) -> None:
+    """A stale open journal must not replay the final restored sibling."""
+    from unittest.mock import patch
+
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    _kill_mid_run(work, *_flip("guardA"), "--file", "other.cpp",
+                  "--old", "guardB = true;", "--new", "guardB = false;", after_files=2)
+    folder = work / JOURNAL_DIR_NAME
+    journal, = folder.glob("*.jsonl")
+    mutated = victim.read_bytes()
+    other.write_bytes(b"other edit")
+    victim.write_bytes(b"victim edit")
+    snapshot = journal.read_bytes()
+    for _ in range(2):
+        result = _run(work, "--recover")
+        _expect(result.returncode == 4 and journal.read_bytes() == snapshot,
+                f"unchanged journal grew: {result.stderr}")
+    other.write_bytes(GUARDS)
+    scan_journal(folder, recover=True)
+    state = try_patch_journal._last_state(journal.read_bytes())
+    _expect(len(state["files"]) == 1, "settled sibling retained")
+    victim.write_bytes(mutated)
+    append = try_patch_journal._append_state
+
+    def fail_settlement(handle, state, path):
+        if not state["files"]:
+            raise JournalError("settlement denied")
+        append(handle, state, path)
+
+    with patch.object(try_patch_journal, "_append_state", fail_settlement), \
+            patch.object(try_patch_journal, "_remove_entry") as remove:
+        finding, = scan_journal(folder, recover=True)
+        _expect(remove.called and not finding.unresolved and not finding.pending
+                and victim.read_bytes() == GUARDS, "verified recovery reported unresolved")
+    victim.write_bytes(mutated)
+    result = _run(work, "--recover")
+    _expect(result.returncode == 4, result.stderr)
+    _expect_bytes(victim, mutated, result)
+
+
+def _case_live_guard_disk_full(work: Path) -> None:
+    """Even with no space to append, restore what we can without replay."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from unittest.mock import patch
+
+    append = try_patch_journal._append_state
+    for phase in ("record", "command"):
+        folder = work / phase
+        folder.mkdir()
+        (folder / ".git").mkdir()
+        first, second = folder / "first", folder / "second"
+        argv = [__file__]
+        for path in (first, second):
+            path.write_bytes(b"old")
+            argv.extend(["--file", str(path), "--old", "old", "--new", "new"])
+        full = False
+
+        def no_space(handle, state, path):
+            nonlocal full
+            if phase == "record" and len(state["files"]) == 2:
+                full = True
+            if full:
+                raise JournalError("disk full")
+            append(handle, state, path)
+
+        def command(*args, **kwargs):
+            nonlocal full
+            full = True
+            return 0
+
+        errors = io.StringIO()
+        with patch.object(sys, "argv", argv + CMD_OK), patch.object(subprocess, "call", command), \
+                patch.object(try_patch_journal, "_append_state", no_space), \
+                patch.object(try_patch_journal, "_remove_entry") as remove, \
+                redirect_stdout(io.StringIO()), redirect_stderr(errors):
+            status = main()
+        _expect(status == (2 if phase == "record" else 0) and full and remove.called
+                and first.read_bytes() == second.read_bytes() == b"old", errors.getvalue())
+        first.write_bytes(b"new")
+        result = _run(folder, "--recover")
+        _expect(result.returncode == 4, result.stderr)
+        _expect_bytes(first, b"new", result)
 
 
 def _case_legacy_recovery_requires_inspection(work: Path) -> None:
@@ -2266,6 +2353,8 @@ SELFTEST_CASES = (
     _case_retained_journal_recovery,
     _case_partial_settlement,
     _case_interrupted_settlement,
+    _case_last_sibling_guard,
+    _case_live_guard_disk_full,
     _case_legacy_recovery_requires_inspection,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
