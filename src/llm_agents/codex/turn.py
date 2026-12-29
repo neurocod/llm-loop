@@ -833,6 +833,11 @@ def worker_roots(record: AgentRecord) -> list[Path]:
     one counts."""
     roots = [Path(record.cwd or host_root()), *map(Path, record.writable),
              *sandbox.writable_roots(record), *sandbox.sandbox_temp_dirs(record)]
+    # Full-access workers also archive scratch and export reports there,
+    # even though they have no sandbox grants or temp overrides.
+    scratch = sandbox.scratch_root(record)
+    if scratch is not None:
+        roots.append(scratch)
     return list(dict.fromkeys(roots))
 
 

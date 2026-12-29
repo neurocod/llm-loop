@@ -3613,6 +3613,7 @@ def test_status_counts_a_resumed_turn_as_activity_even_when_it_fails(
     registry.put(AgentRecord(name="rev", cwd=str(tmp_path), thread_id="t1", last_turn=old))
 
     def failed(**kwargs):
+        assert registry.get("rev").touched
         return TurnOutcome(thread_id="t1", status="failed", error="timed out")
 
     monkeypatch.setattr(turn, "_run_owned_turn", failed)
@@ -4950,7 +4951,7 @@ def test_pool_refusal_leaves_spawn_retryable(tmp_path, monkeypatch, keep, existi
         assert [p.read_bytes() for p in (answer, log, archived_note, archived_work)] == originals
 
 
-@pytest.mark.parametrize("mode", ["workspace-write", "scratch-write"])
+@pytest.mark.parametrize("mode", ["workspace-write", "scratch-write", "danger-full-access"])
 def test_spawn_refuses_linked_scratch_before_replacement(tmp_path, monkeypatch, mode):
     from llm_agents.codex.testing import junction
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
@@ -4971,7 +4972,8 @@ def test_spawn_refuses_linked_scratch_before_replacement(tmp_path, monkeypatch, 
     else:
         scratch.symlink_to(target, target_is_directory=True)
     args = cli.build_parser().parse_args([
-        "spawn", "w", "task", "--cwd", str(tmp_path), "--sandbox", mode])
+        "spawn", "w", "task", "--cwd", str(tmp_path), "--sandbox", mode,
+        *(["--role", "worker"] if mode == "danger-full-access" else [])])
     with pytest.raises(SystemExit, match="linked scratch directory"):
         cli.cmd_spawn(args)
     assert registry.path.read_bytes() == before
@@ -4979,6 +4981,37 @@ def test_spawn_refuses_linked_scratch_before_replacement(tmp_path, monkeypatch, 
     assert scratch.samefile(target)
     assert (scratch / "saved").read_text(encoding="utf-8") == "work"
     assert not wire.received(tmp_path)
+
+
+def test_full_access_worker_conflicts_with_pool_on_scratch_alone(tmp_path, monkeypatch):
+    from llm_agents.codex.testing import junction
+    from llm_agents.git import live_workers
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    monkeypatch.setattr(paths.tempfile, "tempdir", str(tmp_path / "temp"))
+    wire.install_fake_server(monkeypatch, tmp_path, "message-replacement")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    scratch = paths.scratch_dir("w")
+    scratch.mkdir(parents=True)
+    saved = scratch / "previous"
+    saved.write_text("work", encoding="utf-8")
+    alias = tmp_path / "alias"
+    if os.name == "nt":
+        junction(alias, scratch)
+    else:
+        alias.symlink_to(scratch, target_is_directory=True)
+    args = cli.build_parser().parse_args([
+        "spawn", "w", "task", "--cwd", str(tree), "--sandbox", "danger-full-access",
+        "--role", "worker", "--keep", "--expect="])
+    with live_workers.pool_guard(alias):
+        with pytest.raises(SystemExit, match="a worktree pool command is acting"):
+            cli.cmd_spawn(args)
+    assert Registry().get("w") is None
+    assert saved.read_text(encoding="utf-8") == "work"
+    assert not wire.received(tmp_path)
+    assert cli.cmd_spawn(args) == 0
+    assert not saved.exists()
+    assert (scratch / "report.md").is_file()
 
 
 def test_pool_refusal_leaves_send_timestamp_unchanged(tmp_path, monkeypatch):
