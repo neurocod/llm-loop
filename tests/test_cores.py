@@ -180,6 +180,41 @@ def test_phase_reuse_requires_lease_exit(wire, monkeypatch, mode):
 
 
 @windows_only
+@pytest.mark.parametrize("callback", ["say", "close"])
+def test_phase_rejects_reentrant_lease_in_callback(wire, callback):
+    phase = cores.PhaseGrant()
+    counter = FakeCounter(_grant(4, shrink=True, grow=True))
+    second = FakeCounter(_grant(3, shrink=True, grow=True))
+    options = wire["options"](counter)
+    attempts = []
+
+    def reenter():
+        with pytest.raises(ValueError, match="already in use"):
+            with cores.lease(8, phase=phase, **wire["options"](second)):
+                pytest.fail("reused the phase from " + callback)
+        attempts.append(callback)
+
+    if callback == "say":
+        options["say"] = lambda line: reenter()
+    else:
+        close = counter.close
+
+        def reentrant_close():
+            reenter()
+            close()
+
+        counter.close = reentrant_close
+
+    with cores.lease(8, phase=phase, **options) as held:
+        assert attempts == (["say"] if callback == "say" else [])
+        assert held == phase.held == 4 and phase.available
+    assert attempts == [callback] and counter.closed and not second.sent
+    with cores.lease(8, phase=phase, **wire["options"](second)) as held:
+        assert held == phase.held == 3 and phase.available
+    assert second.closed and phase.held is None
+
+
+@windows_only
 @pytest.mark.parametrize("during_entry", [True, False])
 def test_phase_reusable_after_interrupt(wire, during_entry):
     phase = cores.PhaseGrant()
