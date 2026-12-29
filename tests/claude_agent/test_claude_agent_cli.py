@@ -691,7 +691,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertNotIn("recovery_error", json.loads(out))
 
     def test_wait_launch_error_live_progress_survives_repeated_failures(self):
-        for name in ("transition", "stream", "followup", "behind"):
+        for name in ("transition", "stream", "followup", "behind", "append", "small"):
             self.launch.side_effect = None
             self.spawn(name)
             self.store.claim(name, "live")
@@ -699,11 +699,16 @@ class CliWorkerTests(unittest.TestCase):
                 self.store.next_turn(name, "live")
             if name == "behind":
                 self.store.enqueue(name, "second")
-            log = self.root / name / ("turn-0001-follow-up-1" if name == "followup"
+            log = self.root / name / ("turn-0001-follow-up-1" if name in {"followup", "small"}
                                       else "turn-0001") / "events.jsonl"
             log.parent.mkdir(parents=True)
             log.touch()
             before = log.stat().st_mtime_ns
+            if name == "small":
+                primary = self.root / name / "turn-0001" / "events.jsonl"
+                primary.parent.mkdir()
+                primary.write_bytes(b"{}\n" * 10)
+                os.utime(primary, ns=(before, before + 2_000_000_000))
             self.launch.reset_mock()
             self.launch.side_effect = OSError("cannot start")
             clock = [0]
@@ -714,6 +719,11 @@ class CliWorkerTests(unittest.TestCase):
                 if clock[0] == 2 * cli.WAIT_RECOVERY_SECONDS:
                     if name == "transition":
                         self.store.next_turn(name, "live")
+                    elif name in {"append", "small"}:
+                        with log.open("ab") as stream:
+                            stream.write(b"{}\n")
+                        os.utime(log, ns=(before, before))
+                        self.assertEqual(log.stat().st_mtime_ns, before)
                     else:
                         os.utime(log, ns=(before, before + 1_000_000_000))
                 if clock[0] == 3 * cli.WAIT_RECOVERY_SECONDS:
@@ -730,6 +740,25 @@ class CliWorkerTests(unittest.TestCase):
             self.assertEqual(code, 0, name)
             self.assertEqual(self.launch.call_count, 3)
             self.assertEqual(json.loads(out)["answer"], "second" if name == "behind" else "first")
+
+    def test_reappearing_stream_does_not_reset_failures(self):
+        self.spawn()
+        self.store.claim("review", "live")
+        self.store.next_turn("review", "live")
+        result, target = cli.turn_result(self.store, "review")
+        log = self.root / "review" / "turn-0001" / "events.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_bytes(b"{}\n")
+        stamp = log.stat().st_mtime_ns
+        recovery = cli._WaitRecovery()
+        recovery.observe(self.store, result, target)
+        recovery.failures = 2
+        log.unlink()
+        recovery.observe(self.store, result, target)
+        log.write_bytes(b"{}\n")
+        os.utime(log, ns=(stamp, stamp))
+        recovery.observe(self.store, result, target)
+        self.assertEqual(recovery.failures, 2)
 
     def test_wait_launch_error_consecutive_limit_and_periodic_unowned(self):
         for name, attempts in (("stale", 3), ("claimed", 3), ("reset", 6), ("unowned", 2)):

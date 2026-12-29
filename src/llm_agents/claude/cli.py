@@ -282,28 +282,33 @@ class _WaitRecovery:
         self.error = None
         self.busy = False
         self.status = None
-        self.activity = (0, 0)
+        self.activity = {}
 
     def observe(self, store, result, target):
         # Only inspect logs after launch trouble. Keep a high-water mark so
         # a disappearing stream cannot repeatedly reset the failure limit.
         self.busy = False
-        previous = self.activity
+        progress = False
         running = target.running_turn
         if running is not None:
             directory = store.root / result["name"]
             prefix = f"turn-{running:04d}"
+            logs = [directory / prefix / "events.jsonl"]
             try:
-                logs = directory.glob(f"{prefix}-follow-up-*/events.jsonl")
-                stamp = max((p.stat().st_mtime_ns for p in logs), default=0)
-                primary = directory / prefix / "events.jsonl"
-                if primary.exists():
-                    stamp = max(stamp, primary.stat().st_mtime_ns)
-                if stamp:
-                    self.activity = max(previous, (running, stamp))
+                logs.extend(directory.glob(f"{prefix}-follow-up-*/events.jsonl"))
             except OSError:
                 pass
-        if self.activity > previous or self.status != result["status"]:
+            for log in logs:
+                try:
+                    info = log.stat()
+                except OSError:
+                    continue
+                # Windows can defer mtime updates until the writer closes.
+                stamp, size = self.activity.get(log, (0, 0))
+                if info.st_mtime_ns > stamp or info.st_size > size:
+                    self.activity[log] = max(stamp, info.st_mtime_ns), max(size, info.st_size)
+                    progress = True
+        if progress or self.status != result["status"]:
             self.status = result["status"]
             self.failures = 0
             self.error = None
