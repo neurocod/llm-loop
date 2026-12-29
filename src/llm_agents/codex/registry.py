@@ -289,10 +289,11 @@ class Registry:
                     f"{record.name!r}'s files (names differ only in case)")
             existing = agents.get(record.name)
             if existing is not None and not replace:
+                advice = (f"Use `send {record.name} ...` to continue it." if existing.thread_id
+                          else "No thread was recorded. To start over, spawn without --keep.")
                 raise SystemExit(
                     f"agent {record.name!r} already exists "
-                    f"(thread {existing.thread_id or '?'}) and --keep was given. "
-                    f"Use `send {record.name} ...` to continue it.")
+                    f"(thread {existing.thread_id or '?'}) and --keep was given. {advice}")
             agents[record.name] = record
             self._write(agents)
         return existing.thread_id if existing is not None else ""

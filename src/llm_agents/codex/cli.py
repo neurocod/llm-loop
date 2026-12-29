@@ -311,9 +311,8 @@ def cmd_spawn(args: argparse.Namespace) -> int:
         return _spawn_owned(args, registry, record, prompt, expect)
 
 
-def _spawn_owned(args: argparse.Namespace, registry: Registry,
-                 record: AgentRecord, prompt: str, expect: str) -> int:
-    """`spawn` from claiming the name on, under the agent's turn lock."""
+def _claim_spawn(args: argparse.Namespace, registry: Registry, record: AgentRecord) -> None:
+    """Reserve and archive only once the pool guard covers the whole turn."""
     # Claim the name BEFORE the turn, and store the thread id as soon as the
     # server hands it over: both windows used to stay open for the whole turn,
     # which is minutes (see Registry.reserve and run_turn's `on_thread`).
@@ -353,6 +352,10 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
     if report is not None and not args.quiet:
         sys.stdout.write(f"[codex:{args.name}] report {report}\n")
 
+
+def _spawn_owned(args: argparse.Namespace, registry: Registry,
+                 record: AgentRecord, prompt: str, expect: str) -> int:
+    """`spawn` under the agent's turn lock."""
     def remember_thread(thread_id: str) -> None:
         """Preserve the server's thread id even if storage fails before turn/start."""
         # Retries and follow-ups announce the same thread again.
@@ -373,6 +376,7 @@ def _spawn_owned(args: argparse.Namespace, registry: Registry,
                 f"could not save resumed thread {thread_id!r} for {record.name!r}: {exc}") from exc
 
     outcome = run_turn(record=record, prompt=prompt, resume=False,
+                       on_ready=lambda: _claim_spawn(args, registry, record),
                        timeout=args.timeout, effort=args.effort,
                        expect=expect, on_thread=remember_thread)
     _remember_turn(registry, record, outcome)

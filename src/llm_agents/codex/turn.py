@@ -862,11 +862,16 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
              timeout: float = DEFAULT_TURN_TIMEOUT_S, effort: str = "",
              expect: str = "",
              on_thread: Optional[Callable[[str], None]] = None,
+             on_ready: Optional[Callable[[], None]] = None,
              sleep: Callable[[float], None] = time.sleep,
              reachable: Callable[[], bool] = api_reachable,
              run_gate: Optional[gates_module.GateRunner] = None
              ) -> TurnOutcome:
     """Start (or resume) a thread, run one turn, return what it produced.
+
+    `on_ready` runs once under the turn lock and the pool guard, before
+    opening the log or starting a server. A spawn can safely claim its name
+    and archive the previous log here even if the pool was busy earlier.
 
     `on_thread` fires the moment the thread id is known, minutes before the turn
     ends, so the caller can persist it. Waiting for the return value meant a
@@ -893,10 +898,13 @@ def run_turn(*, record: AgentRecord, prompt: str, resume: bool,
         if not owned:
             raise SystemExit(f"agent {record.name!r}: another process is "
                              f"running its turn (it holds {store.lock_path})")
-        return _run_owned_turn(
-            record=record, prompt=prompt, resume=resume, timeout=timeout,
-            effort=effort, expect=expect, on_thread=on_thread, sleep=sleep,
-            reachable=reachable, run_gate=run_gate, store=store)
+        with _contained(record) as (live, job):
+            if on_ready is not None:
+                on_ready()
+            return _run_owned_turn(
+                record=record, prompt=prompt, resume=resume, timeout=timeout,
+                effort=effort, expect=expect, on_thread=on_thread, sleep=sleep,
+                reachable=reachable, run_gate=run_gate, store=store, live=live, job=job)
 
 
 def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
@@ -905,7 +913,8 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
                     sleep: Callable[[float], None],
                     reachable: Callable[[], bool],
                     run_gate: Optional[gates_module.GateRunner],
-                    store: AgentStore) -> TurnOutcome:
+                    store: AgentStore, live: live_workers.LiveRecord,
+                    job: live_workers.WorkerJob) -> TurnOutcome:
     """`run_turn` under the agent's turn lock (`AgentStore.turn_lock`)."""
     started = time.monotonic()
     log_errors = []
@@ -945,8 +954,7 @@ def _run_owned_turn(*, record: AgentRecord, prompt: str, resume: bool,
     # programmatically is as visible as one started from the command line — the
     # invisibility this fixes belongs to the TURN, not to the way it was asked
     # for. The label names the checkout too: one badge serves every clone.
-    with _contained(record) as (live, job), \
-            announce(f"{record.name}@{host_root().name}") as counter, \
+    with announce(f"{record.name}@{host_root().name}") as counter, \
             store.event_log(on_close_error=log_failure) as append:
         # `owned`: this turn ran under the lock, so once the lock is free an
         # unended trace is a killed process (`cli._turn_liveness`).

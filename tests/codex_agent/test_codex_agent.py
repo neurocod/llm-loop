@@ -3962,8 +3962,7 @@ def test_a_fresh_scratch_agent_does_not_inherit_the_last_ones_workspace(
     workspace = paths.scratch_dir("rev")
     workspace.mkdir(parents=True, exist_ok=True)
     (workspace / "leftover.py").write_text("print('stale')", encoding="utf-8")
-    monkeypatch.setattr(cli, "run_turn", lambda **kwargs: TurnOutcome(
-        thread_id="th-1", status="completed", text="hi"))
+    wire.install_fake_server(monkeypatch, tmp_path, "ok")
 
     # Through `spawn`, not through the helper: a test that calls
     # `_archive_scratch` itself passes just as happily when nothing calls it.
@@ -4884,6 +4883,82 @@ def test_the_only_temp_folder_is_the_one_the_guard_holds(tmp_path, monkeypatch, 
     scratch = str(paths.scratch_dir("w"))
     assert set(sandbox.temp_environment(record).values()) == {scratch}
     assert sandbox.sandbox_temp_dirs(record) == [Path(scratch)]
+
+
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("existing", [False, True])
+def test_pool_refusal_leaves_spawn_retryable(tmp_path, monkeypatch, keep, existing):
+    from llm_agents.git import live_workers
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    monkeypatch.setattr(paths.tempfile, "tempdir", str(tmp_path / "temp"))
+    wire.install_fake_server(monkeypatch, tmp_path, "message-replacement")
+    tree = tmp_path / "tree"
+    tree.mkdir()
+    prompt = tmp_path / "task.txt"
+    prompt.write_text("fresh task", encoding="utf-8")
+    args = cli.build_parser().parse_args([
+        "spawn", *(["--keep"] if keep else []), "--role", "worker",
+        "--cwd", str(tree), "--prompt-file", str(prompt), "--expect=", "w"])
+    registry = Registry()
+    registry.put(AgentRecord(name="other", thread_id="th-other"))
+    store = AgentStore("w")
+    if existing:
+        registry.put(AgentRecord(name="w", thread_id="th-old", turns=3))
+        store.write_answer("old answer")
+        store.append_events([{"old": True}])
+        note = steer.SteerInbox("w").put("old note", "th-old")
+        scratch = paths.scratch_dir("w")
+        scratch.mkdir(parents=True)
+        leftover = scratch / "work.txt"
+        leftover.write_text("old work", encoding="utf-8")
+        files = (store.answer_path, store.events_path, note.path, leftover)
+        originals = [path.read_bytes() for path in files]
+    before = registry.path.read_bytes()
+    with live_workers.pool_guard(tree):
+        with pytest.raises(SystemExit, match="a worktree pool command is acting"):
+            cli.cmd_spawn(args)
+    assert registry.path.read_bytes() == before
+    assert not wire.received(tmp_path)
+    assert not store.archived()
+
+    reserve = Registry.reserve
+
+    def guarded_reserve(self, record, *, replace):
+        # A successful preflight followed by an unlocked claim still races the pool.
+        with pytest.raises(live_workers.Busy):
+            live_workers.pool_guard(tree).release()
+        return reserve(self, record, replace=replace)
+
+    monkeypatch.setattr(Registry, "reserve", guarded_reserve)
+    if existing:
+        assert [path.read_bytes() for path in files] == originals
+        if keep:
+            with pytest.raises(SystemExit, match="already exists .*th-old"):
+                cli.cmd_spawn(args)
+            assert registry.path.read_bytes() == before
+            assert [path.read_bytes() for path in files] == originals
+            return
+
+    assert cli.cmd_spawn(args) == 0
+    assert registry.get("w").thread_id == "th-fake"
+    assert registry.get("w").turns == 1
+    assert len(wire.turn_starts(tmp_path)) == 1
+    if existing:
+        log, answer = store.archived()
+        archived_note, = store.dir.glob(f"steer.*/{note.path.name}")
+        archived_work, = scratch.parent.glob(f"{scratch.name}.*/work.txt")
+        assert [p.read_bytes() for p in (answer, log, archived_note, archived_work)] == originals
+
+
+def test_keep_preserves_threadless_agent_without_suggesting_send(tmp_path, monkeypatch):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    registry = Registry()
+    registry.put(AgentRecord(name="w"))
+    before = registry.path.read_bytes()
+    with pytest.raises(SystemExit, match="without --keep") as error:
+        registry.reserve(AgentRecord(name="w"), replace=False)
+    assert "send" not in str(error.value)
+    assert registry.path.read_bytes() == before
 
 
 def test_a_turn_is_refused_while_a_pool_command_holds_its_tree(tmp_path, monkeypatch):
