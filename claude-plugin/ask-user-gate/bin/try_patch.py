@@ -1904,6 +1904,38 @@ def _case_dead_guard_failures(work: Path) -> None:
             _expect_bytes(victim, mutated, result)
 
 
+def _case_transient_original_guard_failure(work: Path) -> None:
+    from unittest.mock import patch
+
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    _kill_mid_run(work, *_flip("guardA"), "--file", "other.cpp",
+                  "--old", "guardB = true;", "--new", "guardB = false;", after_files=2)
+    mutated = victim.read_bytes()
+    victim.write_bytes(GUARDS)
+    directory = work / JOURNAL_DIR_NAME
+    journal, = directory.glob("*.jsonl")
+    # A legacy entry has no emergency byte. Only the first append fails.
+    journal.write_bytes(journal.read_bytes().lstrip(b" "))
+    append = try_patch_journal._append_state
+
+    def transient(handle, state, path):
+        if writes.call_count == 1:
+            raise JournalError("first guard failed")
+        append(handle, state, path)
+
+    with patch.object(try_patch_journal, "_append_state", side_effect=transient) as writes:
+        finding, = scan_journal(directory, recover=True)
+    _expect(finding.pending == [victim] and finding.recovered == [other]
+            and other.read_bytes() == GUARDS, "sibling did not recover after guard failure")
+    victim.write_bytes(mutated)
+    for _ in range(2):
+        result = _run(work, "--recover")
+        _expect_bytes(victim, mutated, result)
+        _expect(result.returncode == 4, result.stderr)
+
+
 def _case_legacy_recovery_requires_inspection(work: Path) -> None:
     folder = work / JOURNAL_DIR_NAME
     folder.mkdir()
@@ -2438,6 +2470,7 @@ SELFTEST_CASES = (
     _case_last_sibling_guard,
     _case_live_guard_disk_full,
     _case_dead_guard_failures,
+    _case_transient_original_guard_failure,
     _case_legacy_recovery_requires_inspection,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,

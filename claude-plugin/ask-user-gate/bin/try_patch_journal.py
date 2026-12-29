@@ -556,6 +556,9 @@ def _settle_file(item: dict, finding: Finding, guard) -> None:
             try:
                 guard()
             except JournalError as exc:
+                # A sibling may guard successfully and settle this pending
+                # item. Never let that settlement authorize replay again.
+                item["manual"] = True
                 finding.pending.append(victim)
                 finding.unresolved.append((victim, str(exc)))
         return  # restored after all, or killed before the mutation landed
