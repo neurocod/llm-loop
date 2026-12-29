@@ -551,7 +551,6 @@ def _run(args, review_hint=None) -> int:
             expected = expected_answer(args.profile, args.expect, message)
             _check_profile(args.profile, state, cwd, review_hint)
             agent = store.create(args.name, str(cwd), options, message, expected)
-            turn = agent["turn"]
         elif args.action == "send":
             agent = store.get(args.name)
             profile = agent["options"].get("profile", "review")
@@ -559,11 +558,12 @@ def _run(args, review_hint=None) -> int:
             message = read_message(args)
             expected = expected_answer(profile, args.expect, message)
             _check_profile(profile, store.root, None, review_hint)
-            turn = store.enqueue(args.name, message, expected)
+            agent = store.enqueue_snapshot(args.name, message, expected)
         if args.action in {"spawn", "send"}:
             # Both writes have committed. An existing worker may already own
             # this turn, and --wait 0 leaves no budget for a registry read.
             name = agent["name"]
+            turn = agent["turn"]
             try:
                 launch(store, name, cwd=agent["cwd"])
             except OSError as exc:
@@ -577,17 +577,9 @@ def _run(args, review_hint=None) -> int:
                 return 1
             if args.wait is not None:
                 return _wait_and_emit(store, agent, turn, args)
-            if args.action == "send":
-                try:
-                    agent = store.get(name)
-                except sqlite3.OperationalError as exc:
-                    if not is_busy(exc):
-                        raise
-                    # The follow-up is durable. A busy metadata refresh must
-                    # not invite a duplicate send or report the previous error.
-                    agent.update(error=None, updated=None)
-                agent.update(turn=turn, status="queued")
             value = brief(agent, store)
+            # The accepted turn is queued even if an earlier turn is running.
+            value["status"] = "queued"
             emit(value, args.json, wait_hint=store.root)
         elif args.action == "status":
             return show_status(store, args)

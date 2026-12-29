@@ -176,6 +176,10 @@ class Store:
                     if include is None or include(row)]
 
     def enqueue(self, name, prompt, expect: str = "") -> int:
+        return self.enqueue_snapshot(name, prompt, expect)["turn"]
+
+    def enqueue_snapshot(self, name, prompt, expect: str = "") -> dict:
+        """Return the agent as of acceptance, before another writer can advance it."""
         with self._transaction() as db:
             agent = self._get(db, name)
             turn = agent["turn"] + 1
@@ -185,7 +189,7 @@ class Store:
                 cancelled = CASE WHEN owner IS NULL THEN 0 ELSE cancelled END,
                 updated = ? WHERE name = ?""",
                 (turn, "running" if agent["owner"] else "queued", time.time(), name))
-            return turn
+            return self._get(db, name)
 
     def claim(self, name, owner: str) -> bool:
         if not owner:

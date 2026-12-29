@@ -47,6 +47,20 @@ class StateTests(unittest.TestCase):
         with ThreadPoolExecutor(max_workers=8) as pool:
             self.assertEqual(sum(pool.map(claim, range(24))), 1)
 
+    def test_enqueue_snapshot_uses_one_transaction_and_preserves_agent_status(self):
+        self.store.claim("review", "worker")
+        self.store.next_turn("review", "worker")
+        self.complete(status="failed", error="previous failure")
+        with patch.object(self.store, "_transaction", wraps=self.store._transaction) as transaction:
+            accepted = self.store.enqueue_snapshot("REVIEW", "second", "^Done")
+        transaction.assert_called_once()
+        self.assertEqual(accepted, Store(self.root).get("review"))
+        self.assertEqual((accepted["name"], accepted["turn"], accepted["status"]), ("review", 2, "running"))
+        self.assertIsNone(accepted["error"])
+        self.assertEqual(self.store.enqueue("review", "third"), 3)
+        self.assertEqual(accepted["turn"], 2)
+        self.assertEqual(self.store.next_turn("review", "worker")["expect"], "^Done")
+
     def test_durable_queue_and_resume(self):
         self.assertTrue(self.store.claim("review", "worker"))
         self.assertEqual(self.store.next_turn("review", "worker"),

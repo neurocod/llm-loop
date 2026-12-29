@@ -357,12 +357,30 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_send_aliases_return_their_turn_even_if_another_sender_races(self):
         self.spawn()
-        self.launch.side_effect = lambda store, name, **kw: store.enqueue(name, "concurrent sender")
+
+        def race(store, name, **kw):
+            with patch.object(state.time, "time", return_value=123):
+                store.enqueue(name, "concurrent sender")
+
+        self.launch.side_effect = race
         for alias, expected_turn in (("send_message", 2), ("followup_task", 4)):
-            code, output, _ = self.invoke(alias, "review", "--message", "followup", "--json")
+            with patch.object(state.time, "time", return_value=456):
+                code, output, _ = self.invoke(alias, "REVIEW", "--message", "followup", "--json")
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(output)["turn"], expected_turn)
+            data = json.loads(output)
+            self.assertEqual((data["name"], data["turn"], data["updated"]), ("review", expected_turn, 456))
+            self.assertEqual(self.store.get("review")["updated"], 123)
             self.assertEqual(self.store.result("review", expected_turn)["prompt"], "followup")
+
+    def test_send_receipt_precedes_immediate_completion(self):
+        self.spawn()
+        self.run_turn.side_effect = self.successful
+        self.launch.side_effect = lambda store, name, **kw: worker.work(store, name)
+        code, output, _ = self.invoke("send", "review", "--message", "second", "--json")
+        self.assertEqual(code, 0)
+        data = json.loads(output)
+        self.assertEqual((data["turn"], data["status"], data["completed_turn"]), (2, "queued", 0))
+        self.assertEqual(self.store.get("review")["completed_turn"], 2)
 
     def test_wait_expiry_preserves_pending_and_final_output_hides_prompt(self):
         self.spawn()
@@ -864,10 +882,12 @@ class CliWorkerTests(unittest.TestCase):
         self.run_turn.side_effect = lambda *a, **kw: {"status": "failed", "error": "old"}
         worker.work(self.store, "review")
         with patch.object(Store, "get", side_effect=[
-                self.store.get("review"), sqlite3.OperationalError("database is locked")]):
+                self.store.get("review"), sqlite3.OperationalError("database is locked")]) as get:
             code, out, _ = self.invoke("send", "review", "--message", "again", "--json")
+        get.assert_called_once()
         self.assertEqual(code, 0)
         data = json.loads(out)
+        self.assertEqual(data["updated"], self.store.get("review")["updated"])
         self.assertEqual((data["turn"], data["status"], data["error"]), (2, "queued", None))
         self.assertEqual(self.store.result("review", 2)["prompt"], "again")
 
@@ -964,8 +984,8 @@ class CliWorkerTests(unittest.TestCase):
                 workers.append(pool.submit(worker.work, self.store, argv[-1]))
 
             for action, method, number, budget in (
-                    ("spawn", "create", 1, "0"), ("send", "enqueue", 2, "0"),
-                    ("send", "enqueue", 3, "0.15"), ("wait", "turn_snapshot", 4, "0"),
+                    ("spawn", "create", 1, "0"), ("send", "enqueue_snapshot", 2, "0"),
+                    ("send", "enqueue_snapshot", 3, "0.15"), ("wait", "turn_snapshot", 4, "0"),
                     ("wait", "turn_snapshot", 5, "0.15")):
                 original = getattr(Store, method)
 
