@@ -590,8 +590,7 @@ def main() -> int:
     finally:
         if options.keep:
             # Asked for, so not a mutation to undo behind the caller's back.
-            restored = not journal.guard_restore()
-            journal.finish(remove=restored)
+            restored = journal.finish(remove=True, keep=True)
             if restored:
                 report("try_patch: --keep, files left mutated")
         else:
@@ -1790,7 +1789,7 @@ def _case_live_guard_disk_full(work: Path) -> None:
         def write(self, text):
             raise OSError(errno.ENOSPC, "log full")
 
-    for phase in ("record", "command", "keep", "blocked"):
+    for phase in ("record", "command", "keep", "blocked", "keep_blocked", "keep_failed"):
         folder = work / phase
         folder.mkdir()
         (folder / ".git").mkdir()
@@ -1802,7 +1801,7 @@ def _case_live_guard_disk_full(work: Path) -> None:
         full = False
         torn = False
         emergency = False
-        if phase == "keep":
+        if phase.startswith("keep"):
             argv.append("--keep")
 
         def no_space(handle, state, path):
@@ -1820,8 +1819,11 @@ def _case_live_guard_disk_full(work: Path) -> None:
                     return write(data[:7])
                 if data == b"\t":
                     emergency = True
-                    if phase != "blocked":
+                    if phase not in ("blocked", "keep_blocked", "keep_failed"):
                         return write(data)
+                elif phase == "keep_blocked" and emergency and not json.loads(bytes(data))["files"]:
+                    # The smaller settlement fits after both guard writes fail.
+                    return write(data)
                 raise OSError(errno.ENOSPC, "journal full")
 
             stack.enter_context(patch.object(handle, "write", partial))
@@ -1832,7 +1834,7 @@ def _case_live_guard_disk_full(work: Path) -> None:
             full = True
             return 0
 
-        errors = FullLog()
+        errors = io.StringIO() if phase.startswith("keep_") else FullLog()
         with ExitStack() as stack, patch.dict(os.environ, _selftest_env(), clear=True), \
                 patch.object(sys, "argv", argv + CMD_OK), patch.object(subprocess, "call", command), \
                 patch.object(try_patch_journal, "_append_state", no_space), \
@@ -1842,13 +1844,27 @@ def _case_live_guard_disk_full(work: Path) -> None:
                 status = main()
             except OSError as exc:
                 raise SelftestFailure(f"{phase}: logging interrupted rollback: {exc}") from exc
-        expected = b"new" if phase in ("keep", "blocked") else b"old"
-        _expect(status == {"record": 2, "blocked": 3}.get(phase, 0) and torn and emergency
-                and remove.called == (phase != "blocked")
-                and first.read_bytes() == second.read_bytes() == expected,
+        blocked = phase in ("blocked", "keep_failed")
+        expected = b"new" if phase.startswith("keep") or blocked else b"old"
+        _expect(first.read_bytes() == second.read_bytes() == expected, f"{phase}: wrong bytes")
+        entries = list((folder / JOURNAL_DIR_NAME).glob("*.jsonl"))
+        _expect(len(entries) == 1, f"{phase}: lost journal")
+        if phase in ("blocked", "keep_blocked"):
+            for _ in range(2):
+                result = _run(folder, "--recover")
+                kept = b"new" if phase == "keep_blocked" else b"old"
+                _expect_bytes(first, kept, result)
+                _expect_bytes(second, kept, result)
+                _expect(result.returncode == 0, result.stderr)
+            if phase == "keep_blocked":
+                _expect("RESTORE FAILED" not in errors.getvalue(), errors.getvalue())
+        expected_status = {"record": 2, "blocked": 3, "keep_failed": 3}.get(phase, 0)
+        _expect(status == expected_status and torn and emergency and remove.called == (not blocked),
                 f"{phase}: exit {status}, torn={torn}, emergency={emergency}")
-        if phase == "blocked":
-            _expect(any((folder / JOURNAL_DIR_NAME).glob("*.jsonl")), "lost blocked journal")
+        if phase == "keep_failed":
+            _expect("--keep" in errors.getvalue() and entries[0].name in errors.getvalue()
+                    and "may undo" in errors.getvalue(), errors.getvalue())
+        if blocked or phase == "keep_blocked":
             continue
         first.write_bytes(b"new")
         result = _run(folder, "--recover")

@@ -372,27 +372,42 @@ class RunJournal:
         self.entries[folder] = entry
         return entry
 
-    def finish(self, remove: bool, *, pending=None) -> None:
+    def finish(self, remove: bool, *, pending=None, keep: bool = False) -> bool:
         """Release every entry; `remove` when the tree is known good.
 
         Known good -- restored, or left mutated because --keep asked for it --
         is written into the entry BEFORE the lock goes. Otherwise a scan landing
         between unlock and unlink would take it for a killed run's entry and
         "recover" the very mutation --keep was asked to keep.
+        Return False if a kept mutation is still at risk of recovery.
         """
+        safe = True
         for entry in self.entries.values():
             settled = _settled(entry.state, pending or ())
             discard = remove or (pending is not None and not settled["files"])
+            guard_failed = False
+            if keep:
+                try:
+                    _guard_batch(entry.handle, entry.state, entry.path)
+                except JournalError:
+                    # The smaller empty settlement may still fit.
+                    guard_failed = True
             if remove or pending is not None:
                 try:
                     _append_state(entry.handle, settled, entry.path)
                 except JournalError as exc:
                     report(f"try_patch: cannot settle {entry.path}: {exc}", file=sys.stderr)
+                    if guard_failed:
+                        safe = False
+                        discard = False
+                        report(f"try_patch: --keep failed for {entry.path}: "
+                               "the next recovery may undo the kept edits", file=sys.stderr)
             _unlock(entry.handle)
             entry.handle.close()
             if discard:
                 _remove_entry(entry.path)
         self.entries.clear()
+        return safe
 
 
 @dataclass
