@@ -37,10 +37,9 @@ only this script would ever look.
 
 A live run holds its entry locked, and the lock -- not the pid, which Windows
 reuses and which `os.kill(pid, 0)` would deliver CTRL_C to -- is what tells a
-live run from a killed one. A killed run's entry is replayed by the next run in
-the same tree, or by --recover: a file that still holds exactly the mutated
-text gets its original back; one edited since is refused, because nothing can
-tell the mutation from the later edit.
+live run from an unfinished one. The next run in the same tree or --recover
+restores only a confirmed file identity with the exact mutation. Replacements,
+unknown identities and legacy manual entries require inspection.
 """
 
 # The lock sits on one byte far past EOF, because Windows locks are mandatory:
@@ -249,16 +248,19 @@ class RunJournal:
     def own_entries(self) -> "set[Path]":
         return {entry.path for entry in self.entries.values()}
 
-    def record(self, path: Path, original: str, mutated: str) -> None:
+    def record(self, path: Path, original: str, mutated: str, identity: os.stat_result) -> None:
         entry = self.entries[journal_dir(path)]  # claimed in claim()
         key = str(path.resolve())
+        file_id = [identity.st_dev, identity.st_ino]
         for item in entry.state["files"]:
             if item["path"] == key:
+                if item["identity"] != file_id:
+                    raise JournalError(f"file replaced before recording {path}")
                 item["mutated"] = mutated
                 break
         else:
             entry.state["files"].append(
-                {"path": key, "original": original, "mutated": mutated})
+                {"path": key, "original": original, "mutated": mutated, "identity": file_id})
         self._append(entry)
 
     def _append(self, entry: _OpenEntry) -> None:
@@ -292,11 +294,10 @@ class RunJournal:
             "what_this_is": (
                 "A try_patch run is mutating `targets` and has not restored "
                 "`files` yet; each line is the whole state, the last complete "
-                "line counts. If its pid is still running, wait for it. If it "
-                "was killed, `python try_patch.py --recover` run inside this "
-                "tree puts back every file that still holds exactly `mutated` "
-                "and deletes this entry. A file edited since is left alone: "
-                "repair it by hand against `original`, then delete this entry."),
+                "line counts. Wait for a live run. Otherwise run "
+                "`python try_patch.py --recover` inside this tree. Recovery "
+                "requires matching identity and mutation bytes. Inspect "
+                "unresolved files before removing this entry."),
             "pid": os.getpid(),
             "started": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "cwd": self.cwd,
@@ -308,7 +309,7 @@ class RunJournal:
         self.entries[folder] = entry
         return entry
 
-    def finish(self, remove: bool, *, manual: bool = False) -> None:
+    def finish(self, remove: bool) -> None:
         """Release every entry; `remove` when the tree is known good.
 
         Known good -- restored, or left mutated because --keep asked for it --
@@ -317,16 +318,6 @@ class RunJournal:
         "recover" the very mutation --keep was asked to keep.
         """
         for entry in self.entries.values():
-            if manual:
-                # A failed apply rollback may have seen a replacement holding
-                # exactly the mutation. Bytes alone cannot authorize recovery.
-                for item in entry.state["files"]:
-                    item["manual"] = True
-                try:
-                    self._append(entry)
-                except JournalError as exc:
-                    print(f"try_patch: {exc}; cannot persist manual recovery requirement",
-                          file=sys.stderr)
             if remove:
                 try:
                     _append_state(entry.handle, _settled(entry.state), entry.path)
@@ -472,22 +463,30 @@ def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
         finding.unresolved.append((victim, "failed rollback requires manual recovery"))
         return
     if current != mutated:
-        finding.unresolved.append((
-            victim, "holds neither its original nor the mutation -- edited "
-                    "after the run died, so the mutation cannot be told from "
-                    "the edit"))
+        finding.unresolved.append((victim, "holds neither its original nor the mutation"))
         return
     if not recover:
         return
     try:
-        victim.write_bytes(original)
+        with victim.open("r+b") as stream:
+            info = os.fstat(stream.fileno())
+            if not info.st_ino or item.get("identity") != [info.st_dev, info.st_ino]:
+                finding.unresolved.append((victim, "cannot confirm original file identity"))
+                return
+            if stream.read() != mutated:
+                finding.unresolved.append((victim, "contents changed during recovery"))
+                return
+            stream.seek(0)
+            if stream.write(original) != len(original):
+                raise OSError("short restore write")
+            stream.truncate()
+        if not os.path.samestat(info, victim.stat()) or victim.read_bytes() != original:
+            finding.unresolved.append((victim, "restored file did not verify"))
+            return
     except OSError as exc:
         finding.unresolved.append((victim, f"cannot write it ({exc})"))
         return
     invalidate_bytecode(victim)
-    if victim.read_bytes() != original:
-        finding.unresolved.append((victim, "the write did not read back"))
-        return
     finding.pending.remove(victim)
     finding.recovered.append(victim)
 
@@ -510,8 +509,8 @@ def preflight(folder: Path, targets: "set[Path]",
     for finding in findings:
         who = finding.who
         for victim in finding.recovered:
-            print(f"try_patch: RECOVERED {victim}: a try_patch run ({who}) was "
-                  f"killed before its restore; its mutation is undone",
+            print(f"try_patch: RECOVERED {victim}: unfinished try_patch run "
+                  f"({who}), mutation undone",
                   file=sys.stderr)
         if finding.error:
             print(f"try_patch: cannot open journal entry {finding.entry} "
@@ -535,10 +534,9 @@ def preflight(folder: Path, targets: "set[Path]",
             verdict = ("left as it is" if recovering else
                        "refusing, it is a target of this run" if targeted else
                        "not a target of this run, going ahead")
-            print(f"try_patch: a killed run ({who}) left a mutation that cannot "
-                  f"be undone automatically -- {victim}: {problem}. Repair the "
-                  f"file against `original` in {finding.entry}, then delete "
-                  f"that entry ({verdict}).", file=sys.stderr)
+            print(f"try_patch: unfinished run ({who}) cannot be undone automatically "
+                  f"-- {victim}: {problem}. Inspect {finding.entry} and preserve "
+                  f"independent edits ({verdict}).", file=sys.stderr)
     if recovering and not findings:
         print(f"try_patch: nothing to recover in {folder}")
     return go
