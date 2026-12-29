@@ -326,6 +326,11 @@ class RunJournal:
                 report(f"try_patch: RESTORE FAILED: {exc}", file=sys.stderr)
         return blocked
 
+    def restore_item(self, key: Path) -> dict:
+        # Use the claimed key even if the command changed the tree layout.
+        return next(item for entry in self.entries.values() for item in entry.state["files"]
+                    if Path(item["path"]) == key)
+
     def _append(self, entry: _OpenEntry) -> None:
         _append_state(entry.handle, entry.state, entry.path)
 
@@ -477,10 +482,14 @@ def scan_journal(folder: Path, recover: bool,
                         _guard_batch(handle, state, path)
                         guarded = True
 
+                changed = False
                 for item in state["files"]:
+                    manual = item.get("manual")
                     _settle_file(item, finding, guard if recover else None)
+                    if item.get("manual") != manual:
+                        changed = True
                 remove = recover and not finding.pending
-                if recover and (guarded or len(finding.pending) < len(state["files"])):
+                if recover and (guarded or changed or len(finding.pending) < len(state["files"])):
                     try:
                         _append_state(handle, _settled(state, finding.pending), path)
                     except JournalError as exc:
@@ -531,7 +540,8 @@ def _older_than(path: Path, seconds: float) -> bool:
         return False
 
 
-def restore_verified(victim: Path, identity, expected: bytes, original: bytes, guard=None) -> None:
+def restore_verified(victim: Path, identity, expected: bytes, original: bytes,
+                     item: dict, guard=None) -> None:
     """Check and restore through one handle, then verify the named file."""
     with victim.open("r+b") as stream:
         info = os.fstat(stream.fileno())
@@ -545,6 +555,9 @@ def restore_verified(victim: Path, identity, expected: bytes, original: bytes, g
             if not os.path.samestat(info, victim.stat()) or stream.read() != expected:
                 raise OSError("target changed during journal guard")
         stream.seek(0)
+        # From the first write attempt, even a failed verification can mean
+        # the original landed. Settlement must never reauthorize replay.
+        item["manual"] = True
         if stream.write(original) != len(original):
             raise OSError("short restore write")
         stream.truncate()
@@ -587,7 +600,7 @@ def _settle_file(item: dict, finding: Finding, guard) -> None:
     if guard is None:
         return
     try:
-        restore_verified(victim, item.get("identity"), mutated, original, guard)
+        restore_verified(victim, item.get("identity"), mutated, original, item, guard)
     except JournalError as exc:
         finding.unresolved.append((victim, str(exc)))
         return

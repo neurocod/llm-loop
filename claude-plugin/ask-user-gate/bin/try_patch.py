@@ -104,7 +104,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from replace_in_file import (  # noqa: E402  (needs the path line above)
     EditError, apply_replacement, changed_lines, is_uniform_crlf, parse_count,
-    read_text, refuse_path_conversion, write_text,
+    read_text, refuse_path_conversion,
 )
 # The journal is its own module because commit.py reads it without this CLI;
 # the selftest below reaches its private helpers through the module name.
@@ -801,7 +801,7 @@ def resolve_program(name: str) -> str:
     return shutil.which(name) or name
 
 
-def _rollback_apply(entry: Touched, key: Path) -> bool:
+def _rollback_apply(entry: Touched, key: Path, journal: RunJournal) -> bool:
     """Return whether we wrote the original. Leave ambiguous bytes for recovery."""
     if not entry.truncate_attempted:
         return False
@@ -820,7 +820,8 @@ def _rollback_apply(entry: Touched, key: Path) -> bool:
     if not partial and current != expected:
         raise EditError("unexpected contents during apply; left untouched, journal retained")
     try_patch_journal.restore_verified(
-        path, [entry.identity.st_dev, entry.identity.st_ino], current, original)
+        path, [entry.identity.st_dev, entry.identity.st_ino], current, original,
+        journal.restore_item(key))
     return True
 
 
@@ -844,7 +845,7 @@ def restore(touched: "dict[Path, Touched]", journal: RunJournal, *, applying: bo
         path = entry.display
         try:
             if applying:
-                if _rollback_apply(entry, key):
+                if _rollback_apply(entry, key, journal):
                     report(f"try_patch: restored {path}")
                 continue
             current, _ = read_text(path)
@@ -852,7 +853,11 @@ def restore(touched: "dict[Path, Touched]", journal: RunJournal, *, applying: bo
                 report(f"try_patch: {path} was changed by the command; "
                       "those changes are being discarded with the mutation",
                       file=sys.stderr)
-            write_text(path, entry.original)
+            item = journal.restore_item(key)
+            with path.open("wb") as stream:
+                # A successful open already truncated the file.
+                item["manual"] = True
+                stream.write(entry.original.encode("utf-8"))
             invalidate_bytecode(path)
             check, _ = read_text(path)
             if check != entry.original:
@@ -1921,6 +1926,14 @@ def _case_dead_guard_failures(work: Path) -> None:
 
 
 def _case_transient_original_guard_failure(work: Path) -> None:
+    for recover_sibling in (True, False):
+        folder = work.resolve() / ("restored" if recover_sibling else "pending")
+        folder.mkdir()
+        (folder / ".git").mkdir()
+        _check_original_guard_failure(folder, recover_sibling)
+
+
+def _check_original_guard_failure(work: Path, recover_sibling: bool) -> None:
     from unittest.mock import patch
 
     victim = _victim(work)
@@ -1934,6 +1947,8 @@ def _case_transient_original_guard_failure(work: Path) -> None:
     journal, = directory.glob("*.jsonl")
     # A legacy entry has no emergency byte. Only the first append fails.
     journal.write_bytes(journal.read_bytes().lstrip(b" "))
+    if not recover_sibling:
+        other.write_bytes(b"independent")
     append = try_patch_journal._append_state
 
     def transient(handle, state, path):
@@ -1943,13 +1958,72 @@ def _case_transient_original_guard_failure(work: Path) -> None:
 
     with patch.object(try_patch_journal, "_append_state", side_effect=transient) as writes:
         finding, = scan_journal(directory, recover=True)
-    _expect(finding.pending == [victim] and finding.recovered == [other]
-            and other.read_bytes() == GUARDS, "sibling did not recover after guard failure")
+    if recover_sibling:
+        _expect(finding.pending == [victim] and finding.recovered == [other]
+                and other.read_bytes() == GUARDS, "sibling did not recover after guard failure")
+    else:
+        _expect(finding.pending == [victim, other] and other.read_bytes() == b"independent",
+                "expected both files to remain pending")
+    _check_no_replay(work, victim, mutated)
+
+
+def _check_no_replay(work: Path, victim: Path, mutated: bytes) -> None:
     victim.write_bytes(mutated)
+    journal, = (work / JOURNAL_DIR_NAME).glob("*.jsonl")
+    snapshot = journal.read_bytes()
     for _ in range(2):
         result = _run(work, "--recover")
         _expect_bytes(victim, mutated, result)
         _expect(result.returncode == 4, result.stderr)
+        _expect(journal.read_bytes() == snapshot, "idle recovery changed the journal")
+
+
+def _case_failed_restore_verification(work: Path) -> None:
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from unittest.mock import patch
+
+    read = Path.read_bytes
+    for phase in ("dead", "live", "apply"):
+        folder = work.resolve() / phase
+        folder.mkdir()
+        (folder / ".git").mkdir()
+        victim = _victim(folder, b"old")
+        edits = ["--file", str(victim), "--old", "old", "--new", "new"]
+        armed = failed = False
+
+        def fail_verification(path):
+            nonlocal armed, failed
+            data = read(path)
+            if path == victim and data == b"new":
+                armed = True
+            if path == victim and data == b"old" and not failed and armed:
+                failed = True
+                raise PermissionError("verification denied")
+            return data
+
+        if phase == "dead":
+            _kill_mid_run(folder, *edits)
+            with patch.object(Path, "read_bytes", fail_verification):
+                finding, = scan_journal(folder / JOURNAL_DIR_NAME, recover=True)
+            _expect(finding.pending == [victim], "verification failure lost")
+        else:
+            written = RunJournal.written
+
+            def interrupt(journal, key):
+                written(journal, key)
+                if phase == "apply":
+                    raise JournalError("apply interrupted")
+
+            errors = io.StringIO()
+            with patch.object(Path, "read_bytes", fail_verification), \
+                    patch.object(RunJournal, "written", interrupt), \
+                    patch.object(sys, "argv", [__file__, *edits, *CMD_OK]), \
+                    patch.object(subprocess, "call", return_value=0), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(errors):
+                _expect(main() == 3, errors.getvalue())
+        _expect(failed and victim.read_bytes() == b"old", f"{phase}: missed verification")
+        _check_no_replay(folder, victim, b"new")
 
 
 def _case_legacy_recovery_requires_inspection(work: Path) -> None:
@@ -2487,6 +2561,7 @@ SELFTEST_CASES = (
     _case_live_guard_disk_full,
     _case_dead_guard_failures,
     _case_transient_original_guard_failure,
+    _case_failed_restore_verification,
     _case_legacy_recovery_requires_inspection,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
