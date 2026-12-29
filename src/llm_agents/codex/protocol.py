@@ -181,6 +181,15 @@ def _server_argv() -> list[str]:
     return [_codex_executable(), "app-server", "--stdio"]
 
 
+def check_server_available() -> None:
+    """Resolve the configured command before spawn displaces a thread.
+
+    Startup still resolves it again: this catches a missing installation,
+    not a command that disappears or fails during launch.
+    """
+    _server_argv()
+
+
 class AppServer:
     """One `codex app-server --stdio` process, spoken to over JSON-RPC.
 

@@ -5000,6 +5000,32 @@ def test_pool_refusal_leaves_send_timestamp_unchanged(tmp_path, monkeypatch):
     assert registry.get("w").touched != old
 
 
+@pytest.mark.parametrize("existing", [False, True])
+def test_missing_codex_refuses_spawn_before_claim(tmp_path, monkeypatch, existing):
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    monkeypatch.setattr(paths.tempfile, "tempdir", str(tmp_path / "temp"))
+    monkeypatch.setattr(protocol, "shutil", SimpleNamespace(which=lambda name: None))
+    registry = Registry()
+    registry.put(AgentRecord(name="other", thread_id="th-other"))
+    store = AgentStore("w")
+    if existing:
+        registry.put(AgentRecord(name="w", thread_id="th-old", turns=3))
+        store.write_answer("previous")
+        scratch = paths.scratch_dir("w")
+        scratch.mkdir(parents=True)
+        (scratch / "saved").write_text("work", encoding="utf-8")
+    before = registry.path.read_bytes()
+    args = cli.build_parser().parse_args([
+        "spawn", "w", "task", "--cwd", str(tmp_path), "--sandbox", "workspace-write"])
+    with pytest.raises(SystemExit, match="codex CLI not found"):
+        cli.cmd_spawn(args)
+    assert registry.path.read_bytes() == before
+    assert not store.archived() and not store.events_path.exists()
+    if existing:
+        assert store.read_answer() == "previous"
+        assert (scratch / "saved").read_text(encoding="utf-8") == "work"
+
+
 def test_keep_preserves_threadless_agent_without_suggesting_send(tmp_path, monkeypatch):
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
     registry = Registry()

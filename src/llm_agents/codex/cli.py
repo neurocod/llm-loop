@@ -35,7 +35,7 @@ from .events import (
     activity_turn, item_work, logged_main_thread, logged_turn_id, text_of,
 )
 from .gates import GatesError, required_gates, summary as gate_summary
-from .protocol import APPROVAL_META, N_TURN_COMPLETED
+from .protocol import APPROVAL_META, N_TURN_COMPLETED, check_server_available
 from .paths import agent_name, entered, invocation_root, scratch_dir, state_dir
 from .registry import AgentRecord, MESSAGE_REPORT, Registry, RegistryError
 from . import steer
@@ -321,6 +321,7 @@ def _claim_spawn(args: argparse.Namespace, registry: Registry, record: AgentReco
         if is_link(scratch):
             raise SystemExit(f"refusing linked scratch directory {scratch} "
                              "(symlink or junction)")
+    check_server_available()
     # Claim the name BEFORE the turn, and store the thread id as soon as the
     # server hands it over: both windows used to stay open for the whole turn,
     # which is minutes (see Registry.reserve and run_turn's `on_thread`).
