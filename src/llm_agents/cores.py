@@ -72,8 +72,9 @@ import tempfile
 import time
 import uuid
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
+from threading import Lock
 from typing import Callable, Iterator, Optional, Sequence
 
 from llm_loop import win_job
@@ -440,16 +441,38 @@ def labelled_run(run: str, *, env=None,
 
 
 class PhaseGrant:
-    """Pass a fresh instance to lease(). Resize only between child runs.
+    """Pass to one lease() at a time. Resize only between child runs.
 
     A reduction is voluntary and immediate. Recovering those cores is
     best-effort: never wait for capacity while holding another resource.
     """
 
     def __init__(self):
+        self._owner = Lock()
         self._transport = None
         self.held: Optional[int] = None
         self._supported = False
+        self._say = _say
+
+    @contextmanager
+    def _bind(self, say: Callable[[str], None]) -> Iterator[None]:
+        # Even an unleased fallback owns the phase until its block exits.
+        if not self._owner.acquire(blocking=False):
+            raise ValueError("phase control already in use")
+        try:
+            self._say = say
+            yield
+        finally:
+            self._transport = None
+            self.held = None
+            self._supported = False
+            self._say = _say
+            self._owner.release()
+
+    def _activate(self, cores: int, transport=None) -> None:
+        self.held = cores
+        if self._supported:
+            self._transport = transport
 
     @property
     def available(self) -> bool:
@@ -676,98 +699,80 @@ def lease(want: int, minimum: int = 1, label: str = "", wait_s: float = DEFAULT_
     is a grant, and an outer lease is never refused.
     """
     label = (label or "lease")[:agent_counter.MAX_LABEL_CHARS]
-    if phase is not None:
-        if phase.held is not None:
-            raise ValueError("phase control already in use")
-        phase.held = None
-        phase._supported = False
-    outer = _inherited()
-    if outer is not None:
-        cores = min(want, outer)
-        say(f"inside a lease of {outer}: {label} takes {cores} of it without a new one "
-            f"(inner runs side by side share it)")
-        if phase is not None:
-            phase.held = cores
+    with phase._bind(say) if phase is not None else nullcontext():
+        outer = _inherited()
+        if outer is not None:
+            cores = min(want, outer)
+            say(f"inside a lease of {outer}: {label} takes {cores} of it without a new one "
+                f"(inner runs side by side share it)")
+            if phase is not None:
+                phase._activate(cores)
+            yield cores
+            return
+
+        def unleased(reason: str) -> None:
+            """Say the fallback line, or the host's refusal and raise `NoBroker`."""
+            rule = host_policy.active().no_broker
+            refusal = rule(reason, label) if rule is not None else None
+            if refusal is not None:
+                code, line = refusal
+                say(line)
+                raise NoBroker(code, line)
+            say(f"no core broker ({reason}); {label} runs with its own defaults "
+                f"({_machine_cores()} cores on this machine)")
+
+        if os.name != "nt":
+            unleased("the broker speaks a Windows named pipe")
+            yield None
+            return
+        if os.environ.get(agent_counter.DISABLE_ENV, "").strip() == "0":
+            unleased(f"{agent_counter.DISABLE_ENV}=0")
+            yield None
+            return
+        reasons: list[str] = []
+        transport = None
         try:
+            cores: Optional[int] = None
+            why = ""
+            declined = False
+            try:
+                handle = (connect or agent_counter._open_or_start)(reasons.append)
+                if handle is None:
+                    why = reasons[0] if reasons else "no counter"
+                else:
+                    transport = transport_of(handle)
+                    cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
+                                            _drain=_drain, _phase=phase,
+                                            extend_wait=extend_wait,
+                                            reserve=reserve, try_only=try_only, now=now, slot=slot, run=run,
+                                            run_started=run_started, run_pid=run_pid, say=say)
+                    if cores == 0:
+                        say(line)
+                        cores = None
+                        declined = True
+                    elif cores is not None:
+                        say(line)
+                    else:
+                        why = line
+            except Exception as exc:  # noqa: BLE001 - see the docstring: the run goes on
+                cores = None
+                why = f"{type(exc).__name__}: {exc}"
+            if cores is None:
+                if transport is not None:
+                    # No grant, so nothing to hold — and a request the broker still
+                    # queues would be granted LATE, holding cores for a run that is
+                    # already going on without them.
+                    failed_transport, transport = transport, None
+                    failed_transport.close()
+                if not declined:
+                    unleased(why)
+            if phase is not None and cores is not None:
+                phase._activate(cores, transport)
             yield cores
         finally:
-            if phase is not None:
-                phase.held = None
-        return
-
-    def unleased(reason: str) -> None:
-        """Say the fallback line, or the host's refusal and raise `NoBroker`."""
-        rule = host_policy.active().no_broker
-        refusal = rule(reason, label) if rule is not None else None
-        if refusal is not None:
-            code, line = refusal
-            say(line)
-            raise NoBroker(code, line)
-        say(f"no core broker ({reason}); {label} runs with its own defaults "
-            f"({_machine_cores()} cores on this machine)")
-
-    if os.name != "nt":
-        unleased("the broker speaks a Windows named pipe")
-        yield None
-        return
-    if os.environ.get(agent_counter.DISABLE_ENV, "").strip() == "0":
-        unleased(f"{agent_counter.DISABLE_ENV}=0")
-        yield None
-        return
-    reasons: list[str] = []
-    transport = None
-    cores: Optional[int] = None
-    why = ""
-    declined = False
-    try:
-        handle = (connect or agent_counter._open_or_start)(reasons.append)
-        if handle is None:
-            why = reasons[0] if reasons else "no counter"
-        else:
-            transport = transport_of(handle)
-            cores, line = negotiate(transport, want, minimum, label, wait_s, job=job,
-                                    _drain=_drain, _phase=phase,
-                                    extend_wait=extend_wait,
-                                    reserve=reserve, try_only=try_only, now=now, slot=slot, run=run,
-                                    run_started=run_started, run_pid=run_pid, say=say)
-            if cores == 0:
-                say(line)
-                cores = None
-                declined = True
-            elif cores is not None:
-                say(line)
-            else:
-                why = line
-    except KeyboardInterrupt:
-        if transport is not None:
-            transport.close()
-        raise
-    except Exception as exc:  # noqa: BLE001 - see the docstring: the run goes on
-        cores = None
-        why = f"{type(exc).__name__}: {exc}"
-    if cores is None:
-        if transport is not None:
-            # No grant, so nothing to hold — and a request the broker still
-            # queues would be granted LATE, holding cores for a run that is
-            # already going on without them.
-            transport.close()
-            transport = None
-        if not declined:
-            unleased(why)
-    try:
-        if phase is not None:
-            phase.held = cores
-            if cores is not None and phase._supported:
-                phase._say = say
-                phase._transport = transport
-        yield cores
-    finally:
-        # Returning the lease is this close and nothing else.
-        if phase is not None:
-            phase._transport = None
-            phase.held = None
-        if transport is not None:
-            transport.close()
+            # Returning the lease is this close and nothing else.
+            if transport is not None:
+                transport.close()
 
 
 def _create_job(say: Callable[[str], None]) -> Optional[Job]:

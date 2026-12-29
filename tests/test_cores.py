@@ -158,23 +158,48 @@ def test_phase_legacy_and_inherited(wire, monkeypatch):
 
 
 @windows_only
-@pytest.mark.parametrize("mode", ["failed", "legacy", "inherited"])
+@pytest.mark.parametrize("mode", ["failed", "legacy", "inherited", "unleased"])
 def test_phase_reuse_requires_lease_exit(wire, monkeypatch, mode):
     phase = cores.PhaseGrant()
     if mode == "inherited":
         monkeypatch.setenv(cores.LEASE_ENV, "4")
     counter = FakeCounter(_grant(4, shrink=True, grow=mode == "failed"), cores.Closed)
     second = FakeCounter(_grant(3, shrink=True, grow=True))
-    with cores.lease(8, phase=phase, **wire["options"](counter)):
-        assert phase.resize(8) == 4 and not phase.available
+    options = wire["options"](counter, handle=None if mode == "unleased" else object())
+    expected = None if mode == "unleased" else 4
+    with cores.lease(8, phase=phase, **options):
+        assert phase.resize(8) == expected and not phase.available
         with pytest.raises(ValueError, match="already in use"):
             with cores.lease(8, phase=phase, **wire["options"](second)):
                 pytest.fail("reused an active phase")
-        assert phase.held == 4 and not second.sent
+        assert phase.held == expected and not second.sent
     monkeypatch.delenv(cores.LEASE_ENV, raising=False)
     with cores.lease(8, phase=phase, **wire["options"](second)):
         assert phase.held == 3 and phase.available
     assert phase.held is None and second.closed
+
+
+@windows_only
+@pytest.mark.parametrize("during_entry", [True, False])
+def test_phase_reusable_after_interrupt(wire, during_entry):
+    phase = cores.PhaseGrant()
+    counter = FakeCounter(_grant(4, shrink=True, grow=True))
+    options = wire["options"](counter)
+
+    def interrupt(line):
+        raise KeyboardInterrupt
+
+    if during_entry:
+        options["say"] = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        with cores.lease(8, phase=phase, **options):
+            assert not during_entry and phase.available
+            raise KeyboardInterrupt
+    assert counter.closed and phase.held is None and not phase.available
+
+    legacy = FakeCounter(_grant(3, shrink=True))
+    with cores.lease(8, phase=phase, **wire["options"](legacy)):
+        assert not phase.available and phase.resize(1) == 3
 
 
 @windows_only
