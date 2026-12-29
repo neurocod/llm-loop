@@ -111,7 +111,7 @@ from replace_in_file import (  # noqa: E402  (needs the path line above)
 import try_patch_journal  # noqa: E402
 from try_patch_journal import (  # noqa: E402
     JOURNAL_DIR_NAME, JournalError, RunJournal, invalidate_bytecode,
-    journal_dir, preflight, scan_journal,
+    journal_dir, preflight, report, scan_journal,
 )
 
 # Test-only: set to N, die after writing the N-th file, the way TaskStop kills
@@ -297,7 +297,7 @@ def _write_mutation(plan: Touched, key: Path, journal: RunJournal) -> None:
                         or stream.read() != plan.original.encode("utf-8")):
                     raise EditError(f"cannot write {plan.display}: target changed before write")
                 if attempt:
-                    print(f"try_patch: {failure}; retrying once", file=sys.stderr)
+                    report(f"try_patch: {failure}; retrying once", file=sys.stderr)
                 # A refused open or a foreign edit must not leave a recovery
                 # claim on a file we never attempted to change.
                 journal.record(key, plan.original, plan.expected, plan.identity)
@@ -534,13 +534,13 @@ def main() -> int:
             journal.written(key)
             invalidate_bytecode(plan.display)
             for line in plan.diagnostics:
-                print(line)
+                report(line)
             if os.environ.get(SELFTEST_DIE_ENV) == str(len(touched)):
                 # The selftest's stand-in for TaskStop: gone without a `finally`
                 # after that many files were written.
                 os._exit(SELFTEST_DIE_CODE)
     except (EditError, JournalError) as exc:
-        print(f"try_patch: {exc}", file=sys.stderr)
+        report(f"try_patch: {exc}", file=sys.stderr)
         restored = restore(touched, journal, applying=True)
         return 2 if restored else 3
     except BaseException:
@@ -579,19 +579,21 @@ def main() -> int:
             location = f" {void_file}" if void_file is not None else ""
             detail = "interrupted" if interrupted else str(exc)
             reason = f"cannot prepare verdict marker{location}: {detail}"
-            print(f"try_patch: {reason}", file=sys.stderr)
+            report(f"try_patch: {reason}", file=sys.stderr)
             # An interrupt can precede even the first offset lookup.
             targets = offsets or dict.fromkeys(inherited_paths().values(), 0)
             _propagate_void(reason, void_file, targets)
         elif interrupted:
-            print("try_patch: interrupted", file=sys.stderr)
+            report("try_patch: interrupted", file=sys.stderr)
         else:
-            print(f"try_patch: cannot run the command: {exc}", file=sys.stderr)
+            report(f"try_patch: cannot run the command: {exc}", file=sys.stderr)
     finally:
         if options.keep:
             # Asked for, so not a mutation to undo behind the caller's back.
-            journal.finish(remove=True)
-            print("try_patch: --keep, files left mutated")
+            restored = not journal.guard_restore()
+            journal.finish(remove=restored)
+            if restored:
+                report("try_patch: --keep, files left mutated")
         else:
             restored = restore(touched, journal)
         for void_file in markers.values():
@@ -601,7 +603,7 @@ def main() -> int:
             voided = voided or reason
 
     if voided:
-        print(f"try_patch: the command said it judged nothing ({VOID_FILE_ENV}): "
+        report(f"try_patch: the command said it judged nothing ({VOID_FILE_ENV}): "
               f"{voided}", file=sys.stderr)
     if not restored:
         # A failed restore outranks whatever the command reported: the tree is
@@ -844,11 +846,11 @@ def restore(touched: "dict[Path, Touched]", journal: RunJournal, *, applying: bo
         try:
             if applying:
                 if _rollback_apply(entry, key):
-                    print(f"try_patch: restored {path}")
+                    report(f"try_patch: restored {path}")
                 continue
             current, _ = read_text(path)
             if current not in (entry.expected, entry.original):
-                print(f"try_patch: {path} was changed by the command; "
+                report(f"try_patch: {path} was changed by the command; "
                       "those changes are being discarded with the mutation",
                       file=sys.stderr)
             write_text(path, entry.original)
@@ -856,12 +858,12 @@ def restore(touched: "dict[Path, Touched]", journal: RunJournal, *, applying: bo
             check, _ = read_text(path)
             if check != entry.original:
                 pending.add(key)
-                print(f"try_patch: RESTORE FAILED for {path}", file=sys.stderr)
+                report(f"try_patch: RESTORE FAILED for {path}", file=sys.stderr)
             else:
-                print(f"try_patch: restored {path}")
+                report(f"try_patch: restored {path}")
         except (EditError, OSError) as exc:
             pending.add(key)
-            print(f"try_patch: RESTORE FAILED for {path}: {exc}",
+            report(f"try_patch: RESTORE FAILED for {path}: {exc}",
                   file=sys.stderr)
     journal.finish(remove=not pending, pending=pending)
     return not pending
@@ -1780,11 +1782,15 @@ def _case_last_sibling_guard(work: Path) -> None:
 def _case_live_guard_disk_full(work: Path) -> None:
     """Even with no space to append, restore what we can without replay."""
     import io
-    from contextlib import redirect_stderr, redirect_stdout
+    from contextlib import ExitStack, redirect_stderr, redirect_stdout
     from unittest.mock import patch
 
     append = try_patch_journal._append_state
-    for phase in ("record", "command"):
+    class FullLog(io.StringIO):
+        def write(self, text):
+            raise OSError(errno.ENOSPC, "log full")
+
+    for phase in ("record", "command", "keep", "blocked"):
         folder = work / phase
         folder.mkdir()
         (folder / ".git").mkdir()
@@ -1794,13 +1800,31 @@ def _case_live_guard_disk_full(work: Path) -> None:
             path.write_bytes(b"old")
             argv.extend(["--file", str(path), "--old", "old", "--new", "new"])
         full = False
+        torn = False
+        emergency = False
+        if phase == "keep":
+            argv.append("--keep")
 
         def no_space(handle, state, path):
             nonlocal full
             if phase == "record" and len(state["files"]) == 2:
                 full = True
-            if full:
-                raise JournalError("disk full")
+            if not full or torn:
+                return append(handle, state, path)
+            write = handle.write
+
+            def partial(data):
+                nonlocal torn, emergency
+                if not torn:
+                    torn = True
+                    return write(data[:7])
+                if data == b"\t":
+                    emergency = True
+                    if phase != "blocked":
+                        return write(data)
+                raise OSError(errno.ENOSPC, "journal full")
+
+            stack.enter_context(patch.object(handle, "write", partial))
             append(handle, state, path)
 
         def command(*args, **kwargs):
@@ -1808,18 +1832,76 @@ def _case_live_guard_disk_full(work: Path) -> None:
             full = True
             return 0
 
-        errors = io.StringIO()
-        with patch.object(sys, "argv", argv + CMD_OK), patch.object(subprocess, "call", command), \
+        errors = FullLog()
+        with ExitStack() as stack, patch.dict(os.environ, _selftest_env(), clear=True), \
+                patch.object(sys, "argv", argv + CMD_OK), patch.object(subprocess, "call", command), \
                 patch.object(try_patch_journal, "_append_state", no_space), \
                 patch.object(try_patch_journal, "_remove_entry") as remove, \
                 redirect_stdout(io.StringIO()), redirect_stderr(errors):
-            status = main()
-        _expect(status == (2 if phase == "record" else 0) and full and remove.called
-                and first.read_bytes() == second.read_bytes() == b"old", errors.getvalue())
+            try:
+                status = main()
+            except OSError as exc:
+                raise SelftestFailure(f"{phase}: logging interrupted rollback: {exc}") from exc
+        expected = b"new" if phase in ("keep", "blocked") else b"old"
+        _expect(status == {"record": 2, "blocked": 3}.get(phase, 0) and torn and emergency
+                and remove.called == (phase != "blocked")
+                and first.read_bytes() == second.read_bytes() == expected,
+                f"{phase}: exit {status}, torn={torn}, emergency={emergency}")
+        if phase == "blocked":
+            _expect(any((folder / JOURNAL_DIR_NAME).glob("*.jsonl")), "lost blocked journal")
+            continue
         first.write_bytes(b"new")
         result = _run(folder, "--recover")
         _expect(result.returncode == 4, result.stderr)
         _expect_bytes(first, b"new", result)
+
+
+def _case_dead_guard_failures(work: Path) -> None:
+    from unittest.mock import patch
+
+    append = try_patch_journal._append_state
+    for fault in ("original", "mutation", "legacy", "guard_edit"):
+        folder = work / fault
+        folder.mkdir()
+        (folder / ".git").mkdir()
+        victim = _victim(folder)
+        other = folder / "other.cpp"
+        other.write_bytes(GUARDS)
+        _kill_mid_run(folder, *_flip("guardA"), "--file", "other.cpp",
+                      "--old", "guardB = true;", "--new", "guardB = false;", after_files=2)
+        mutated = victim.read_bytes()
+        other.write_bytes(b"independent")
+        directory = folder / JOURNAL_DIR_NAME
+        journal, = directory.glob("*.jsonl")
+        if fault == "original":
+            victim.write_bytes(GUARDS)
+        if fault == "legacy":
+            journal.write_bytes(journal.read_bytes().lstrip(b" "))
+        before = journal.read_bytes()
+
+        def fail(handle, state, path):
+            if fault != "guard_edit":
+                raise JournalError("journal full")
+            append(handle, state, path)
+            if all(item.get("manual") for item in state["files"]):
+                victim.write_bytes(b"saved during guard")
+
+        with patch.object(try_patch_journal, "_append_state", fail):
+            finding, = scan_journal(directory, recover=True)
+        _expect(other.read_bytes() == b"independent", fault)
+        if fault == "legacy":
+            _expect(victim.read_bytes() == mutated and journal.read_bytes() == before
+                    and any("journal full" in msg for _, msg in finding.unresolved),
+                    "legacy journal did not fail closed")
+        elif fault == "guard_edit":
+            _expect(victim.read_bytes() == b"saved during guard", "lost edit during guard")
+        else:
+            _expect(victim.read_bytes() == GUARDS and journal.read_bytes().startswith(b"\t"),
+                    f"{fault}: missing emergency guard or restore")
+            victim.write_bytes(mutated)
+            result = _run(folder, "--recover")
+            _expect(result.returncode == 4, result.stderr)
+            _expect_bytes(victim, mutated, result)
 
 
 def _case_legacy_recovery_requires_inspection(work: Path) -> None:
@@ -2355,6 +2437,7 @@ SELFTEST_CASES = (
     _case_interrupted_settlement,
     _case_last_sibling_guard,
     _case_live_guard_disk_full,
+    _case_dead_guard_failures,
     _case_legacy_recovery_requires_inspection,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,

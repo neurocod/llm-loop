@@ -218,12 +218,36 @@ def _settled(state: dict, pending=()) -> dict:
     return {**state, "targets": [item["path"] for item in files], "files": files}
 
 
+def report(message: str, *, file=None) -> None:
+    """A failed log stream must never interrupt cleanup."""
+    try:
+        print(message, file=file)
+    except (OSError, ValueError):
+        pass
+
+
 def _guard_batch(handle, state: dict, path: Path) -> None:
     # If settlement is interrupted, a later scan cannot tell a restored
     # sibling edited back to the mutation from an outstanding mutation.
     if any(not item.get("manual") for item in state["files"]):
         guarded = [{**item, "manual": True} for item in state["files"]]
-        _append_state(handle, {**state, "files": guarded}, path)
+        try:
+            _append_state(handle, {**state, "files": guarded}, path)
+        except JournalError as exc:
+            # A stale handle surviving unlink must also see the guard. Only
+            # newer entries reserve this byte. Never overwrite legacy JSON.
+            try:
+                handle.seek(0)
+                if handle.read(1) != b" ":
+                    raise OSError("no reserved guard byte")
+                handle.seek(0)
+                if handle.write(b"\t") != 1:
+                    raise OSError("short guard write")
+                os.fsync(handle.fileno())
+            except OSError as failure:
+                raise JournalError(f"{exc}; cannot guard {path}: {failure}") from failure
+            report(f"try_patch: {exc}; disabled automatic recovery for {path}",
+                   file=sys.stderr)
 
 
 class RunJournal:
@@ -298,19 +322,8 @@ class RunJournal:
             try:
                 _guard_batch(entry.handle, entry.state, entry.path)
             except JournalError as exc:
-                print(f"try_patch: {exc}; disabling automatic recovery for {entry.path}",
-                      file=sys.stderr)
-                # Use an already allocated byte. Even an old open handle
-                # surviving unlink must not replay a successful live rollback.
-                try:
-                    entry.handle.seek(0)
-                    if entry.handle.write(b"\t") != 1:
-                        raise OSError("short guard write")
-                    os.fsync(entry.handle.fileno())
-                except OSError as failure:
-                    print(f"try_patch: RESTORE FAILED: cannot guard {entry.path}: {failure}",
-                          file=sys.stderr)
-                    blocked.update(Path(item["path"]) for item in entry.state["files"])
+                blocked.update(Path(item["path"]) for item in entry.state["files"])
+                report(f"try_patch: RESTORE FAILED: {exc}", file=sys.stderr)
         return blocked
 
     def _append(self, entry: _OpenEntry) -> None:
@@ -374,7 +387,7 @@ class RunJournal:
                 try:
                     _append_state(entry.handle, settled, entry.path)
                 except JournalError as exc:
-                    print(f"try_patch: cannot settle {entry.path}: {exc}", file=sys.stderr)
+                    report(f"try_patch: cannot settle {entry.path}: {exc}", file=sys.stderr)
             _unlock(entry.handle)
             entry.handle.close()
             if discard:
@@ -456,7 +469,7 @@ def scan_journal(folder: Path, recover: bool,
                     try:
                         _append_state(handle, _settled(state, finding.pending), path)
                     except JournalError as exc:
-                        print(f"try_patch: cannot settle {path}: {exc}", file=sys.stderr)
+                        report(f"try_patch: cannot settle {path}: {exc}", file=sys.stderr)
             if not finding.live:
                 _unlock(handle)
         if remove:
@@ -537,6 +550,14 @@ def _settle_file(item: dict, finding: Finding, guard) -> None:
         finding.unresolved.append((victim, f"cannot read it ({exc})"))
         return
     if current == original:
+        if guard is not None and not item.get("manual"):
+            # Even a no-write retirement must survive a failed settlement:
+            # a later independent save can match the former mutation.
+            try:
+                guard()
+            except JournalError as exc:
+                finding.pending.append(victim)
+                finding.unresolved.append((victim, str(exc)))
         return  # restored after all, or killed before the mutation landed
     finding.pending.append(victim)
     if item.get("manual"):
@@ -549,7 +570,10 @@ def _settle_file(item: dict, finding: Finding, guard) -> None:
         return
     try:
         restore_verified(victim, item.get("identity"), mutated, original, guard)
-    except (OSError, JournalError) as exc:
+    except JournalError as exc:
+        finding.unresolved.append((victim, str(exc)))
+        return
+    except OSError as exc:
         finding.unresolved.append((victim, f"cannot write it ({exc})"))
         return
     finding.pending.remove(victim)
@@ -574,11 +598,11 @@ def preflight(folder: Path, targets: "set[Path]",
     for finding in findings:
         who = finding.who
         for victim in finding.recovered:
-            print(f"try_patch: RECOVERED {victim}: unfinished try_patch run "
+            report(f"try_patch: RECOVERED {victim}: unfinished try_patch run "
                   f"({who}), mutation undone",
                   file=sys.stderr)
         if finding.error:
-            print(f"try_patch: cannot open journal entry {finding.entry} "
+            report(f"try_patch: cannot open journal entry {finding.entry} "
                   f"({finding.error}); what it holds is unknown, going ahead",
                   file=sys.stderr)
             continue
@@ -586,11 +610,11 @@ def preflight(folder: Path, targets: "set[Path]",
         if finding.live:
             for victim in clash:
                 go = False
-                print(f"try_patch: {victim} is claimed by a live try_patch run "
+                report(f"try_patch: {victim} is claimed by a live try_patch run "
                       f"({who}); two runs on one file restore each other's "
                       f"mutations -- wait for it", file=sys.stderr)
             if recovering:
-                print(f"try_patch: live run ({who}), left alone: {finding.entry}")
+                report(f"try_patch: live run ({who}), left alone: {finding.entry}")
             continue
         for victim, problem in finding.unresolved:
             targeted = victim.resolve() in targets
@@ -599,9 +623,9 @@ def preflight(folder: Path, targets: "set[Path]",
             verdict = ("left as it is" if recovering else
                        "refusing, it is a target of this run" if targeted else
                        "not a target of this run, going ahead")
-            print(f"try_patch: unfinished run ({who}) cannot be undone automatically "
+            report(f"try_patch: unfinished run ({who}) cannot be undone automatically "
                   f"-- {victim}: {problem}. Inspect {finding.entry} and preserve "
                   f"independent edits ({verdict}).", file=sys.stderr)
     if recovering and not findings:
-        print(f"try_patch: nothing to recover in {folder}")
+        report(f"try_patch: nothing to recover in {folder}")
     return go
