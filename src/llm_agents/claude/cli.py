@@ -132,7 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
             waiting.add_argument("--timeout", type=seconds, default=90,
                                  help="Wait window in seconds, not a task deadline (default 90)")
             waiting.add_argument("--until-done", dest="timeout", action="store_const", const=None,
-                                 help="Wait without a deadline; remind on stderr every 30 minutes to check progress")
+                                 help="Wait without a deadline with reminders every 30 minutes. "
+                                      "Repeated launch failures without progress end the wait without "
+                                      "cancelling the turn. Use the printed command to resume.")
         cmd.add_argument("--json", action="store_true")
     cmd = sub.add_parser("status", aliases=["list_agents"],
                          help="List recent and active agents and recover abandoned workers")
@@ -267,14 +269,53 @@ def _wait_and_emit(store, agent, turn, args):
                        profile=agent["options"].get("profile", "configured"))
 
 
-def _recover_wait(store, result, *, cwd, failures, unlimited):
+class _WaitLaunchError(RuntimeError):
+    def __init__(self, name, turn, message):
+        super().__init__(message)
+        self.name = name
+        self.turn = turn
+
+
+class _WaitRecovery:
+    def __init__(self):
+        self.failures = 0
+        self.error = None
+        self.busy = False
+        self.status = None
+        self.activity = (0, 0)
+
+    def observe(self, store, result, target):
+        # Only inspect logs after launch trouble. Keep a high-water mark so
+        # a disappearing stream cannot repeatedly reset the failure limit.
+        self.busy = False
+        previous = self.activity
+        running = target.running_turn
+        if running is not None:
+            directory = store.root / result["name"]
+            prefix = f"turn-{running:04d}"
+            try:
+                logs = directory.glob(f"{prefix}-follow-up-*/events.jsonl")
+                stamp = max((p.stat().st_mtime_ns for p in logs), default=0)
+                primary = directory / prefix / "events.jsonl"
+                if primary.exists():
+                    stamp = max(stamp, primary.stat().st_mtime_ns)
+                if stamp:
+                    self.activity = max(previous, (running, stamp))
+            except OSError:
+                pass
+        if self.activity > previous or self.status != result["status"]:
+            self.status = result["status"]
+            self.failures = 0
+            self.error = None
+
+
+def _recover_wait(store, result, *, target, recovery, unlimited):
     name, turn = result["name"], result["turn"]
     try:
-        launch(store, name, cwd=cwd)
+        launch(store, name, cwd=target.cwd)
     except OSError as exc:
         # Probing the worker lock can turn away a starting worker. A recorded
         # owner may be stale, but can also be draining an earlier turn.
-        failures += 1
         try:
             result, snapshot = turn_result(store, name, turn)
         except sqlite3.OperationalError as busy:
@@ -282,32 +323,38 @@ def _recover_wait(store, result, *, cwd, failures, unlimited):
                 raise
             snapshot = None
         if result["status"] not in {"queued", "running"}:
-            return result, 0, None
+            return result
+        recovery.observe(store, result, snapshot or target)
+        recovery.failures += 1
+        failures = recovery.failures
         unowned = snapshot is not None and not snapshot.has_owner and result["status"] == "queued"
         if unowned or failures >= MAX_RECOVERY_FAILURES:
             reason = ("No owner recorded" if unowned else
                       f"Worker state unknown after {failures} consecutive launch failures")
-            raise RuntimeError(f"{name} turn {turn} accepted. Worker launch failed: {exc}. {reason}. "
-                               "Do not resubmit. After fixing the launch error, retry: "
-                               f"{_wait_command(store.root, name, turn)}") from exc
+            raise _WaitLaunchError(
+                name, turn, f"{name} turn {turn} accepted. Worker launch failed: {exc}. {reason}. "
+                f"Do not resubmit. After fixing the launch error, retry: {_wait_command(store.root, name, turn)}"
+            ) from exc
         detail = ("Registry busy, owner unknown." if snapshot is None else
                   "The recorded worker may have exited.")
         retry = f" Retrying in {WAIT_RECOVERY_SECONDS}s." if unlimited else ""
         print(f"[claude:{name}] Turn {turn} accepted. Worker launch failed: {exc}; "
               f"waiting continues. {detail}{retry} Fix persistent launch errors. Do not resubmit.",
               file=sys.stderr, flush=True)
-        return result, failures, f"{exc}. {detail}"
-    return result, 0, None
+        recovery.error = str(exc)
+        recovery.busy = snapshot is None
+    else:
+        recovery.failures = 0
+        recovery.error = None
+    return result
 
 
 def _wait_result(store, name, turn, started, deadline, *, queued=False):
-    failures = 0
-    recovery_error = None
+    recovery = _WaitRecovery()
     try:
         result, target = turn_result(store, name, turn)
         if not queued and result["status"] in {"queued", "running"}:
-            result, failures, recovery_error = _recover_wait(
-                store, result, cwd=target.cwd, failures=0, unlimited=deadline is None)
+            result = _recover_wait(store, result, target=target, recovery=recovery, unlimited=deadline is None)
     except sqlite3.OperationalError as exc:
         # Only a successful create/enqueue proves this exact turn exists.
         if not queued or not is_busy(exc):
@@ -320,6 +367,8 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
         time.sleep(1 if deadline is None else min(0.1, max(0, deadline - time.monotonic())))
         try:
             result, target = turn_result(store, name, result["turn"])
+            if recovery.failures:
+                recovery.observe(store, result, target)
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
@@ -329,8 +378,7 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
         if deadline is None and result["status"] in {"queued", "running"}:
             now = time.monotonic()
             if now >= next_recovery and target is not None:
-                result, failures, recovery_error = _recover_wait(
-                    store, result, cwd=target.cwd, failures=failures, unlimited=True)
+                result = _recover_wait(store, result, target=target, recovery=recovery, unlimited=True)
                 if result["status"] not in {"queued", "running"}:
                     return result
                 next_recovery = now + WAIT_RECOVERY_SECONDS
@@ -341,8 +389,8 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
                       "if edits are expected. Read-only reviews may leave the tree unchanged. "
                       f"Waiting continues. Logs: {result['log_dir']}", file=sys.stderr, flush=True)
                 next_reminder = now + WAIT_REMINDER_SECONDS
-    if recovery_error is not None and result["status"] in {"queued", "running"}:
-        result["recovery_error"] = recovery_error
+    if recovery.error is not None and result["status"] in {"queued", "running"}:
+        result["recovery_error"] = recovery.error + (". Registry busy, owner unknown." if recovery.busy else "")
     return result
 
 
@@ -561,7 +609,10 @@ def _run(args, review_hint=None) -> int:
             message += (f" in {store.root}. For another checkout, pass "
                         "--state-dir <absolute path to the spawn registry> before the command.")
         if getattr(args, "json", False):
-            print(json.dumps({"status": "error", "error": message}, ensure_ascii=False))
+            error = {"status": "error", "error": message}
+            if isinstance(exc, _WaitLaunchError):
+                error.update(accepted=True, name=exc.name, turn=exc.turn)
+            emit(error, True)
         else:
             print(f"claude_agent: {message}", file=sys.stderr)
         return 1

@@ -66,6 +66,7 @@ class WorkerTarget(NamedTuple):
     name: str
     cwd: str
     has_owner: bool
+    running_turn: int | None
 
 
 class Store:
@@ -360,4 +361,11 @@ class Store:
                     result["context"] = agent["context"]
             if row["outcome"]:
                 result.update(json.loads(row["outcome"]))
-            return result, WorkerTarget(agent["name"], agent["cwd"], bool(agent["owner"]))
+            running = turn if row["status"] == "running" else None
+            if row["status"] == "queued" and agent["owner"] and turn > 1:
+                # A worker can be making progress on the preceding request.
+                active = db.execute("SELECT turn FROM turns WHERE name = ? AND turn < ? "
+                                    "AND status = 'running'", (name, turn)).fetchone()
+                if active:
+                    running = active["turn"]
+            return result, WorkerTarget(agent["name"], agent["cwd"], bool(agent["owner"]), running)
