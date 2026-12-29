@@ -2549,22 +2549,42 @@ def _interrupt_keep(phase: str) -> None:
         guard = try_patch_journal._guard_batch
         failed = []
 
-        def block_first(handle, state, path):
-            if failed == ["append", "byte"]:
-                die()
+        def block_first(handle, state, path, *args):
+            if failed:
+                if phase == "second_guard" and failed == ["append", "byte"]:
+                    die()
+                return guard(handle, state, path, *args)
+
+            write = handle.write
 
             def full(data):
+                if phase == "emergency_report" and data == b"\t":
+                    return write(data)
                 failed.append("byte" if data == b"\t" else "append")
                 raise OSError(errno.ENOSPC, "guard denied")
 
+            if phase == "failure_report":
+                # Keep failing through the smaller fallback settlement.
+                handle.write = full
+                return guard(handle, state, path, *args)
             with patch.object(handle, "write", full):
-                guard(handle, state, path)
+                return guard(handle, state, path, *args)
+
+        def stop_at_report(message, *, file=None):
+            if phase == "failure_report" and "--keep failed" in message:
+                if failed == ["append", "byte", "append"]:
+                    die()
+            if phase == "emergency_report" and "disabled automatic recovery" in message:
+                die()
 
         try_patch_journal._guard_batch = block_first
+        if phase.endswith("_report"):
+            try_patch_journal.report = stop_at_report
 
 
 def _case_keep_interrupted_cleanup(work: Path) -> None:
-    for phase in ("unlock", "unlink", "settle", "second_guard"):
+    for phase in ("unlock", "unlink", "settle", "second_guard",
+                  "failure_report", "emergency_report"):
         folder = work / phase
         folder.mkdir()
         _check_interrupted_keep(folder, phase)
@@ -2594,13 +2614,16 @@ def _check_interrupted_keep(work: Path, phase: str) -> None:
     if phase == "second_guard":
         # Only the first tree has had a chance to protect its edit.
         victims = victims[:1]
+    elif phase == "failure_report":
+        # The first journal accepted no protection writes.
+        victims = victims[1:]
     for victim in victims:
         _expect(any(journal_dir(victim).glob("*.jsonl")), "missing interrupted entry")
         for _ in range(2):
             result = _run(victim.parent, "--recover")
             _expect_bytes(victim, b"new", result)
-            # Before the first normal settlement both guards are manual.
-            pending = phase == "settle"
+            # Before normal settlement the protected entries are manual.
+            pending = phase in ("settle", "failure_report", "emergency_report")
             _expect(result.returncode == (4 if pending else 0), f"{phase}: {result.stderr}")
             _expect(any(journal_dir(victim).glob("*.jsonl")) == pending,
                     f"{phase}: unexpected journal after recovery of {victim}")

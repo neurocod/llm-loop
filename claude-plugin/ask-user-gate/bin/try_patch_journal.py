@@ -226,7 +226,7 @@ def report(message: str, *, file=None) -> None:
         pass
 
 
-def _guard_batch(handle, state: dict, path: Path) -> None:
+def _guard_batch(handle, state: dict, path: Path, deferred: "list[str] | None" = None) -> None:
     # If settlement is interrupted, a later scan cannot tell a restored
     # sibling edited back to the mutation from an outstanding mutation.
     if any(not item.get("manual") for item in state["files"]):
@@ -246,8 +246,11 @@ def _guard_batch(handle, state: dict, path: Path) -> None:
                 os.fsync(handle.fileno())
             except OSError as failure:
                 raise JournalError(f"{exc}; cannot guard {path}: {failure}") from failure
-            report(f"try_patch: {exc}; disabled automatic recovery for {path}",
-                   file=sys.stderr)
+            message = f"try_patch: {exc}; disabled automatic recovery for {path}"
+            if deferred is None:
+                report(message, file=sys.stderr)
+            else:
+                deferred.append(message)
 
 
 class RunJournal:
@@ -389,9 +392,11 @@ class RunJournal:
         # Protect every tree before cleanup of the first can stall or die.
         fallback = {}
         if keep:
+            # Even a successful print can block on a full stderr pipe.
+            diagnostics = []
             for entry in self.entries.values():
                 try:
-                    _guard_batch(entry.handle, entry.state, entry.path)
+                    _guard_batch(entry.handle, entry.state, entry.path, diagnostics)
                 except JournalError:
                     # The smaller empty settlement may still fit. Do not
                     # wait for another tree's guard before trying it.
@@ -400,8 +405,10 @@ class RunJournal:
                         fallback[entry.path] = True
                     except JournalError as exc:
                         fallback[entry.path] = False
-                        report(f"try_patch: --keep failed for {entry.path}: {exc}. "
-                               "The next recovery may undo the kept edits", file=sys.stderr)
+                        diagnostics.append(f"try_patch: --keep failed for {entry.path}: {exc}. "
+                                           "The next recovery may undo the kept edits")
+            for message in diagnostics:
+                report(message, file=sys.stderr)
         cleanup = []
         for entry in self.entries.values():
             if entry.path in fallback:
