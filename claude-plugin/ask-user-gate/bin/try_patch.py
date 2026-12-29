@@ -2516,12 +2516,43 @@ def _case_a_finished_entry_is_never_recovered(work: Path) -> None:
     real_remove = try_patch_journal._remove_entry
     try_patch_journal._remove_entry = lambda path: None
     try:
-        journal.finish(remove=True)
+        _expect(journal.finish(remove=True, keep=True), "failed to protect kept edit")
     finally:
         try_patch_journal._remove_entry = real_remove
-    scan_journal(journal_dir(victim), recover=True)
+    finding, = scan_journal(journal_dir(victim), recover=True)
+    _expect(not finding.pending, "kept edit still pending after settlement")
     _expect(victim.read_bytes() == mutated.encode(),
             "a finished entry was replayed and undid a --keep")
+
+
+def _case_keep_interrupted_cleanup(work: Path) -> None:
+    """A kill at the first unlink must leave both trees protected."""
+    script = Path(__file__).resolve()
+    argv = [str(script), "--keep"]
+    victims = []
+    for name in ("first", "second"):
+        tree = work.resolve() / name
+        tree.mkdir()
+        (tree / ".git").mkdir()
+        victim = _victim(tree, b"old")
+        victims.append(victim)
+        argv.extend(["--file", str(victim), "--old", "old", "--new", "new"])
+    runner = (
+        "import os, sys\n"
+        f"sys.path.insert(0, {str(script.parent)!r})\n"
+        "import try_patch, try_patch_journal\n"
+        f"try_patch_journal._remove_entry = lambda path: os._exit({SELFTEST_DIE_CODE})\n"
+        f"sys.argv = {argv + CMD_OK!r}\n"
+        "sys.exit(try_patch.main())\n")
+    killed = subprocess.run([sys.executable, "-c", runner], cwd=work,
+                            capture_output=True, text=True, env=_selftest_env())
+    _expect(killed.returncode == SELFTEST_DIE_CODE, killed.stderr)
+    for victim in victims:
+        _expect(any(journal_dir(victim).glob("*.jsonl")), "missing interrupted entry")
+        for _ in range(2):
+            result = _run(victim.parent, "--recover")
+            _expect_bytes(victim, b"new", result)
+            _expect(result.returncode in (0, 4), result.stderr)
 
 
 SELFTEST_CASES = (
@@ -2582,6 +2613,7 @@ SELFTEST_CASES = (
     _case_killed_between_two_files,
     _case_an_unterminated_line_does_not_count,
     _case_a_finished_entry_is_never_recovered,
+    _case_keep_interrupted_cleanup,
 )
 
 

@@ -386,27 +386,32 @@ class RunJournal:
         "recover" the very mutation --keep was asked to keep.
         Return False if a kept mutation is still at risk of recovery.
         """
-        safe = True
-        for entry in self.entries.values():
-            settled = _settled(entry.state, pending or ())
-            discard = remove or (pending is not None and not settled["files"])
-            guard_failed = False
-            if keep:
+        # Protect every tree before cleanup of the first can stall or die.
+        guard_failed = set()
+        if keep:
+            for entry in self.entries.values():
                 try:
                     _guard_batch(entry.handle, entry.state, entry.path)
                 except JournalError:
                     # The smaller empty settlement may still fit.
-                    guard_failed = True
+                    guard_failed.add(entry.path)
+        safe = True
+        cleanup = []
+        for entry in self.entries.values():
+            settled = _settled(entry.state, pending or ())
+            discard = remove or (pending is not None and not settled["files"])
             if remove or pending is not None:
                 try:
                     _append_state(entry.handle, settled, entry.path)
                 except JournalError as exc:
                     report(f"try_patch: cannot settle {entry.path}: {exc}", file=sys.stderr)
-                    if guard_failed:
+                    if entry.path in guard_failed:
                         safe = False
                         discard = False
                         report(f"try_patch: --keep failed for {entry.path}: "
                                "the next recovery may undo the kept edits", file=sys.stderr)
+            cleanup.append((entry, discard))
+        for entry, discard in cleanup:
             _unlock(entry.handle)
             entry.handle.close()
             if discard:
