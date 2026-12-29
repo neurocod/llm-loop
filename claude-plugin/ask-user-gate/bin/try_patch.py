@@ -529,9 +529,9 @@ def main() -> int:
     touched: dict[Path, Touched] = {}
     try:
         for key, plan in plans.items():
-            # Register before any destructive operation, including truncation.
             touched[key] = plan
             _write_mutation(plan, key, journal)
+            journal.written(key)
             invalidate_bytecode(plan.display)
             for line in plan.diagnostics:
                 print(line)
@@ -541,14 +541,12 @@ def main() -> int:
                 os._exit(SELFTEST_DIE_CODE)
     except (EditError, JournalError) as exc:
         print(f"try_patch: {exc}", file=sys.stderr)
-        restored = restore(touched, applying=True)
-        journal.finish(remove=restored)
+        restored = restore(touched, journal, applying=True)
         return 2 if restored else 3
     except BaseException:
         # Ctrl-C between two files would otherwise leave the earlier ones
         # mutated: the `finally` below only covers the command.
-        restored = restore(touched, applying=True)
-        journal.finish(remove=restored)
+        restore(touched, journal, applying=True)
         raise
 
     try:
@@ -595,9 +593,7 @@ def main() -> int:
             journal.finish(remove=True)
             print("try_patch: --keep, files left mutated")
         else:
-            restored = restore(touched)
-            # A failed restore keeps its entry: the next run gets to judge it.
-            journal.finish(remove=restored)
+            restored = restore(touched, journal)
         for void_file in markers.values():
             if preparing and void_file in offsets:
                 continue
@@ -822,19 +818,12 @@ def _rollback_apply(entry: Touched, key: Path) -> bool:
                and (entry.write_started or not current))
     if not partial and current != expected:
         raise EditError("unexpected contents during apply; left untouched, journal retained")
-    with path.open("r+b") as stream:
-        if not os.path.samestat(entry.identity, os.fstat(stream.fileno())):
-            raise EditError("file replaced during rollback")
-        if stream.read() != current:
-            raise EditError("contents changed during rollback")
-        stream.seek(0)
-        if stream.write(original) != len(original):
-            raise OSError("short restore write")
-        stream.truncate()
+    try_patch_journal.restore_verified(
+        path, [entry.identity.st_dev, entry.identity.st_ino], current, original)
     return True
 
 
-def restore(touched: "dict[Path, Touched]", *, applying: bool = False) -> bool:
+def restore(touched: "dict[Path, Touched]", journal: RunJournal, *, applying: bool = False) -> bool:
     """Put every touched file back. Returns False if any file is left wrong.
 
     One pass per FILE, never per edit: writing a file more than once here is
@@ -845,36 +834,41 @@ def restore(touched: "dict[Path, Touched]", *, applying: bool = False) -> bool:
 
     A file that no longer holds the mutation we wrote was edited by the command
     itself -- a formatter, a codegen step, a test that rewrites a snapshot. The
-    restore below discards that work, which is the right default (the caller
-    asked for a temporary mutation, not a commit), but doing it silently would
-    lose an edit somebody may have wanted. So it is named.
+    restore below discards that work as requested and names the change.
     """
-    ok = True
+    try:
+        journal.guard_restore()
+    except JournalError as exc:
+        print(f"try_patch: RESTORE FAILED: {exc}", file=sys.stderr)
+        journal.finish(remove=False)
+        return False
+    pending = set()
     for key, entry in touched.items():
         path = entry.display
         try:
             if applying:
-                if not _rollback_apply(entry, key):
-                    continue
-            else:
-                current, _ = read_text(path)
-                if current not in (entry.expected, entry.original):
-                    print(f"try_patch: {path} was changed by the command; "
-                          "those changes are being discarded with the mutation",
-                          file=sys.stderr)
-                write_text(path, entry.original)
+                if _rollback_apply(entry, key):
+                    print(f"try_patch: restored {path}")
+                continue
+            current, _ = read_text(path)
+            if current not in (entry.expected, entry.original):
+                print(f"try_patch: {path} was changed by the command; "
+                      "those changes are being discarded with the mutation",
+                      file=sys.stderr)
+            write_text(path, entry.original)
             invalidate_bytecode(path)
             check, _ = read_text(path)
             if check != entry.original:
-                ok = False
+                pending.add(key)
                 print(f"try_patch: RESTORE FAILED for {path}", file=sys.stderr)
             else:
                 print(f"try_patch: restored {path}")
         except (EditError, OSError) as exc:
-            ok = False
+            pending.add(key)
             print(f"try_patch: RESTORE FAILED for {path}: {exc}",
                   file=sys.stderr)
-    return ok
+    journal.finish(remove=not pending, pending=pending)
+    return not pending
 
 
 # --------------------------------------------------------------------------
@@ -1464,6 +1458,20 @@ def _check_nested_marker_loss(work: Path, failure: str, key: str = VOID_FILE_ENV
 
 def _case_mutation_write_failures(work: Path) -> None:
     """Inject at the first write and count actual writes and command calls."""
+    _exercise_write_faults(work, (
+        "initial_interrupt", "retry_interrupt", "initial_race", "initial_edit",
+        "transient", "persistent", "partial", "unreadable", "other_errno",
+        "posix", "replaced", "open_race", "command", "concurrent",
+        "preopen_prefix", "later", "journal_edit"))
+
+
+def _case_retained_journal_recovery(work: Path) -> None:
+    _exercise_write_faults(work, (
+        "earlier", "empty_edit", "rollback_race", "rollback_denied",
+        "recovery_race", "recovery_edit"), retained=True)
+
+
+def _exercise_write_faults(work: Path, faults, *, retained: bool = False) -> None:
     import io
     from contextlib import redirect_stderr, redirect_stdout
     from unittest.mock import patch
@@ -1473,11 +1481,7 @@ def _case_mutation_write_failures(work: Path) -> None:
     prefix = mutated[:3]  # Stops inside the second replacement.
     foreign = b"independent edit\r\n"
     real_open = Path.open
-    for fault in ("initial_interrupt", "retry_interrupt", "initial_race", "initial_edit",
-                  "transient", "persistent", "partial", "unreadable", "other_errno",
-                  "posix", "replaced", "open_race", "command", "concurrent",
-                  "preopen_prefix", "earlier", "empty_edit", "later", "rollback_race",
-                  "rollback_denied", "recovery_race", "recovery_edit", "journal_edit"):
+    for fault in faults:
         folder = work / fault
         folder.mkdir()
         (folder / ".git").mkdir()
@@ -1486,7 +1490,7 @@ def _case_mutation_write_failures(work: Path) -> None:
         first = folder / "first.txt"
         first.write_bytes(original)
         denied_rollback = fault in ("rollback_denied", "recovery_race", "recovery_edit")
-        stacked = denied_rollback or fault in ("earlier", "empty_edit", "later", "rollback_race")
+        stacked = retained or fault == "later"
         attempts = []
         commands = []
 
@@ -1594,7 +1598,6 @@ def _case_mutation_write_failures(work: Path) -> None:
         shown = f"{fault}: exit {status}\n{log}{errors}"
         success = fault in ("transient", "command")
         interrupted = fault in ("initial_interrupt", "retry_interrupt")
-        retained = stacked and fault != "later"
         expected_status = {"transient": 0, "command": 127}.get(fault, 3 if retained else 2)
         _expect(status == ("interrupted" if interrupted else expected_status), shown)
         _expect(commands == ([mutated] if success else []), shown)
@@ -1645,6 +1648,110 @@ def _case_mutation_write_failures(work: Path) -> None:
                     _expect_bytes(first, prior[fault], result)
         else:
             _expect_no_journal(folder)
+
+
+def _case_partial_settlement(work: Path) -> None:
+    """Only outstanding writes survive each pass, even with identical later edits."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from unittest.mock import patch
+
+    files = [work / name for name in ("restored", "denied", "edited", "unwritten")]
+    restored, denied, edited, unwritten = files
+    argv = [__file__]
+    for path in files:
+        path.write_bytes(b"old")
+        argv.extend(["--file", str(path), "--old", "old", "--new", "new"])
+    append = try_patch_journal._append_state
+    real_open = Path.open
+
+    def concurrent_save(handle, state, path):
+        append(handle, state, path)
+        if len(state["files"]) == 4 and unwritten.read_bytes() == b"old":
+            unwritten.write_bytes(b"new")
+            edited.write_bytes(b"independent")
+
+    def deny_rollback(path, mode="r", *args, **kwargs):
+        if path == denied and mode == "r+b" and unwritten.read_bytes() == b"new":
+            raise PermissionError("rollback denied")
+        return real_open(path, mode, *args, **kwargs)
+
+    errors = io.StringIO()
+    with patch.object(sys, "argv", argv + CMD_OK), patch.object(Path, "open", deny_rollback), \
+            patch.object(try_patch_journal, "_append_state", concurrent_save), \
+            patch.object(subprocess, "call") as command, redirect_stdout(io.StringIO()), \
+            redirect_stderr(errors):
+        _expect(main() == 3 and not command.called, errors.getvalue())
+    folder = work / JOURNAL_DIR_NAME
+    journal, = folder.glob("*.jsonl")
+
+    def outstanding():
+        state = try_patch_journal._last_state(journal.read_bytes())
+        return [Path(item["path"]) for item in state["files"]]
+
+    _expect(outstanding() == [denied, edited], f"stale apply records: {outstanding()}")
+    _expect(restored.read_bytes() == b"old" and denied.read_bytes() == b"new", errors.getvalue())
+    restored.write_bytes(b"new")
+    snapshot = journal.read_bytes()
+    finding, = scan_journal(folder, recover=False)
+    _expect(finding.pending == [denied, edited] and journal.read_bytes() == snapshot
+            and denied.read_bytes() == b"new", "inspection changed recovery state")
+    result = _run(work, "--recover")
+    _expect(result.returncode == 4 and outstanding() == [edited], result.stderr)
+    _expect_bytes(denied, b"old", result)
+    denied.write_bytes(b"new")
+    result = _run(work, "--recover")
+    _expect(result.returncode == 4 and outstanding() == [edited], result.stderr)
+    for path in (restored, denied, unwritten):
+        _expect_bytes(path, b"new", result)
+    _expect_bytes(edited, b"independent", result)
+
+
+def _case_interrupted_settlement(work: Path) -> None:
+    """A failed final append must leave no authority to replay a restored file."""
+    from unittest.mock import patch
+
+    victim = _victim(work)
+    other = work / "other.cpp"
+    other.write_bytes(GUARDS)
+    _kill_mid_run(work, *_flip("guardA"), "--file", "other.cpp",
+                  "--old", "guardB = true;", "--new", "guardB = false;", after_files=2)
+    mutated = victim.read_bytes()
+    other.write_bytes(b"independent")
+    append = try_patch_journal._append_state
+
+    def fail_after_restore(handle, state, path):
+        if victim.read_bytes() == GUARDS:
+            raise JournalError("cannot persist settlement")
+        append(handle, state, path)
+
+    with patch.object(try_patch_journal, "_append_state", fail_after_restore):
+        scan_journal(work / JOURNAL_DIR_NAME, recover=True)
+    _expect(victim.read_bytes() == GUARDS, "first recovery did not restore the mutation")
+    victim.write_bytes(mutated)
+    result = _run(work, "--recover")
+    _expect(result.returncode == 4, result.stderr)
+    _expect_bytes(victim, mutated, result)
+    _expect_bytes(other, b"independent", result)
+
+
+def _case_legacy_recovery_requires_inspection(work: Path) -> None:
+    folder = work / JOURNAL_DIR_NAME
+    folder.mkdir()
+    for name in ("manual", "unknown"):
+        victim = work / name
+        victim.write_bytes(b"new")
+        item = {"path": str(victim), "original": "old", "mutated": "new"}
+        if name == "manual":
+            info = victim.stat()
+            item.update(manual=True, identity=[info.st_dev, info.st_ino])
+        state = {"targets": [str(victim)], "files": [item]}
+        (folder / f"{name}.jsonl").write_bytes((json.dumps(state) + "\n").encode())
+    result = _run(work, "--recover")
+    _expect(result.returncode == 4, result.stderr)
+    for name in ("manual", "unknown"):
+        _expect_bytes(work / name, b"new", result)
+        _expect((folder / f"{name}.jsonl").exists(), result.stderr)
 
 
 def _case_void_file_allocation_failure_restores(work: Path) -> None:
@@ -2114,6 +2221,7 @@ def _case_a_finished_entry_is_never_recovered(work: Path) -> None:
     journal.claim([victim])
     journal.record(victim, GUARDS.decode(), mutated, victim.stat())
     victim.write_bytes(mutated.encode())
+    journal.written(victim.resolve())
     real_remove = try_patch_journal._remove_entry
     try_patch_journal._remove_entry = lambda path: None
     try:
@@ -2155,6 +2263,10 @@ SELFTEST_CASES = (
     _case_mixed_marker_ownership,
     _case_nested_void_read_denied,
     _case_mutation_write_failures,
+    _case_retained_journal_recovery,
+    _case_partial_settlement,
+    _case_interrupted_settlement,
+    _case_legacy_recovery_requires_inspection,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
     _case_pathext_shim_runs_by_its_bare_name,

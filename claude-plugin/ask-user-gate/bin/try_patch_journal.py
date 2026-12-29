@@ -197,15 +197,23 @@ def _append_state(handle, state: dict, path: Path) -> None:
         raise JournalError(f"cannot write the journal entry {path}: {exc}") from exc
 
 
-def _settled(state: dict) -> dict:
-    """`state` with nothing left to undo: the last line of a finished entry.
+def _settled(state: dict, pending=()) -> dict:
+    """Keep only files still needing recovery.
 
     Written under the lock before it is released, by the owner and by a
-    recovery alike, so a reader that opened the entry earlier and gets the lock
-    later finds nothing to do -- rather than undoing a mutation somebody has
-    made since (POSIX lets a deleted entry stay readable through an old handle).
+    recovery alike. Even a reader holding an older handle must see which
+    files are no longer ours before it can act on matching bytes.
     """
-    return {**state, "targets": [], "files": []}
+    files = [item for item in state["files"] if Path(item["path"]) in pending]
+    return {**state, "targets": [item["path"] for item in files], "files": files}
+
+
+def _guard_batch(handle, state: dict, path: Path) -> None:
+    # If settlement is interrupted, a later scan cannot tell a restored
+    # sibling edited back to the mutation from an outstanding mutation.
+    if len(state["files"]) > 1:
+        guarded = [{**item, "manual": True} for item in state["files"]]
+        _append_state(handle, {**state, "files": guarded}, path)
 
 
 class RunJournal:
@@ -260,8 +268,21 @@ class RunJournal:
                 break
         else:
             entry.state["files"].append(
-                {"path": key, "original": original, "mutated": mutated, "identity": file_id})
+                {"path": key, "original": original, "mutated": mutated,
+                 "identity": file_id, "manual": True})
         self._append(entry)
+
+    def written(self, path: Path) -> None:
+        # Until the write succeeds an independent save can match the planned
+        # bytes exactly. A prepared record alone never authorizes recovery.
+        entry = self.entries[journal_dir(path)]
+        item = next(i for i in entry.state["files"] if Path(i["path"]) == path)
+        item.pop("manual", None)
+        self._append(entry)
+
+    def guard_restore(self) -> None:
+        for entry in self.entries.values():
+            _guard_batch(entry.handle, entry.state, entry.path)
 
     def _append(self, entry: _OpenEntry) -> None:
         _append_state(entry.handle, entry.state, entry.path)
@@ -309,7 +330,7 @@ class RunJournal:
         self.entries[folder] = entry
         return entry
 
-    def finish(self, remove: bool) -> None:
+    def finish(self, remove: bool, *, pending=None) -> None:
         """Release every entry; `remove` when the tree is known good.
 
         Known good -- restored, or left mutated because --keep asked for it --
@@ -318,17 +339,16 @@ class RunJournal:
         "recover" the very mutation --keep was asked to keep.
         """
         for entry in self.entries.values():
-            if remove:
+            settled = _settled(entry.state, pending or ())
+            discard = remove or (pending is not None and not settled["files"])
+            if remove or pending is not None:
                 try:
-                    _append_state(entry.handle, _settled(entry.state), entry.path)
+                    _append_state(entry.handle, settled, entry.path)
                 except JournalError as exc:
-                    # Nothing better to do on the way out than say so: the
-                    # entry still names mutations that are no longer there.
-                    print(f"try_patch: {exc}; a neighbour scanning before the "
-                          f"entry is gone may undo a --keep", file=sys.stderr)
+                    print(f"try_patch: cannot settle {entry.path}: {exc}", file=sys.stderr)
             _unlock(entry.handle)
             entry.handle.close()
-            if remove:
+            if discard:
                 _remove_entry(entry.path)
         self.entries.clear()
 
@@ -392,16 +412,20 @@ def scan_journal(folder: Path, recover: bool,
             elif state is None:
                 remove = recover and _older_than(path, UNREADABLE_GRACE_S)
             else:
-                for item in state["files"]:
-                    _settle_file(item, finding, recover)
-                remove = recover and not finding.pending
-                if remove and state["files"]:
-                    try:
-                        _append_state(handle, _settled(state), path)
-                    except JournalError:
-                        # The files are back; a second recovery through an old
-                        # handle would find them equal to `original` and skip.
-                        pass
+                try:
+                    if recover:
+                        _guard_batch(handle, state, path)
+                    for item in state["files"]:
+                        _settle_file(item, finding, recover)
+                    if recover and state["files"] and (len(state["files"]) > 1 or not finding.pending):
+                        _append_state(handle, _settled(state, finding.pending), path)
+                    remove = recover and not finding.pending
+                except JournalError as exc:
+                    for item in state["files"]:
+                        victim = Path(item["path"])
+                        if victim not in finding.pending:
+                            finding.pending.append(victim)
+                        finding.unresolved.append((victim, str(exc)))
             if not finding.live:
                 _unlock(handle)
         if remove:
@@ -445,6 +469,23 @@ def _older_than(path: Path, seconds: float) -> bool:
         return False
 
 
+def restore_verified(victim: Path, identity, expected: bytes, original: bytes) -> None:
+    """Check and restore through one handle, then verify the named file."""
+    with victim.open("r+b") as stream:
+        info = os.fstat(stream.fileno())
+        if not info.st_ino or identity != [info.st_dev, info.st_ino]:
+            raise OSError("cannot confirm original file identity")
+        if stream.read() != expected:
+            raise OSError("contents changed during restore")
+        stream.seek(0)
+        if stream.write(original) != len(original):
+            raise OSError("short restore write")
+        stream.truncate()
+    invalidate_bytecode(victim)
+    if not os.path.samestat(info, victim.stat()) or victim.read_bytes() != original:
+        raise OSError("restored file did not verify")
+
+
 def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
     """Judge one file of a dead run; with `recover`, put it back if that is safe."""
     victim = Path(item["path"])
@@ -460,7 +501,7 @@ def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
         return  # restored after all, or killed before the mutation landed
     finding.pending.append(victim)
     if item.get("manual"):
-        finding.unresolved.append((victim, "failed rollback requires manual recovery"))
+        finding.unresolved.append((victim, "unconfirmed write or restore requires inspection"))
         return
     if current != mutated:
         finding.unresolved.append((victim, "holds neither its original nor the mutation"))
@@ -468,25 +509,10 @@ def _settle_file(item: dict, finding: Finding, recover: bool) -> None:
     if not recover:
         return
     try:
-        with victim.open("r+b") as stream:
-            info = os.fstat(stream.fileno())
-            if not info.st_ino or item.get("identity") != [info.st_dev, info.st_ino]:
-                finding.unresolved.append((victim, "cannot confirm original file identity"))
-                return
-            if stream.read() != mutated:
-                finding.unresolved.append((victim, "contents changed during recovery"))
-                return
-            stream.seek(0)
-            if stream.write(original) != len(original):
-                raise OSError("short restore write")
-            stream.truncate()
-        if not os.path.samestat(info, victim.stat()) or victim.read_bytes() != original:
-            finding.unresolved.append((victim, "restored file did not verify"))
-            return
+        restore_verified(victim, item.get("identity"), mutated, original)
     except OSError as exc:
         finding.unresolved.append((victim, f"cannot write it ({exc})"))
         return
-    invalidate_bytecode(victim)
     finding.pending.remove(victim)
     finding.recovered.append(victim)
 
