@@ -2525,8 +2525,52 @@ def _case_a_finished_entry_is_never_recovered(work: Path) -> None:
             "a finished entry was replayed and undid a --keep")
 
 
+def _interrupt_keep(phase: str) -> None:
+    """Install the requested interruption in the disposable child only."""
+    from unittest.mock import patch
+
+    def die(*args):
+        os._exit(SELFTEST_DIE_CODE)
+
+    if phase == "unlock":
+        try_patch_journal._unlock = die
+    elif phase == "unlink":
+        try_patch_journal._remove_entry = die
+    elif phase == "settle":
+        append = try_patch_journal._append_state
+
+        def stop_at_settlement(handle, state, path):
+            if not state["files"] and not state["targets"]:
+                die()
+            append(handle, state, path)
+
+        try_patch_journal._append_state = stop_at_settlement
+    else:
+        guard = try_patch_journal._guard_batch
+        failed = []
+
+        def block_first(handle, state, path):
+            if failed == ["append", "byte"]:
+                die()
+
+            def full(data):
+                failed.append("byte" if data == b"\t" else "append")
+                raise OSError(errno.ENOSPC, "guard denied")
+
+            with patch.object(handle, "write", full):
+                guard(handle, state, path)
+
+        try_patch_journal._guard_batch = block_first
+
+
 def _case_keep_interrupted_cleanup(work: Path) -> None:
-    """A kill at the first unlink must leave both trees protected."""
+    for phase in ("unlock", "unlink", "settle", "second_guard"):
+        folder = work / phase
+        folder.mkdir()
+        _check_interrupted_keep(folder, phase)
+
+
+def _check_interrupted_keep(work: Path, phase: str) -> None:
     script = Path(__file__).resolve()
     argv = [str(script), "--keep"]
     victims = []
@@ -2540,19 +2584,26 @@ def _case_keep_interrupted_cleanup(work: Path) -> None:
     runner = (
         "import os, sys\n"
         f"sys.path.insert(0, {str(script.parent)!r})\n"
-        "import try_patch, try_patch_journal\n"
-        f"try_patch_journal._remove_entry = lambda path: os._exit({SELFTEST_DIE_CODE})\n"
+        "import try_patch\n"
+        f"try_patch._interrupt_keep({phase!r})\n"
         f"sys.argv = {argv + CMD_OK!r}\n"
         "sys.exit(try_patch.main())\n")
     killed = subprocess.run([sys.executable, "-c", runner], cwd=work,
                             capture_output=True, text=True, env=_selftest_env())
-    _expect(killed.returncode == SELFTEST_DIE_CODE, killed.stderr)
+    _expect(killed.returncode == SELFTEST_DIE_CODE, f"{phase}: {killed.stderr}")
+    if phase == "second_guard":
+        # Only the first tree has had a chance to protect its edit.
+        victims = victims[:1]
     for victim in victims:
         _expect(any(journal_dir(victim).glob("*.jsonl")), "missing interrupted entry")
         for _ in range(2):
             result = _run(victim.parent, "--recover")
             _expect_bytes(victim, b"new", result)
-            _expect(result.returncode in (0, 4), result.stderr)
+            # Before the first normal settlement both guards are manual.
+            pending = phase == "settle"
+            _expect(result.returncode == (4 if pending else 0), f"{phase}: {result.stderr}")
+            _expect(any(journal_dir(victim).glob("*.jsonl")) == pending,
+                    f"{phase}: unexpected journal after recovery of {victim}")
 
 
 SELFTEST_CASES = (

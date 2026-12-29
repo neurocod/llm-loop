@@ -387,17 +387,26 @@ class RunJournal:
         Return False if a kept mutation is still at risk of recovery.
         """
         # Protect every tree before cleanup of the first can stall or die.
-        guard_failed = set()
+        fallback = {}
         if keep:
             for entry in self.entries.values():
                 try:
                     _guard_batch(entry.handle, entry.state, entry.path)
                 except JournalError:
-                    # The smaller empty settlement may still fit.
-                    guard_failed.add(entry.path)
-        safe = True
+                    # The smaller empty settlement may still fit. Do not
+                    # wait for another tree's guard before trying it.
+                    try:
+                        _append_state(entry.handle, _settled(entry.state), entry.path)
+                        fallback[entry.path] = True
+                    except JournalError as exc:
+                        fallback[entry.path] = False
+                        report(f"try_patch: --keep failed for {entry.path}: {exc}. "
+                               "The next recovery may undo the kept edits", file=sys.stderr)
         cleanup = []
         for entry in self.entries.values():
+            if entry.path in fallback:
+                cleanup.append((entry, fallback[entry.path]))
+                continue
             settled = _settled(entry.state, pending or ())
             discard = remove or (pending is not None and not settled["files"])
             if remove or pending is not None:
@@ -405,11 +414,6 @@ class RunJournal:
                     _append_state(entry.handle, settled, entry.path)
                 except JournalError as exc:
                     report(f"try_patch: cannot settle {entry.path}: {exc}", file=sys.stderr)
-                    if entry.path in guard_failed:
-                        safe = False
-                        discard = False
-                        report(f"try_patch: --keep failed for {entry.path}: "
-                               "the next recovery may undo the kept edits", file=sys.stderr)
             cleanup.append((entry, discard))
         for entry, discard in cleanup:
             _unlock(entry.handle)
@@ -417,7 +421,7 @@ class RunJournal:
             if discard:
                 _remove_entry(entry.path)
         self.entries.clear()
-        return safe
+        return all(fallback.values())
 
 
 @dataclass
