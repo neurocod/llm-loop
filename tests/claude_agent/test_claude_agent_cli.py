@@ -1275,7 +1275,7 @@ class CliWorkerTests(unittest.TestCase):
 
         with patch.object(self.store, "claim", side_effect=raced_claim):
             worker.work(self.store, "review")
-        self.worker_launch.assert_called_once()
+        self.worker_launch.assert_called_once_with(self.store, "review", cwd=str(self.cwd))
 
     def test_unexpected_worker_failure_relaunches_preserved_followup(self):
         self.spawn()
@@ -1749,6 +1749,43 @@ class CliWorkerTests(unittest.TestCase):
         self.assertIsInstance(result["last_activity_s"], (int, float))
         self.assertIn("updated", result)
         self.assertNotIn("private stream", output)
+
+    def test_interrupt_busy_after_commit_still_launches_and_reports_receipt(self):
+        original = Store.request_interrupt
+        for name, flags, recorded in (("Active", ("--json",), True), ("Idle", ("--json",), False),
+                                      ("Text", (), True)):
+            self.launch.side_effect = None
+            self.spawn(name)
+            if not recorded:
+                self.store.interrupt(name)
+            with closing(sqlite3.connect(self.store.path)) as writer:
+                def contested(*args):
+                    receipt = original(*args)
+                    writer.execute("BEGIN EXCLUSIVE")
+                    return receipt
+
+                self.launch.side_effect = launch_worker
+                with patch.object(Store, "request_interrupt", contested), \
+                        patch.object(state, "_BUSY_TIMEOUT_S", 0), \
+                        patch.object(worker.subprocess, "Popen") as popen:
+                    code, out, err = self.invoke("interrupt", name.lower(), *flags)
+                    popen.assert_called_once()
+                    self.assertEqual(popen.call_args.args[0][-1], name)
+                    self.assertEqual(popen.call_args.kwargs["cwd"], str(self.cwd))
+            self.assertEqual(code, 1)
+            if flags:
+                data = json.loads(out)
+                self.assertEqual((data["name"], data["status"]), (name, "error"))
+                self.assertIs(data["interrupt_recorded"], recorded)
+                message = data["error"]
+            else:
+                self.assertEqual(out, "")
+                message = err
+            self.assertIn("Interrupt request recorded" if recorded else "No queued or running turns", message)
+            self.assertIn("Status refresh failed: database is locked", message)
+            self.assertNotIn("Worker launch failed", message)
+            self.assertIn(f"status -- {name}", message)
+            self.assertEqual(self.store.result(name)["status"], "interrupted")
 
     def test_interrupt_launch_error_reports_commit_and_status_recovers(self):
         for name, flags in (("Text", ()), ("Json", ("--json",))):

@@ -263,8 +263,8 @@ def wait_result(store: Store, name: str, turn: int | None, timeout: float | None
         return _wait_result(store, name, turn, started, deadline, queued=queued)
 
 
-def _wait_and_emit(store, agent, turn, args):
-    result = wait_result(store, agent["name"], turn, args.wait, queued=True)
+def _wait_and_emit(store, agent, args):
+    result = wait_result(store, agent["name"], agent["turn"], args.wait, queued=True)
     return emit_result(store, result, args.json, waiting=True,
                        profile=agent["options"].get("profile", "configured"))
 
@@ -519,6 +519,22 @@ def _check_profile(profile: str, state: Path, cwd: Path | None, review_hint) -> 
         raise RuntimeError(f"{exc}{review_hint(state, cwd)}") from exc
 
 
+def _emit_error(structured, message, **fields) -> int:
+    if structured:
+        emit({"status": "error", "error": message, **fields}, True)
+    else:
+        print(f"claude_agent: {message}", file=sys.stderr)
+    return 1
+
+
+def _interrupt_error(store, receipt, structured, failure):
+    detail = ("Interrupt request recorded" if receipt.recorded else
+              "No queued or running turns to interrupt")
+    message = (f"{receipt.name}: {detail}. {failure}\n"
+               f"Check status: {_registry_command(store.root)} status -- {receipt.name}")
+    return _emit_error(structured, message, name=receipt.name, interrupt_recorded=receipt.recorded)
+
+
 def _run(args, review_hint=None) -> int:
     try:
         root = args.state_dir or os.environ.get("CLAUDE_AGENTS_DIR")
@@ -569,14 +585,9 @@ def _run(args, review_hint=None) -> int:
             except OSError as exc:
                 message = (f"{name} turn {turn} accepted. Worker launch failed: {exc}\n"
                            f"Do not resubmit. Wait once: {_wait_command(store.root, name, turn)}")
-                if args.json:
-                    emit({"status": "error", "error": message, "accepted": True,
-                          "name": name, "turn": turn}, True)
-                else:
-                    print(f"claude_agent: {message}", file=sys.stderr)
-                return 1
+                return _emit_error(args.json, message, accepted=True, name=name, turn=turn)
             if args.wait is not None:
-                return _wait_and_emit(store, agent, turn, args)
+                return _wait_and_emit(store, agent, args)
             value = brief(agent, store)
             # The accepted turn is queued even if an earlier turn is running.
             value["status"] = "queued"
@@ -584,24 +595,18 @@ def _run(args, review_hint=None) -> int:
         elif args.action == "status":
             return show_status(store, args)
         elif args.action == "interrupt":
-            name, recorded = store.request_interrupt(args.name)
+            receipt = store.request_interrupt(args.name)
             # Recover a crashed owner too; active owners observe the flag.
             try:
-                launch(store, name)
+                launch(store, receipt.name, cwd=receipt.cwd)
             except OSError as exc:
-                detail = ("Interrupt request recorded" if recorded else
-                          "No queued or running turns to interrupt")
-                message = (f"{name}: {detail}. Worker launch failed: {exc}\n"
-                           f"Check status: {_registry_command(store.root)} status -- {name}")
-                if args.json:
-                    emit({"status": "error", "error": message, "name": name,
-                          "interrupt_recorded": recorded}, True)
-                else:
-                    print(f"claude_agent: {message}", file=sys.stderr)
-                return 1
-            agent = store.get(name)
+                return _interrupt_error(store, receipt, args.json, f"Worker launch failed: {exc}")
+            try:
+                agent = store.get(receipt.name)
+            except sqlite3.Error as exc:
+                return _interrupt_error(store, receipt, args.json, f"Status refresh failed: {exc}")
             value = brief(agent, store)
-            if recorded and agent["owner"] and agent["cancelled"]:
+            if receipt.recorded and agent["owner"] and agent["cancelled"]:
                 value["status"] = "interrupt_requested"
             emit(value, args.json)
         elif args.action in {"result", "logs"}:
@@ -621,11 +626,7 @@ def _run(args, review_hint=None) -> int:
         if isinstance(exc, UnknownAgent):
             message += (f" in {store.root}. For another checkout, pass "
                         "--state-dir <absolute path to the spawn registry> before the command.")
-        if getattr(args, "json", False):
-            error = {"status": "error", "error": message}
-            if isinstance(exc, _WaitLaunchError):
-                error.update(accepted=True, name=exc.name, turn=exc.turn)
-            emit(error, True)
-        else:
-            print(f"claude_agent: {message}", file=sys.stderr)
-        return 1
+        fields = {}
+        if isinstance(exc, _WaitLaunchError):
+            fields.update(accepted=True, name=exc.name, turn=exc.turn)
+        return _emit_error(getattr(args, "json", False), message, **fields)

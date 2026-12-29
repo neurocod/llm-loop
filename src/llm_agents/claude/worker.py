@@ -94,5 +94,6 @@ def work(store: Store, name: str) -> None:
                 print(f"Worker failed: {type(exc).__name__}: {exc}", file=sys.stderr)
     # Enqueue may have raced the final next_turn and a duplicate launcher may
     # have seen our lock. Inspect only AFTER releasing it to close that window.
-    if store.get(name)["status"] == "queued":
-        launch(store, name)
+    latest = store.get(name)
+    if latest["status"] == "queued":
+        launch(store, latest["name"], cwd=latest["cwd"])

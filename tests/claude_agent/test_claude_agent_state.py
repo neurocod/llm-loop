@@ -80,6 +80,13 @@ class StateTests(unittest.TestCase):
         self.assertEqual(self.store.result("review", 1)["answer"], "first answer")
         self.assertEqual(self.store.result("review")["answer"], "second answer")
 
+    def test_interrupt_receipt_uses_canonical_launch_target(self):
+        for recorded in (True, False):
+            receipt = self.store.request_interrupt("REVIEW")
+            self.assertEqual((receipt.name, receipt.cwd), ("review", str(self.root)))
+            self.assertIs(receipt.recorded, recorded)
+        self.assertIsNone(self.store.interrupt("review"))
+
     def test_interruption_preserves_previous_results_and_later_followup(self):
         self.store.claim("review", "worker")
         self.store.next_turn("review", "worker")

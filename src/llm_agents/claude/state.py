@@ -62,6 +62,12 @@ class UnknownAgent(KeyError):
     """The registry has no agent with this name."""
 
 
+class InterruptReceipt(NamedTuple):
+    name: str
+    cwd: str
+    recorded: bool
+
+
 class WorkerTarget(NamedTuple):
     name: str
     cwd: str
@@ -263,17 +269,17 @@ class Store:
     def interrupt(self, name) -> None:
         self.request_interrupt(name)
 
-    def request_interrupt(self, name) -> tuple[str, bool]:
-        """Return the canonical name and whether the transaction recorded a request."""
+    def request_interrupt(self, name) -> InterruptReceipt:
+        """Capture the launch target and request outcome in the same transaction."""
         with self._transaction() as db:
             agent = self._get(db, name)
             if not db.execute("SELECT 1 FROM turns WHERE name = ? AND status IN ('queued', 'running')", (name,)).fetchone():
-                return agent["name"], False
+                return InterruptReceipt(agent["name"], agent["cwd"], False)
             db.execute("UPDATE turns SET status = 'interrupted', outcome = ? WHERE name = ? AND status = 'queued'",
                        (json.dumps({"status": "interrupted", "error": "Cancelled before execution"}), name))
             db.execute("UPDATE agents SET cancelled = ?, status = 'interrupted', updated = ? WHERE name = ?",
                        (bool(agent["owner"]), time.time(), name))
-            return agent["name"], True
+            return InterruptReceipt(agent["name"], agent["cwd"], True)
 
     def cancelled(self, name, owner) -> bool:
         # Polled on every stream event and idle tick. Keep the read lock
