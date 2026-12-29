@@ -1215,6 +1215,16 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(output)[0]["status"], "completed")
 
+    def test_interrupt_active_turn_text_receipt(self):
+        self.spawn()
+        self.store.claim("review", "live")
+        self.store.next_turn("review", "live")
+        code, out, err = self.invoke("interrupt_agent", "review")
+        self.assertEqual(code, 0)
+        self.assertEqual(err, "")
+        self.assertIn("[claude:review] interrupt_requested · turn 1", out)
+        self.assertTrue(self.store.cancelled("review", "live"))
+
     def test_interrupt_active_turn_and_followup_relaunches_after_unlock(self):
         self.spawn()
 
