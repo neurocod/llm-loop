@@ -32,6 +32,9 @@ WAIT_REMINDER_SECONDS = 30 * 60
 # running turn cannot strand an unlimited waiter. The worker's OS lock keeps
 # retries from starting a second provider while the original worker is alive.
 WAIT_RECOVERY_SECONDS = 60
+# Allow a third launch attempt, but a stale SQLite owner must not keep
+# an unlimited waiter alive through permanent launch failures.
+MAX_RECOVERY_FAILURES = 3
 
 
 def read_message(args) -> str:
@@ -264,51 +267,59 @@ def _wait_and_emit(store, agent, turn, args):
                        profile=agent["options"].get("profile", "configured"))
 
 
-def _recover_wait(store, result, *, cwd):
+def _recover_wait(store, result, *, cwd, failures, unlimited):
     name, turn = result["name"], result["turn"]
     try:
         launch(store, name, cwd=cwd)
     except OSError as exc:
         # Probing the worker lock can turn away a starting worker. A recorded
         # owner may be stale, but can also be draining an earlier turn.
-        owner = None
+        failures += 1
         try:
-            if result["status"] == "queued":
-                owner = store.get(name)["owner"]
-            # Read this exact turn last in case the worker finished and left.
-            result, _ = turn_result(store, name, turn)
+            result, snapshot = turn_result(store, name, turn)
         except sqlite3.OperationalError as busy:
             if not is_busy(busy):
                 raise
+            snapshot = None
         if result["status"] not in {"queued", "running"}:
-            return result
-        if result["status"] == "queued" and not owner:
-            raise RuntimeError(f"{name} turn {turn} accepted. Worker launch failed: {exc}. "
+            return result, 0, None
+        unowned = snapshot is not None and not snapshot.has_owner and result["status"] == "queued"
+        if unowned or failures >= MAX_RECOVERY_FAILURES:
+            reason = ("No owner recorded" if unowned else
+                      f"Worker state unknown after {failures} consecutive launch failures")
+            raise RuntimeError(f"{name} turn {turn} accepted. Worker launch failed: {exc}. {reason}. "
                                "Do not resubmit. After fixing the launch error, retry: "
                                f"{_wait_command(store.root, name, turn)}") from exc
+        detail = ("Registry busy, owner unknown." if snapshot is None else
+                  "The recorded worker may have exited.")
+        retry = f" Retrying in {WAIT_RECOVERY_SECONDS}s." if unlimited else ""
         print(f"[claude:{name}] Turn {turn} accepted. Worker launch failed: {exc}; "
-              "waiting continues. The recorded worker may have exited. Fix persistent launch errors. "
-              "Do not resubmit.",
+              f"waiting continues. {detail}{retry} Fix persistent launch errors. Do not resubmit.",
               file=sys.stderr, flush=True)
-    return result
+        return result, failures, f"{exc}. {detail}"
+    return result, 0, None
 
 
 def _wait_result(store, name, turn, started, deadline, *, queued=False):
+    failures = 0
+    recovery_error = None
     try:
         result, target = turn_result(store, name, turn)
         if not queued and result["status"] in {"queued", "running"}:
-            result = _recover_wait(store, result, cwd=target.cwd)
+            result, failures, recovery_error = _recover_wait(
+                store, result, cwd=target.cwd, failures=0, unlimited=deadline is None)
     except sqlite3.OperationalError as exc:
         # Only a successful create/enqueue proves this exact turn exists.
         if not queued or not is_busy(exc):
             raise
+        target = None
         result = _with_defaults(store, {"name": name, "turn": turn, "status": "queued"})
     next_reminder = started + WAIT_REMINDER_SECONDS
     next_recovery = started + WAIT_RECOVERY_SECONDS
     while result["status"] in {"queued", "running"} and (deadline is None or time.monotonic() < deadline):
         time.sleep(1 if deadline is None else min(0.1, max(0, deadline - time.monotonic())))
         try:
-            result, _ = turn_result(store, name, result["turn"])
+            result, target = turn_result(store, name, result["turn"])
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
@@ -317,18 +328,11 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
             print(f"[claude:{name}] Registry busy during wait: {exc}", file=sys.stderr)
         if deadline is None and result["status"] in {"queued", "running"}:
             now = time.monotonic()
-            if now >= next_recovery:
-                try:
-                    launch(store, name)
-                except (OSError, sqlite3.OperationalError) as exc:
-                    if isinstance(exc, sqlite3.OperationalError) and not is_busy(exc):
-                        raise
-                    # Recovery is optional while the original worker may
-                    # still be alive. A launch failure must not discard its result.
-                    print(f"[claude:{name}] Recovery check failed for turn {result['turn']}: "
-                          f"{exc}; waiting continues. Retrying in {WAIT_RECOVERY_SECONDS}s. "
-                          "Fix persistent launch errors. Do not resubmit.",
-                          file=sys.stderr, flush=True)
+            if now >= next_recovery and target is not None:
+                result, failures, recovery_error = _recover_wait(
+                    store, result, cwd=target.cwd, failures=failures, unlimited=True)
+                if result["status"] not in {"queued", "running"}:
+                    return result
                 next_recovery = now + WAIT_RECOVERY_SECONDS
             if now >= next_reminder:
                 print(f"[claude:{name}] Progress reminder: turn {result['turn']} is still "
@@ -337,6 +341,8 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
                       "if edits are expected. Read-only reviews may leave the tree unchanged. "
                       f"Waiting continues. Logs: {result['log_dir']}", file=sys.stderr, flush=True)
                 next_reminder = now + WAIT_REMINDER_SECONDS
+    if recovery_error is not None and result["status"] in {"queued", "running"}:
+        result["recovery_error"] = recovery_error
     return result
 
 

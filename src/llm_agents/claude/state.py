@@ -65,6 +65,7 @@ class UnknownAgent(KeyError):
 class WorkerTarget(NamedTuple):
     name: str
     cwd: str
+    has_owner: bool
 
 
 class Store:
@@ -359,4 +360,4 @@ class Store:
                     result["context"] = agent["context"]
             if row["outcome"]:
                 result.update(json.loads(row["outcome"]))
-            return result, WorkerTarget(agent["name"], agent["cwd"])
+            return result, WorkerTarget(agent["name"], agent["cwd"], bool(agent["owner"]))
