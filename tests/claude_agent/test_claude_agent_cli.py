@@ -534,13 +534,123 @@ class CliWorkerTests(unittest.TestCase):
         self.assertNotIn("queued", err.partition("Wait once:")[0].lower())
         self.assertEqual(self.store.result("review", 2)["answer"], self.answer(2))
         self.assertEqual(self.run_turn.call_count, 2)
+        self.launch.reset_mock()
+        code, out, err = self.invoke("wait_agent", "--turn", "2", "--until-done",
+                                     "--json", "--", "review")
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(json.loads(out)["answer"], self.answer(2))
+        self.launch.assert_not_called()
+
+    def test_wait_launch_error_with_live_owner_and_queued_followup(self):
+        self.spawn("Review")
+        self.launch.side_effect = OSError("cannot start")
+        with ownership_lock.owned(worker.worker_lock_path(self.store, "Review")) as held:
+            self.assertTrue(held)
+            self.store.claim("Review", "owner")
+            self.store.next_turn("Review", "owner")
+            self.assertEqual(self.invoke("send", "review", "--message", "again")[0], 1)
+            with patch.object(cli.time, "sleep", side_effect=AssertionError("expired")):
+                code, out, err = self.invoke("wait", "review", "--turn", "1",
+                                             "--timeout", "0", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["status"], "running")
+            self.assertIn("cannot start", err)
+
+            def finish(delay):
+                self.store.finish("Review", "owner", 1, {"answer": "first"})
+                self.store.next_turn("Review", "owner")
+                self.store.finish("Review", "owner", 2, {"answer": "second"})
+
+            with patch.object(cli.time, "sleep", side_effect=finish):
+                code, out, err = self.invoke("wait_agent", "review", "--turn", "2",
+                                             "--until-done", "--json")
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["answer"], "second")
+            self.assertIn("cannot start", err)
+
+    def test_wait_launch_error_without_owner_does_not_hang(self):
+        self.launch.side_effect = OSError("cannot start")
+        self.assertEqual(self.spawn()[0], 1)
+        for status in ("queued", "running"):
+            if status == "running":
+                self.store.claim("review", "dead")
+                self.store.next_turn("review", "dead")
+            with patch.object(cli.time, "sleep", side_effect=AssertionError("no worker")):
+                code, out, err = self.invoke("wait_agent", "review", "--turn", "1",
+                                             "--until-done", "--json")
+            self.assertEqual((code, err), (1, ""))
+            data = json.loads(out)
+            self.assertEqual(data["status"], "error")
+            self.assertIn("review turn 1", data["error"])
+            self.assertIn("cannot start", data["error"])
+            self.assertEqual(self.store.result("review", 1)["status"], status)
+
+    def test_wait_launch_error_after_owner_dies(self):
+        self.spawn()
+        self.launch.side_effect = OSError("cannot start")
+        with ExitStack() as locks:
+            self.assertTrue(locks.enter_context(ownership_lock.owned(
+                worker.worker_lock_path(self.store, "review"))))
+            self.store.claim("review", "owner")
+            self.store.next_turn("review", "owner")
+            clock = [0]
+
+            def advance(delay):
+                locks.close()
+                clock[0] += delay
+                self.assertLessEqual(clock[0], cli.WAIT_RECOVERY_SECONDS)
+
+            with patch.object(cli.time, "monotonic", side_effect=lambda: clock[0]), \
+                    patch.object(cli.time, "sleep", side_effect=advance):
+                code, out, err = self.invoke("wait", "review", "--until-done", "--json")
+        self.assertEqual(code, 1)
+        self.assertIn("waiting continues", err)
+        self.assertIn("cannot start", json.loads(out)["error"])
+
+    def test_send_busy_refresh_preserves_accepted_turn(self):
+        self.spawn()
+        self.run_turn.side_effect = lambda *a, **kw: {"status": "failed", "error": "old"}
+        worker.work(self.store, "review")
+        with patch.object(Store, "get", side_effect=[
+                self.store.get("review"), sqlite3.OperationalError("database is locked")]):
+            code, out, _ = self.invoke("send", "review", "--message", "again", "--json")
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual((data["turn"], data["status"], data["error"]), (2, "queued", None))
+        self.assertEqual(self.store.result("review", 2)["prompt"], "again")
+
+    def test_wait_launch_error_after_worker_finished(self):
+        self.spawn()
+        self.run_turn.side_effect = self.successful
+
+        def race(store, name, **kwargs):
+            worker.work(store, name)
+            raise OSError("cannot start")
+
+        self.launch.side_effect = race
+        code, out, _ = self.invoke("wait", "review", "--until-done", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["answer"], self.answer(1))
+
+    def test_status_recovers_despite_missing_activity_log(self):
+        self.spawn("first")
+        self.spawn("second")
+        self.launch.reset_mock()
+        vanished = Mock()
+        vanished.stat.side_effect = FileNotFoundError("gone")
+        with patch.object(Path, "glob", return_value=[vanished]):
+            code, out, _ = self.invoke("status", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual([row["last_activity_s"] for row in json.loads(out)], [None, None])
+        self.assertEqual([call.args[1] for call in self.launch.call_args_list], ["first", "second"])
 
     def test_status_launch_error_keeps_listing_and_recovers_other_workers(self):
         self.spawn("bad")
         self.spawn("good")
         self.run_turn.side_effect = self.successful
 
-        def recover(store, name):
+        def recover(store, name, *, cwd):
+            self.assertEqual(Path(cwd), self.cwd)
             if name == "bad":
                 raise OSError("cannot start")
             worker.work(store, name)
@@ -619,8 +729,15 @@ class CliWorkerTests(unittest.TestCase):
         self.store.finish("review", "owner", 1, {"answer": "saved answer",
             "permission_denials": [{"tool_name": "Bash", "tool_input": {"command": command}}]})
         with closing(sqlite3.connect(self.store.path)) as writer:
-            self.launch.side_effect = lambda *a, **kw: writer.execute("BEGIN EXCLUSIVE")
-            code, output, _ = self.invoke("wait", "review", "--timeout", "0")
+            snapshot = cli.turn_result
+
+            def contested(*args):
+                result = snapshot(*args)
+                writer.execute("BEGIN EXCLUSIVE")
+                return result
+
+            with patch.object(cli, "turn_result", side_effect=contested):
+                code, output, _ = self.invoke("wait", "review", "--timeout", "0")
         self.assertEqual(code, 0)
         self.assertIn("saved answer", output)
         self.assertNotIn(command, output)
@@ -739,6 +856,7 @@ class CliWorkerTests(unittest.TestCase):
 
     def test_optional_recovery_failure_preserves_wait_and_retries(self):
         self.spawn()
+        self.assertTrue(self.enter(ownership_lock.owned(worker.worker_lock_path(self.store, "review"))))
         self.store.claim("review", "live-owner")
         self.store.next_turn("review", "live-owner")
         self.launch.reset_mock()

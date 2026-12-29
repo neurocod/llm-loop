@@ -11,7 +11,7 @@ import sys
 import time
 from ..status import STATUS_IDLE_LIMIT, STATUS_RECENT_DAYS, status_window
 
-from .. import host_policy
+from .. import host_policy, ownership_lock
 from ..answer_contract import (
     LIMIT_ADVICE, checked_expect, coverage_expect, followed_up_note,
     incomplete_note, reports_usage_limit)
@@ -19,7 +19,7 @@ from ..answer_contract import (
 from . import activity, denials, protocol
 from .protocol import invocation_root
 from .state import Store, UnknownAgent, WorkerTarget, is_busy, registry_deadline
-from .worker import entered, entry_point, launch, work
+from .worker import entered, entry_point, launch, work, worker_lock_path
 
 # The model a spawned Claude runs on when `--model` names none (see the flag).
 DEFAULT_MODEL = "opus"
@@ -162,7 +162,11 @@ def brief(agent: dict, store: Store) -> dict:
     # Stream mtime is cheap and includes thinking/retry activity without reading
     # or exposing those messages. Queued followups may not have a log yet.
     logs = (store.root / agent["name"]).glob("turn-*/events.jsonl")
-    last_event = max((path.stat().st_mtime for path in logs), default=None)
+    try:
+        last_event = max((path.stat().st_mtime for path in logs), default=None)
+    except OSError:
+        # Activity is optional. A disappearing log must not block recovery.
+        last_event = None
     result["last_activity_s"] = round(max(0, time.time() - last_event), 1) if last_event else None
     return result
 
@@ -215,7 +219,7 @@ def show_status(store: Store, args) -> int:
         row = brief(agent, store)
         if active(agent):
             try:
-                launch(store, agent["name"])
+                launch(store, agent["name"], cwd=agent["cwd"])
             except OSError as exc:
                 row["recovery_error"] = str(exc)
                 failed = True
@@ -260,11 +264,30 @@ def _wait_and_emit(store, agent, turn, args):
                        profile=agent["options"].get("profile", "configured"))
 
 
+def _recover_wait(store, result, *, cwd=None):
+    name, turn = result["name"], result["turn"]
+    try:
+        launch(store, name, cwd=cwd)
+    except OSError as exc:
+        # SQLite ownership survives a crash. Only a live lock holder can
+        # drain this queue while process creation keeps failing.
+        if not ownership_lock.is_held(worker_lock_path(store, name), strict=True):
+            # The worker may have finished and unlocked during launch.
+            latest, _ = turn_result(store, name, turn)
+            if latest["status"] not in {"queued", "running"}:
+                return latest
+            raise RuntimeError(f"{name} turn {turn} accepted. Worker launch failed: {exc}. "
+                               "Do not resubmit. Retry wait after fixing the launch error.") from exc
+        print(f"[claude:{name}] Recovery check failed: {exc}; waiting continues.",
+              file=sys.stderr, flush=True)
+    return result
+
+
 def _wait_result(store, name, turn, started, deadline, *, queued=False):
     try:
         result, target = turn_result(store, name, turn)
-        if not queued:
-            launch(store, target.name, cwd=target.cwd)
+        if not queued and result["status"] in {"queued", "running"}:
+            result = _recover_wait(store, result, cwd=target.cwd)
     except sqlite3.OperationalError as exc:
         # Only a successful create/enqueue proves this exact turn exists.
         if not queued or not is_busy(exc):
@@ -286,9 +309,11 @@ def _wait_result(store, name, turn, started, deadline, *, queued=False):
             now = time.monotonic()
             if now >= next_recovery:
                 try:
-                    launch(store, name)
-                except (OSError, sqlite3.OperationalError) as exc:
-                    if isinstance(exc, sqlite3.OperationalError) and not is_busy(exc):
+                    result = _recover_wait(store, result)
+                    if result["status"] not in {"queued", "running"}:
+                        return result
+                except sqlite3.OperationalError as exc:
+                    if not is_busy(exc):
                         raise
                     # Recovery is optional while the original worker may
                     # still be alive. A launch failure must not discard its result.
@@ -481,7 +506,14 @@ def _run(args, review_hint=None) -> int:
             if args.wait is not None:
                 return _wait_and_emit(store, agent, turn, args)
             if args.action == "send":
-                agent = store.get(name)
+                try:
+                    agent = store.get(name)
+                except sqlite3.OperationalError as exc:
+                    if not is_busy(exc):
+                        raise
+                    # The follow-up is durable. A busy metadata refresh must
+                    # not invite a duplicate send or report the previous error.
+                    agent.update(error=None, updated=None)
                 agent.update(turn=turn, status="queued")
             value = brief(agent, store)
             emit(value, args.json, wait_hint=store.root)
