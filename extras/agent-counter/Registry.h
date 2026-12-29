@@ -284,6 +284,7 @@ private:
 	void dropClient(QLocalSocket* socket);
 	void readFrom(QLocalSocket* socket);
 	void handleLine(QLocalSocket* socket, const QByteArray& line);
+	void handleResize(QLocalSocket* socket, const QString& op, const QJsonObject& obj);
 	void handleLease(QLocalSocket* socket, const QJsonObject& obj);
 	// The non-queueing half of `handleLease`: one answer, a grant or a grant of no
 	// cores naming why (the wire comment above handleLease in the .cpp).

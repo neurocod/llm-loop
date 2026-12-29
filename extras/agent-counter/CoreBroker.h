@@ -149,14 +149,17 @@ public:
 	void request(const CoreRequest& request);
 	// The client left: its lease or its place in the queue goes.
 	void release(quint64 id);
-	int shrink(quint64 id, int keep);
+	// Equal ceilings mean no change. A missing lease has two zero ceilings.
+	struct Resize {
+		int before = 0;
+		int after = 0;
+		int delta() const { return after - before; }
+		bool operator==(const Resize&) const = default;
+	};
+	Resize shrink(quint64 id, int keep);
 	// Never enqueue an owner: a waiter ahead of
 	// it may need the very lock the owner is holding.
-	struct Growth {
-		int before = 0;
-		int added = 0;
-	};
-	Growth tryGrow(quint64 id, int want);
+	Resize tryGrow(quint64 id, int want);
 	// Grant what can be granted now, in order (see the .cpp for the rules).
 	QVector<CoreGrant> settle(const QDateTime& now);
 	// An immediate hold (--now) may overtake a FIFO waiter: the work starts

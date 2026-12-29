@@ -72,27 +72,26 @@ void CoreBroker::request(const CoreRequest& request) {
 	m_queue.append(request);
 }
 
-int CoreBroker::shrink(quint64 id, int keep) {
+CoreBroker::Resize CoreBroker::shrink(quint64 id, int keep) {
 	for (CoreLease& lease : m_leases) {
-		if (lease.id == id && keep > 0 && keep < lease.cores) {
-			const int returned = lease.cores - keep;
+		if (lease.id != id)
+			continue;
+		const int before = lease.cores;
+		if (keep > 0 && keep < before)
 			lease.cores = keep;
-			return returned;
-		}
+		return {before, lease.cores};
 	}
-	return 0;
+	return {};
 }
 
-CoreBroker::Growth CoreBroker::tryGrow(quint64 id, int want) {
-	if (!m_queue.isEmpty())
-		return {};
-	const int free = freeCores();
+CoreBroker::Resize CoreBroker::tryGrow(quint64 id, int want) {
 	for (CoreLease& lease : m_leases) {
-		if (lease.id == id && want > lease.cores) {
-			const int added = std::min(free, want - lease.cores);
-			lease.cores += added;
-			return {lease.cores - added, added};
-		}
+		if (lease.id != id)
+			continue;
+		const int before = lease.cores;
+		if (m_queue.isEmpty() && want > before)
+			lease.cores += std::min(freeCores(), want - before);
+		return {before, lease.cores};
 	}
 	return {};
 }

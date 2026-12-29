@@ -246,18 +246,21 @@ void brokerRules() {
 		broker.settle(t0);
 		broker.request(coreRequest(2, 4, 4, t0));
 		broker.request(coreRequest(3, 1, 1, t0));
-		check(!broker.shrink(2, 1) && !broker.shrink(1, 0) && broker.shrink(1, 5) == 3
+		using Resize = CoreBroker::Resize;
+		check(broker.shrink(2, 1) == Resize{} && broker.shrink(1, 0) == Resize{8, 8}
+		          && broker.shrink(1, 5) == Resize{8, 5}
 		          && broker.settle(t0).isEmpty(), "a partial return respects the FIFO head");
-		check(!broker.tryGrow(1, 8).added && broker.leased() == 5 && broker.queue().size() == 2,
+		check(broker.tryGrow(1, 8) == Resize{5, 5} && broker.leased() == 5 && broker.queue().size() == 2,
 		      "an owner cannot jump the queue or join it while holding a lock");
-		check(!broker.shrink(1, 5) && !broker.shrink(1, 8) && broker.shrink(1, 4) == 1,
+		check(broker.shrink(1, 5) == Resize{5, 5} && broker.shrink(1, 8) == Resize{5, 5}
+		          && broker.shrink(1, 4) == Resize{5, 4},
 		      "only a smaller positive ceiling returns cores");
 		const auto grants = broker.settle(t0);
 		check(grants.size() == 1 && grants.first().id == 2 && !grants.first().forced && broker.leased() == 8,
 		      "the head takes the returned cores");
 		broker.release(1);
 		broker.release(1);
-		check(!broker.shrink(1, 1) && broker.leased() == 4, "disconnect returns only the remainder");
+		check(broker.shrink(1, 1) == Resize{} && broker.leased() == 4, "disconnect returns only the remainder");
 	}
 	{
 		CoreBroker broker(16);
@@ -265,10 +268,15 @@ void brokerRules() {
 		broker.request(coreRequest(1, 2, 2, t0));
 		broker.settle(t0);
 		broker.setBudget(7);
-		check(!broker.tryGrow(2, 16).added && broker.tryGrow(1, 16).added == 5 && broker.leased() == 7,
+		using Resize = CoreBroker::Resize;
+		check(broker.tryGrow(2, 16) == Resize{} && broker.tryGrow(1, 16) == Resize{2, 7}
+		          && broker.tryGrow(1, 16) == Resize{7, 7} && broker.leased() == 7,
 		      "only the owner grows, up to the live budget");
 		broker.setBudget(0);
-		check(broker.tryGrow(1, 9).added == 2 && broker.tryGrow(1, 16).added == 3 && broker.leased() == 12,
+		check(broker.tryGrow(1, 7) == Resize{7, 7} && broker.tryGrow(1, 1) == Resize{7, 7},
+		      "growth cannot lower the ceiling");
+		check(broker.tryGrow(1, 9) == Resize{7, 9} && broker.tryGrow(1, 16) == Resize{9, 12}
+		          && broker.leased() == 12,
 		      "growth respects both the requested ceiling and foreign load");
 	}
 	{
@@ -436,6 +444,23 @@ void selfTestLeases(const QString& base) {
 	          && !answer.value(QStringLiteral("forced")).toBool(),
 	      "the grant names its cores and the machine");
 	check(registry.count() == 0, "a lease is not an agent");
+
+	auto& use = registry.m_leaseUse[registry.m_broker.leases().first().id];
+	use.accountedMs -= 1000;
+	const auto before = use.accountedMs;
+	say(first.get(), R"({"op":"shrink","cores":6})");
+	say(first.get(), R"({"op":"grow","cores":6})");
+	answer = readLine(first.get(), firstLines, "unchanged growth is answered");
+	check(answer.value(QStringLiteral("op")) == QLatin1String("grow")
+	          && answer.value(QStringLiteral("added")).toInt(-1) == 0
+	          && use.accountedMs == before && use.settledS == 0.0,
+	      "unchanged requests leave the reading intact and only growth replies");
+	say(first.get(), R"({"op":"grow","cores":12})");
+	answer = readLine(first.get(), firstLines, "partial growth is answered");
+	check(answer.value(QStringLiteral("added")).toInt(-1) == 2 && registry.cores().leased == 8,
+	      "partial growth acknowledges only the available increment");
+	say(first.get(), R"({"op":"shrink","cores":6})");
+	check(waitFor([&] { return registry.cores().leased == 6; }), "the owner returns the increment");
 
 	auto second = connectClient(name);
 	say(second.get(), R"({"op":"lease","want":4,"min":3,"label":"waiter","wait_s":60})");
