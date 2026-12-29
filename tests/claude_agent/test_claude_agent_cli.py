@@ -1718,6 +1718,48 @@ class CliWorkerTests(unittest.TestCase):
         self.assertIn("updated", result)
         self.assertNotIn("private stream", output)
 
+    def test_interrupt_launch_error_reports_commit_and_status_recovers(self):
+        for name, flags in (("Text", ()), ("Json", ("--json",))):
+            self.launch.side_effect = None
+            self.spawn(name)
+            self.store.claim(name, "dead")
+            self.store.next_turn(name, "dead")
+            self.store.enqueue(name, "queued")
+            self.launch.side_effect = OSError("cannot start")
+            code, out, err = self.invoke("interrupt", name.lower(), *flags)
+            self.assertEqual(code, 1)
+            if flags:
+                self.assertEqual(err, "")
+                data = json.loads(out)
+                self.assertEqual((data["name"], data["status"]), (name, "error"))
+                self.assertIs(data["interrupt_recorded"], True)
+                message = data["error"]
+            else:
+                self.assertEqual(out, "")
+                message = err
+            self.assertIn("Interrupt request recorded", message)
+            self.assertIn("Worker launch failed: cannot start", message)
+            self.assertIn(f"--state-dir {protocol.shell_quote(str(self.root))} status -- {name}", message)
+            self.assertTrue(self.store.cancelled(name, "dead"))
+            self.assertEqual(self.store.result(name, 2)["status"], "interrupted")
+            self.launch.side_effect = lambda store, name, **kw: worker.work(store, name)
+            self.assertEqual(self.invoke("status", "--", name)[0], 0)
+            self.assertIsNone(self.store.get(name)["owner"])
+            self.assertEqual(self.store.result(name, 1)["status"], "interrupted")
+            self.run_turn.assert_not_called()
+
+    def test_interrupt_launch_error_without_pending_work(self):
+        self.spawn()
+        self.run_turn.side_effect = self.successful
+        worker.work(self.store, "review")
+        self.launch.side_effect = OSError("cannot start")
+        code, out, _ = self.invoke("interrupt", "review", "--json")
+        self.assertEqual(code, 1)
+        data = json.loads(out)
+        self.assertIs(data["interrupt_recorded"], False)
+        self.assertIn("No queued or running turns", data["error"])
+        self.assertEqual(self.store.get("review")["status"], "completed")
+
     def test_interrupt_idle_completed_agent_preserves_status(self):
         self.spawn()
         self.run_turn.side_effect = self.successful

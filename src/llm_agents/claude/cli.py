@@ -422,13 +422,16 @@ def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool, 
     return result_code(result, waiting=waiting)
 
 
-def _wait_command(root: Path, name: str, turn: int) -> str:
+def _registry_command(root: Path) -> str:
     # PowerShell needs a call operator before a quoted executable.
     quote = protocol.shell_quote
     launcher = ("& " if os.name == "nt" else "") + quote(sys.executable)
     script = quote(str(entry_point()))
-    return (f"{launcher} {script} --state-dir {quote(str(root))} wait_agent "
-            f"--turn {turn} --until-done -- {name}")
+    return f"{launcher} {script} --state-dir {quote(str(root))}"
+
+
+def _wait_command(root: Path, name: str, turn: int) -> str:
+    return f"{_registry_command(root)} wait_agent --turn {turn} --until-done -- {name}"
 
 
 def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "configured") -> None:
@@ -589,11 +592,24 @@ def _run(args, review_hint=None) -> int:
         elif args.action == "status":
             return show_status(store, args)
         elif args.action == "interrupt":
-            store.interrupt(args.name)
+            name, recorded = store.request_interrupt(args.name)
             # Recover a crashed owner too; active owners observe the flag.
-            launch(store, args.name)
-            value = brief(store.get(args.name), store)
-            if store.get(args.name)["owner"]:
+            try:
+                launch(store, name)
+            except OSError as exc:
+                detail = ("Interrupt request recorded" if recorded else
+                          "No queued or running turns to interrupt")
+                message = (f"{name}: {detail}. Worker launch failed: {exc}\n"
+                           f"Check status: {_registry_command(store.root)} status -- {name}")
+                if args.json:
+                    emit({"status": "error", "error": message, "name": name,
+                          "interrupt_recorded": recorded}, True)
+                else:
+                    print(f"claude_agent: {message}", file=sys.stderr)
+                return 1
+            agent = store.get(name)
+            value = brief(agent, store)
+            if recorded and agent["owner"] and agent["cancelled"]:
                 value["status"] = "interrupt_requested"
             emit(value, args.json)
         elif args.action in {"result", "logs"}:
