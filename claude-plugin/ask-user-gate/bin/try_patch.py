@@ -86,16 +86,18 @@ that is not there (missing_script; refused before anything is mutated).
 """
 
 import argparse
+import errno
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -242,6 +244,57 @@ class Touched:
     display: Path   # the path as the caller spelled it, for messages
     original: str
     expected: str
+    identity: "os.stat_result | None" = None
+    diagnostics: list[str] = field(default_factory=list)
+
+
+WINDOWS = sys.platform == "win32"
+
+
+def _retry_identity(path: Path) -> "os.stat_result | None":
+    if not WINDOWS:
+        return None
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if (not stat.S_ISREG(info.st_mode) or not info.st_ino or info.st_nlink != 1
+            or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+        return None
+    return info
+
+
+def _same_target(plan: Touched, key: Path) -> bool:
+    current = _retry_identity(plan.display)
+    return (current is not None and os.path.samestat(plan.identity, current)
+            and plan.display.resolve(strict=True) == key)
+
+
+def _write_mutation(plan: Touched, key: Path) -> None:
+    try:
+        write_text(plan.display, plan.expected)
+    except EditError as exc:
+        cause = exc.__cause__
+        if (plan.identity is None or not isinstance(cause, OSError)
+                or cause.errno != errno.EINVAL):
+            raise
+        # A Windows EINVAL has been transient. Never reopen with truncation
+        # for the retry: check and write through the very same handle.
+        try:
+            if not _same_target(plan, key):
+                raise
+            with plan.display.open("r+b") as stream:
+                if (not os.path.samestat(plan.identity, os.fstat(stream.fileno()))
+                        or stream.read() != plan.original.encode("utf-8")):
+                    raise
+                print(f"try_patch: {exc}; retrying once", file=sys.stderr)
+                stream.seek(0)
+                data = plan.expected.encode("utf-8")
+                if stream.write(data) != len(data):
+                    raise OSError("short write")
+                stream.truncate()
+        except OSError as retry_error:
+            raise EditError(f"{exc}; retry check or write failed: {retry_error}") from retry_error
 
 
 def main() -> int:
@@ -418,8 +471,9 @@ def main() -> int:
             key = path.resolve()
             plan = plans.get(key)
             if plan is None:
+                identity = _retry_identity(path)
                 original, _ = read_text(path)
-                plan = plans[key] = Touched(path, original, original)
+                plan = plans[key] = Touched(path, original, original, identity)
             # `before` already carries any earlier edit of the same file, which
             # is what makes stacked edits compose.
             before = plan.expected
@@ -436,9 +490,8 @@ def main() -> int:
                 raise EditError(
                     f"edit {number} ({flag} in {path}): {exc}") from exc
             plan.expected = after
-            print(f"try_patch: {path}: {hits} occurrence(s) mutated")
-            for line in changed_lines(before, after, limit=4):
-                print(line)
+            plan.diagnostics.append(f"try_patch: {path}: {hits} occurrence(s) mutated")
+            plan.diagnostics.extend(changed_lines(before, after, limit=4))
     except EditError as exc:
         print(f"try_patch: {exc}", file=sys.stderr)
         journal.finish(remove=True)
@@ -459,20 +512,22 @@ def main() -> int:
             # order leaves a mutation that one of the two does not know about.
             journal.record(plan.display, plan.original, plan.expected)
             touched[key] = plan
-            write_text(plan.display, plan.expected)
+            _write_mutation(plan, key)
             invalidate_bytecode(plan.display)
+            for line in plan.diagnostics:
+                print(line)
             if os.environ.get(SELFTEST_DIE_ENV) == str(len(touched)):
                 # The selftest's stand-in for TaskStop: gone without a `finally`
                 # after that many files were written.
                 os._exit(SELFTEST_DIE_CODE)
     except (EditError, JournalError) as exc:
         print(f"try_patch: {exc}", file=sys.stderr)
-        journal.finish(remove=restore(touched))
+        journal.finish(remove=restore(touched, applying=True))
         return 2
     except BaseException:
         # Ctrl-C between two files would otherwise leave the earlier ones
         # mutated: the `finally` below only covers the command.
-        journal.finish(remove=restore(touched))
+        journal.finish(remove=restore(touched, applying=True))
         raise
 
     try:
@@ -728,7 +783,7 @@ def resolve_program(name: str) -> str:
     return shutil.which(name) or name
 
 
-def restore(touched: "dict[Path, Touched]") -> bool:
+def restore(touched: "dict[Path, Touched]", *, applying: bool = False) -> bool:
     """Put every touched file back. Returns False if any file is left wrong.
 
     One pass per FILE, never per edit: writing a file more than once here is
@@ -744,15 +799,21 @@ def restore(touched: "dict[Path, Touched]") -> bool:
     lose an edit somebody may have wanted. So it is named.
     """
     ok = True
-    for entry in touched.values():
+    for key, entry in touched.items():
         path = entry.display
         try:
-            current, _ = read_text(path)
-            # Still the original: a Ctrl-C landed between registering and writing.
-            if current not in (entry.expected, entry.original):
-                print(f"try_patch: {path} was changed by the command; "
-                      "those changes are being discarded with the mutation",
-                      file=sys.stderr)
+            if applying:
+                if entry.identity is not None and not _same_target(entry, key):
+                    raise EditError("cannot confirm original file identity")
+                # A failed write can stop in the middle of a UTF-8 character.
+                if path.read_bytes() == entry.original.encode("utf-8"):
+                    continue
+            else:
+                current, _ = read_text(path)
+                if current not in (entry.expected, entry.original):
+                    print(f"try_patch: {path} was changed by the command; "
+                          "those changes are being discarded with the mutation",
+                          file=sys.stderr)
             write_text(path, entry.original)
             invalidate_bytecode(path)
             check, _ = read_text(path)
@@ -761,7 +822,7 @@ def restore(touched: "dict[Path, Touched]") -> bool:
                 print(f"try_patch: RESTORE FAILED for {path}", file=sys.stderr)
             else:
                 print(f"try_patch: restored {path}")
-        except EditError as exc:
+        except (EditError, OSError) as exc:
             ok = False
             print(f"try_patch: RESTORE FAILED for {path}: {exc}",
                   file=sys.stderr)
@@ -776,8 +837,8 @@ def restore(touched: "dict[Path, Touched]") -> bool:
 # `python try_patch.py --selftest`, no arguments, no fixtures, nothing touched
 # outside a temp directory.
 #
-# Every case of an edit and its restore runs THIS FILE as a subprocess; only
-# the journal's line parser and one race window are poked in-process. That is
+# Edit and restore cases run THIS FILE as a subprocess, except for write
+# fault injection, which calls main() with a patched Path.open. That is
 # deliberate: the defect these pin -- several edits of one file restoring the
 # file to a half-mutated state -- lived in the seam between collecting edits
 # and restoring them, and an in-process call to a helper would have stepped
@@ -1353,6 +1414,82 @@ def _check_nested_marker_loss(work: Path, failure: str, key: str = VOID_FILE_ENV
     _expect_no_journal(work)
 
 
+def _case_mutation_write_failures(work: Path) -> None:
+    """Inject at the first write and count actual writes and command calls."""
+    import io
+    from contextlib import redirect_stderr, redirect_stdout
+    from unittest.mock import patch
+
+    original = b"one two\r\n"
+    mutated = b"x y\r\n"
+    real_open = Path.open
+    for fault in ("transient", "persistent", "partial", "unreadable", "other_errno",
+                  "posix", "replaced", "command"):
+        folder = work / fault
+        folder.mkdir()
+        (folder / ".git").mkdir()
+        victim = folder / "input.txt"
+        victim.write_bytes(original)
+        attempts = []
+        commands = []
+
+        def inject(path, mode="r", *args, **kwargs):
+            if path == victim and mode == "wb" and not attempts:
+                attempts.append("initial")
+                if fault == "partial":
+                    victim.write_bytes(b"x \xc3")
+                if fault == "replaced":
+                    victim.rename(folder / "previous")
+                    victim.write_bytes(original)
+                code = errno.EACCES if fault == "other_errno" else errno.EINVAL
+                raise OSError(code, "injected write failure")
+            if path == victim and mode == "r+b" and fault == "unreadable":
+                raise OSError(errno.EACCES, "cannot verify bytes")
+            stream = real_open(path, mode, *args, **kwargs)
+            if path == victim and mode == "r+b":
+                write = stream.write
+
+                def retry(data):
+                    attempts.append("retry")
+                    if fault == "persistent":
+                        raise OSError(errno.EINVAL, "persistent failure")
+                    return write(data)
+
+                stream.write = retry
+            return stream
+
+        def run(*args, **kwargs):
+            commands.append(victim.read_bytes())
+            if fault == "command":
+                raise OSError(errno.EINVAL, "command launch failed")
+            return 0
+
+        out, err = io.StringIO(), io.StringIO()
+        argv = [__file__, "--file", str(victim), "--old", "one", "--new", "x",
+                "--file", str(victim), "--old", "two", "--new", "y", *CMD_OK]
+        with patch.dict(os.environ, _selftest_env(), clear=True), patch.object(sys, "argv", argv), \
+                patch.dict(globals(), WINDOWS=fault != "posix"), patch.object(Path, "open", inject), \
+                patch.object(subprocess, "call", run), redirect_stdout(out), redirect_stderr(err):
+            status = main()
+        log = out.getvalue()
+        errors = err.getvalue()
+        shown = f"{fault}: exit {status}\n{log}{errors}"
+        success = fault in ("transient", "command")
+        _expect(status == {"transient": 0, "command": 127}.get(fault, 2), shown)
+        _expect(commands == ([mutated] if success else []), shown)
+        _expect(log.count("occurrence(s) mutated") == (2 if success else 0), shown)
+        _expect(("1: -" in log) == success, shown)
+        _expect("cannot write" in errors and "changed by the command" not in errors, shown)
+        retried = success or fault == "persistent"
+        _expect(errors.count("retrying once") == int(retried), shown)
+        _expect(attempts == (["initial", "retry"] if retried else ["initial"]), shown)
+        _expect(victim.read_bytes() == original, shown)
+        if fault == "replaced":
+            _expect("RESTORE FAILED" in errors, shown)
+        else:
+            _expect_no_journal(folder)
+
+
 def _case_void_file_allocation_failure_restores(work: Path) -> None:
     """Fail mkstemp in a fresh interpreter, after the files were mutated."""
     victim = _victim(work)
@@ -1429,6 +1566,8 @@ def _case_missing_pattern_rolls_the_earlier_edits_back(work: Path) -> None:
             f"a pattern that matches nothing must be loud: {result.returncode}")
     _expect("try_patch: running" not in result.stdout,
             "the command ran on a half-applied mutation")
+    _expect("occurrence(s) mutated" not in result.stdout,
+            "an edit was reported before it was written")
     _expect_bytes(victim, GUARDS, result)
 
 
@@ -1858,6 +1997,7 @@ SELFTEST_CASES = (
     _case_missing_inherited_marker,
     _case_mixed_marker_ownership,
     _case_nested_void_read_denied,
+    _case_mutation_write_failures,
     _case_void_file_allocation_failure_restores,
     _case_reject_exit_leaves_other_failures_counted,
     _case_pathext_shim_runs_by_its_bare_name,
