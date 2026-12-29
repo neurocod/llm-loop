@@ -3610,12 +3610,12 @@ def test_status_counts_a_resumed_turn_as_activity_even_when_it_fails(
     monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path))
     registry = Registry()
     old = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - 30 * 86400))
-    registry.put(AgentRecord(name="rev", thread_id="t1", last_turn=old))
+    registry.put(AgentRecord(name="rev", cwd=str(tmp_path), thread_id="t1", last_turn=old))
 
     def failed(**kwargs):
         return TurnOutcome(thread_id="t1", status="failed", error="timed out")
 
-    monkeypatch.setattr(cli, "run_turn", failed)
+    monkeypatch.setattr(turn, "_run_owned_turn", failed)
     cli.cmd_send(cli.build_parser().parse_args(["send", "rev", "--quiet", "again"]))
     capsys.readouterr()
 
@@ -4948,6 +4948,56 @@ def test_pool_refusal_leaves_spawn_retryable(tmp_path, monkeypatch, keep, existi
         archived_note, = store.dir.glob(f"steer.*/{note.path.name}")
         archived_work, = scratch.parent.glob(f"{scratch.name}.*/work.txt")
         assert [p.read_bytes() for p in (answer, log, archived_note, archived_work)] == originals
+
+
+@pytest.mark.parametrize("mode", ["workspace-write", "scratch-write"])
+def test_spawn_refuses_linked_scratch_before_replacement(tmp_path, monkeypatch, mode):
+    from llm_agents.codex.testing import junction
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    monkeypatch.setattr(paths.tempfile, "tempdir", str(tmp_path / "temp"))
+    wire.install_fake_server(monkeypatch, tmp_path, "plain")
+    registry = Registry()
+    registry.put(AgentRecord(name="w", thread_id="th-old"))
+    before = registry.path.read_bytes()
+    store = AgentStore("w")
+    store.write_answer("previous")
+    target = tmp_path / "previous"
+    target.mkdir()
+    (target / "saved").write_text("work", encoding="utf-8")
+    scratch = paths.scratch_dir("w")
+    scratch.parent.mkdir(parents=True)
+    if os.name == "nt":
+        junction(scratch, target)
+    else:
+        scratch.symlink_to(target, target_is_directory=True)
+    args = cli.build_parser().parse_args([
+        "spawn", "w", "task", "--cwd", str(tmp_path), "--sandbox", mode])
+    with pytest.raises(SystemExit, match="linked scratch directory"):
+        cli.cmd_spawn(args)
+    assert registry.path.read_bytes() == before
+    assert store.read_answer() == "previous" and not store.archived()
+    assert scratch.samefile(target)
+    assert (scratch / "saved").read_text(encoding="utf-8") == "work"
+    assert not wire.received(tmp_path)
+
+
+def test_pool_refusal_leaves_send_timestamp_unchanged(tmp_path, monkeypatch):
+    from llm_agents.git import live_workers
+    monkeypatch.setenv(paths.STATE_DIR_ENV, str(tmp_path / "state"))
+    wire.install_fake_server(monkeypatch, tmp_path, "plain")
+    registry = Registry()
+    old = "2000-01-01 00:00:00"
+    registry.put(AgentRecord(name="w", cwd=str(tmp_path), thread_id="th-fake",
+                             sandbox="read-only", touched=old))
+    before = registry.path.read_bytes()
+    args = cli.build_parser().parse_args(["send", "w", "continue"])
+    with live_workers.pool_guard(tmp_path):
+        with pytest.raises(SystemExit, match="a worktree pool command is acting"):
+            cli.cmd_send(args)
+    assert registry.path.read_bytes() == before
+    assert not wire.received(tmp_path)
+    assert cli.cmd_send(args) == 0
+    assert registry.get("w").touched != old
 
 
 def test_keep_preserves_threadless_agent_without_suggesting_send(tmp_path, monkeypatch):

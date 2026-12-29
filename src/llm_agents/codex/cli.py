@@ -22,6 +22,7 @@ from llm_loop.wire import (
 )
 from .. import host_policy
 from ..answer_contract import LIMIT_ADVICE, followed_up_note, incomplete_note
+from ..links import is_link
 from ..status import STATUS_IDLE_LIMIT, STATUS_RECENT_DAYS, status_window
 
 from .command_shell import powershell_command_for_log
@@ -313,6 +314,13 @@ def cmd_spawn(args: argparse.Namespace) -> int:
 
 def _claim_spawn(args: argparse.Namespace, registry: Registry, record: AgentRecord) -> None:
     """Reserve and archive only once the pool guard covers the whole turn."""
+    # The guard covers the resolved target. Archiving a link would move
+    # the link itself and recreate scratch outside that guard.
+    if record.sandbox == SCRATCH_WRITE or scratch_root(record) is not None:
+        scratch = scratch_dir(record.name)
+        if is_link(scratch):
+            raise SystemExit(f"refusing linked scratch directory {scratch} "
+                             "(symlink or junction)")
     # Claim the name BEFORE the turn, and store the thread id as soon as the
     # server hands it over: both windows used to stay open for the whole turn,
     # which is minutes (see Registry.reserve and run_turn's `on_thread`).
@@ -430,11 +438,11 @@ def cmd_send(args: argparse.Namespace) -> int:
                 f"(thread {seen} -> {record.thread_id}); send again to "
                 f"address the new one")
         expect = _expect(record.role, args.expect, prompt)
-        _touch(registry, record)
         report = report_path(record)
         if report is not None and not args.quiet:
             sys.stdout.write(f"[codex:{args.name}] report {report}\n")
         outcome = run_turn(record=record, prompt=prompt, resume=True,
+                           on_ready=lambda: _touch(registry, record),
                            timeout=args.timeout, effort=args.effort,
                            expect=expect)
         _remember_turn(registry, record, outcome)
