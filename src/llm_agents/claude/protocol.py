@@ -30,7 +30,7 @@ from ..answer_contract import REVIEWER_BRIEFING, reports_usage_limit
 from ..child_job import ChildJob
 from ..gitlib import git
 from .denials import Denials, LITERAL_SEARCH
-from .review_git import SNAPSHOT_READS
+from .review_git import EXPERIMENT, SNAPSHOT_READS
 
 # Outside a work tree `git` answers non-zero, and that is an answer here (the
 # cwd stands in), not a failure to report — so the returncode is read rather
@@ -68,7 +68,8 @@ def review_profile() -> host_policy.ReviewProfile:
         raise ReviewUnavailable(
             "the review profile needs the host's gate hook (HostPolicy.review) "
             "and this run has no host policy; run through the host's entry "
-            "point or use another --profile")
+            "point, or choose --profile configured to run under the local "
+            "permission rules and hooks without the reviewer briefing")
     return profile
 
 
@@ -88,7 +89,8 @@ def review_instructions() -> str:
         "Do not edit files, commit, push, or delegate further. "
         "Distinguish confirmed defects from plausible risks, and state "
         "which checks were actually run. Do not run tests, builds or "
-        "scripts: report a gate the task asks you to run as not run.\n" + REVIEWER_BRIEFING
+        "scripts: report a gate the task asks you to run as not run. "
+        f"{EXPERIMENT}\n" + REVIEWER_BRIEFING
     )
 
 
@@ -158,6 +160,9 @@ def command(agent: dict, resume: bool) -> list[str]:
     user Bash allow rule would otherwise silently widen the review policy.
     Claude's built-in read-only command classification also remains active.
     Authentication is still loaded by the CLI (do not use --bare with OAuth).
+
+    `configured` adds nothing: the settings of its cwd and user decide, and
+    dontAsk refuses whatever they do not allow. The role is the prompt's to state.
     """
     executable = shutil.which("claude")
     if not executable:

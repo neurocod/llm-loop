@@ -109,7 +109,12 @@ def build_parser() -> argparse.ArgumentParser:
                              help=f"Default {DEFAULT_MODEL}; name another to override")
             cmd.add_argument("--effort", choices=["low", "medium", "high", "xhigh", "max"])
             cmd.add_argument("--profile", choices=["review", "configured"], default="review",
-                             help="review: read/git tools; configured: existing permissions/hooks, can edit cwd")
+                             help="review (default): read-only reviewer with read/git tools. "
+                                  "configured: local permission rules and hooks decide what it may "
+                                  "do, writing included; there is no interactive prompt, so anything "
+                                  "they do not allow is refused. It has no reviewer briefing: to test "
+                                  "a review finding, use a separate clone or free worktree as --cwd "
+                                  "and state the reviewer role and commit in the prompt")
             cmd.add_argument("--turn-timeout", type=seconds,
                              help="Optional caller deadline per turn; default unlimited, 0 disables")
         cmd.add_argument("--expect", default=None, metavar="REGEX",
@@ -266,7 +271,7 @@ def wait_result(store: Store, name: str, turn: int | None, timeout: float | None
 def _wait_and_emit(store, agent, args):
     result = wait_result(store, agent["name"], agent["turn"], args.wait, queued=True)
     return emit_result(store, result, args.json, waiting=True,
-                       profile=agent["options"].get("profile", "configured"))
+                       profile=agent["options"].get("profile", ""))
 
 
 class _WaitLaunchError(RuntimeError):
@@ -413,8 +418,7 @@ def emit_result(store: Store, result: dict, structured: bool, *, waiting: bool, 
         except sqlite3.OperationalError as exc:
             if not is_busy(exc):
                 raise
-    profile = profile or "configured"
-    emit(result, structured, wait_hint=store.root, profile=profile)
+    emit(result, structured, wait_hint=store.root, profile=profile or "")
     # Historical status rows omit the expect pattern needed to interpret follow-up errors.
     if (not structured and result.get("error")
             and reports_usage_limit(result["error"], result.get("expect"))):
@@ -434,7 +438,7 @@ def _wait_command(root: Path, name: str, turn: int) -> str:
     return f"{_registry_command(root)} wait_agent --turn {turn} --until-done -- {name}"
 
 
-def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "configured") -> None:
+def emit(value, structured: bool, *, wait_hint: Path | None = None, profile: str = "") -> None:
     if structured:
         print(json.dumps(value, ensure_ascii=False))
         return

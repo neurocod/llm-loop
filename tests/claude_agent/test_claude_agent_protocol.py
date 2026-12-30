@@ -372,7 +372,10 @@ def test_literal_search_hint_uses_full_command_only_in_reviews():
     pattern = "secret" * 40 + "`" + "suffix" * 40
     command = f'git -C "sub module" grep -E "{pattern}" HEAD -- src'
     row = {"tool_name": "Bash", "decision_reason_type": "mode", "tool_input": {"command": command}}
-    assert denials.summary([row], profile="configured") == ["Tool requests denied: 1 (mode: 1)"]
+    assert denials.summary([row], profile="configured") == [
+        "Tool requests denied: 1 (mode: 1)", denials.CONFIGURED_REFUSAL]
+    assert denials.summary([row], profile="") == ["Tool requests denied: 1 (mode: 1)"]
+    assert denials.summary([], profile="configured") == []
     result = denials.summary([row], profile="review")[-1]
     assert "git grep -n -F" in result and "secret" not in result
     assert "suffix" not in result and "sub module" not in result
@@ -712,6 +715,7 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     assert "git cat-file blob HASH:path" in instructions
     assert "git blame --no-textconv -L 10,20 HASH -- path" in instructions
     assert "Do not edit files" in instructions
+    assert review_git.EXPERIMENT in instructions
     assert "Core test note." in instructions
     assert "--strict-mcp-config" in argv and "--bare" not in argv
     assert "--dangerously-skip-permissions" not in argv
@@ -751,6 +755,10 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     ("git worktree list --porcelain", ""),
     ("git branch -D topic", "inspect refs"),
     ("git worktree remove slot", "worktree list"),
+    ("git worktree add ../copy HEAD", "--profile configured"),
+    ("git clone . ../copy", "--profile configured"),
+    ("git apply fix.patch", "--profile configured"),
+    ("python -m pytest", "--profile configured"),
     ("git stash", "git diff"),
     ("git -C sub/module commit -m x", "author"),
     ("git --no-pager reset --hard", "author"),
@@ -773,7 +781,13 @@ def test_review_bash_hook_only_denies_with_advice(review_host, command, advice):
     output = json.loads(result.stdout)["hookSpecificOutput"]
     assert output["hookEventName"] == "PreToolUse"
     assert output["permissionDecision"] == "deny"
-    assert advice in output["permissionDecisionReason"]
+    reason = output["permissionDecisionReason"]
+    assert advice in reason
+    # The caller reads the same advice in the denial summary, uncut.
+    row = {"tool_name": "Bash", "tool_input": {"command": command}, "decision_reason_type": "hook",
+           "message": f"PreToolUse:Bash hook error: {reason}"}
+    if review_git.EXPERIMENT in reason:
+        assert reason in denials.summary([row], profile="review")[-1]
 
 
 @pytest.mark.parametrize("command", [
@@ -827,6 +841,10 @@ def test_review_profile_briefs_the_codex_reviewer_answer_contract(monkeypatch, r
     assert "report a gate the task asks you to run as not run" in told
     configured = protocol.command(agent | {"options": {"profile": "configured"}}, resume=False)
     assert "--append-system-prompt" not in configured
+    # Local rules decide, and nobody is asked: no grant, settings or hook of ours.
+    assert configured[configured.index("--permission-mode") + 1] == "dontAsk"
+    assert configured[configured.index("--permission-prompts") + 1] == "none"
+    assert not {"--tools", "--allowedTools", "--setting-sources", "--settings"} & set(configured)
 
 
 JOB_OWNER = r'''

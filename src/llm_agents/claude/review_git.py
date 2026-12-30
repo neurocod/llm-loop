@@ -9,6 +9,13 @@ SNAPSHOT_READS = (
     "`git blame --no-textconv -L 10,20 HASH -- path` for annotated lines."
 )
 
+# Read by the reviewer and, through the denial summary, by its caller. The
+# summary cuts the middle of a reason past 300 characters, so keep it short.
+EXPERIMENT = (
+    "If a finding needs an experiment, describe it in the report. The caller can run it "
+    "with `--profile configured` in a separate clone or free worktree."
+)
+
 
 def _split_with_operators(command: str, operators: str) -> list[str]:
     # Treating operators as whitespace changes the split only outside quotes and escapes.
@@ -36,7 +43,9 @@ def reminder(command: str) -> str:
             return usage
     except ValueError:
         return usage
-    if not words or words[0] != "git" or "\n" in command.strip():
+    if words and words[0] != "git":
+        return usage + " " + EXPERIMENT
+    if not words or "\n" in command.strip():
         return usage
     args = words[1:]
     while args and args[0].startswith("-"):
@@ -49,14 +58,16 @@ def reminder(command: str) -> str:
     if verb in {"push", "merge", "rebase", "pull", "cherry-pick"}:
         return "Leave publication and landing to the orchestrator using the project's landing process."
     if verb == "worktree" and options[:1] != ["list"]:
-        return "Use git worktree list and leave checkout management to the orchestrator."
+        advice = "Use git worktree list and leave checkout management to the orchestrator."
+        return advice + " " + EXPERIMENT if options[:1] == ["add"] else advice
     if verb == "stash" and options[:1] not in (["list"], ["show"]):
         return "Inspect changes with git diff and leave the working tree intact."
     if verb in {"branch", "tag"} and set(options) & {"-d", "-D", "-m", "-M", "-f", "--delete", "--move"}:
         return "Use git branch --list or git tag --list to inspect refs without changing them."
     if verb in {"add", "commit", "am", "apply", "checkout", "switch", "restore",
                 "reset", "revert", "clean", "rm", "mv", "clone", "init", "fetch"}:
-        return "Review only. Report the proposed change and leave edits and commits to the author."
+        return ("Review only. Report the proposed change and leave edits and commits to the author. "
+                + EXPERIMENT)
     if "--textconv" in options:
         return "Avoid --textconv because it can launch a helper. " + SNAPSHOT_READS
     if any(opt == "--output" or opt.startswith("--output=") or opt == "--ext-diff"

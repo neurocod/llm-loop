@@ -130,6 +130,17 @@ def test_unknown_claude_turn_does_not_suggest_another_registry(tmp_path, monkeyp
     assert json.loads(capsys.readouterr().out)["error"] == "Unknown turn 9 for agent known"
 
 
+def test_claude_profile_help_promises_no_write_access(capsys):
+    parser = claude.build_parser()
+    with pytest.raises(SystemExit):
+        parser.parse_args(["spawn", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "review (default)" in text and "can edit cwd" not in text
+    assert "local permission rules and hooks decide" in text
+    assert "no interactive prompt" in text and "no reviewer briefing" in text
+    assert parser.parse_args(["spawn", "name", "--prompt", "x"]).profile == "review"
+
+
 @pytest.mark.parametrize("command", ["spawn", "send"])
 def test_shared_prompt_options(command, tmp_path, capsys):
     prompt = "First line\nSecond line\n"

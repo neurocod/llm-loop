@@ -37,5 +37,22 @@ worker and the printed wait command are started by, so they run under the
 same host. The `review` profile needs the host's gate hook
 (`HostPolicy.review`) and refuses to start without one.
 
+To test a review finding by changing code, spawn a new agent in a separate
+clone or free worktree. The profile is chosen at spawn and never changes by
+itself, so the prompt carries the role:
+
+```text
+python -m llm_agents.claude spawn_agent review-experiment --profile configured --cwd ../experiment-clone --prompt-file experiment.txt --expect "^## Coverage"
+```
+
+```text
+You are reviewing commit <SHA>. You may edit files only in this checkout, to
+test <hypothesis>. Do not commit or push. Report the result at the original
+commit separately from the result of the experiment. End with ## Coverage.
+```
+
+Check the permission rules that copy loads first: a new clone has no
+untracked local settings.
+
 The other commands and options: `python -m llm_agents.claude --help`. Tests:
 `tests/claude_agent/` of this repository.

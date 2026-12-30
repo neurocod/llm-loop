@@ -11,6 +11,12 @@ LITERAL_SEARCH = (
 )
 
 
+CONFIGURED_REFUSAL = (
+    "The configured profile follows local permission rules and hooks, with no interactive prompt. "
+    "Work within those rules or ask their owner to allow the action."
+)
+
+
 def _quoted_search(command: str) -> bool:
     if "`" not in command:
         return False
@@ -138,6 +144,8 @@ def _compact(text: str, limit: int) -> str:
 
 
 def summary(denials, *, profile: str) -> list[str]:
+    """Only a known `review` shows details, only a known `configured` its hint.
+    Pass "" for an unknown profile."""
     counts: Counter = Counter()
     details = []
     for row in merge_denials(denials):
@@ -162,5 +170,7 @@ def summary(denials, *, profile: str) -> list[str]:
         details.append(f"  [{source}] {_compact(name, 80)} {request} — {_compact(reason, 300)}")
     if not counts:
         return []
+    if profile == "configured":
+        details.append(CONFIGURED_REFUSAL)
     totals = ", ".join(f"{source}: {count}" for source, count in counts.items())
     return [f"Tool requests denied: {sum(counts.values())} ({totals})", *details]

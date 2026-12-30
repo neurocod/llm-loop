@@ -152,6 +152,25 @@ class CliWorkerTests(unittest.TestCase):
                                 self.assertIn("Bash echo PRIVATE — Denied echo PRIVATE", output)
                             else:
                                 self.assertNotIn("PRIVATE", output)
+                                self.assertIn("no interactive prompt", output)
+
+    def test_experiment_keeps_the_prompted_reviewer_role_and_the_profile(self):
+        copy = self.cwd / "copy"
+        copy.mkdir()
+        role = "You are reviewing commit abc. Edit only this checkout."
+        self.assertEqual(self.spawn()[0], 0)
+        code, _, _ = self.invoke("spawn", "experiment", "--profile", "configured", "--cwd", str(copy),
+                                 "--prompt", role, "--expect", "^## Coverage")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.invoke("send", "experiment", "--prompt", "again")[0], 0)
+        agent = self.store.get("experiment")
+        self.assertEqual((agent["cwd"], agent["options"]["profile"]), (str(copy), "configured"))
+        self.assertTrue(self.store.claim("experiment", "worker"))
+        turn = self.store.next_turn("experiment", "worker")
+        self.assertEqual((turn["prompt"], turn["expect"]), (role, "^## Coverage"))
+        # The review it came from keeps its own profile and directory.
+        review = self.store.get("review")
+        self.assertEqual((review["cwd"], review["options"]["profile"]), (str(self.cwd), "review"))
 
     def test_missing_saved_profile_keeps_denial_details_private(self):
         self.store.create("old", self.cwd, {}, "run")
@@ -162,6 +181,7 @@ class CliWorkerTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Tool requests denied: 1", output)
         self.assertNotIn("PRIVATE", output)
+        self.assertNotIn("configured profile", output)
 
     def test_stale_gate_refuses_json_spawn_without_review_hint(self):
         os.utime(self.exe, (1, 1))
