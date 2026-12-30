@@ -13,7 +13,8 @@ LITERAL_SEARCH = (
 
 CONFIGURED_REFUSAL = (
     "The configured profile follows local permission rules and hooks, with no interactive prompt. "
-    "Work within those rules or ask their owner to allow the action."
+    "Work within those rules or ask their owner to allow the action. An experiment can run "
+    "in a separate clone or free worktree, subject to that copy's own permissions."
 )
 
 

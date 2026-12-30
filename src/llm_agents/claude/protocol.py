@@ -67,9 +67,10 @@ def review_profile() -> host_policy.ReviewProfile:
     if profile is None:
         raise ReviewUnavailable(
             "the review profile needs the host's gate hook (HostPolicy.review) "
-            "and this run has no host policy; run through the host's entry "
-            "point, or choose --profile configured to run under the local "
-            "permission rules and hooks without the reviewer briefing")
+            "and this run has none; run through an entry point whose host policy "
+            "sets HostPolicy.review, or spawn a new agent with --profile configured "
+            "to work under the local permission rules and hooks without the "
+            "reviewer briefing")
     return profile
 
 
@@ -162,7 +163,8 @@ def command(agent: dict, resume: bool) -> list[str]:
     Authentication is still loaded by the CLI (do not use --bare with OAuth).
 
     `configured` adds nothing: the settings of its cwd and user decide, and
-    dontAsk refuses whatever they do not allow. The role is the prompt's to state.
+    dontAsk refuses what would need approval. Claude's built-in read-only
+    access still works. The role is the prompt's to state.
     """
     executable = shutil.which("claude")
     if not executable:

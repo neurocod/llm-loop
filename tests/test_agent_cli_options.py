@@ -137,6 +137,7 @@ def test_claude_profile_help_promises_no_write_access(capsys):
     text = " ".join(capsys.readouterr().out.split())
     assert "review (default)" in text and "can edit cwd" not in text
     assert "local permission rules and hooks decide" in text
+    assert "would need approval is refused" in text and "built-in read-only access still works" in text
     assert "no interactive prompt" in text and "no reviewer briefing" in text
     assert parser.parse_args(["spawn", "name", "--prompt", "x"]).profile == "review"
 

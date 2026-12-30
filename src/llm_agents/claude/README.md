@@ -52,7 +52,8 @@ commit separately from the result of the experiment. End with ## Coverage.
 ```
 
 Check the permission rules that copy loads first: a new clone has no
-untracked local settings.
+untracked local settings, and Claude Code ignores the allow rules in a
+project's `.claude/settings.json` until that folder is trusted interactively.
 
 The other commands and options: `python -m llm_agents.claude --help`. Tests:
 `tests/claude_agent/` of this repository.

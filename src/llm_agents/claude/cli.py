@@ -111,8 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
             cmd.add_argument("--profile", choices=["review", "configured"], default="review",
                              help="review (default): read-only reviewer with read/git tools. "
                                   "configured: local permission rules and hooks decide what it may "
-                                  "do, writing included; there is no interactive prompt, so anything "
-                                  "they do not allow is refused. It has no reviewer briefing: to test "
+                                  "do, writing included; there is no interactive prompt, so a request "
+                                  "that would need approval is refused, while Claude's built-in "
+                                  "read-only access still works. It has no reviewer briefing: to test "
                                   "a review finding, use a separate clone or free worktree as --cwd "
                                   "and state the reviewer role and commit in the prompt")
             cmd.add_argument("--turn-timeout", type=seconds,

@@ -212,7 +212,8 @@ def test_without_a_host_a_review_refuses_with_its_reason(fake_cli, monkeypatch):
     run, root, agent = fake_cli
     agent["options"]["profile"] = "review"
     with host_policy.installed(host_policy.EMPTY):
-        with pytest.raises(protocol.ReviewUnavailable, match="HostPolicy.review"):
+        with pytest.raises(protocol.ReviewUnavailable,
+                           match="sets HostPolicy.review, or spawn a new agent with --profile configured"):
             protocol.verify_review_gate()
         monkeypatch.setattr(protocol.shutil, "which", lambda name: "claude")
         with pytest.raises(protocol.ReviewUnavailable):
@@ -374,6 +375,7 @@ def test_literal_search_hint_uses_full_command_only_in_reviews():
     row = {"tool_name": "Bash", "decision_reason_type": "mode", "tool_input": {"command": command}}
     assert denials.summary([row], profile="configured") == [
         "Tool requests denied: 1 (mode: 1)", denials.CONFIGURED_REFUSAL]
+    assert "separate clone or free worktree, subject to that copy's own permissions" in denials.CONFIGURED_REFUSAL
     assert denials.summary([row], profile="") == ["Tool requests denied: 1 (mode: 1)"]
     assert denials.summary([], profile="configured") == []
     result = denials.summary([row], profile="review")[-1]
@@ -755,10 +757,6 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     ("git worktree list --porcelain", ""),
     ("git branch -D topic", "inspect refs"),
     ("git worktree remove slot", "worktree list"),
-    ("git worktree add ../copy HEAD", "--profile configured"),
-    ("git clone . ../copy", "--profile configured"),
-    ("git apply fix.patch", "--profile configured"),
-    ("python -m pytest", "--profile configured"),
     ("git stash", "git diff"),
     ("git -C sub/module commit -m x", "author"),
     ("git --no-pager reset --hard", "author"),
@@ -770,24 +768,42 @@ def test_review_command_ignores_ambient_grants_without_disabling_oauth(
     ("python build.py", "read-only"),
 ])
 def test_review_bash_hook_only_denies_with_advice(review_host, command, advice):
+    reason = _review_hook_reason(command)
+    if advice:
+        assert advice in reason
+    else:
+        assert not reason
+
+
+def _review_hook_reason(command):
     import shlex
     hook = json.loads(protocol.review_settings())["hooks"]["PreToolUse"][1]["hooks"][0]
     result = subprocess.run(shlex.split(hook["command"]), check=True, capture_output=True,
                             text=True, encoding="utf-8",
                             input=json.dumps({"tool_input": {"command": command}}))
-    if not advice:
-        assert not result.stdout
-        return
+    if not result.stdout:
+        return ""
     output = json.loads(result.stdout)["hookSpecificOutput"]
     assert output["hookEventName"] == "PreToolUse"
     assert output["permissionDecision"] == "deny"
-    reason = output["permissionDecisionReason"]
-    assert advice in reason
-    # The caller reads the same advice in the denial summary, uncut.
+    return output["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("command", [
+    "git worktree add ../copy HEAD",
+    "git clone . ../copy",
+    "git apply fix.patch",
+    "git -C sub/module commit -m x",
+    "python -m pytest",
+])
+def test_review_refusal_names_a_separate_copy_for_an_experiment(review_host, command):
+    reason = _review_hook_reason(command)
+    # The caller reads the hook's advice in the denial summary, uncut.
     row = {"tool_name": "Bash", "tool_input": {"command": command}, "decision_reason_type": "hook",
            "message": f"PreToolUse:Bash hook error: {reason}"}
-    if review_git.EXPERIMENT in reason:
-        assert reason in denials.summary([row], profile="review")[-1]
+    for text in (reason, denials.summary([row], profile="review")[-1]):
+        assert "describe it in the report" in text
+        assert "`--profile configured` in a separate clone or free worktree" in text
 
 
 @pytest.mark.parametrize("command", [
